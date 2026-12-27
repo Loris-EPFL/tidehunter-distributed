@@ -262,6 +262,9 @@ struct Queue {
     // The older-stream ones among `active_retirements`: each holds the
     // live-control gate in its handler.
     active_sealed_retirements: usize,
+    // Resolves and pin releases in flight. An older-stream retirement starts
+    // only when there is none, so it cannot take the gate ahead of them.
+    active_gated: usize,
     // Requests set aside while such a retirement runs, in arrival order: each
     // would only park a worker on that gate, another such retirement included. They still count in `requests` and
     // go back to the front of `work` when the last one leaves.
@@ -644,6 +647,7 @@ impl ControlOwner {
                 active_exports: 0,
                 active_retirements: 0,
                 active_sealed_retirements: 0,
+                active_gated: 0,
                 gated: VecDeque::new(),
                 control_active: false,
                 active_control: None,
@@ -1126,21 +1130,29 @@ fn is_sealed_retirement(request: &Request) -> bool {
     )
 }
 
+/// Stream requests whose handler takes the live-control gate.
+fn is_gated_stream_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ResolveLiveRecords { .. } | Request::ReleaseLiveEpochPin { .. }
+    )
+}
+
 /// Requests that may start beside a retirement and whose handler takes the
 /// live-control gate. A second older-stream retirement is one: admitted, it
 /// would park a worker and overtake the requests set aside before it.
 fn takes_live_control_gate(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::ResolveLiveRecords { .. } | Request::ReleaseLiveEpochPin { .. }
-    ) || is_sealed_retirement(request)
+    is_gated_stream_request(request) || is_sealed_retirement(request)
 }
 
 /// How a dequeued command holds the owner.
 #[derive(Clone, Copy)]
 enum WorkClass {
-    /// Appends, grants, adoptions and record resolution.
+    /// Appends, grants and adoptions.
     Stream,
+    /// Record resolution and pin release: stream work under the live-control
+    /// gate.
+    GatedStream,
     /// Read-only file inventory and relocation pages.
     Maintenance,
     /// File retirement: maintenance that revokes and unlinks files.
@@ -1160,6 +1172,10 @@ impl WorkClass {
     fn enter(self, queue: &mut Queue) {
         match self {
             Self::Stream | Self::Maintenance => queue.active_appends += 1,
+            Self::GatedStream => {
+                queue.active_appends += 1;
+                queue.active_gated += 1;
+            }
             Self::Retirement => {
                 queue.active_appends += 1;
                 queue.active_retirements += 1;
@@ -1182,6 +1198,10 @@ impl WorkClass {
     fn leave(self, queue: &mut Queue) {
         match self {
             Self::Stream | Self::Maintenance => queue.active_appends -= 1,
+            Self::GatedStream => {
+                queue.active_appends -= 1;
+                queue.active_gated -= 1;
+            }
             Self::Retirement => {
                 queue.active_appends -= 1;
                 queue.active_retirements -= 1;
@@ -1326,7 +1346,8 @@ impl Queue {
     /// How the front request would run now, or `None` if it must wait or the
     /// queue is empty. Stream requests overlap; the log orders their state
     /// changes. Exports overlap stream work and read-only file pages, but not a
-    /// file retirement, and a retirement waits for an export in flight. A
+    /// file retirement, and a retirement waits for an export in flight, an
+    /// older stream's also for resolves and pin releases in flight. A
     /// sealed replay page starts beside stream work but waits for a retirement.
     /// Other exclusive controls wait for all earlier stream, maintenance and
     /// export operations, including stream requests, and block later work until
@@ -1335,15 +1356,16 @@ impl Queue {
         match self.work.front() {
             None => None,
             Some(_) if self.control_active => None,
+            Some(front) if is_gated_stream_request(&front.request) => Some(WorkClass::GatedStream),
             Some(front) if is_stream_request(&front.request) => Some(WorkClass::Stream),
             Some(front) if is_maintenance_request(&front.request) => {
                 if is_retirement_request(&front.request) {
-                    let class = if is_sealed_retirement(&front.request) {
-                        WorkClass::SealedRetirement
+                    let (class, gate_free) = if is_sealed_retirement(&front.request) {
+                        (WorkClass::SealedRetirement, self.active_gated == 0)
                     } else {
-                        WorkClass::Retirement
+                        (WorkClass::Retirement, true)
                     };
-                    (self.active_exports == 0).then_some(class)
+                    (self.active_exports == 0 && gate_free).then_some(class)
                 } else {
                     Some(WorkClass::Maintenance)
                 }

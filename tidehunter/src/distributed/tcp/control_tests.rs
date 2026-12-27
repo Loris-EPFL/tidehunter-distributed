@@ -122,6 +122,7 @@ fn queued_beside(request: Request, retirements: usize) -> Queue {
         active_exports: 0,
         active_retirements: retirements,
         active_sealed_retirements: 0,
+        active_gated: 0,
         gated: VecDeque::new(),
         control_active: false,
         active_control: None,
@@ -207,6 +208,14 @@ fn a_retirement_holds_back_only_exports_replay_pages_and_lifecycle_controls() {
         Some(WorkClass::SealedRetirement)
     ));
     assert!(queued_beside(replay(), 0).runnable().is_some());
+    // A resolve or pin release in flight goes to the gate before an older
+    // stream's retirement; the serving stream's takes no gate.
+    for (epoch, starts) in [(1, false), (3, true)] {
+        let mut queue = queued_beside(retire(epoch), 0);
+        queue.active_appends = 1;
+        queue.active_gated = 1;
+        assert_eq!(queue.runnable().is_some(), starts, "epoch {epoch}");
+    }
 }
 
 /// An exclusive control leaves two stream requests runnable. The worker that
@@ -2026,6 +2035,52 @@ pub(super) mod live_fencing {
             assert!(completion.response.is_err());
         }
         shutdown(&node, 3);
+    }
+
+    /// A resolve or pin release already on a worker reaches the live-control
+    /// gate before an older stream's retirement that arrives after it.
+    #[test]
+    fn an_older_stream_retirement_starts_after_the_gated_requests_in_flight() {
+        use crate::distributed::storage::RetireProof;
+
+        let temp = tempdir::TempDir::new("sealed-retirement-after-release").unwrap();
+        let (config, node) = open_live(temp.path());
+        leased_history(&node, &config, 1);
+        // Held on its worker, before it takes the gate.
+        let (entered, resume) = node.control.pause_next_stream_request();
+        let (release_done, released) = mpsc::sync_channel(1);
+        let release = Request::ReleaseLiveEpochPin {
+            epoch: 2,
+            token: [7; 16],
+        };
+        assert!(command(&node, 1, release, 1, &release_done).is_ok());
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
+        let (retired_done, retired) = mpsc::sync_channel(1);
+        let retire = Request::RetireWalFiles {
+            authority_epoch: 2,
+            epoch: 1,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        };
+        assert!(command(&node, 2, retire, 4096, &retired_done).is_ok());
+        {
+            let queue = node.control.shared.queue.lock();
+            assert!(
+                queue.work.iter().any(|work| work.id == 2) && queue.runnable().is_none(),
+                "the retirement started ahead of a pin release in flight"
+            );
+        }
+        resume.send(()).unwrap();
+        assert!(receive(&released, 1).response.is_err());
+        assert!(matches!(
+            receive(&retired, 2).response.unwrap(),
+            Response::Retired(RetirementOutcome::Completed)
+        ));
+        shutdown(&node, 2);
     }
 
     #[test]
