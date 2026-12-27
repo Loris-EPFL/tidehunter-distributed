@@ -240,7 +240,7 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// metadata.
     pub(super) panic_in_allocation: bool,
     /// Test-only: the bound of a stop's waits, instead of `config.timeout`.
-    pub(super) stop_timeout: Option<std::time::Duration>,
+    pub(in crate::distributed::remote_db) stop_timeout: Option<std::time::Duration>,
     /// Test-only: outcome waits of owning callers, entered and woken.
     pub caller_parks: usize,
     pub caller_wakes: usize,
@@ -253,11 +253,18 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// held resolution times that caller out on an observed event instead of
     /// after a real delay.
     pub expire_next_write_deadline: bool,
-    /// Sends the keyspace and first reduced key, then parks before re-point.
+    /// Sends the keyspace and key of the first copy of a chunk, then parks
+    /// before its re-point.
     pub relocation_copy_pause: Option<RelocationCopyPause>,
     /// Test-only: damage the first value of the next relocation chunk after its
     /// source read verified it.
     pub relocation_damage_copy: bool,
+    /// Test-only bound of the survivors a stripe lists for log order; zero
+    /// copies every stripe in key order.
+    pub relocation_list_limit: Option<usize>,
+    /// Test-only, one-shot: a stripe's list loses one survivor, as if the walk
+    /// had not met it.
+    pub relocation_forget_survivor: bool,
     /// Parks the shutdown snapshot: sends on the first, waits on the second.
     pub checkpoint_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// Fails the shutdown snapshot before it stores anything.
@@ -559,7 +566,7 @@ impl WriteCore {
 
     /// How long a stop waits for harvesters, handoffs and the publication
     /// drain.
-    pub(super) fn stop_timeout(&self) -> std::time::Duration {
+    pub(in crate::distributed::remote_db) fn stop_timeout(&self) -> std::time::Duration {
         #[cfg(test)]
         if let Some(timeout) = self.test_hooks.lock().stop_timeout {
             return timeout;

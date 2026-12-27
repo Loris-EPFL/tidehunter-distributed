@@ -57,8 +57,12 @@
 //!    dropped, I4b). A copy keeps the logical version and operation index of
 //!    the position it re-points and gets a new address and payload CRC, so the
 //!    winner never changes by version.
-//! 6. Each cell's re-points and drops are written to the index during the copy,
-//!    as native writes them (`relocation/mod.rs` `relocate_stripe`). Make the
+//! 6. The copies of a stripe are made in log order, so that values written
+//!    together stay together, and re-pointed cell by cell after them
+//!    ([`log_order`]); a stripe with too many survivors to list is copied and
+//!    re-pointed cell by cell, as native does. Each cell's re-points and drops
+//!    are written to the index at once, as native writes them
+//!    (`relocation/mod.rs` `relocate_stripe`). Make the
 //!    stripe durable after it: one snapshot writes what native's threshold rule
 //!    names plus what the scan cut needs, waits until every version allocated
 //!    before it is synced on its owner, so also its copies and every write that
@@ -76,6 +80,7 @@
 //! never compared: every target and every watermark term is per `(partition,
 //! generation)`, because independent owner WALs have no shared byte order.
 
+use super::concurrent::RelocatedMember;
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
 use super::owner_sessions::{OwnerSessions, owner_error};
@@ -88,7 +93,7 @@ use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::MAX_PAGE_RECORDS;
 use crate::distributed::storage::{RelocationBatch, RelocationPut};
-use crate::distributed::types::OwnerPosition;
+use crate::distributed::types::{OwnerPosition, PhysicalValueAddress};
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -285,9 +290,9 @@ fn at_or_above_cut(version: BatchVersion, q: BatchVersion) -> bool {
     version >= q
 }
 
-/// One value copy for the serving generation: full key, value and the logical
-/// version the copy re-points.
-type RelocatedValue = (Bytes, Bytes, BatchVersion);
+/// One value copy for the serving generation: keyspace, full key, value and the
+/// logical version the copy re-points.
+type RelocatedValue = (KeySpace, Bytes, Bytes, BatchVersion);
 
 fn cancelled() -> LocalDbError {
     LocalDbError::new("relocation pass cancelled by shutdown")
@@ -678,8 +683,14 @@ impl ConcurrentRemoteDatabase {
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // In log order, so that values written together stay together; a
+            // stripe with too many survivors to list them is copied in key
+            // order, cell by cell.
             let (stripe_copied, stripe_rejected, blocked) =
-                self.relocate_cells(q, &plan, &drop_targets, cancel)?;
+                match self.relocate_in_log_order(q, &plan, &drop_targets, cancel)? {
+                    Some(done) => done,
+                    None => self.relocate_cells(q, &plan, &drop_targets, cancel)?,
+                };
             copied = copied.saturating_add(stripe_copied);
             rejected = rejected.saturating_add(stripe_rejected);
             // A survivor this stripe could not verify or copy keeps its
@@ -989,7 +1000,7 @@ impl ConcurrentRemoteDatabase {
                     continue;
                 };
                 bytes = bytes.saturating_add(value.len());
-                chunk.push((key, value, position.batch()));
+                chunk.push((keyspace, key, value, position.batch()));
                 expected.push((reduced_key, position, source_crc));
                 if bytes >= limit {
                     copied += self.flush_relocated(
@@ -1045,49 +1056,15 @@ impl ConcurrentRemoteDatabase {
         if chunk.is_empty() {
             return Ok(0);
         }
-        #[cfg(test)]
-        if std::mem::take(&mut self.write_core().test_hooks.lock().relocation_damage_copy)
-            && let Some((_, value, _)) = chunk.first_mut()
-        {
-            let mut damaged = value.to_vec();
-            damaged[0] ^= 0xFF;
-            *value = damaged.into();
-        }
-        // A failed write leaves its copies unreferenced, and a write core that
-        // cannot continue has stopped itself: the pass can be retried.
-        let (members, copied_through) = self
-            .write_relocated_batch(keyspace, cell, chunk.as_slice())
-            .map_err(LocalDbError::defer_relocation)?;
-        let locations = self.write_core().table.locations();
-        // The copy is only in the owner's page cache, and a re-point is only in
-        // memory: any store that captures the re-point waits for the copies
-        // first.
-        self.write_core()
-            .table
-            .raise_relocation_floor(copied_through);
-        #[cfg(test)]
-        {
-            let pause = self
-                .write_core()
-                .test_hooks
-                .lock()
-                .relocation_copy_pause
-                .take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.try_send((keyspace, expected.first().map(|(key, ..)| key.clone())));
-                let _ = resume.recv();
-            }
-        }
-        if members.len() != chunk.len() || expected.len() != chunk.len() {
+        let members = self.write_copies(chunk)?;
+        if expected.len() != members.len() {
             return Err(LocalDbError::new(
                 "relocation copy returned a different member count",
             ));
         }
         let mut updates: Vec<(Bytes, VersionPosition, VersionPosition)> =
             Vec::with_capacity(chunk.len());
-        // The reverse stream lookup is once per distinct (partition, generation)
-        // in the chunk, not once per member.
-        let mut last_stream: Option<(u32, u64, u32)> = None;
+        let mut last_stream = None;
         for ((key, expected_position, source_crc), member) in expected.drain(..).zip(members) {
             // The copy must carry the record the source read verified, else
             // damage between that read and the encode of the copy would become
@@ -1095,36 +1072,10 @@ impl ConcurrentRemoteDatabase {
             // the old position and its stream's target is withdrawn.
             if member.payload_crc != source_crc {
                 *rejected += 1;
-                let entry = locations
-                    .resolve(expected_position.location_id())
-                    .ok_or_else(|| {
-                        LocalDbError::new(format!(
-                            "relocation position names location {} outside the table",
-                            expected_position.location_id()
-                        ))
-                    })?;
-                blocked.insert((entry.partition, entry.generation));
+                blocked.insert(self.position_stream(expected_position)?);
                 continue;
             }
-            let stream = (member.address.partition, member.address.segment_generation);
-            let location_id = match last_stream {
-                Some((partition, generation, id)) if (partition, generation) == stream => id,
-                _ => {
-                    let id = locations.location_id(stream.0, stream.1).ok_or_else(|| {
-                        LocalDbError::new(format!(
-                            "relocated copy names stream ({}, {}) not in the location table",
-                            stream.0, stream.1
-                        ))
-                    })?;
-                    last_stream = Some((stream.0, stream.1, id));
-                    id
-                }
-            };
-            let new = expected_position.repointed_to(
-                location_id,
-                member.address.offset,
-                member.address.len,
-            )?;
+            let new = self.copy_position(expected_position, &member.address, &mut last_stream)?;
             updates.push((key, expected_position, new));
         }
         let copied = u64::try_from(updates.len()).unwrap_or(u64::MAX);
@@ -1143,6 +1094,92 @@ impl ConcurrentRemoteDatabase {
             &live,
         )?;
         Ok(copied)
+    }
+
+    /// Writes copies to the serving generation and returns where each landed,
+    /// in input order, after raising the floor any store of a re-point waits
+    /// for.
+    fn write_copies(
+        &self,
+        chunk: &mut [RelocatedValue],
+    ) -> Result<Vec<RelocatedMember>, LocalDbError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.write_core().test_hooks.lock().relocation_damage_copy)
+            && let Some((_, _, value, _)) = chunk.first_mut()
+        {
+            let mut damaged = value.to_vec();
+            damaged[0] ^= 0xFF;
+            *value = damaged.into();
+        }
+        // A failed write leaves its copies unreferenced, and a write core that
+        // cannot continue has stopped itself: the pass can be retried.
+        let (members, copied_through) = self
+            .write_relocated_batch(chunk)
+            .map_err(LocalDbError::defer_relocation)?;
+        // The copy is only in the owner's page cache, and a re-point is only in
+        // memory: any store that captures the re-point waits for the copies
+        // first.
+        self.write_core()
+            .table
+            .raise_relocation_floor(copied_through);
+        #[cfg(test)]
+        {
+            let pause = self
+                .write_core()
+                .test_hooks
+                .lock()
+                .relocation_copy_pause
+                .take();
+            if let Some((entered, resume)) = pause {
+                let first = chunk.first().map(|(_, key, ..)| key.clone());
+                let _ = entered.try_send((chunk.first().map_or(KeySpace(0), |row| row.0), first));
+                let _ = resume.recv();
+            }
+        }
+        if members.len() != chunk.len() {
+            return Err(LocalDbError::new(
+                "relocation copy returned a different member count",
+            ));
+        }
+        Ok(members)
+    }
+
+    /// The `(partition, generation)` stream that `position` is in.
+    fn position_stream(&self, position: VersionPosition) -> Result<(u32, u64), LocalDbError> {
+        let location_id = position.location_id();
+        let locations = self.write_core().table.locations();
+        let entry = locations.resolve(location_id).ok_or_else(|| {
+            LocalDbError::new(format!(
+                "relocation position names location {location_id} outside the table"
+            ))
+        })?;
+        Ok((entry.partition, entry.generation))
+    }
+
+    /// `expected` re-pointed at its copy. `last` keeps the reverse stream
+    /// lookup of the previous copy, which is mostly the same stream.
+    fn copy_position(
+        &self,
+        expected: VersionPosition,
+        copy: &PhysicalValueAddress,
+        last: &mut Option<(u32, u64, u32)>,
+    ) -> Result<VersionPosition, LocalDbError> {
+        let stream = (copy.partition, copy.segment_generation);
+        let location_id = match *last {
+            Some((partition, generation, id)) if (partition, generation) == stream => id,
+            _ => {
+                let locations = self.write_core().table.locations();
+                let id = locations.location_id(stream.0, stream.1).ok_or_else(|| {
+                    LocalDbError::new(format!(
+                        "relocated copy names stream ({}, {}) not in the location table",
+                        stream.0, stream.1
+                    ))
+                })?;
+                *last = Some((stream.0, stream.1, id));
+                id
+            }
+        };
+        expected.repointed_to(location_id, copy.offset, copy.len)
     }
 
     /// `Q` and the retained streams' scan intervals, frozen together in one
@@ -1454,6 +1491,8 @@ fn stream_reports(
     }
     Ok(reports)
 }
+
+mod log_order;
 
 #[cfg(test)]
 #[path = "relocation_unit_tests.rs"]

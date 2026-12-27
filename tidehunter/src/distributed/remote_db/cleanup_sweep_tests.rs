@@ -29,9 +29,12 @@ enum Stop {
     /// Writes while the covering store runs, which leaves young cells dirty;
     /// the store then retires files and the crash comes after it.
     Written,
+    /// The first stripe's list misses one survivor: the pass completes and
+    /// that stream keeps its start, then the crash comes.
+    Unlisted,
 }
 
-const STOPS: [Stop; 12] = [
+const STOPS: [Stop; 13] = [
     Stop::Written,
     Stop::Copied,
     Stop::CellFlush(1),
@@ -44,6 +47,7 @@ const STOPS: [Stop; 12] = [
     Stop::Stripe,
     Stop::Never,
     Stop::CellFlush(14),
+    Stop::Unlisted,
 ];
 
 /// SplitMix64: a seed gives the same round on every run.
@@ -184,6 +188,7 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
                     }
                 });
         }
+        Stop::Unlisted => core.test_hooks.lock().relocation_forget_survivor = true,
         Stop::Prune => core.test_hooks.lock().relocation_prune_interruption = true,
         Stop::Stripe => core.test_hooks.lock().relocation_stripe_interruption = true,
         Stop::Store(_) | Stop::Never | Stop::Written => {}
@@ -233,13 +238,18 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
             ),
             _ => assert_eq!(
                 outcome.recv_timeout(WAIT),
-                Ok(if matches!(stop, Stop::Never) {
+                Ok(if matches!(stop, Stop::Never | Stop::Unlisted) {
                     Ok(true)
                 } else {
                     Err(())
                 }),
                 "{context}: the whole pass stores, a stopped one fails"
             ),
+        }
+        if matches!(stop, Stop::Unlisted) {
+            let unmet = core.table.metrics().relocation_unmet_survivors.get();
+            eprintln!("{context}: {unmet} unmet survivor blocked its stream");
+            assert_eq!(unmet, 1, "{context}: premise: the stream is blocked");
         }
         mutate(&db, &mut model, &mut random, CELLS * 2, certify);
     }

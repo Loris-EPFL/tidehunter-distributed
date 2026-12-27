@@ -90,6 +90,12 @@ pub struct HybridIndexConfig {
     /// owner WAL files and at least one file (native
     /// [`Config::relocation_stripe_bytes`]). The distributed pass shares one
     /// stripe among all owner streams.
+    ///
+    /// A stripe holds 40 bytes per live value while it copies them in log
+    /// order: at most 640 MiB (2^24 values; briefly half as much again while
+    /// the list grows), shown as `memory_estimate{ks="relocation",
+    /// kind="log_order"}`. A stripe with more live values is copied in key
+    /// order and counted in `relocation_key_order_stripes`.
     pub relocation_stripe_bytes: u64,
     pub relocation_batch_max_bytes: Option<usize>,
     pub index_min_occupancy_pct: u8,
