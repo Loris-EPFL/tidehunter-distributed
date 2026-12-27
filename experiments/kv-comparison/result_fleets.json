@@ -111,6 +111,12 @@
         "C4096-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["one machine, reference", "relocation at 5 % does not keep up"], "freed": "about 86 GB in 30 min"}
       }
     },
+    "out-msingle-1k-1134": {
+      "why": "single-node 1 KiB (b334345f), ended early; reads 3 rounds, writes and mixed cells provisional",
+      "cases": {
+        "C1024-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "marks": ["one machine, reference"], "provisional": {"cells": ["write-c1", "write-c16", "write-c32", "write-c64", "mixed-c1", "mixed-c16", "mixed-c32", "mixed-c64", "write-c16-b4", "write-c16-b16", "write-c16-b32", "write-c16-b64", "write-c1-reclaim100", "read-c64-recent"], "why": "rounds differ and client memory grew to 96.5 GB"}}
+      }
+    },
     "out-msingle-large-1053": {
       "why": "single-node 16 and 64 KiB with the snapshot thread fix (b334345f)",
       "cases": {
@@ -151,7 +157,6 @@
     "out-mvalkey-1248": "main case failed: a read hung 60 s in the read-back; only the process sweep"
   },
   "pending": {
-    "out-msingle-1k-1134": "single-node 1 KiB, running"
   },
   "excluded": {
     "out-mtikv-two-1803": "failed: keys without a value in the full read-back (tikv-client 0.4.0 batch_put)",

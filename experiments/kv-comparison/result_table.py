@@ -198,6 +198,9 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
         unverified = spec.get("not_verified", {})
         if key in unverified.get("cells", ()):
             marks.append(f"not verified: {unverified['why']}")
+        provisional = spec.get("provisional", {})
+        if key in provisional.get("cells", ()):
+            marks.append(f"provisional: {provisional['why']}")
         if share < CLIENT_LIMITED_BELOW:
             marks.append("client-limited")
         if errors:
