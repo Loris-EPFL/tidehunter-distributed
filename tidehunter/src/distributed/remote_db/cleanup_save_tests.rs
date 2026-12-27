@@ -143,6 +143,78 @@ fn a_relocation_store_leaves_a_young_cell_past_the_scan_cut_dirty() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// A periodic store under a held checkpoint ends its cut below the copies of a
+/// pass that was cancelled before its covering store. The blob it stores names
+/// them, so it waits for their sync, which only the relocation floor asks for.
+///
+/// Negative control: leave the floor out of `named_through` and the store goes
+/// on beside the owner's parked sync.
+#[test]
+fn a_periodic_store_under_a_held_checkpoint_waits_for_the_copies_it_names() {
+    let mut fixture = fixture_with_owners(1, shape(), 128 * KIB as usize, 256 * KIB as usize);
+    fixture.config.index.snapshot_unload_threshold = 0;
+    let db = open(&fixture);
+    let epoch = serving_epoch(&db);
+    put_on(&db, 0, KEPT_KEY, 0x01);
+    for sequence in 0..200 {
+        put_on(&db, 0, PAD_BASE + sequence % 20, 1);
+    }
+    stop_marker(&db);
+    flush_durable(&db);
+    flush_index(&db);
+    // Above the stored region, with a checkpoint on it: the periodic store
+    // advances to the checkpoint and no further.
+    put_on(&db, 0, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    {
+        let core = db.remote_for_test().write_core();
+        let latch = core.table.pin_cut(core.table.last_processed());
+        // From here the owner syncs nothing until released.
+        let log = fixture.nodes[0].log_for_test(epoch);
+        let synced = await_owner_synced(&log);
+        let (parked, release) = log.pause_persist_covering(synced.saturating_add(1));
+        drop(log);
+        let (entered, copying) = std::sync::mpsc::sync_channel(1);
+        let (go, resume) = std::sync::mpsc::sync_channel(1);
+        core.test_hooks.lock().relocation_copy_pause = Some((entered, resume));
+        let cancel = AtomicBool::new(false);
+        let before = indexed_first_keyspace(&db, KEPT_KEY);
+        std::thread::scope(|scope| {
+            let go = go;
+            let pass = scope.spawn(|| db.remote_for_test().relocation_pass(false, &cancel));
+            copying.recv_timeout(WAIT).expect("the pass copies");
+            // Relaxed: a hint the pass reads before its next cell.
+            cancel.store(true, Ordering::Relaxed);
+            go.send(()).expect("resume the pass");
+            let ended = pass.join().expect("relocation thread");
+            assert!(ended.is_err(), "the pass stored: {ended:?}");
+        });
+        let moved = indexed_first_keyspace(&db, KEPT_KEY);
+        assert!(!moved.same_physical(&before), "premise: re-pointed");
+        std::thread::scope(|scope| {
+            let release = release;
+            let (done, stored) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || done.send(core.flush_index()));
+            let early = stored.recv_timeout(Duration::from_secs(2));
+            assert!(
+                early.is_err(),
+                "the store named copies before their sync: {early:?}"
+            );
+            parked.recv_timeout(WAIT).expect("the store's wait syncs");
+            release.send(()).expect("release the owner");
+            let snapshot = stored
+                .recv_timeout(WAIT)
+                .expect("the store ends")
+                .expect("periodic store");
+            assert!(snapshot.stored, "premise: it stored: {snapshot:?}");
+        });
+        drop(latch);
+    }
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    assert_eq!(value_of(&db, KEPT_KEY), Some(vec![0x01; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 /// A cell's flush during the copy writes its blob before the cell names it, so
 /// a store that runs meanwhile waits before it collects index files.
 #[test]
