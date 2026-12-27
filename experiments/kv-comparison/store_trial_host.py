@@ -558,6 +558,24 @@ def memory(request):
             "store": store_group(request), "cgroups": cgroup_memory()}
 
 
+def rocksdb_log(data):
+    """The compaction options RocksDB printed when Kvrocks opened its database,
+    and how many table and value files it holds."""
+    wanted = ("max_subcompactions", "target_file_size_base", "max_bytes_for_level_base",
+              "max_open_files", "blob_file_size")
+    found = {}
+    database = data / "db"
+    if (database / "LOG").is_file():
+        # The options are at the head of a log that grows without bound.
+        with (database / "LOG").open(errors="replace") as log:
+            for line in log.read(2 * 1024**2).splitlines():
+                key, _, value = line.partition(" Options.")[2].partition(":")
+                if key.strip() in wanted:
+                    found.setdefault(key.strip(), set()).add(value.strip())
+    files = {suffix: sum(1 for _ in database.glob("*" + suffix)) for suffix in (".sst", ".blob")}
+    return {**{key: sorted(values) for key, values in found.items()}, "files": files}
+
+
 def compaction(request):
     """The unfinished background work a running server reports."""
     checked(request)
@@ -573,6 +591,7 @@ def compaction(request):
                 name, _, value = line.partition(":")
                 raw[name] = value.strip()
         idle = all(value == "0" for name, value in raw.items() if "running" in name)
+        return {"idle": idle, "raw": raw, "rocksdb_log": rocksdb_log(checked(request) / "data")}
     elif kind == "tikv":
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"http://{address}:20180/metrics", timeout=30) as response:

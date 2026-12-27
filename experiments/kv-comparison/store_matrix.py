@@ -1225,6 +1225,46 @@ CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
 CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
 
 
+# Value files with the file sizes of RocksDB's BlobDB advice, the target file
+# far below the write buffer and the level base 8 times it: (MiB, bytes) by
+# value size. Measured to help at 64 KiB (audit, plan S); 4 and 16 KiB follow
+# the same rule.
+KVROCKS_BLOB_FILES = {4096: ("4", 32 * 1024**2), 16384: ("1", 8 * 1024**2),
+                      65536: ("1", 8 * 1024**2)}
+
+
+def _kvrocks_blob_files():
+    """The value-file rows of Kvrocks again with `KVROCKS_BLOB_FILES`: at 4 KiB
+    every cell of its matrix, client pinned as in the big client's rows, then
+    the write maximum; at 16 and 64 KiB the cells of `_big_value_files`."""
+    def settings(size):
+        target, base = KVROCKS_BLOB_FILES[size]
+        return {**KVROCKS_SUBCOMPACTIONS, "rocksdb.target_file_size_base": target,
+                "rocksdb.max_bytes_for_level_base": str(base)}
+
+    cells = cells_of(4096, "kvrocks-blob")
+    matrix = {"archive_io_queues": None, "queues": "matrix", "client_cpus": NET_CLIENT_CPUS,
+              "cells": cells}
+    # 128 workers: what the sweep of the 4 KiB row chose.
+    small = {"net_samples": True, "settings_override": {"workers": "128", **settings(4096)},
+             "pinned_session": matrix, "no_planned_cells": True,
+             "max_throughput": {"loads": ["put1"], "fixed": []}, "max_parts": ["writes"]}
+    large = tuple(
+        (f"{label}-files", store, keys, planned,
+         {**extra, "settings_override": {**_big_settings(store, extra["value_size"]),
+                                         **KVROCKS_COMPANIONS,
+                                         **settings(extra["value_size"])}}, more)
+        for label, store, keys, planned, extra, more in _large_net(("kvrocks-blob",))[1]())
+    return (("kvrocks-blob-files", "kvrocks-blob", keys_of("kvrocks-blob", 4096), [], small, ()),
+            *large)
+
+
+CUSTOM_CASES["kvrocks-blob-f"] = (4096, _kvrocks_blob_files)
+# Six hours at most: USD 145 with the ceiling factor.
+CUSTOM_FLEET_FIELDS["kvrocks-blob-f"] = {**NET_FIELDS, "job_hours": {"kvrocks-blob": 4.0},
+                                         "reservation_hours": 6}
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     if name == "tidehunter-final":
