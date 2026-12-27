@@ -283,7 +283,7 @@ class Memory(unittest.TestCase):
         def arm(window, rate, p999):
             return [{"name": f"write-c16-60s-win{window}-r{repeat}", "succeeded": rate * repeat // 2,
                      "exposure_ns": 10**9,
-                     "distributions": {"write": {"api": {"success": {"p999_upper_bound_ns": p999}}}}}
+                     "distributions": {"put.api.success": {"p999_upper_bound_ns": p999}}}
                     for repeat in (1, 2, 3)]
 
         def chosen(**arms):

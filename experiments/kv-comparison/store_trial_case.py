@@ -844,8 +844,7 @@ def window_choice(arms):
         return {name: sorted(values)[len(values) // 2] for name, values in found.items()}
 
     def slowest(cell):
-        return max(ops["api"]["success"]["p999_upper_bound_ns"]
-                   for ops in cell["distributions"].values())
+        return max(found["p999_upper_bound_ns"] for found in api_successes(cell))
 
     rates = {window: medians(cells, lambda c: c["succeeded"] * 1e9 / c["exposure_ns"])
              for window, cells in arms.items()}
@@ -881,9 +880,16 @@ def rates_by_cell(found, arm):
 STALL_P99_NS = 50_000_000
 
 
+def api_successes(cell):
+    """The latency summaries of a cell's successful calls, one per operation; the
+    client names them `<operation>.api.success`."""
+    return [found for name, found in cell.get("distributions", {}).items()
+            if name.endswith(".api.success")]
+
+
 def stalled(cells):
-    return any(ops.get("api", {}).get("success", {}).get("p99_upper_bound_ns", 0) > STALL_P99_NS
-               for cell in cells for ops in cell.get("distributions", {}).values())
+    return any(found.get("p99_upper_bound_ns", 0) > STALL_P99_NS
+               for cell in cells for found in api_successes(cell))
 
 
 def link_choice(rates):
