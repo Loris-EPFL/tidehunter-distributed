@@ -1699,6 +1699,19 @@ impl<P: IndexPosition> LargeTable<P> {
         cell_id: &CellId,
         loader: &L,
     ) -> Result<LevelPositions, CellUpdateError<L::Error>> {
+        // Only the calling relocation thread marks a re-point, so an unmarked
+        // cell stays so: no wait for it, and not the flush gate.
+        let unmarked = self
+            .ks_rows(&context.ks_config)
+            .lock(
+                context.ks_config.mutex_for_cell(cell_id),
+                &context.large_table_contention,
+            )
+            .try_entry_mut(cell_id)
+            .is_none_or(|entry| entry.extra.unflushed_repoint() == P::Cut::NONE);
+        if unmarked {
+            return Ok(LevelPositions::new());
+        }
         // `in_flight` as in `sync_flush_for_relocation`: the sparse index GC of
         // a concurrent store waits for this flush, whose blob the cell does
         // not name yet.
@@ -3050,6 +3063,23 @@ impl<P: IndexPosition> LargeTable<P> {
                 threshold_position
             }
         })
+    }
+
+    /// Cells with writes no blob holds.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn dirty_cells_for_test(&self) -> usize {
+        self.table
+            .iter()
+            .flat_map(|ks_table| ks_table.rows.mutexes())
+            .map(|mutex| {
+                mutex
+                    .lock()
+                    .entries
+                    .iter_mut()
+                    .filter(|entry| entry.state.is_dirty())
+                    .count()
+            })
+            .sum()
     }
 
     /// [`Self::flush_and_accumulate`] with the threshold of each entry, asked

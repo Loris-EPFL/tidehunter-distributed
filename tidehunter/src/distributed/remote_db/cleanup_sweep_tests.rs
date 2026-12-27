@@ -1,7 +1,8 @@
-//! Crash sweep with cleanup on: a seeded data set, a striped relocation pass
-//! stopped at each of its boundaries with writes there, a process crash or a
-//! power cut of one owner, a reopen, and a further pass. No value may be lost
-//! or wrong: everything is durable before each crash.
+//! Crash sweep with cleanup on: a seeded data set, a relocation pass stopped
+//! at each of its boundaries with writes there, a process crash or a power cut
+//! of one owner, a reopen, and a further pass. No certified value may be lost
+//! or wrong; writes left unsynced at a power cut may be gone, but leave the
+//! value they replaced.
 
 use super::*;
 use std::collections::HashMap;
@@ -25,9 +26,13 @@ enum Stop {
     Stripe,
     /// The pass completes.
     Never,
+    /// Writes while the covering store runs, which leaves young cells dirty;
+    /// the store then retires files and the crash comes after it.
+    Written,
 }
 
-const STOPS: [Stop; 11] = [
+const STOPS: [Stop; 12] = [
+    Stop::Written,
     Stop::Copied,
     Stop::CellFlush(1),
     Stop::CellFlush(7),
@@ -58,11 +63,14 @@ fn sweep_key(random: &mut Random) -> u64 {
     (random.below(CELLS) << 60) | random.below(KEYS_PER_CELL)
 }
 
-/// The value byte of each key the database must hold, `None` once deleted.
-type Model = HashMap<u64, Option<u8>>;
+/// The value bytes each key may hold, `None` for deleted: its certified state,
+/// and the writes since that no owner was asked to sync.
+type Model = HashMap<u64, Vec<Option<u8>>>;
 
-/// `writes` puts and, one in eight, deletes, certified on their owners.
-fn mutate(db: &Db, model: &mut Model, random: &mut Random, writes: u64) {
+/// `writes` puts and, one in eight, deletes; `certify` syncs them on their
+/// owners.
+fn mutate(db: &Db, model: &mut Model, random: &mut Random, writes: u64, certify: bool) {
+    let mut written = Vec::new();
     for _ in 0..writes {
         let sequence = sweep_key(random);
         let owner = random.below(2) as u32;
@@ -76,38 +84,63 @@ fn mutate(db: &Db, model: &mut Model, random: &mut Random, writes: u64) {
                 ])
             })
             .expect("delete");
-            model.insert(sequence, None);
+            written.push((sequence, None));
         } else {
             let byte = random.below(251) as u8;
             put_on(db, owner, sequence, byte);
-            model.insert(sequence, Some(byte));
+            written.push((sequence, Some(byte)));
         }
     }
-    flush_durable(db);
-}
-
-fn verify(db: &Db, model: &Model, context: &str) {
-    for (&sequence, &expected) in model {
-        let value = value_of(db, sequence);
-        assert_eq!(
-            value.as_deref().map(|value| (value[0], value.len())),
-            expected.map(|byte| (byte, VALUE)),
-            "{context}: key {sequence:#x}"
-        );
+    for (sequence, value) in written {
+        model
+            .entry(sequence)
+            .or_insert_with(|| vec![None])
+            .push(value);
+    }
+    if certify {
+        flush_durable(db);
+        for allowed in model.values_mut() {
+            allowed.drain(..allowed.len() - 1);
+        }
     }
 }
 
-/// Runs one pass up to `stop`, calls `at_stop` there, and hands back what the
-/// caller needs to take crash images while the pass is stopped.
-fn round(seed: u64, stop: Stop, lost: Option<usize>) {
-    let context = format!("seed {seed}, {stop:?}, lost {lost:?}");
+/// Reads every key and keeps what was read as its certified state.
+fn verify(db: &Db, model: &mut Model, context: &str) {
+    for (&sequence, allowed) in model {
+        let value = value_of(db, sequence).map(|value| {
+            assert_eq!(value.len(), VALUE, "{context}: key {sequence:#x}");
+            value[0]
+        });
+        assert!(
+            allowed.contains(&value),
+            "{context}: key {sequence:#x} reads {value:?}, expected one of {allowed:?}"
+        );
+        allowed.clear();
+        allowed.push(value);
+    }
+}
+
+/// One pass stopped at `stop` with writes there, synced if `certify`, then a
+/// crash of the coordinator and, with `lost`, a power cut of that owner.
+fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
+    let context = format!("seed {seed}, {stop:?}, lost {lost:?}, certified {certify}");
     let mut random = Random(seed);
     let mut fixture =
         fixture_with_owners(2, many_cell_shape(), 128 * KIB as usize, 256 * KIB as usize);
-    fixture.config.index.relocation_stripe_bytes = FILE;
+    // One stripe for `Written`: a later stripe would write the young cells.
+    if !matches!(stop, Stop::Written) {
+        fixture.config.index.relocation_stripe_bytes = FILE;
+    }
     let db = open(&fixture);
     let mut model = Model::new();
-    mutate(&db, &mut model, &mut random, CELLS * KEYS_PER_CELL * 3);
+    mutate(
+        &db,
+        &mut model,
+        &mut random,
+        CELLS * KEYS_PER_CELL * 3,
+        true,
+    );
     stop_marker(&db);
     flush_durable(&db);
     let epoch = serving_epoch(&db);
@@ -152,8 +185,9 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>) {
         }
         Stop::Prune => core.test_hooks.lock().relocation_prune_interruption = true,
         Stop::Stripe => core.test_hooks.lock().relocation_stripe_interruption = true,
-        Stop::Store(_) | Stop::Never => {}
+        Stop::Store(_) | Stop::Never | Stop::Written => {}
     }
+    let storing = matches!(stop, Stop::Written).then(|| core.table.pause_next_pass());
     let (finished, outcome) = std::sync::mpsc::sync_channel(1);
     let pass_db = Arc::clone(&db);
     let relocation = std::thread::spawn(move || {
@@ -168,22 +202,37 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>) {
         let _ = entered.try_send(());
         let _ = finished.send(failed);
     });
-    parked
-        .recv_timeout(WAIT)
-        .unwrap_or_else(|_| panic!("{context}: the pass neither stopped nor ended"));
     // A round whose pass does not reach its stop tests nothing.
-    match stop {
-        Stop::Copied | Stop::CellFlush(_) => assert!(
-            outcome.try_recv().is_err(),
-            "{context}: the pass ended before its stop"
-        ),
-        Stop::Store(_) | Stop::Prune | Stop::Stripe | Stop::Never => assert_eq!(
+    if let Some((parked, resume)) = storing {
+        parked.recv_timeout(WAIT).expect("the covering store parks");
+        mutate(&db, &mut model, &mut random, CELLS * 2, certify);
+        resume.send(()).expect("resume the store");
+        assert_eq!(
             outcome.recv_timeout(WAIT),
-            Ok(!matches!(stop, Stop::Never)),
-            "{context}: whether the pass failed"
-        ),
+            Ok(false),
+            "{context}: the pass failed"
+        );
+        assert!(
+            core.table.large_table().dirty_cells_for_test() > 0,
+            "{context}: the store left no written cell dirty"
+        );
+    } else {
+        parked
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("{context}: the pass neither stopped nor ended"));
+        match stop {
+            Stop::Copied | Stop::CellFlush(_) => assert!(
+                outcome.try_recv().is_err(),
+                "{context}: the pass ended before its stop"
+            ),
+            _ => assert_eq!(
+                outcome.recv_timeout(WAIT),
+                Ok(!matches!(stop, Stop::Never)),
+                "{context}: whether the pass failed"
+            ),
+        }
+        mutate(&db, &mut model, &mut random, CELLS * 2, certify);
     }
-    mutate(&db, &mut model, &mut random, CELLS * 2);
     let (db, _) = crash(&mut fixture, epoch, lost, move || {
         let _ = release.send(());
         relocation.join().expect("relocation thread");
@@ -191,18 +240,19 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>) {
         // images are taken.
         let _ = db.wait_for_background_threads_to_finish();
     });
-    verify(&db, &model, &context);
+    verify(&db, &mut model, &context);
     // The next cleanup reclaims from what the images hold.
-    mutate(&db, &mut model, &mut random, CELLS * KEYS_PER_CELL);
+    mutate(&db, &mut model, &mut random, CELLS * KEYS_PER_CELL, true);
     stop_marker(&db);
     flush_durable(&db);
     pass(&db);
-    verify(&db, &model, &format!("{context}, after a further pass"));
+    verify(&db, &mut model, &format!("{context}, after a further pass"));
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
 /// `TH_CLEANUP_SEEDS` rounds from `TH_CLEANUP_SEED` over every stop, each with
-/// a process crash and with a power cut of one owner.
+/// a process crash, a power cut of one owner after its writes are synced and
+/// one with writes still unsynced.
 #[test]
 #[ignore = "long crash sweep with cleanup on; TH_CLEANUP_SEED=1 TH_CLEANUP_SEEDS=20"]
 fn cleanup_crash_sweep() {
@@ -210,14 +260,17 @@ fn cleanup_crash_sweep() {
         std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
     };
     let first = number("TH_CLEANUP_SEED", 1);
-    let seeds = number("TH_CLEANUP_SEEDS", 2);
+    let seeds = number("TH_CLEANUP_SEEDS", 1);
     for seed in first..first + seeds {
         for (at, stop) in STOPS.into_iter().enumerate() {
             let owner = (seed as usize + at) % 2;
-            for lost in [None, Some(owner)] {
+            for (lost, certify) in [(None, true), (Some(owner), true), (Some(owner), false)] {
                 let started = std::time::Instant::now();
-                round(seed, stop, lost);
-                eprintln!("{stop:?} lost {lost:?}: {:?}", started.elapsed());
+                round(seed, stop, lost, certify);
+                eprintln!(
+                    "{stop:?} lost {lost:?} certified {certify}: {:?}",
+                    started.elapsed()
+                );
             }
         }
         eprintln!("cleanup crash sweep: seed {seed} done");

@@ -25,7 +25,33 @@ fn many_cell_shape() -> KeyShape {
 /// for the store that covers the stripe.
 #[test]
 fn a_pass_writes_its_re_points_before_the_covering_store() {
-    let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    writes_re_points_during_the_copy(shape());
+}
+
+/// An unloading-disabled cell is written under its row lock, as native writes
+/// it, and serves the moved values from memory afterwards.
+#[test]
+fn a_pass_writes_the_re_points_of_an_unloading_disabled_cell() {
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space_config(
+        "a",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().disable_unload(),
+    );
+    builder.add_key_space_config(
+        "s",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_relocation_filter(|_: &[u8], _: &[u8]| Decision::StopRelocation),
+    );
+    writes_re_points_during_the_copy(builder.build());
+}
+
+fn writes_re_points_during_the_copy(shape: KeyShape) {
+    let mut fixture = fixture_with_batch_bytes(shape, 128 * KIB as usize);
     let db = open(&fixture);
     let ks = fill(&db);
     let core = db.remote_for_test().write_core();
@@ -47,14 +73,21 @@ fn a_pass_writes_its_re_points_before_the_covering_store() {
         report.copied_survivors > 0 && report.stored_target.is_some(),
         "premise: the pass moved values and stored them: {report:?}"
     );
-    for sequence in 0..SURVIVORS {
-        let value = db.get(ks, &key(sequence)).expect("read");
-        assert_eq!(
-            value.as_deref(),
-            Some(fill_value(sequence).as_slice()),
-            "survivor {sequence}"
-        );
-    }
+    let epoch = serving_epoch(&db);
+    let assert_survivors = |db: &Db, when: &str| {
+        for sequence in 0..SURVIVORS {
+            let value = db.get(ks, &key(sequence)).expect("read");
+            assert_eq!(
+                value.as_deref(),
+                Some(fill_value(sequence).as_slice()),
+                "survivor {sequence} {when}"
+            );
+        }
+    };
+    assert_survivors(&db, "after the pass");
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    assert_survivors(&db, "after a power cut");
+    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 /// The covering store takes native's threshold rule: a dirty cell that is
