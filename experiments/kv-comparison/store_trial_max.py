@@ -731,7 +731,7 @@ class MaxRun:
             options = store_trial_case.overridden(options, self.remote_overrides)
         keys = self.job["keys"]
         deadline = keys // max(1, self.job["fill_floor_keys_per_second"]) + 3600
-        if self.job.get("default_rewrite"):
+        if "default_rewrite" in self.job:
             # Logs are rewritten between cells while the clients wait.
             deadline += 1800
         return store_trial_case.client_config(self.job, options,
@@ -829,7 +829,8 @@ class MaxRun:
                 if (cell["mix"]["put"] or cell["mix"]["put_batch"]) and not writing:
                     writing = True
                     self._start_writes(directory)
-                if (self.job.get("default_rewrite")
+                # Also where the rewrite step itself is skipped: the disks stay.
+                if ("default_rewrite" in self.job
                         and (cell["mix"]["put"] or cell["mix"]["put_batch"])):
                     import store_trial_rewrite
                     if not store_trial_rewrite.make_room(
