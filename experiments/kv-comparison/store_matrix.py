@@ -1214,7 +1214,7 @@ CUSTOM_FLEET_FIELDS["tidehunter-final"] = dict(NET_FIELDS)
 # Last, so that no other fleet's window number moves. The model charges a store
 # its whole matrix; this case runs two cells. The window holds the case's limit.
 CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
-CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 4}
+CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
 
 
 def custom_jobs(selection, name):
