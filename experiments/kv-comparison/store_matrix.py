@@ -977,6 +977,7 @@ GAIN_GROUPS = (16, 64)
 GAIN_MOVE_SESSIONS = 6
 GAIN_MOVE_SECONDS = 300
 GAIN_JUNK_KEYS = 10_000
+GAIN_READ_BACK_KEYS = 2_000_000
 GAIN_FLUSHERS = (8, 2)
 # Long enough for at least six relocation steps at one every 90 s.
 GAIN_FLUSHER_SECONDS = 720
@@ -1008,8 +1009,11 @@ def _gain_sessions(job):
              "cells": [{**junk, "name": f"{junk['name']}-move{number}"}]}
             for number in range(1, GAIN_MOVE_SESSIONS + 1)]
     reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
-    maps = [{**measure, "queues": arm, "index_maps": bound, "client_reads": True,
-             "cells": named(reads, arm)}
+    # Reads need a read-back first (the client refuses them unverified); a short
+    # one of these keys.
+    maps = [{**plain, "queues": arm, "index_maps": bound, "client_reads": True,
+             "cells": [{**found, "read_back_keys": GAIN_READ_BACK_KEYS}
+                       for found in named(reads, arm)]}
             for arm, bound in INDEX_MAP_ARMS]
     long = cell("write", 64, GAIN_FLUSHER_SECONDS)
     flushers = [{**measure, "queues": f"flushers{count}", "relocation": relocating,
