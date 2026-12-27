@@ -267,7 +267,13 @@ fn rebuild(
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
     // choosing its head and storing it.
-    let _single_flight = table.pass_lock().lock();
+    let mut drained_unstored = table.pass_lock().lock();
+    if *drained_unstored {
+        return Err(LocalDbError::new(
+            "an earlier store failed after the owner queues were drained for it; reopen the \
+             database",
+        ));
+    }
     let stored = table.stored_cut();
     // The head this pass stores at. It is `min(applied, lowest held latch)`
     // raised to the stored head, so it never moves back.
@@ -519,57 +525,66 @@ fn rebuild(
     if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
         return Err(error);
     }
-    // Freeze each owner worker's allocation view at the cut and acknowledge, so
-    // the fronts stored below cover every allocated extent from the cut on,
-    // including one whose batch has not been published yet. A front above a live
-    // extent would leave that extent out of recovery.
-    table.drain_owner_streams(cut)?;
-    #[cfg(test)]
-    if let Some(error) = injected(SnapshotBoundary::AfterDrain) {
-        return Err(error);
-    }
+    // From the drain until the region is stored a failure stops the database
+    // (see `TableInner::pass`): set first, so that a panic leaves it set too.
+    *drained_unstored = true;
+    let drain_and_store = || {
+        // Freeze each owner worker's allocation view at the cut and acknowledge,
+        // so the fronts stored below cover every allocated extent from the cut
+        // on, including one whose batch has not been published yet. A front
+        // above a live extent would leave that extent out of recovery.
+        table.drain_owner_streams(cut)?;
+        #[cfg(test)]
+        if let Some(error) = injected(SnapshotBoundary::AfterDrain) {
+            return Err(error);
+        }
+        // The rows: the serving generation's allocation fronts, plus one row per
+        // retained older generation taken from `older` (the manifest's retained
+        // set), never from the previous region, so a trimmed generation drops
+        // out at the next store. The cut is this store's own, computed above and
+        // already drained to, so the rows and the cut are one claim.
+        let serving = bounded_fronts(table.stream_fronts(), durable_ends);
+        let replay_from = serving_replay_from(&serving);
+        let streams = region_rows(table, &region, cut, serving, older);
+        // Record the live byte counter with the exclusive published floor. Read
+        // the floor first, then the counter: every batch below the floor was
+        // published before the floor read and is therefore in the counter, so
+        // replaying only batches at or above the floor can never undercount. If
+        // the thread is descheduled between the loads, batches published in that
+        // window are in the counter and at or above the floor, so replay counts
+        // them again; that only makes one index save come earlier. It never
+        // undercounts or loses a byte, and the counter is pacing only.
+        let published_floor = table.current();
+        let byte_counter = table.value_bytes();
+        let next_region = HybridControlRegion::new(
+            snapshot.data,
+            cut,
+            table.shape(),
+            streams,
+            snapshot.flushed_at,
+            table.locations().stored(),
+            byte_counter,
+            published_floor,
+            // Through every captured frontier, not only the head: the blobs this
+            // region names may hold writes up to it, and the open refuses a
+            // recovered end below it.
+            named_through,
+        );
+        // Fail closed: a region over the stream or cell bound is never written
+        // (and never truncated), so the previous region stays authoritative.
+        next_region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(table.shape()))?;
+        region.store(next_region)?;
+        Ok(replay_from)
+    };
+    let replay_from =
+        drain_and_store().inspect_err(|error: &LocalDbError| table.fail_drained_store(error))?;
+    *drained_unstored = false;
 
     // Store before unlinking: a crash between the two leaves extra files, which
     // the next pass tolerates, never a region naming a deleted file. The region
     // cut is monotone (`cut >= stored` above), which is what the head assertion
     // of the next store compares against; a forced store keeps the cut exactly
     // as it was and only re-covers it with the new per-cell bases.
-    // The rows: the serving generation's allocation fronts, plus one row per
-    // retained older generation taken from `older` (the manifest's retained
-    // set), never from the previous region, so a trimmed generation drops out
-    // at the next store. The cut is this store's own, computed above and
-    // already drained to, so the rows and the cut are one claim.
-    let serving = bounded_fronts(table.stream_fronts(), durable_ends);
-    let replay_from = serving_replay_from(&serving);
-    let streams = region_rows(table, &region, cut, serving, older);
-    // Record the live byte counter with the exclusive published floor. Read
-    // the floor first, then the counter: every batch below the floor was
-    // published before the floor read and is therefore in the counter, so
-    // replaying only batches at or above the floor can never undercount. If
-    // the thread is descheduled between the loads, batches published in that
-    // window are in the counter and at or above the floor, so replay counts
-    // them again; that only makes one index save come earlier. It never
-    // undercounts or loses a byte, and the counter is pacing only.
-    let published_floor = table.current();
-    let byte_counter = table.value_bytes();
-    let next_region = HybridControlRegion::new(
-        snapshot.data,
-        cut,
-        table.shape(),
-        streams,
-        snapshot.flushed_at,
-        table.locations().stored(),
-        byte_counter,
-        published_floor,
-        // Through every captured frontier, not only the head: the blobs this
-        // region names may hold writes up to it, and the open refuses a
-        // recovered end below it.
-        named_through,
-    );
-    // Fail closed: a region over the stream or cell bound is never written
-    // (and never truncated), so the previous region stays authoritative.
-    next_region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(table.shape()))?;
-    region.store(next_region)?;
     index_writer.delete_files(to_delete)?;
     Ok(StoredSnapshot {
         cut,
