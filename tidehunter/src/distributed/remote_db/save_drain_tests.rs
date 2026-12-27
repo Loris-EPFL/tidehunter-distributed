@@ -7,6 +7,7 @@ use super::pipeline_tests::Fixture;
 use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
 use crate::distributed::tcp::HeldWrite;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
 use std::sync::Arc;
@@ -15,6 +16,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const BOUND: Duration = Duration::from_secs(10);
+
+/// Bound on a save that must not depend on a held frame. It only ends a hang:
+/// it is above the fixture's operation timeout, so a save that does wait for the
+/// frame first returns a deferred store, which the test rejects. A save that is
+/// merely slow (it syncs WAL files, and CI disks stall for seconds) passes.
+const SAVE_HANG_BOUND: Duration = PROGRESS_CAP.saturating_mul(2);
 
 fn two_owners() -> Fixture {
     Fixture::new_with_root(
@@ -93,7 +100,9 @@ fn a_save_does_not_wait_for_a_frame_in_flight_and_still_replays_it() {
     let saver = thread::spawn(move || {
         let _ = done_tx.send(core.snapshot_table());
     });
-    let saved = done.recv_timeout(BOUND);
+    let started = Instant::now();
+    let saved = done.recv_timeout(SAVE_HANG_BOUND);
+    let took = started.elapsed();
     let in_flight = db.core.clients[0].client.lock().leased_test_slots_len();
     // Release before asserting, so a failure cannot strand the save.
     db.core.clients[0].client.lock().leased_test_release_held();
@@ -103,7 +112,7 @@ fn a_save_does_not_wait_for_a_frame_in_flight_and_still_replays_it() {
         .expect("save");
     assert!(
         saved.stored && saved.cut.sequence >= 2,
-        "the save stored a region above the two published writes: {saved:?}",
+        "the save stored a region above the two published writes: {saved:?} after {took:?}",
     );
     assert_eq!(
         in_flight, 1,
@@ -144,7 +153,7 @@ fn a_save_asks_every_owner_at_once_and_waits_for_the_slow_one() {
     let saver = thread::spawn(move || {
         let _ = done_tx.send(core.snapshot_table());
     });
-    let deadline = Instant::now() + BOUND;
+    let deadline = Instant::now() + SAVE_HANG_BOUND;
     while replay_from(&db, 1) == before && Instant::now() < deadline {
         thread::yield_now();
     }
@@ -157,7 +166,7 @@ fn a_save_asks_every_owner_at_once_and_waits_for_the_slow_one() {
     assert!(drained, "owner 1 drains while owner 0 has not answered");
     assert!(waiting, "the save waits for the slow owner");
     let saved = done
-        .recv_timeout(BOUND)
+        .recv_timeout(SAVE_HANG_BOUND)
         .expect("the save ends once the slow owner answers")
         .expect("save");
     assert!(

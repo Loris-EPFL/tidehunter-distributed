@@ -25,12 +25,12 @@
 //!    runs its sealed-stream path. Readiness to trim a generation is a
 //!    separate check (see `fencing_generations`).
 //!
-//! A held checkpoint does not keep owner WAL files, exactly as native
-//! `Db::checkpoint` does not (its docs: "does not itself hold WAL files from
-//! being reclaimed, so it is intended for short-lived reads"). The watermark
-//! is the two stored terms alone. A read through a checkpoint whose frame a
-//! pass reclaimed answers as native answers for an unreachable position:
-//! absent (`hybrid::read`, below the stream's retired start).
+//! A held checkpoint does not keep owner WAL files, as native `Db::checkpoint`
+//! does not: the watermark is the two stored terms alone. It does keep its
+//! values, as native's does: a relocation pass copies each value as of its scan
+//! cut, which no held cut is below, and re-points that version under any newer
+//! write before the file retires. What a relocation filter drops is gone for a
+//! checkpoint too, as natively.
 //!
 //! Nothing here is fatal for the authority: a failed or refused request made
 //! no coordinator state change, and a later retirement re-pages the owner.

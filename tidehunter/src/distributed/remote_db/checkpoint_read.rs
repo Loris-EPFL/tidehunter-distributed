@@ -3,10 +3,9 @@
 //! Native `DbCheckpoint` pins the index frontier with a latch and reads values
 //! through the ordinary WAL path; its docs say the view does not hold WAL files
 //! from being reclaimed. The hybrid view pins the same frontier on the
-//! coordinator index and reads each member from its owner, so a frame a
-//! relocation pass reclaimed answers absent: native's result for an unreachable
-//! position (`Db::resolve_record_frame` returns `None`, and the checkpoint reads
-//! through it).
+//! coordinator index and reads each member from its owner. A relocation pass
+//! re-points the version a held view reads before it reclaims the old frame, as
+//! native's does; only what a relocation filter drops answers absent.
 
 use super::*;
 
