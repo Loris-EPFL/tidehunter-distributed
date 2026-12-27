@@ -157,6 +157,7 @@ impl NativeReplayBackend {
             direct_io: config.direct_io,
             kind: tidehunter::WalKind::Index,
             label: tidehunter::WalKind::Index.name().to_string(),
+            random_maps: false,
         };
         let mut keys = BTreeSet::new();
         let mut cells = BTreeMap::<(u16, IndexCell), u64>::new();
