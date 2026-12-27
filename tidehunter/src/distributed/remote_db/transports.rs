@@ -59,7 +59,7 @@ pub(super) fn connect(
         .iter()
         .flat_map(|endpoint| (0..lanes).map(move |_| endpoint))
         .collect();
-    let clients = endpoint_map(&mut jobs, |_, endpoint| {
+    let open_one = |endpoint: &RemoteEndpoint| -> Result<Client, LocalDbError> {
         let mut tls = config.tls.clone();
         tls.server_name = endpoint.server_name.clone();
         let client = Client::connect_shared(
@@ -112,7 +112,23 @@ pub(super) fn connect(
             client
         };
         Ok(client)
-    })?;
+    };
+    // Every owner is asked, so that one open names all owners that refuse it.
+    let attempts = endpoint_map(&mut jobs, |_, endpoint| Ok(open_one(endpoint)))?;
+    let mut clients = Vec::with_capacity(attempts.len());
+    let mut failures = Vec::new();
+    for attempt in attempts {
+        match attempt {
+            Ok(client) => clients.push(client),
+            Err(error) => failures.push(error),
+        }
+    }
+    // The lanes of one owner fail alike and are adjacent.
+    failures.dedup_by(|a: &mut LocalDbError, b| a.message() == b.message());
+    if let Some(first) = failures.first() {
+        let messages: Vec<_> = failures.iter().map(LocalDbError::message).collect();
+        return Err(LocalDbError::with_kind(first.kind(), messages.join("; ")));
+    }
     Ok(Connections {
         clients,
         elapsed_ns: elapsed(started),

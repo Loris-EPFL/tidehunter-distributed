@@ -862,9 +862,13 @@ impl NodeInventory {
         if self.healthy() && !self.terminal.load(Ordering::Acquire) {
             Ok(())
         } else {
-            Err(TcpError::new(
-                "node requires restart and sealed recovery; outcome may be unknown",
-            ))
+            let refusal = "node requires restart and sealed recovery; outcome may be unknown";
+            Err(match self.health.failure() {
+                Some(cause) => TcpError::new(format!(
+                    "{refusal} ({cause}); restart this owner process, then reopen"
+                )),
+                None => TcpError::new(refusal),
+            })
         }
     }
     pub fn status(&self) -> Result<NodeStatus, TcpError> {
@@ -1482,6 +1486,9 @@ impl NodeInventory {
             Ok(keys) => keys,
             Err(error) => {
                 inventory.set_healthy(false);
+                inventory
+                    .health
+                    .record_failure(format!("write-protect of epoch {epoch} failed: {error}"));
                 return Err(TcpError::component(error));
             }
         };
