@@ -794,8 +794,14 @@ def _large_net(stores):
                     # earlier small-machine rows do not stand beside these.
                     own = cells_of(size, store)
                     names = {found["name"] for found in own}
-                    cells = sorted(own + [found for found in cells if found["name"] not in names],
-                                   key=writes_of)
+                    extras = [found for found in cells if found["name"] not in names]
+                    # The single calls go before the first write and before the
+                    # read of what the writes left.
+                    first = next(i for i, found in enumerate(own) if writes_of(found))
+                    recent = own.index(store_trial.RECENT_READ)
+                    cells = (own[:first] + [found for found in extras if not writes_of(found)]
+                             + own[first:recent] + [found for found in extras if writes_of(found)]
+                             + own[recent:])
                 extra = {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "net_samples": True}
                 if store.startswith("tidehunter"):
                     extra["relocation"] = {
