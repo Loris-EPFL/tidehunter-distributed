@@ -939,28 +939,32 @@ def writes_memory(request):
 
 
 # One line of `perf sched timehist -g`: time, CPU, `name[tid/pid]`, the
-# milliseconds asleep, waiting for a CPU and running, then the stack.
-SWITCH = re.compile(r"^\s*[\d.]+\s+\[\d+\]\s+(.+?)\[\d+(?:/\d+)?\]\s+([\d.]+)\s+([\d.]+)\s+[\d.]+\s*(.*)$")
+# milliseconds asleep, waiting for a CPU and running, then the stack. The name
+# column has a fixed width: a 15-byte thread name with two 7-digit ids loses
+# the closing bracket, as every `kv-research-cli` line does.
+SWITCH = re.compile(r"^\s*[\d.]+\s+\[\d+\]\s+(.+?)\[\d+(?:/\d*)?\]?\s+([\d.]+)\s+([\d.]+)\s+[\d.]+\s*(.*)$")
 CLIENT_THREADS = ("kv-research", "value-wal", "tokio", "flusher", "pending")
 
 
 def long_waits(lines, threshold_ms=10.0):
     """The switches of the client's threads that slept, or waited for a CPU,
     for `threshold_ms` or more, summed by thread name, kind and stack."""
-    found, switches = {}, 0
+    found, switches = {}, {}
     for line in lines:
         match = SWITCH.match(line)
         if not match or not match[1].startswith(CLIENT_THREADS):
             continue
-        switches += 1
         thread = re.sub(r"[-_ ]?\d+$", "", match[1])
+        switches[thread] = switches.get(thread, 0) + 1
         stack = " <- ".join(frame for frame in match[4].strip().split(" <- ") if frame != "[unknown]")
         for kind, spent in (("slept", float(match[2])), ("waited for a CPU", float(match[3]))):
             if spent >= threshold_ms:
                 count, total = found.get((thread, kind, stack), (0, 0.0))
                 found[(thread, kind, stack)] = (count + 1, total + spent)
     most = sorted(found.items(), key=lambda entry: -entry[1][1])[:40]
-    return {"client_switches": switches,
+    # Per thread name, so that a name without long waits differs from a name the
+    # sample missed.
+    return {"client_switches": sum(switches.values()), "switches_by_thread": switches,
             "waits": [{"thread": thread, "kind": kind, "count": count, "total_ms": round(total),
                        "stack": stack} for (thread, kind, stack), (count, total) in most]}
 
@@ -971,7 +975,9 @@ def off_cpu(request):
     data = Path(f"/var/tmp/store-trial-off-cpu-{os.getpid()}.data")
     time.sleep(request["delay"])
     try:
-        run(["perf", "sched", "record", "-g", "-o", data, "--", "sleep", request["seconds"]],
+        # 16 MiB of buffer per CPU: the default lost 17% of the samples at 2
+        # million switches a second, and a lost switch reads as a long wait.
+        run(["perf", "sched", "record", "-g", "-m", "16M", "-o", data, "--", "sleep", request["seconds"]],
             timeout=request["seconds"] + 60)
         listing = subprocess.run(
             ["perf", "sched", "timehist", "-i", str(data), "-g", "--max-stack", "24"],

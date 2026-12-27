@@ -1082,13 +1082,18 @@ class ManyCallers(unittest.TestCase):
             "    9347.94 [0001]  kv-research-wor[13/7]  11.000  10.500  0.010  futex_do_wait <- do_futex",
             "    9347.95 [0002]  value-wal-tcp-1[14/7]  9.999  0.000  0.010  io_cqring_wait",
             "    9347.96 [0003]  nvmet_tcp_wq[99]  500.000  500.000  0.010  worker_thread",
+            # As perf prints a caller thread: the column cuts the bracket off.
+            "    9347.97 [0004]  kv-research-cli[3076481/3074139      12.000  0.006  0.033    futex_do_wait",
         ]
         found = store_trial_host.long_waits(lines)
-        self.assertEqual(found["client_switches"], 3)
+        self.assertEqual(found["client_switches"], 4)
+        self.assertEqual(found["switches_by_thread"],
+                         {"kv-research-wor": 2, "value-wal-tcp": 1, "kv-research-cli": 1})
         self.assertEqual(
             [(row["thread"], row["kind"], row["count"], row["total_ms"], row["stack"])
              for row in found["waits"]],
             [("kv-research-wor", "slept", 2, 23, "futex_do_wait <- do_futex"),
+             ("kv-research-cli", "slept", 1, 12, "futex_do_wait"),
              ("kv-research-wor", "waited for a CPU", 1, 10, "futex_do_wait <- do_futex")])
 
 
