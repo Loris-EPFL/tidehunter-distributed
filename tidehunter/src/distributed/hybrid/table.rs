@@ -646,8 +646,10 @@ impl HybridTable {
     /// Relocation re-points *old* versions, so the head does not move and the
     /// ordinary pass is a no-op on an idle database or under a held checkpoint,
     /// forever. The forced pass re-writes the region at the stored head after
-    /// force-flushing every dirty cell: native `rebuild_control_region_from`,
-    /// where the cut stays and the blob content changes. It stores nothing when
+    /// flushing the dirty cells behind `q`, those holding an unwritten re-point
+    /// and those past the unload threshold: native
+    /// `rebuild_control_region_from(stripe_end.max(..))`, where the cut stays
+    /// and the blob content changes. It stores nothing when
     /// its cut is below the stored cut or a re-point is in no blob. The flush
     /// clamp is `last_processed_at_capture`; a `q` above it cannot be covered
     /// (promotion would pass a held cut), so the caller defers.
@@ -669,10 +671,10 @@ impl HybridTable {
                 replay_from: snapshot::stored_serving_replay_from(self),
             });
         }
-        snapshot::rebuild_control_region(
+        snapshot::rebuild_control_region_for_scan(
             self,
-            true,
-            Some(promotion_cut),
+            q,
+            promotion_cut,
             older,
             durable_ends,
             durable,
@@ -1397,6 +1399,33 @@ impl TableInner {
             .get_index_for_cell(context, cell, self.loader.as_ref(), q)?
             .map(|view| view.into_table(context))
             .unwrap_or_default())
+    }
+
+    /// Writes the re-points of `cell` to the index, as native relocation does
+    /// during its copy (`relocation/mod.rs` `relocate_stripe`). A failed index
+    /// write panics, as on a flusher thread, and stops the database.
+    pub(crate) fn flush_repointed_cell(
+        &self,
+        ks: KeySpace,
+        cell: &CellId,
+    ) -> Result<(), LocalDbError> {
+        self.check_background_health()?;
+        let context = self.contexts.ks_context(ks);
+        // `self` as the loader, as a flusher thread has it: it knows which
+        // entries were reclaimed.
+        let dropped = self
+            .health
+            .run(BackgroundThread::Relocator, || {
+                self.table.flush_repointed_cell(context, cell, self)
+            })
+            .map_err(|error| match error {
+                CellUpdateError::Background(error) => {
+                    LocalDbError::new(format!("relocation flush: {error:?}"))
+                }
+                CellUpdateError::Loader(error) => error,
+            })?;
+        self.loader.retire_index_blobs(&dropped);
+        Ok(())
     }
 
     /// Applies one chunk of a relocation pass to a cell's in-memory index.
