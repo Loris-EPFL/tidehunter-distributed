@@ -345,6 +345,9 @@ fn retire_owner_generation(
             }
         }
     }
+    // Every file is acknowledged: a last acknowledgement that used up its
+    // budget must not fail the confirmation before it is asked for.
+    let deadline = Instant::now() + core.config.timeout;
     let (states, shards, _) = wait_removed(&client, epoch, generation, &archived_files, deadline)?;
     for shard in &shards {
         if shard.live_namespaces != 0 {
