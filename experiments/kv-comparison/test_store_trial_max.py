@@ -30,7 +30,7 @@ def drive(load, rates, *, failing=(), skewed=()):
         status = "error" if name in failing else "overlap" if name in skewed else "valid"
         records.append({"name": name, "callers": callers, "kind": kind, "number": number,
                         "status": status, "rate": float(rates[callers]), "keys_per_call": 1,
-                        "clients": [{"host": {"cpu_busy": 0.5}}], "full": []})
+                        "client": {"host": {"cpu_busy": 0.5}}, "full": []})
     return run, records
 
 
@@ -121,12 +121,14 @@ class NumbersTest(unittest.TestCase):
         self.assertAlmostEqual(max_test.overlap(parts), 27 / 33)
 
     def test_full_names_the_machine_and_what_is_full_on_it(self):
-        record = {"clients": [{"host": {"cpu_busy": 0.95, "cpus": 16, "cores_full": 16}}],
+        record = {"client": {"host": {"cpu_busy": 0.95, "cpus": 48, "cores_full": 48,
+                                      "net_rx_bytes_s": 11.5e9}},
                   "servers": [{"cpu_busy": 0.2, "cpus": 16, "cores_full": 2, "disk_busy": 0.99,
                                "net_tx_bytes_s": 3.7e9}]}
+        # The client's interface is rated 100 Gbit/s, a server's 32.
         self.assertEqual(max_test.full_resources(record, 32),
-                         ["client 1 CPU", "server 1: 2 of 16 cores", "server 1 SSD busy",
-                          "server 1 network tx"])
+                         ["client CPU", "client network rx", "server 1: 2 of 16 cores",
+                          "server 1 SSD busy", "server 1 network tx"])
         self.assertNotIn("server 1 network tx", max_test.full_resources(record, None))
 
     def test_the_sampler_gives_rates_between_two_snapshots(self):
@@ -146,19 +148,31 @@ class NumbersTest(unittest.TestCase):
 
 
 class JobsTest(unittest.TestCase):
-    def test_every_store_has_a_case_and_the_replaced_fleets_keep_their_cells(self):
+    def test_every_store_has_a_case_on_one_machine_with_its_pinned_cells_first(self):
         for suffix, (store, _) in max_test.CASES.items():
             job, = store_matrix.custom_jobs("x", f"max-{suffix}")
             self.assertEqual(job["store"], store)
-            self.assertTrue(job["max_throughput"])
-            kind = store_trial.STORES[store]["kind"]
-            self.assertEqual(job.get("clients"), None if kind == "tidehunter" else 2)
-        for suffix, replaced in max_test.REPLACED.items():
+            self.assertTrue(job["max_throughput"] and job["restart_test"])
+            self.assertNotIn("clients", job)
+            pinned, = job["rereads"]
+            self.assertEqual(pinned["client_cpus"], store_matrix.NET_CLIENT_CPUS)
+            self.assertEqual(pinned["cells"], store_matrix.pinned_cells(store))
+            self.assertEqual(store_matrix.CUSTOM_FLEET_FIELDS[f"max-{suffix}"]["machine"],
+                             store_matrix.NET_CLIENT_MACHINE)
+
+    def test_the_replaced_fleets_keep_their_cells_after_the_pinned_ones(self):
+        for suffix, (replaced, _) in max_test.REPLACED.items():
             job, = store_matrix.custom_jobs("x", f"max-{suffix}")
             planned, = store_matrix.custom_jobs("x", replaced)
-            self.assertTrue(job["max_throughput"])
-            self.assertEqual(job["clients"], 2)
-            self.assertEqual(job["rereads"], planned["rereads"])
+            self.assertNotIn("clients", job)
+            self.assertEqual(job["settings_override"], planned["settings_override"])
+            self.assertEqual(job["rereads"][0]["queues"], "pinned")
+            self.assertEqual(job["rereads"][1:],
+                             [{**session, "cells": [{**cell, "name": f"max-{cell['name']}"}
+                                                    for cell in session["cells"]]}
+                              for session in planned["rereads"]])
+            names = [cell["name"] for session in job["rereads"] for cell in session["cells"]]
+            self.assertEqual(len(names), len(set(names)))
             self.assertNotIn("max_throughput", planned)
 
 
@@ -191,31 +205,37 @@ class StandInProcess:
     def read(self, _name):
         return ""
 
-    def answer(self, verb, name):
+    def answer(self, verb, line):
         cell = self.cells[self.at]
-        assert cell["name"] == name, (name, cell["name"])
+        name, *rate = line.split()
+        assert cell["name"] == name, (line, cell["name"])
+        assert bool(rate) == ("offered_ops_per_second" in cell and verb == "go"), line
         if verb == "go":
-            self.done.append(self._entry(cell))
+            self.done.append(self._entry(cell, *map(float, rate)))
         self.at += 1
         self._gate()
 
-    def _entry(self, cell):
-        processes = max_test.CLIENT_MACHINES * max_test.PROCESSES_PER_MACHINE
+    def _entry(self, cell, rate=None):
+        processes = max_test.PROCESSES
         total = cell["concurrency"] * processes
-        per_second = 1000 * min(total, STAND_IN_CALLERS) // processes
-        succeeded = per_second * cell["seconds"]
-        operation = next(name for name, share in cell["mix"].items() if share)
-        histogram = {"sub_bucket_bits": 7, "count": succeeded, "sum_ns": succeeded * 1000,
-                     "min_ns": 1000, "max_ns": 1000, "bins": [[1000, succeeded]]}
+        per_second = rate or 1000 * min(total, STAND_IN_CALLERS) // processes
+        succeeded = round(per_second * cell["seconds"])
+        operations = [name for name, share in cell["mix"].items() if share]
+        each = succeeded // len(operations)
+        histogram = {"sub_bucket_bits": 7, "count": each, "sum_ns": each * 1000,
+                     "min_ns": 1000, "max_ns": 1000, "bins": [[1000, each]]}
+        kinds = ("api", "response", "scheduling") if rate else ("api",)
         return {**cell, "batch_size": cell.get("batch_size", 16), "offered": succeeded,
                 "completed": succeeded, "succeeded": succeeded,
                 "exposure_ns": cell["seconds"] * 10**9, "started_unix_s": time.time(),
                 "rejected": 0, "timeouts_or_unknown_mutations": 0, "errors_or_wrong_values": 0,
                 "end": "time", "drain_seconds": 0.0,
                 "refused_retries": {"retries": 0, "waited_ns": 0},
-                "histograms": {f"{operation}.api.success": histogram},
-                "distributions": {f"{operation}.api.success": {"count": succeeded,
-                                                               "mean_ns": 1000}},
+                **({"offered_ops_per_second": rate} if rate else {}),
+                "histograms": {f"{operation}.{kind}.success": histogram
+                               for operation in operations for kind in kinds},
+                "distributions": {f"{operation}.api.success": {"count": each, "mean_ns": 1000}
+                                  for operation in operations},
                 "client_cpu": {"process": {"cpu_ticks": 100}, "clock_ticks_per_second": 100}}
 
     def entry(self, name):
@@ -226,7 +246,7 @@ class StandInProcess:
 
 
 class CaseTest(unittest.TestCase):
-    def test_a_two_client_case_keeps_its_cells_and_measures_reads_before_writes(self):
+    def test_a_case_keeps_its_cells_and_measures_reads_before_writes(self):
         job, = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
                     for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
                     if fleet["key"].endswith("max-aerospike"))
@@ -253,8 +273,23 @@ class CaseTest(unittest.TestCase):
                          {"get1": 128, "get16": 128, "group16": 128, "put1": 128})
         self.assertEqual([step["callers"] for step in found["loads"]["get1"]["search"]],
                          [32, 64, 128, 256, 512])
+        # Every read before the first write, each offered load after its maximum.
+        writes = [bool(cell["load"] in ("put1", "zipf-mixed") or cell["load"].startswith("lat-put1"))
+                  for cell in found["cells"]]
+        self.assertEqual(writes, sorted(writes))
         order = [cell["load"] for cell in found["cells"]]
-        self.assertEqual(order, sorted(order, key=[load.name for load in max_test.LOADS].index))
+        self.assertLess(order.index("get1"), order.index("lat-get1-p50"))
+        self.assertLess(order.index("put1"), order.index("lat-put1-p50"))
+        offered = {name: load.get("offered_calls_per_second")
+                   for name, load in found["fixed"].items()}
+        # The common read rate is above this store's maximum of 128,000.
+        self.assertEqual(offered, {"zipf-get1": None, "zipf-mixed": None,
+                                   "lat-get1-p50": 64_000, "lat-get1-p80": 102_400,
+                                   "lat-get1-common": None, "lat-put1-p50": 64_000,
+                                   "lat-put1-p80": 102_400, "lat-put1-common": 80_000})
+        self.assertIn("above", found["fixed"]["lat-get1-common"]["no_result"])
+        self.assertEqual(found["fixed"]["lat-put1-common"]["calls_per_second"], [80_000, 80_000])
+        self.assertEqual(sorted(found["fixed"]["zipf-mixed"]["latency"]), ["put", "read"])
         self.assertTrue(receipt["cells"])
         self.assertEqual(found["read_back_after_writes"], job["keys"])
 
