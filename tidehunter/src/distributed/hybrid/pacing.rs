@@ -20,9 +20,11 @@ const BUSY_PAUSE_PER_CHUNK: u32 = 3;
 /// A paced save goes full speed once the value bytes of this many root
 /// intervals (`snapshot_written_bytes`) were published since it began:
 /// recovery replays them on top of what it replays without pacing, and dead
-/// files wait as long. 32 GiB at the defaults, below native's 128 GiB
-/// interval (`config.rs:246`).
+/// files wait as long. 32 GiB at the default interval.
 const REPLAY_INTERVALS: u64 = 4;
+/// The most those bytes may be at any configured interval: below native's
+/// 128 GiB default interval (`config.rs:246`).
+const REPLAY_LIMIT_MAX: u64 = 32 << 30;
 /// Longest stretch of a pause between two looks at the bounds and the signal.
 const PAUSE_SLICE: Duration = Duration::from_millis(100);
 /// A lower rate of published value bytes counts as idle.
@@ -159,10 +161,7 @@ impl<'a> SavePace<'a> {
             signals,
             started: Instant::now(),
             start_bytes: table.value_bytes(),
-            replay_limit: table
-                .config()
-                .snapshot_written_bytes
-                .saturating_mul(REPLAY_INTERVALS),
+            replay_limit: replay_limit(table.config().snapshot_written_bytes),
             full_speed: false,
         }
     }
@@ -285,6 +284,14 @@ impl<'a> SavePace<'a> {
 
 fn cancelled() -> LocalDbError {
     LocalDbError::new("relocation pass cancelled by shutdown")
+}
+
+/// The value bytes published since a paced save began at which it goes full
+/// speed, at a root interval of `snapshot_written_bytes`.
+fn replay_limit(snapshot_written_bytes: u64) -> u64 {
+    snapshot_written_bytes
+        .saturating_mul(REPLAY_INTERVALS)
+        .min(REPLAY_LIMIT_MAX)
 }
 
 /// `wanted`, cut so that `chunks_left` more chunks of `chunk_time`, each with
