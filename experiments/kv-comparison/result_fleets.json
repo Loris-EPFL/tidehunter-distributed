@@ -120,6 +120,26 @@
         "C16384-garnet-16k": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no disk cleaning (compaction none; garnet#2510)", "slower client machine (2.9 GHz)"]}
       }
     },
+    "out-mmax-aerospike-0652": {
+      "why": "Aerospike maximum fleet: 16 KiB single reads, writes and batched writes on the large machine, 0 errors (its 4 KiB maxima are read from its table)",
+      "cases": {
+        "C16384-aerospike-16k": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "page cache (direct-files false)"]}
+      }
+    },
+    "out-mkvrocks-large-net-0256": {
+      "why": "Kvrocks 16 and 64 KiB without value files on the large machine, with the two documented companion settings, 0 errors",
+      "cases": {
+        "C16384-kvrocks-net": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB"]},
+        "C65536-kvrocks-net": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB", "smaller data set (240 GB)"]}
+      }
+    },
+    "out-mtikv-large-0616": {
+      "why": "TiKV 16 and 64 KiB on the large machine, gRPC concurrency 12 (the other settings' 30 s cells left out), 0 errors",
+      "cases": {
+        "C16384-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "one application machine", "grpc-concurrency 12"], "only": ["read-c16", "read-c16-b16", "write-c16", "write-c16-b16", "read-c64-recent"], "not_verified": {"cells": ["write-c16-b16"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent; batched writes not version-verified"}},
+        "C65536-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "one application machine", "grpc-concurrency 12", "smaller data set (240 GB)"], "only": ["read-c16", "read-c16-b16", "write-c16", "write-c16-b16", "read-c64-recent"], "not_verified": {"cells": ["write-c16-b16"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent; batched writes not version-verified"}}
+      }
+    },
     "out-mvalkey-1449": {
       "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
       "cases": {
