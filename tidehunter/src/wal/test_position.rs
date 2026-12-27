@@ -262,6 +262,7 @@ impl IndexPosition for LogicalPosition {
     type Extra = crate::wal::position::CadenceEntryExtra<TestCut>;
     type RequestCut = TestCut;
     const SEPARATE_CADENCE: bool = true;
+    const DROP_SUPERSEDED: bool = true;
     const REQUEST_CUT: bool = true;
 
     #[inline]
