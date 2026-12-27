@@ -77,7 +77,10 @@ fn spawn_pass(db: &Arc<Db>, cancel: &Arc<AtomicBool>) -> std::sync::mpsc::Receiv
     let (done, outcome) = std::sync::mpsc::sync_channel(1);
     let (db, cancel) = (Arc::clone(db), Arc::clone(cancel));
     std::thread::spawn(move || {
-        let _ = done.send(db.remote_for_test().relocation_pass(false, &cancel));
+        let result = db.remote_for_test().relocation_pass(false, &cancel);
+        // Before the send: the test then takes the database apart.
+        drop(db);
+        let _ = done.send(result);
     });
     outcome
 }

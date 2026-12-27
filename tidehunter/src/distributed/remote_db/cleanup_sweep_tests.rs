@@ -152,6 +152,10 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
         fixture.config.index.relocation_stripe_bytes = FILE;
     }
     fixture.config.index.paced_cleanup_save = paced;
+    // Every dirty cell is due, so the save of `Pause` has several chunks.
+    if matches!(stop, Stop::Pause) {
+        fixture.config.index.snapshot_unload_threshold = 0;
+    }
     let db = open(&fixture);
     let mut model = Model::new();
     mutate(
@@ -162,8 +166,8 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
         true,
     );
     stop_marker(&db);
-    // Above the Stop, so the pass moves nothing of them: cells of "s" the
-    // save writes, several chunks of them.
+    // Above the Stop, so the pass moves nothing of them: one key in each cell
+    // of "s".
     for cell in 0..4 {
         write_past_stop(&db, cell, cell);
     }
@@ -260,7 +264,8 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
         let (parked, resume) = storing.unwrap_or_else(|| (parked, release.clone()));
         parked.recv_timeout(WAIT).expect("the covering store parks");
         if matches!(stop, Stop::Pause) {
-            // Cells of "s" are what the save writes in chunks.
+            // The save writes these cells in chunks: some of them it has
+            // written by now, others not.
             for (cell, allowed) in &mut past_stop {
                 write_past_stop(&db, *cell, *cell + 10);
                 allowed.push(*cell + 10);

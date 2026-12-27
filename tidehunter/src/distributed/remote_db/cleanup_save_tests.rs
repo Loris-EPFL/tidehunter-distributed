@@ -16,8 +16,8 @@ fn many_cell_shape() -> KeyShape {
     builder.add_key_space_config(
         "s",
         8,
-        1,
-        KeyType::uniform(1),
+        4,
+        KeyType::uniform(4),
         KeySpaceConfig::new().with_relocation_filter(|_: &[u8], _: &[u8]| Decision::StopRelocation),
     );
     builder.build()
