@@ -185,13 +185,20 @@ fn a_close_during_a_pass_loses_no_value() {
         let (fixture, db) = fixture_and_data();
         let epoch = serving_epoch(&db);
         let parked = park_pass(&db, at);
-        db.remote_for_test().write_core().test_hooks.lock().stop_timeout =
-            matches!(at, Park::Cell).then_some(Duration::ZERO);
+        db.remote_for_test()
+            .write_core()
+            .test_hooks
+            .lock()
+            .stop_timeout = matches!(at, Park::Cell).then_some(Duration::ZERO);
         // Relaxed: the pass reads it as a hint, as at a shutdown.
         parked.cancel.store(true, Ordering::Relaxed);
         assert!(!parked.resume(), "{at:?}: a cancelled pass");
         assert!(owner_wal_exists(&fixture, 0, epoch, 0), "{at:?}");
-        db.remote_for_test().write_core().test_hooks.lock().stop_timeout = None;
+        db.remote_for_test()
+            .write_core()
+            .test_hooks
+            .lock()
+            .stop_timeout = None;
         close(db)();
         let db = open(&fixture);
         finish(&fixture, db, epoch, |sequence| sequence, "after the reopen");
@@ -318,7 +325,13 @@ fn a_takeover_during_a_pass_loses_no_value() {
             .lock()
             .skip_shutdown_checkpoint = true;
         drop(db);
-        finish(&fixture, taken, epoch, |sequence| sequence, "after the takeover");
+        finish(
+            &fixture,
+            taken,
+            epoch,
+            |sequence| sequence,
+            "after the takeover",
+        );
     }
 }
 
