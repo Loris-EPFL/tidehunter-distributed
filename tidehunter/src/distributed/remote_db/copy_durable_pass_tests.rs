@@ -3726,3 +3726,6 @@ fn a_held_checkpoint_during_a_stripe_defers_after_the_first_stripe() {
     let db = open(&fixture);
     assert_stripe_keys(&db, "after reopen");
 }
+
+#[path = "cleanup_save_tests.rs"]
+mod cleanup_save_tests;
