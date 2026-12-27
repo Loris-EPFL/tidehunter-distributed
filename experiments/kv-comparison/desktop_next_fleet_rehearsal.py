@@ -63,6 +63,10 @@ PARAMETERS_NAME = "rehearsal-parameters.yaml"
 def _small_job(selection, value_size, entries, measurement_seconds):
     source = next(job for job in campaign.fleet_cells(selection)
                   if job["value_size"] == value_size and not job.get("probe"))
+    return _shrunk(source, selection, entries, measurement_seconds)
+
+
+def _shrunk(source, selection, entries, measurement_seconds):
     job = copy.deepcopy(source)
     if entries % REHEARSAL_WRITE_THREADS:
         raise RuntimeError("rehearsal entries must divide by write threads")
@@ -79,7 +83,8 @@ def _small_job(selection, value_size, entries, measurement_seconds):
     job["paper"]["measure_open"] = True
     if job["backend"] != "native":
         # A scaling cell is rehearsed with its own owner count.
-        owners = job["owner_count"] if selection in campaign.SCALING else 1
+        owners = (job["owner_count"]
+                  if selection in (*campaign.SCALING, campaign.QUEUE_TEST) else 1)
         job["owner_count"] = owners
         job["owner_wal_geometry"] = "research"
         job["owner_wal_file_bytes"] = matched_settings.DESKTOP_REHEARSAL_VALUES[
@@ -110,10 +115,13 @@ def rehearsal_jobs(entries=REHEARSAL_ENTRIES, measurement_seconds=REHEARSAL_SECO
 
 
 def scaling_jobs(entries=REHEARSAL_ENTRIES, measurement_seconds=REHEARSAL_SECONDS):
-    """Every owner-scaling cell at rehearsal size."""
-    return [_small_job(selection, value_size, entries, measurement_seconds)
-            for selection in campaign.SCALING
-            for value_size, _ in campaign.FLEET_BY_SELECTION[selection]["fills"]]
+    """Every owner-scaling cell at rehearsal size, and every cell of the queue
+    panel: each queue count is its own case."""
+    return ([_small_job(selection, value_size, entries, measurement_seconds)
+             for selection in campaign.SCALING
+             for value_size, _ in campaign.FLEET_BY_SELECTION[selection]["fills"]]
+            + [_shrunk(source, campaign.QUEUE_TEST, entries, measurement_seconds)
+               for source in campaign.fleet_cells(campaign.QUEUE_TEST)])
 
 
 def rehearsal_parameters():
