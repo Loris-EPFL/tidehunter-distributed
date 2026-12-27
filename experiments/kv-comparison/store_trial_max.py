@@ -70,6 +70,8 @@ SHARES = (("p50", 0.5), ("p80", 0.8))
 # for each.
 COMMON_RATES = {"get1": 200_000, "put1": 80_000}
 COMMON_BELOW = 0.95
+# An offered rate is sustained when at least this share of it was achieved.
+SUSTAINED = 0.98
 
 
 def _latency(of, operation):
@@ -224,6 +226,10 @@ def summarize_fixed(fixed, records):
     if not valid:
         return {**result, "no_result": "no valid run"}
     result["calls_per_second"] = [found["rate"] for found in valid]
+    if fixed.of:
+        # Callers that fell behind made the rate lower than offered: the latency
+        # is then that of an overloaded store or client.
+        result["sustained"] = all(found["rate"] >= SUSTAINED * rate for found in valid)
     result["latency"] = {
         operation: {key: [found["latency"][operation][key] for found in valid]
                     for key in valid[0]["latency"][operation]}

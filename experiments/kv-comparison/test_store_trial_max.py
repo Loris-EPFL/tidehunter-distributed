@@ -288,6 +288,7 @@ class CaseTest(unittest.TestCase):
                                    "lat-get1-common": None, "lat-put1-p50": 64_000,
                                    "lat-put1-p80": 102_400, "lat-put1-common": 80_000})
         self.assertIn("above", found["fixed"]["lat-get1-common"]["no_result"])
+        self.assertTrue(found["fixed"]["lat-get1-p80"]["sustained"])
         self.assertEqual(found["fixed"]["lat-put1-common"]["calls_per_second"], [80_000, 80_000])
         self.assertEqual(sorted(found["fixed"]["zipf-mixed"]["latency"]), ["put", "read"])
         self.assertTrue(receipt["cells"])
