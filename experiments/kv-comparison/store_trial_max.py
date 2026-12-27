@@ -925,8 +925,12 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
             session["relocation"] = {
                 "interval_seconds": relocation_interval_seconds,
                 "after_cells": sum(1 for cell in pinned if not store_trial_case.writes(cell))}
-        return {"max_throughput": True, "restart_test": True, "net_samples": True,
-                "pinned_session": session}
+        found = {"max_throughput": True, "net_samples": True, "pinned_session": session}
+        # Main: Garnet's recovery is measured with `--recover` (without it a
+        # server comes back empty); none with Kvrocks' value files or over TCP.
+        if store not in ("kvrocks-blob", "tidehunter-tcp"):
+            found["restart_test"] = {"garnet_recover": True} if store == "garnet" else True
+        return found
 
     for suffix, (planned, settings) in REPLACED.items():
         size, build = cases[planned]

@@ -156,7 +156,8 @@ class JobsTest(unittest.TestCase):
             job, = [found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
                     if found.get("max_throughput")]
             self.assertEqual(job["store"], store)
-            self.assertTrue(job["max_throughput"] and job["restart_test"])
+            self.assertTrue(job["max_throughput"])
+            self.assertEqual("restart_test" in job, store not in ("kvrocks-blob", "tidehunter-tcp"))
             self.assertNotIn("clients", job)
             pinned, = job["rereads"]
             self.assertEqual(pinned["client_cpus"], store_matrix.NET_CLIENT_CPUS)
