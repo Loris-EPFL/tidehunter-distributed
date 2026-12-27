@@ -242,9 +242,12 @@ fn a_dequeue_wakes_a_worker_for_the_next_runnable_request() {
     receive(&completions, 1);
     receive(&completions, 2);
     third_entered.recv_timeout(PROGRESS_CAP).unwrap();
-    receive(&completions, 4);
+    // Requests 3 and 4 are on two workers. The one that reaches the hook first
+    // is paused, whichever it is, and the other completes meanwhile.
+    let other = completions.recv_timeout(PROGRESS_CAP).unwrap().id;
+    assert!([3, 4].contains(&other), "request {other} completed");
     release_third.send(()).unwrap();
-    receive(&completions, 3);
+    receive(&completions, if other == 3 { 4 } else { 3 });
     live_fencing::shutdown(&node, 1);
 }
 
