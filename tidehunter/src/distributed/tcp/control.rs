@@ -136,9 +136,10 @@ pub(super) struct ControlContext {
     /// Data-free live-control gate. Lock order: this gate, then the lifecycle
     /// gate, then the inventory, then `readers`. Fence, seal, generation trim,
     /// older-stream retirement, live read publication, live pin release and
-    /// target shutdown take it first. The scheduler orders serving retirement
-    /// against exclusive controls; it does not take this gate. Terminal
-    /// publication only `try_lock`s it and defers while it is held.
+    /// target shutdown take it first. The scheduler orders every file
+    /// retirement against exclusive controls; serving retirement does not take
+    /// this gate. Terminal publication only `try_lock`s it and defers while it
+    /// is held.
     pub(super) live_control_gate: Mutex<()>,
     /// Deferred teardown of superseded archive shards. Each worker takes the
     /// lifecycle gate then the inventory, matching the control lock order.
@@ -254,8 +255,8 @@ struct Queue {
     flush_failed: bool,
     // Stream operations between dequeue and completion/flush hand-off.
     active_appends: usize,
-    // Live exports and serving-stream retirements in flight. They exclude each
-    // other; both count in `active_appends`, so a fence or seal waits for them.
+    // Live exports and file retirements in flight. They exclude each other;
+    // both count in `active_appends`, so a fence or seal waits for them.
     active_exports: usize,
     active_retirements: usize,
     // An exclusive control is executing; nothing else may start.
@@ -1075,12 +1076,15 @@ pub(super) fn is_export_request(request: &Request) -> bool {
     matches!(request, Request::OpenLiveExports { .. })
 }
 
-/// File maintenance of the serving stream and read-only file inventory. They
-/// overlap stream requests (no append ticket, no flush barrier) and never take
-/// control's exclusive slot, so writes, grants and
-/// prepared rollovers keep running while a seal or retirement syncs. Fence,
-/// seal and shutdown still wait for them as active stream work. An older
-/// sealed stream's retirement stays an exclusive lifecycle control.
+/// File retirement and read-only file inventory. They overlap stream requests
+/// and never take control's exclusive slot, so grants of published files,
+/// adoptions and durable-progress polls keep running while a retirement revokes
+/// namespaces and unlinks files. Fence, seal and shutdown still wait for them
+/// as active stream work.
+///
+/// The retirement of an older sealed stream's files also holds the live-control
+/// and lifecycle gates in its handler, so live read publication, pin release
+/// and a grant that must first publish its file wait for it there.
 pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
@@ -1091,17 +1095,24 @@ pub(super) fn is_maintenance_request(request: &Request) -> bool {
         )
 }
 
-/// Maintenance that revokes and unlinks files of the serving stream. Only this
-/// maintenance excludes live export creation; the read-only inventory,
-/// relocation and retirement file pages overlap exports like any stream work.
+/// Maintenance that revokes and unlinks WAL files, of the serving stream or of
+/// an older sealed one. Only this maintenance excludes live export creation and
+/// sealed replay pages; the read-only inventory, relocation and retirement file
+/// pages overlap them like any stream work.
 fn is_retirement_request(request: &Request) -> bool {
+    matches!(request, Request::RetireWalFiles { .. })
+}
+
+/// Retirement of an older sealed stream's files. It takes the owner-wide flush
+/// barrier, which the serving stream's retirement does not.
+fn is_sealed_retirement(request: &Request) -> bool {
     matches!(
         request,
         Request::RetireWalFiles {
             authority_epoch,
             epoch,
             ..
-        } if epoch == authority_epoch
+        } if epoch != authority_epoch
     )
 }
 
@@ -1112,7 +1123,7 @@ enum WorkClass {
     Stream,
     /// Read-only file inventory and relocation pages.
     Maintenance,
-    /// Serving-stream retirement: maintenance that revokes and unlinks files.
+    /// File retirement: maintenance that revokes and unlinks files.
     Retirement,
     /// Live export creation.
     Export,
@@ -1164,9 +1175,9 @@ impl WorkClass {
 /// A read-only page of a sealed owner epoch. Its handler accepts only a
 /// `Sealed` (or abandoned) source generation, so the bytes it reads are
 /// immutable and stream work on the active epoch cannot change them. The live
-/// control gate still orders it against fence, seal and generation trim, and a
-/// trim of its own generation is an exclusive control. It therefore must not
-/// wait for active stream work before it starts.
+/// control gate still orders it against fence, seal and generation trim. It
+/// therefore does not wait for active stream work before it starts, except for
+/// a file retirement, which may unlink files of its source epoch.
 pub(super) fn is_sealed_replay_page(request: &Request) -> bool {
     matches!(request, Request::ReplayLiveWal { .. })
 }
@@ -1276,8 +1287,9 @@ impl Queue {
     /// How the front request would run now, or `None` if it must wait or the
     /// queue is empty. Stream requests overlap; the log orders their state
     /// changes. Exports overlap stream work and read-only file pages, but not a
-    /// serving retirement, and that retirement waits for an export that has not
-    /// started. Exclusive controls wait for all earlier stream, maintenance and
+    /// file retirement, and a retirement waits for an export in flight. A
+    /// sealed replay page starts beside stream work but waits for a retirement.
+    /// Other exclusive controls wait for all earlier stream, maintenance and
     /// export operations, including stream requests, and block later work until
     /// completion.
     fn runnable(&self) -> Option<WorkClass> {
@@ -1295,7 +1307,9 @@ impl Queue {
             Some(front) if is_export_request(&front.request) => {
                 (self.active_retirements == 0).then_some(WorkClass::Export)
             }
-            Some(front) if is_sealed_replay_page(&front.request) => Some(WorkClass::Control),
+            Some(front) if is_sealed_replay_page(&front.request) => {
+                (self.active_retirements == 0).then_some(WorkClass::Control)
+            }
             Some(_) => (self.active_appends == 0).then_some(WorkClass::Control),
         }
     }
@@ -1697,7 +1711,9 @@ fn run(shared: &Shared) {
         // self-adopt an unrelated predecessor or wait for durable metadata.
         // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
-        // covered by the WAL root's synced end.
+        // covered by the WAL root's synced end. The retirement of an older
+        // sealed stream still takes it, on its own worker: only its scheduling
+        // differs from the other exclusive controls.
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".
@@ -1723,7 +1739,7 @@ fn run(shared: &Shared) {
             | Request::StatsDetailed
             | Request::PartitionStats
             | Request::LiveTargetStats => true,
-            request => is_maintenance_request(request),
+            request => is_maintenance_request(request) && !is_sealed_retirement(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
             (true, 0, false)
@@ -3080,7 +3096,7 @@ impl ControlContext {
                     return Err(TcpError::new("retirement of a future stream"));
                 }
                 if epoch == authority_epoch {
-                    // The scheduler counts serving retirement as active stream
+                    // The scheduler counts a retirement as active stream
                     // work. Fence, Seal and target shutdown wait for that work
                     // to finish. Do not block live read publication here: the
                     // coordinator has drained the victims, whose pins are

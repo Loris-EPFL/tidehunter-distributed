@@ -97,6 +97,116 @@ fn live_poll() -> Request {
     }
 }
 
+/// A queue holding `request` at its front while `retirements` file
+/// retirements run.
+fn queued_beside(request: Request, retirements: usize) -> Queue {
+    let (completed, _) = mpsc::sync_channel(1);
+    Queue {
+        work: VecDeque::from([ControlWork {
+            id: 1,
+            session: 0,
+            request,
+            limits: TcpLimits::default(),
+            measured: false,
+            queued: None,
+            submitted: None,
+            charge: 1,
+            completed,
+            progress: None,
+        }]),
+        requests: 1,
+        bytes: 1,
+        stopped: false,
+        flush_failed: false,
+        active_appends: retirements,
+        active_exports: 0,
+        active_retirements: retirements,
+        control_active: false,
+        active_control: None,
+        last_blocker: None,
+    }
+}
+
+/// While a file retirement runs, of the serving stream or of an older sealed
+/// one, the active stream's work, read-only file pages and another retirement
+/// start. Export creation, sealed replay pages and lifecycle controls wait.
+#[test]
+fn a_retirement_holds_back_only_exports_replay_pages_and_lifecycle_controls() {
+    let retire = |epoch| Request::RetireWalFiles {
+        authority_epoch: 3,
+        epoch,
+        files: Vec::new(),
+        witness: None,
+    };
+    let replay = || Request::ReplayLiveWal {
+        authority_epoch: 3,
+        source_epoch: 1,
+        from: live_wire::ReplayCursor::at(0),
+        limit: 1,
+        require_end: 0,
+    };
+    let beside = [
+        Request::lease(3),
+        Request::PreleaseLiveExtent {
+            epoch: 3,
+            after: [1; 16],
+        },
+        Request::AdoptLiveExtent {
+            epoch: 3,
+            token: [1; 16],
+            through: 0,
+            close: false,
+        },
+        Request::DurableProgress {
+            authority_epoch: 3,
+            epoch: 3,
+            after: 0,
+            max_wait_ms: 0,
+            sync: false,
+        },
+        Request::RetirementFiles {
+            authority_epoch: 3,
+            epoch: 1,
+            after: None,
+            limit: 1,
+        },
+        retire(1),
+        retire(3),
+    ];
+    for request in beside {
+        let name = request_kind_name(&request);
+        assert!(
+            queued_beside(request, 1).runnable().is_some(),
+            "{name} waited for a retirement"
+        );
+    }
+    let held_back = [
+        Request::OpenLiveExports { authority_epoch: 3 },
+        replay(),
+        Request::Fence {
+            epoch: 4,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        Request::Seal { epoch: 3 },
+        Request::ShutdownLiveTarget { epoch: 3 },
+    ];
+    for request in held_back {
+        let name = request_kind_name(&request);
+        assert!(
+            queued_beside(request, 1).runnable().is_none(),
+            "{name} started beside a retirement"
+        );
+    }
+    // With no retirement in flight an older stream's runs at once, and so does
+    // a replay page.
+    assert!(matches!(
+        queued_beside(retire(1), 0).runnable(),
+        Some(WorkClass::Retirement)
+    ));
+    assert!(queued_beside(replay(), 0).runnable().is_some());
+}
+
 /// An exclusive control leaves two stream requests runnable. The worker that
 /// dequeues the first wakes another for the second, so the second completes
 /// while the first is still paused.
@@ -1799,6 +1909,99 @@ pub(super) mod live_fencing {
             "the retirement did not reach its handler after the export"
         );
         shutdown(&node, 1);
+    }
+
+    /// Retiring the files of older sealed streams stops none of the active
+    /// stream's work, two generations at once; export creation still waits.
+    /// An owner that ran it as an exclusive control held every adoption back
+    /// for as long as the namespaces and files took to go.
+    #[test]
+    fn older_stream_retirements_do_not_hold_back_the_active_stream() {
+        use crate::distributed::storage::{LivePausePoint, RetireProof};
+
+        let temp = tempdir::TempDir::new("sealed-retirement-overlap").unwrap();
+        let (config, node) = open_live(temp.path());
+        leased_history(&node, &config, 1);
+        let older = lease(&node, 2);
+        adopt_leased_frame(&node, &config, &older, 0, older.extent.start);
+        fence_prepared(&node, 3);
+        let active = lease(&node, 3);
+
+        let retire = |epoch| Request::RetireWalFiles {
+            authority_epoch: 3,
+            epoch,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        };
+        // Held inside the handler, with the live-control and lifecycle gates.
+        let (entered, resume) = node
+            .sealed_log_for_test(1)
+            .pause_live(LivePausePoint::RetirementPersistenceLocked);
+        let (first_done, first) = mpsc::sync_channel(1);
+        assert!(command(&node, 1, retire(1), 4096, &first_done).is_ok());
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
+        let (second_done, second) = mpsc::sync_channel(1);
+        assert!(command(&node, 2, retire(2), 4096, &second_done).is_ok());
+
+        adopt_leased_frame(&node, &config, &active, 0, active.extent.start);
+        let Response::DurableProgress(_) = extent_exchange(
+            &node,
+            Request::DurableProgress {
+                authority_epoch: 3,
+                epoch: 3,
+                after: 0,
+                max_wait_ms: 0,
+                sync: false,
+            },
+        ) else {
+            panic!("expected durable progress")
+        };
+        let Response::LiveLeased(_) = extent_exchange(
+            &node,
+            Request::PreleaseLiveExtent {
+                epoch: 3,
+                after: active.extent.token,
+            },
+        ) else {
+            panic!("expected a prelease")
+        };
+
+        let (export_done, export) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                3,
+                Request::OpenLiveExports { authority_epoch: 3 },
+                4096,
+                &export_done,
+            )
+            .is_ok()
+        );
+        {
+            let queue = node.control.shared.queue.lock();
+            assert_eq!(queue.active_retirements, 2);
+            assert!(
+                queue.work.iter().any(|work| work.id == 3),
+                "an export started beside a retirement"
+            );
+        }
+
+        resume.send(()).unwrap();
+        for (id, done) in [(1, first), (2, second)] {
+            assert!(matches!(
+                receive(&done, id).response.unwrap(),
+                Response::Retired(RetirementOutcome::Completed)
+            ));
+        }
+        assert!(matches!(
+            receive(&export, 3).response.unwrap(),
+            Response::LiveExports(_)
+        ));
+        shutdown(&node, 3);
     }
 
     #[test]
