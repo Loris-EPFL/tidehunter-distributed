@@ -1010,36 +1010,42 @@ def _tidehunter_gain():
              [store_trial.RECENT_READ], {"gain": True}, ()),)
 
 
-def _gain_sessions(job):
-    cell = store_trial._cell
-    plain = {"archive_io_queues": None, "relocation": None}
-    measure = {**plain, "unverified": True}
-    relocating = {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0}
+def _named(cells, queues, repeats=(1, 2)):
+    return [{**found, "name": f"{found['name']}-{queues}-r{repeat}"}
+            for repeat in repeats for found in cells]
 
-    def named(cells, queues, repeats=(1, 2)):
-        return [{**found, "name": f"{found['name']}-{queues}-r{repeat}"}
-                for repeat in repeats for found in cells]
+
+def _moved_head(job, settings, groups):
+    """Grouped reads of the first keys of the fill before and after cleanup moved
+    exactly their files (steps 1 to 3 above), run with `settings`."""
+    plain = {"archive_io_queues": None, "relocation": None, **settings}
+    relocating = {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0}
 
     def grouped(queues):
         return {**plain, "queues": queues, "client_reads": True, "fill_head": True,
-                "cells": named([_grouped(size) for size in GAIN_GROUPS], queues)}
+                "cells": _named([_grouped(size) for size in groups], queues)}
 
     first = (job["keys"] - GAIN_JUNK_KEYS) // store_trial.GROUP_KEYS * store_trial.GROUP_KEYS
-    junk = {**cell("write", 1, GAIN_MOVE_SECONDS), "key_range": [first, job["keys"]]}
-    move = [{**measure, "queues": f"move{number}", "relocation": relocating, "move": True,
-             "options": {"relocation_max_reclaim_pct": 1},
+    junk = {**store_trial._cell("write", 1, GAIN_MOVE_SECONDS), "key_range": [first, job["keys"]]}
+    move = [{**plain, "unverified": True, "queues": f"move{number}", "relocation": relocating,
+             "move": True, "options": {"relocation_max_reclaim_pct": 1},
              "cells": [{**junk, "name": f"{junk['name']}-move{number}"}]}
             for number in range(1, GAIN_MOVE_SESSIONS + 1)]
+    return [grouped("before"), *move, {**grouped("after"), "needs_moved": True}]
+
+
+def _gain_sessions(job):
+    cell = store_trial._cell
+    plain = {"archive_io_queues": None, "relocation": None}
     reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
     # Reads need a read-back first (the client refuses them unverified); a short
     # one of these keys.
     maps = [{**plain, "queues": arm, "index_maps": bound, "client_reads": True,
              "cells": [{**found, "read_back_keys": GAIN_READ_BACK_KEYS}
-                       for found in named(reads, arm)]}
+                       for found in _named(reads, arm)]}
             for arm, bound in INDEX_MAP_ARMS]
     readback = {**plain, "queues": "readback", "cells": [cell("read", 16, 30)]}
-    job["rereads"] = [grouped("before"), *move, {**grouped("after"), "needs_moved": True}, *maps,
-                      *window_pick_sessions(), readback]
+    job["rereads"] = [*_moved_head(job, {}, GAIN_GROUPS), *maps, *window_pick_sessions(), readback]
     floor = job["fill_floor_keys_per_second"]
     job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
                                      for again in job["rereads"])
@@ -1243,9 +1249,8 @@ def _tidehunter_final(selection):
                     "matrix": True, "cells": reads}
     measured = {"rereads": [matrix_reads], "keys": job["keys"], "case_limit_seconds": 0,
                 "fill_floor_keys_per_second": job["fill_floor_keys_per_second"]}
-    _index_map_arms(measured)
     _late_reads(measured)
-    *arms_and_reads, late = measured["rereads"]
+    reads_once, late = measured["rereads"]
     # The control against `mtidehunter-main-1512` three times, not the other
     # fleets' two (Main).
     plain = {"archive_io_queues": None, "relocation": None}
@@ -1254,22 +1259,16 @@ def _tidehunter_final(selection):
                {**plain, "queues": "pinned-writes",
                 "relocation": {**main["relocation"], "after_cells": 0},
                 "cells": [cell for cell in _control_cells() if writes_of(cell)]}]
-    pick = [{**session, "archive_io_queues": 16} for session in window_pick_sessions()]
     relocation = {**main["relocation"], "after_cells": 0}
-    matrix_writes = {**matrix, **settings, "queues": "matrix-writes", "window_pick": True,
+    matrix_writes = {**matrix, **settings, "queues": "matrix-writes",
                      "relocation": relocation, "cells": writes}
-    # What a relocation pass costs, against the long overwrite of the matrix:
-    # with a slower index flush (the matrix flushes with 8 threads), and with
-    # all the client's processors (Main).
-    long = store_trial._cell("write", 64, KVROCKS_OVERWRITE_SECONDS)
-    probes = [{**matrix_writes, "queues": queues, **changed,
-               "cells": [{**long, "name": f"{long['name']}-{queues}"}]}
-              for queues, changed in (("flushers2", {"engine_flushers": 2}),
-                                      ("unpinned", {"client_cpus": None}))]
-    after = [matrix_writes, {**reclaim, **settings, "window_pick": True}, late, *probes]
-    sessions = {"a": [control[0], *arms_and_reads, control[1], *pick], "b": after}
+    after = [matrix_writes, {**reclaim, **settings}, late]
+    # The grouped reads of the fill's head, before and after cleanup copied
+    # exactly its files (in log order), before anything overwrites them.
+    moved = _moved_head(job, settings, (4, 16, 32, 64))
+    sessions = {"a": [control[0], reads_once, *moved, control[1]], "b": after}
     # Every cell of the two cases is pinned, as the rows of the small machine
-    # that they stand beside; only one probe is not.
+    # that they stand beside.
     sessions = {part: [{"client_cpus": NET_CLIENT_CPUS, **again} for again in found]
                 for part, found in sessions.items()}
 
@@ -1279,8 +1278,7 @@ def _tidehunter_final(selection):
 
     first = {**job, "rereads": sessions["a"], "case_limit_seconds": limit(sessions["a"])}
     second = {**job, "case_id": f"{job['case_id']}-b", "rereads": sessions["b"],
-              "window_from_fleet": True, "needs_seconds": FINAL_B_NEEDS_SECONDS,
-              "case_limit_seconds": limit(sessions["b"])}
+              "needs_seconds": FINAL_B_NEEDS_SECONDS, "case_limit_seconds": limit(sessions["b"])}
     return [first, second]
 
 
@@ -1291,6 +1289,32 @@ CUSTOM_FLEET_FIELDS["tidehunter-final"] = dict(NET_FIELDS)
 # its whole matrix; this case runs two cells. The window holds the case's limit.
 CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
 CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
+
+
+store_trial_max.add_loads_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of,
+                                RELOCATION_INTERVAL_SECONDS, NET_FIELDS)
+
+
+# The proof cells that stand before the maximum loads of `max-loads-tidehunter`:
+# writes of one client shard per caller under both admission limits, each
+# session sampled once off the CPU in its first cell (512 callers).
+MANY_CALLERS = (512, 256, 128, 64)
+
+
+def _proof_sessions(job):
+    def session(pending):
+        queues = f"pending{pending}"
+        cells = [store_trial._cell("write", count, 20) for count in MANY_CALLERS]
+        return {"archive_io_queues": None, "queues": queues, "relocation": None,
+                "unverified": True, "client_cpus": NET_CLIENT_CPUS, "off_cpu": True,
+                "client_shards": MANY_CALLERS[0],
+                "remote_overrides": {"max_pending_batches": pending},
+                "cells": [{**cell, "name": f"{cell['name']}-{queues}"} for cell in cells]}
+
+    sessions = [session(pending) for pending in (128, 512)]
+    job["rereads"] = sessions + job["rereads"]
+    job["case_limit_seconds"] += sum(store_trial.case_seconds(
+        job["keys"], job["fill_floor_keys_per_second"], again["cells"]) for again in sessions)
 
 
 def custom_jobs(selection, name):
@@ -1326,6 +1350,8 @@ def custom_jobs(selection, name):
         job = store_trial_case.reopened({**job, **extra})
         if job.get("max_throughput"):
             store_trial_max.finish_job(job)
+        if name == "max-loads-tidehunter":
+            _proof_sessions(job)
         if name == "max-tidehunter" and TUNED:
             # Its loads, restart test and Sui run under the one final setting.
             settings = {"archive_io_queues": TUNED[1], "remote_overrides": {

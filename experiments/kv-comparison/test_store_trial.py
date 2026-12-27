@@ -1059,5 +1059,41 @@ class GainCaseTest(unittest.TestCase):
         self.assertEqual(names[-1], "readback")
 
 
+class ManyCallers(unittest.TestCase):
+    def test_direct_dispatch_gives_every_caller_a_client_shard(self):
+        job, = store_matrix.custom_jobs(next_fleet_campaign.TRIAL, "max-loads-tidehunter")
+        names = [cell["name"] for again in job["rereads"] for cell in again["cells"]]
+        self.assertEqual(len(names), len(set(names)))
+        found = {}
+        for again in job["rereads"]:
+            execution = store_trial_case.client_config(
+                {**job, "key_namespace_hex": "0" * 32,
+                 "client_shards": again.get("client_shards")}, {}, "0" * 40, 600,
+                again["cells"])["execution"]
+            largest = max(cell["concurrency"] for cell in again["cells"])
+            # The client refuses more shards than its concurrency, and a cell
+            # with more callers than its queue holds.
+            self.assertLessEqual(execution["client_shards"], execution["concurrency"])
+            self.assertLessEqual(largest, execution["queue_capacity"])
+            found[again["queues"]] = execution["client_shards"]
+        self.assertEqual(found, {"pending128": 512, "pending512": 512})
+
+    def test_long_waits_are_summed_by_thread_kind_and_stack(self):
+        lines = [
+            "           time    cpu  task name                       wait time  sch delay   run time",
+            "    9347.93 [0000]  kv-research-wor[12/7]  12.000  0.004  0.010  futex_do_wait <- [unknown] <- do_futex",
+            "    9347.94 [0001]  kv-research-wor[13/7]  11.000  10.500  0.010  futex_do_wait <- do_futex",
+            "    9347.95 [0002]  value-wal-tcp-1[14/7]  9.999  0.000  0.010  io_cqring_wait",
+            "    9347.96 [0003]  nvmet_tcp_wq[99]  500.000  500.000  0.010  worker_thread",
+        ]
+        found = store_trial_host.long_waits(lines)
+        self.assertEqual(found["client_switches"], 3)
+        self.assertEqual(
+            [(row["thread"], row["kind"], row["count"], row["total_ms"], row["stack"])
+             for row in found["waits"]],
+            [("kv-research-wor", "slept", 2, 23, "futex_do_wait <- do_futex"),
+             ("kv-research-wor", "waited for a CPU", 1, 10, "futex_do_wait <- do_futex")])
+
+
 if __name__ == "__main__":
     unittest.main()

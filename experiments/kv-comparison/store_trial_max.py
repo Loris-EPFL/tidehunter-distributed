@@ -927,9 +927,18 @@ CASES = {
     # Filled with single puts as `tikv-two`: its group16 keys were not written
     # in one batch.
     "tikv": ("tikv", {"preload_batch": None, "settings_override": {"server.grpc-concurrency": 12}}),
-    "tidehunter": ("tidehunter", {}),
-    "tidehunter-tcp": ("tidehunter-tcp", {"client_link": {"nvme_tcp_wq_unbound": True}}),
+    # TideHunter's client is one process: its ladders and latency loads (512
+    # callers) are the `max-loads-*` cases, which wait for the fix of the drop
+    # above 64 callers. Here only the loads of 64 callers stay.
+    "tidehunter": ("tidehunter", {"max_throughput": {
+        "loads": [], "fixed": ["zipf-get1", "zipf-mixed"]}}),
+    "tidehunter-tcp": ("tidehunter-tcp", {"client_link": {"nvme_tcp_wq_unbound": True},
+                                          "max_throughput": {
+                                              "loads": [], "fixed": ["zipf-get1", "zipf-mixed"]}}),
 }
+# The ladders and the latency at an offered rate; the Zipfian loads are in `max-*`.
+MANY_CALLER_LOADS = {"max_throughput": {"fixed": [found.name for found in FIXED
+                                                  if not found.zipf]}}
 # The two-client fleets that `max-<name>` replaces, with the settings of their
 # 4 KiB matrix: their cells stay, as the case's own, from one client.
 REPLACED = {"aerospike": ("aerospike-two", {"service.service-threads": "160"}),
@@ -994,6 +1003,23 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
     # `hot_key_job`: a fill, two read-backs and three cells of a minute. The
     # writes with value files off at 64 KiB: a fill of their own and six cells.
     fleet_fields["max-kvrocks-blob"]["job_hours"] = {"aerospike": 0.75, "kvrocks": 0.35}
+
+
+def add_loads_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fields):
+    """TideHunter's `max-loads-*` cases, over RDMA and over TCP. Registered last,
+    so that no other fleet's window number moves."""
+    for suffix in ("tidehunter", "tidehunter-tcp"):
+        store, fields = CASES[suffix]
+        name = f"max-loads-{suffix}"
+
+        def build(name=name, store=store, fields=fields):
+            extra = {**fields, **MANY_CALLER_LOADS, "no_planned_cells": True, "net_samples": True,
+                     "relocation": {"interval_seconds": relocation_interval_seconds,
+                                    "after_cells": NO_RELOCATION_BY_THE_CASE}}
+            return ((name, store, keys_of(store, 4096), [], extra, ()),)
+
+        cases[name] = (4096, build)
+        fleet_fields[name] = dict(net_fields)
 
 
 def finish_job(job):

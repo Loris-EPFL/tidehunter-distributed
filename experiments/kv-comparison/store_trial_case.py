@@ -182,11 +182,16 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
     # Each caller issues its own calls on a thread of its own, the same for
     # every store: handing them over from one dispatcher costs more than a call.
-    execution = {"mode": "closed_loop", "concurrency": store_trial.FILL_CALLERS,
+    # A caller hands its calls straight to the engine only while each client
+    # shard has one caller; above that the client passes them to worker threads.
+    # A job or a reread may set `client_shards` to the caller count of its cells;
+    # a cell with fewer callers takes only as many shards as callers.
+    shards = job.get("client_shards") or store_trial.FILL_CALLERS
+    execution = {"mode": "closed_loop", "concurrency": max(store_trial.FILL_CALLERS, shards),
                  # The client refuses a cell with more callers than this.
                  "queue_capacity": max([128] + [cell["concurrency"] for cell in cells]),
                  "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "offered_ops_per_second": None,
-                 "client_shards": store_trial.FILL_CALLERS, "caller_dispatch": True}
+                 "client_shards": shards, "caller_dispatch": True}
     return {
         "schema_version": 1, "case_id": job["case_id"], "source_revision": revision,
         "backend": {"kind": client, "options": options},
@@ -315,6 +320,7 @@ def reread(controller, job, again, options, floors, directory, environment, each
         # the job's overrides, not from these options.
         job = {**job, "engine_override": {**job.get("engine_override", {}), "flushers": flushers}}
     config = client_config({**job, "relocation": again.get("relocation", job.get("relocation")),
+                            "client_shards": again.get("client_shards", job.get("client_shards")),
                             "unverified": again.get("unverified")},
                            session_options, controller.config["source_revision"],
                            deadline_seconds, cells)
@@ -1134,9 +1140,9 @@ def check_client_pair(controller, job, options, directory, environment):
 def run_case(controller, job, api_module):
     if job.get("window_from_fleet"):
         job = {**job, "window": picked_window(controller.root / "window-choice.json")}
-        if (left := controller.remaining()) < job["needs_seconds"]:
-            raise RuntimeError(f"the case needs {job['needs_seconds']} s and the fleet has "
-                               f"{left:.0f} s left")
+    if "needs_seconds" in job and (left := controller.remaining()) < job["needs_seconds"]:
+        raise RuntimeError(f"the case needs {job['needs_seconds']} s and the fleet has "
+                           f"{left:.0f} s left")
     # An earlier case could not stop its owners: their data and targets are still
     # on the hosts, and the controller, which keeps that data, would refuse this
     # case's stop as well.
@@ -1353,6 +1359,7 @@ def run_case(controller, job, api_module):
             print(f"store-trial {job['case_id']}: client memory for the writes: {found}", flush=True)
 
         samples, client_samples, net_samples = {}, {}, {}
+        off_cpu_taken = set()
 
         def sample_net(result, finished):
             taken = net_samples.setdefault(result, [])
@@ -1390,6 +1397,12 @@ def run_case(controller, job, api_module):
                 sample_net(result, len(cells_so_far(result)))
             if measuring(result) and session_of(result).get("client_reads"):
                 sample_client(result, len(cells_so_far(result)))
+            if (result not in off_cpu_taken and measuring(result)
+                    and session_of(result).get("off_cpu")):
+                off_cpu_taken.add(result)
+                # Once per session, in the middle of its first cell.
+                receipt.setdefault("off_cpu", {})[result.parent.name] = hosts.call(
+                    -1, "off_cpu", delay=5, seconds=1, timeout=300)
             if measuring(result) and (job.get("prove_resident")
                                       or session_of(result).get("device_reads")):
                 sample_resident(result, len(cells_so_far(result)),
