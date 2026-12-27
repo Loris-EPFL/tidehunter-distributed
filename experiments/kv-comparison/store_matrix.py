@@ -923,10 +923,24 @@ def _big_value_files():
         for label, store, keys, cells, extra, more in _large_net(("kvrocks-blob",))[1]())
 
 
+def _kvrocks_writes_check():
+    """Kvrocks' 4 KiB writes and its long overwrite again under
+    `KVROCKS_COMPANIONS`, on the small client of its other 4 KiB rows: on the
+    big one the machine alone moves them by more than the settings are asked to
+    (Main: a difference of 10% or more replaces the long overwrite's row)."""
+    names = {"write-c16", "write-c64", f"write-c64-{store_trial.LONG_OVERWRITE_SECONDS}s"}
+    cells = [found for found in cells_of(4096, "kvrocks")
+             if re.sub(r"-r\d+$", "", found["name"]) in names]
+    extra = {"value_size": 4096, "settings_override": dict(KVROCKS_COMPANIONS)}
+    return (("kvrocks-4k-check", "kvrocks", keys_of("kvrocks", 4096), cells, extra, ()),)
+
+
 BIG_CLIENT_CASES = {"max-aerospike": lambda: _big_singles("aerospike"),
                     "max-garnet": lambda: _big_singles("garnet"),
                     "max-kvrocks-blob": _big_value_files}
-for _name, _added in BIG_CLIENT_CASES.items():
+# The further cases of each fleet: the big client's and, on the small one,
+# Kvrocks' check beside its 1 KiB rows.
+for _name, _added in {**BIG_CLIENT_CASES, "kvrocks-1k": _kvrocks_writes_check}.items():
     _size, _planned = CUSTOM_CASES[_name]
     CUSTOM_CASES[_name] = (_size, lambda planned=_planned, added=_added: planned() + added())
 # Sui's real multi-gets on TideHunter, a job of its own after that fleet's rows.

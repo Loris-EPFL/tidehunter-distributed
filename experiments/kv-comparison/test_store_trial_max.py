@@ -348,6 +348,15 @@ class CaseTest(unittest.TestCase):
                                  [name for name in self.names(large)
                                   if not name.startswith("read-c16-b16")])
 
+    def test_the_kvrocks_write_check_runs_on_the_machine_of_the_4_kib_rows(self):
+        _, check = store_matrix.custom_jobs("s", "kvrocks-1k")
+        self.assertEqual(check["value_size"], 4096)
+        self.assertNotIn("machine", store_matrix.CUSTOM_FLEET_FIELDS.get("kvrocks-1k", {}))
+        self.assertEqual(check["settings_override"], store_matrix.KVROCKS_COMPANIONS)
+        self.assertEqual(self.names(check),
+                         [f"write-c{callers}-r{repeat}" for repeat in (1, 2, 3)
+                          for callers in (16, 64)] + ["write-c64-1800s"])
+
     def test_value_files_on_run_the_cells_of_kvrocks_large_net(self):
         _, *added = store_matrix.custom_jobs("s", "max-kvrocks-blob")
         partners = store_matrix.custom_jobs("s", "kvrocks-large-net")
