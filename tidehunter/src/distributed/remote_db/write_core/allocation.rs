@@ -21,13 +21,20 @@
 //! region that store writes, so its extent no longer needs replay; the head left
 //! behind therefore has a version `>= target` by construction.
 //!
-//! Cap: the queue never forgets an extent. When it is full, a new extent is
-//! folded into the newest entry, which then stands for a run of extents with the
-//! start of its first one and the highest version. A drain that pops an older entry
-//! makes room, and the next reservation opens a new entry, so the run closes and
-//! is popped once the target passes its highest version. A floor that only rose
-//! with the newest dropped version would never release under continuous writes
-//! and would keep every value-WAL file from being retired.
+//! Cap: the queue never forgets an extent. When it is full, the two oldest
+//! entries not merged yet become one, with the start of the older and the
+//! highest version of both, and so round after round: entries stay short runs of
+//! neighbours. The stored start is that of the first run a cut does not cover,
+//! so it lags the cut by at most one run. Folding every later extent into the
+//! newest entry instead would leave one run that no cut passes while writes go
+//! on, and the start would stay where the queue filled.
+//!
+//! The entries are two queues, the merged ones and behind them the others, and a
+//! reservation on a full queue moves one pair across: constant work, and no
+//! entry is ever moved in the middle. Memory: the two hold at most half of
+//! `capacity` entries together, so each at most that, and both allocations
+//! together stay within that of one queue of `capacity` (a `VecDeque` doubles).
+//! So entries are one batch each only up to half of `capacity` in an interval.
 
 use crate::distributed::hybrid::loader::AllocationView;
 use crate::distributed::types::BatchVersion;
@@ -36,8 +43,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// One queue entry: the member frame of one batch in this stream's value WAL, or
-/// at the cap a run of them. `offset` is the start of the run and `version` its
-/// highest batch. The queue's tail carries the end.
+/// after a merge a run of neighbouring ones. `offset` is the start of the run and
+/// `version` its highest batch. The queue's tail carries the end.
 #[derive(Clone, Copy, Debug)]
 struct Extent {
     version: BatchVersion,
@@ -48,14 +55,15 @@ struct Extent {
 pub(super) struct ExtentQueue {
     view: Arc<AllocationView>,
     stream: u32,
-    /// Hard bound on `pending.len()`, at least two (a run at the back must be
-    /// able to close behind an older head). Sized from the snapshot interval by
-    /// [`crate::distributed::hybrid::loader::allocation_capacity`]: the queue
-    /// spans one store interval counted in 4 KiB frames, while an entry is one
-    /// batch, so small packed batches can reach the cap without the index being
-    /// behind; a cap hit costs replay precision, never a loss.
-    capacity: usize,
-    /// Extents not yet below a drained target, in offset order.
+    /// Hard bound on the entries of both queues together, at least two: half of
+    /// the capacity sized from the snapshot interval by
+    /// [`crate::distributed::hybrid::loader::allocation_capacity`]. An entry is
+    /// one batch until the bound is reached; past it entries are runs, which
+    /// costs replay precision, never a loss.
+    limit: usize,
+    /// Extents not yet below a drained target, in offset order: first those a
+    /// merge made, then `pending`.
+    merged: VecDeque<Extent>,
     pending: VecDeque<Extent>,
     cap_hits: u64,
 }
@@ -86,7 +94,8 @@ impl ExtentQueue {
         Self {
             view,
             stream,
-            capacity: capacity.get().max(2),
+            limit: (capacity.get() / 2).max(2),
+            merged: VecDeque::new(),
             pending: VecDeque::new(),
             cap_hits: 0,
         }
@@ -100,26 +109,49 @@ impl ExtentQueue {
     pub(super) fn reserve(&mut self, version: BatchVersion, offset: u64, end: u64) {
         // Frames are recorded in the order the owner wrote them: the head is
         // the lowest start, and a run keeps the start of its first extent.
-        debug_assert!(self.pending.back().is_none_or(|last| last.offset < offset));
-        let was_empty = self.pending.is_empty();
-        let full = self.pending.len() >= self.capacity;
-        match self.pending.back_mut() {
-            Some(run) if full => {
-                run.version = run.version.max(version);
-                self.cap_hits += 1;
-            }
-            _ => self.pending.push_back(Extent { version, offset }),
+        debug_assert!(
+            self.pending
+                .back()
+                .or(self.merged.back())
+                .is_none_or(|last| last.offset < offset)
+        );
+        let was_empty = self.len() == 0;
+        if self.len() >= self.limit {
+            self.merge_pair();
+            self.cap_hits += 1;
         }
+        self.pending.push_back(Extent { version, offset });
         // Publish the start before the end: a reader that sees the new tail must
         // also see this store. Without it `fronts()` would narrow to the tail
         // above this extent when the queue was empty. The head of a non-empty
-        // queue does not change here.
+        // queue does not change here: a merge keeps the older start.
         if was_empty {
             self.publish_head();
         }
         self.view
-            .publish_outstanding(self.stream, len_u32(self.pending.len()));
+            .publish_outstanding(self.stream, len_u32(self.len()));
         self.view.publish_tail(self.stream, end);
+    }
+
+    /// Makes one entry of the two oldest entries not merged in this round, on a
+    /// queue of at least two entries.
+    fn merge_pair(&mut self) {
+        // A round ends when fewer than two are left: the merged entries, and
+        // the one left behind them, are what the next round merges.
+        if self.pending.len() < 2 {
+            self.merged.extend(self.pending.pop_front());
+            std::mem::swap(&mut self.merged, &mut self.pending);
+        }
+        if let (Some(older), Some(newer)) = (self.pending.pop_front(), self.pending.pop_front()) {
+            self.merged.push_back(Extent {
+                version: older.version.max(newer.version),
+                offset: older.offset,
+            });
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.merged.len() + self.pending.len()
     }
 
     /// Drops every queued extent strictly below the snapshot's stored target.
@@ -129,19 +161,21 @@ impl ExtentQueue {
     /// is represented by that region. A run is dropped only when its highest
     /// version is below the target.
     pub(super) fn drain_to(&mut self, target: BatchVersion) {
-        let mut drained = false;
-        while self
-            .pending
-            .front()
-            .is_some_and(|head| head.version < target)
-        {
-            self.pending.pop_front();
-            drained = true;
+        let before = self.len();
+        let below = |head: &Extent| head.version < target;
+        while self.merged.front().is_some_and(below) {
+            self.merged.pop_front();
         }
-        if drained {
+        // Only the oldest entries leave: the start is the first one that stays.
+        if self.merged.is_empty() {
+            while self.pending.front().is_some_and(below) {
+                self.pending.pop_front();
+            }
+        }
+        if self.len() != before {
             self.publish_head();
             self.view
-                .publish_outstanding(self.stream, len_u32(self.pending.len()));
+                .publish_outstanding(self.stream, len_u32(self.len()));
         }
     }
 
@@ -150,20 +184,28 @@ impl ExtentQueue {
     /// invariant `fronts()` = `min(front, tail)` is always at or
     /// below every extent the published cut does not represent.
     fn publish_head(&self) {
+        let head = self.merged.front().or(self.pending.front());
         self.view
-            .publish_front(self.stream, self.pending.front().map(|head| head.offset));
+            .publish_front(self.stream, head.map(|head| head.offset));
     }
 
-    /// Extents folded into a run at the cap since open. Sustained growth is a
+    /// Merges of two entries at the cap since open. Sustained growth is a
     /// finding for the capacity report, never a correctness issue.
     pub(super) fn cap_hits(&self) -> u64 {
         self.cap_hits
     }
 
-    /// Queued extents; the metrics variant of `pending.len()`.
+    /// Queued entries.
     #[cfg(test)]
     pub(super) fn queued(&self) -> usize {
-        self.pending.len()
+        self.len()
+    }
+
+    /// The start offsets of the queued entries, oldest first.
+    #[cfg(test)]
+    pub(super) fn starts(&self) -> Vec<u64> {
+        let entries = self.merged.iter().chain(&self.pending);
+        entries.map(|entry| entry.offset).collect()
     }
 }
 

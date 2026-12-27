@@ -3733,3 +3733,5 @@ mod cleanup_save_tests;
 mod log_order_crash_tests;
 #[path = "log_order_tests.rs"]
 mod log_order_tests;
+#[path = "extent_cap_tests.rs"]
+mod extent_cap_tests;

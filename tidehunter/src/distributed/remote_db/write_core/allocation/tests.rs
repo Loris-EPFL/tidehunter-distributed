@@ -63,22 +63,46 @@ fn drain_pops_only_below_the_stored_target() {
     assert_eq!(replay_from(&view), 300);
 }
 
-/// A reservation the cap cannot hold is folded into the newest entry: the start
-/// stays at or below it until the stored cut passes the run's highest version.
+/// A full queue merges its oldest neighbours. A run a cut covers only in part
+/// keeps the start at its first extent.
 #[test]
-fn a_cap_hit_keeps_the_extent_until_the_target_passes_its_run() {
+fn a_cap_hit_merges_the_oldest_neighbours() {
     let view = view();
-    let mut queue = queue(&view, 2);
+    let mut queue = queue(&view, 4);
     queue.reserve(version(1), 0, 100);
     queue.reserve(version(2), 100, 200);
     queue.reserve(version(3), 200, 300);
     assert_eq!(queue.cap_hits(), 1);
     assert_eq!(queue.queued(), 2);
-    // Batch 3 is not below its own target: the run (2 and 3) stays whole.
+    // Batch 1 is below this cut and batch 2 is not: their run stays whole.
+    queue.drain_to(version(2));
+    assert_eq!(replay_from(&view), 0);
     queue.drain_to(version(3));
-    assert_eq!(replay_from(&view), 100);
+    assert_eq!(replay_from(&view), 200);
     queue.drain_to(version(4));
     assert_eq!(replay_from(&view), 300);
+}
+
+/// Far more batches than the queue holds, stored while writes go on: the start
+/// stays within a run of the cut. Folding everything past the cap into the
+/// newest entry left it where the queue filled.
+#[test]
+fn a_store_past_the_cap_starts_replay_near_its_cut() {
+    let view = view();
+    let mut queue = queue(&view, 128);
+    let batches = 16 * 128;
+    for next in 0..batches {
+        queue.reserve(version(next), next * 100, (next + 1) * 100);
+    }
+    let cut = batches - 40;
+    queue.drain_to(version(cut));
+    let start = replay_from(&view) / 100;
+    // 2,048 batches in 64 entries: runs of at most 64.
+    assert!(
+        start <= cut && cut - start < 64,
+        "the store at {cut} starts replay at {start}"
+    );
+    assert!(queue.queued() <= 64, "{}", queue.queued());
 }
 
 /// A capacity of one still keeps two entries, so that the run can close behind
@@ -91,7 +115,7 @@ fn a_capacity_of_one_still_advances() {
     queue.reserve(version(2), 100, 200);
     queue.reserve(version(3), 200, 300);
     queue.drain_to(version(3));
-    assert_eq!(replay_from(&view), 100);
+    assert_eq!(replay_from(&view), 200);
     queue.reserve(version(4), 300, 400);
     queue.drain_to(version(4));
     assert_eq!(replay_from(&view), 300);
@@ -125,41 +149,128 @@ fn the_start_advances_under_continuous_writes_at_the_cap() {
     );
 }
 
-/// Any interleaving of reservations and drains, against a list of every extent:
-/// the published start is never above an extent that no stored cut represents.
+/// The older of two merged extents keeps the run at its start, whichever of the
+/// two has the higher version.
 #[test]
-fn the_start_never_passes_an_unrepresented_extent() {
-    let seeds = if cfg!(miri) { 3 } else { 40 };
-    for capacity in [1, 2, 3, 7] {
+fn a_merged_pair_out_of_version_order_waits_for_its_highest() {
+    let view = view();
+    let mut queue = queue(&view, 4);
+    queue.reserve(version(5), 0, 100);
+    queue.reserve(version(2), 100, 200);
+    queue.reserve(version(3), 200, 300);
+    queue.drain_to(version(3));
+    assert_eq!(replay_from(&view), 0);
+    queue.drain_to(version(6));
+    assert_eq!(replay_from(&view), 300);
+}
+
+/// One owner stream of the model: the capped queue beside a list of every
+/// extent, `popped` of which a queue without a cap would have dropped.
+struct Modelled {
+    queue: ExtentQueue,
+    extents: Vec<(u64, u64)>,
+    popped: usize,
+}
+
+const OWNERS: u32 = 3;
+
+fn open_streams(capacity: usize, generation: u64) -> (Arc<AllocationView>, Vec<Modelled>) {
+    let view = Arc::new(AllocationView::new(OWNERS as usize));
+    let capacity = NonZeroUsize::new(capacity).expect("test capacity is nonzero");
+    let streams = (0..OWNERS)
+        .map(|owner| Modelled {
+            queue: ExtentQueue::new(Arc::clone(&view), owner, owner, generation, capacity),
+            extents: Vec::new(),
+            popped: 0,
+        })
+        .collect();
+    (view, streams)
+}
+
+/// Writes of several owners with versions out of offset order, stores that
+/// succeed or fail after their drain, and takeovers, against queues without a
+/// cap: no published start is above that queue's, and it is the start of the
+/// run that holds the queue's first extent.
+#[test]
+fn the_start_never_passes_that_of_a_queue_without_a_cap() {
+    let seeds = if cfg!(miri) { 3 } else { 60 };
+    for capacity in [1, 4, 6, 8, 14, 32] {
         for seed in 1_u64..seeds {
-            let view = view();
-            let mut queue = queue(&view, capacity);
-            let mut extents: Vec<(u64, u64)> = Vec::new();
-            let mut covered = 0;
+            let mut generation = 1;
+            let (mut view, mut streams) = open_streams(capacity, generation);
+            let mut written = 0_u64;
+            // The highest cut a drain ran with, and the last stored one.
+            let mut drained = 0;
+            let mut stored = 0;
             let mut state = seed;
-            for _ in 0..200 {
+            for _ in 0..600 {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                let next = extents.len() as u64;
-                if !state.is_multiple_of(4) {
-                    queue.reserve(version(next), next * 100, (next + 1) * 100);
-                    extents.push((next, next * 100));
-                } else {
-                    covered = covered.max(state / 4 % (next + 1));
-                    queue.drain_to(version(covered));
+                match state % 32 {
+                    0..=26 => {
+                        let stream = &mut streams[(state / 32 % u64::from(OWNERS)) as usize];
+                        // Versions leave the allocator in order and reach the
+                        // owners out of it within eight.
+                        let sequence = written / 8 * 8 + (written % 8) * 5 % 8;
+                        written += 1;
+                        let offset = stream.extents.len() as u64 * 100;
+                        stream
+                            .queue
+                            .reserve(version(sequence), offset, offset + 100);
+                        stream.extents.push((sequence, offset));
+                    }
+                    27..=30 => {
+                        // A cut at or above the stored one, also below a cut
+                        // a failed store drained to.
+                        let cut = stored + state / 32 % (written + 9 - stored);
+                        for stream in &mut streams {
+                            stream.queue.drain_to(version(cut));
+                            while stream
+                                .extents
+                                .get(stream.popped)
+                                .is_some_and(|extent| extent.0 < cut)
+                            {
+                                stream.popped += 1;
+                            }
+                        }
+                        drained = drained.max(cut);
+                        if !(state / 7).is_multiple_of(3) {
+                            stored = cut;
+                        }
+                    }
+                    _ => {
+                        // A takeover: new streams, nothing queued.
+                        generation += 1;
+                        (view, streams) = open_streams(capacity, generation);
+                    }
                 }
-                let start = replay_from(&view);
-                for &(sequence, offset) in &extents {
-                    assert!(
-                        sequence < covered || start <= offset,
-                        "capacity {capacity} seed {seed}: start {start} above extent {sequence}"
-                    );
+                for (owner, (stream, front)) in streams.iter().zip(view.fronts()).enumerate() {
+                    let start = front.replay_from;
+                    let at = format!("capacity {capacity} seed {seed} owner {owner}");
+                    let tail = stream.extents.len() as u64 * 100;
+                    let uncapped = stream.extents.get(stream.popped).map_or(tail, |e| e.1);
+                    assert!(start <= uncapped, "{at}: {start} above {uncapped}");
+                    for &(sequence, offset) in &stream.extents {
+                        assert!(
+                            sequence < drained || start <= offset,
+                            "{at}: {start} above extent {sequence}"
+                        );
+                    }
+                    // Only the first entry can be before the uncapped start.
+                    if let Some(&second) = stream.queue.starts().get(1) {
+                        assert!(second > uncapped, "{at}: {second} at or below {uncapped}");
+                    }
+                    assert!(stream.queue.queued() <= (capacity / 2).max(2), "{at}");
                 }
             }
             // Once a cut covers everything, the start is the tail.
-            queue.drain_to(version(extents.len() as u64));
-            assert_eq!(replay_from(&view), extents.len() as u64 * 100);
+            for stream in &mut streams {
+                stream.queue.drain_to(version(written + 8));
+            }
+            for (stream, front) in streams.iter().zip(view.fronts()) {
+                assert_eq!(front.replay_from, stream.extents.len() as u64 * 100);
+            }
         }
     }
 }

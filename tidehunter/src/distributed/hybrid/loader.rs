@@ -878,7 +878,9 @@ pub(crate) const UNSET_OFFSET: u64 = u64::MAX;
 /// min_batch_frame_bytes) + margin`: at Sui's 8 GiB root cadence and a ~20 KB
 /// batch frame that is ≈4.2×10^5 extents ≈ 9.6 MB per stream, ≈154 MB at 16
 /// owners. If the coordinator memory budget does not allow it, lower the
-/// hybrid's `snapshot_written_bytes`; never shrink the cap below one interval.
+/// hybrid's `snapshot_written_bytes`. A store interval with more batches than
+/// half the capacity merges neighbouring extents (`ExtentQueue`): the stored
+/// replay start is then less exact, by one run.
 pub(crate) fn allocation_capacity(
     snapshot_written_bytes: u64,
     min_batch_frame_bytes: u64,
