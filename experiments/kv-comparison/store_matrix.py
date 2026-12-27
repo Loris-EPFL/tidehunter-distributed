@@ -891,6 +891,30 @@ CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
 # which also replace the two-client fleets of Aerospike and Garnet.
 store_trial_max.add_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of, RELOCATION_INTERVAL_SECONDS,
                           NET_FIELDS, pinned_cells, NET_CLIENT_CPUS)
+
+
+# Aerospike and Garnet ran their 16 KiB single calls on the small machine only;
+# their maximum fleets measure them on the big client as the `-large` rows do
+# (Main): a second case, on a 16 KiB fill of its own, with no loads.
+LARGE_SINGLE_FLEETS = {"max-aerospike": "aerospike", "max-garnet": "garnet"}
+
+
+def _with_large_singles(planned, store):
+    size = LARGE_SIZES[0]
+    cells = [{**store_trial._cell(operation, 16), "name": f"{operation}-c16-r{repeat}"}
+             for operation in ("read", "write") for repeat in range(1, REPEATS + 1)]
+    extra = {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "net_samples": True,
+             "settings_override": {**SIZE_SETTINGS.get(store, {}),
+                                   **store_trial.scaled_settings(store, size)}}
+
+    def cases():
+        return (*planned(), (f"{store}-16k", store, keys_of(store, size), cells, extra, ()))
+    return cases
+
+
+for _name, _store in LARGE_SINGLE_FLEETS.items():
+    _size, _planned = CUSTOM_CASES[_name]
+    CUSTOM_CASES[_name] = (_size, _with_large_singles(_planned, _store))
 # Sui's real multi-gets on TideHunter, a job of its own after that fleet's rows.
 store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 

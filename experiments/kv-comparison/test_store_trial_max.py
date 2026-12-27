@@ -165,7 +165,8 @@ class JobsTest(unittest.TestCase):
 
     def test_the_replaced_fleets_keep_their_cells_after_the_pinned_ones(self):
         for suffix, (replaced, _) in max_test.REPLACED.items():
-            job, = store_matrix.custom_jobs("x", f"max-{suffix}")
+            # The 16 KiB calls of `LARGE_SINGLE_FLEETS` follow as a second case.
+            job = store_matrix.custom_jobs("x", f"max-{suffix}")[0]
             planned, = store_matrix.custom_jobs("x", replaced)
             self.assertNotIn("clients", job)
             self.assertEqual(job["settings_override"], planned["settings_override"])
@@ -259,7 +260,7 @@ class CaseTest(unittest.TestCase):
     def run_aerospike(self, process):
         """The `max-aerospike` case through the controller with `process` as its
         clients; returns the case's receipt as written."""
-        job, = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
+        job, _ = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
                     for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
                     if fleet["key"].endswith("max-aerospike"))
         job = {key: value for key, value in job.items() if key != "restart_test"}
@@ -321,6 +322,22 @@ class CaseTest(unittest.TestCase):
         self.assertEqual(sorted(found["fixed"]["zipf-mixed"]["latency"]), ["put", "read"])
         self.assertTrue(receipt["cells"])
         self.assertEqual(found["read_back_after_writes"], job["keys"])
+
+    def test_the_added_16_kib_calls_match_the_stores_large_rows(self):
+        for store in ("aerospike", "garnet"):
+            with self.subTest(store):
+                _, added = store_matrix.custom_jobs("s", f"max-{store}")
+                large = next(job for job in store_matrix.custom_jobs("s", f"{store}-large")
+                             if job["value_size"] == 16384)
+                for field in ("value_size", "keys", "server_memory_mib",
+                              "coordinator_memory_mib", "settings_override"):
+                    self.assertEqual(added[field], large[field], field)
+                self.assertEqual(added["client_cpus"], store_matrix.NET_CLIENT_CPUS)
+                self.assertFalse({"max_throughput", "restart_test"} & set(added))
+                self.assertEqual(
+                    [cell["name"] for again in added["rereads"] for cell in again["cells"]],
+                    [f"{kind}-c16-r{repeat}" for kind in ("read", "write")
+                     for repeat in (1, 2, 3)])
 
 
 if __name__ == "__main__":
