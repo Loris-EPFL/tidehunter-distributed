@@ -165,6 +165,13 @@ class JobsTest(unittest.TestCase):
             self.assertEqual(store_matrix.CUSTOM_FLEET_FIELDS[f"max-{suffix}"]["machine"],
                              store_matrix.NET_CLIENT_MACHINE)
 
+    def test_every_fleet_of_the_campaign_fits_its_reservation(self):
+        # The planner refuses to launch a fleet whose modeled time is above it.
+        planner = case_test.next_fleet_campaign
+        for fleet in planner.CUSTOM_FLEETS:
+            with self.subTest(fleet["key"]):
+                planner._window(fleet)
+
     def test_the_replaced_fleets_keep_their_cells_after_the_pinned_ones(self):
         for suffix, (replaced, _) in max_test.REPLACED.items():
             # The 16 KiB calls of `LARGE_SINGLE_FLEETS` follow as a second case.

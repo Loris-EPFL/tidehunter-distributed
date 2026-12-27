@@ -694,12 +694,15 @@ def _modeled_seconds(fleet, cells):
     if "stores" in fleet:
         # TideHunter over TCP at sizes other than 4 KiB takes as long as over
         # RDMA: without it such a fleet's model is zero hours.
-        return int(3600 * sum(
+        # A store whose job runs a few cells only states its hours (`job_hours`):
+        # the model below charges every store its whole matrix at every size.
+        stated = fleet.get("job_hours", {})
+        return int(3600 * (sum(stated.values()) + sum(
             store_matrix.case_hours(store, size)
             for size in fleet.get("sizes", (fleet["value_size"],))
             for store in ("tidehunter" if found == "tidehunter-tcp" and size != 4096 else found
-                          for found in fleet["stores"])
-            if store in store_matrix.stores_of(size)))
+                          for found in fleet["stores"] if found not in stated)
+            if store in store_matrix.stores_of(size))))
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
