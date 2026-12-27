@@ -300,9 +300,8 @@ impl ConcurrentRemoteDatabase {
         let limit = self.relocation_batch_max_bytes();
         // Every page takes from each stream in turn, so that all owners read
         // at once.
-        let location = |part: &(u64, Vec<Survivor>)| {
-            VersionPosition::location_of(part.0 << PART_SHIFT)
-        };
+        let location =
+            |part: &(u64, Vec<Survivor>)| VersionPosition::location_of(part.0 << PART_SHIFT);
         let mut streams: Vec<Stream> = Vec::new();
         let mut start = 0;
         for run in listed.parts.chunk_by(|a, b| location(a) == location(b)) {
