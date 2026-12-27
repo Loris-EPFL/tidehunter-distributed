@@ -471,27 +471,44 @@ impl ConcurrentRemoteDatabase {
             }
             // A fail-stopped write core re-points nothing more.
             self.ensure_healthy()?;
-            let view = {
-                // The pin holds every version readable now, the processed cut
-                // (the older held cuts) included, until the view is read.
-                let (_, _pin) = core.table.pin_checkpoint();
-                core.table
-                    .relocation_view(*keyspace, cell, core.table.last_processed())?
-            };
-            for (key, position) in view.iter().filter(|(_, p)| resolved.below(p)) {
-                match listed.find(position.address_bits()).map(|row| row.new) {
-                    Some(NOTHING_TO_MOVE) => {}
-                    Some(PENDING) | None => {
-                        let stream = self.position_stream(position)?;
-                        if copied_all && !listed.blocked.contains(&stream) {
-                            core.table.metrics().relocation_unmet_survivors.inc();
-                            listed.blocked.insert(stream);
+            let mut read_again = true;
+            'view: loop {
+                let view = {
+                    // The pin holds every version readable now, the processed
+                    // cut (the older held cuts) included, until the view is
+                    // read.
+                    let (_, _pin) = core.table.pin_checkpoint();
+                    core.table
+                        .relocation_view(*keyspace, cell, core.table.last_processed())?
+                };
+                updates.clear();
+                for (key, position) in view.iter().filter(|(_, p)| resolved.below(p)) {
+                    match listed.find(position.address_bits()).map(|row| row.new) {
+                        Some(NOTHING_TO_MOVE) => {}
+                        Some(PENDING) | None => {
+                            let stream = self.position_stream(position)?;
+                            if copied_all && !listed.blocked.contains(&stream) {
+                                // The processed cut can lie below the pinned
+                                // one: a write applied since may have dropped
+                                // the version it named and shown an older
+                                // one. A second read sees the newer cut.
+                                if std::mem::take(&mut read_again) {
+                                    continue 'view;
+                                }
+                                core.table.metrics().relocation_unmet_survivors.inc();
+                                listed.blocked.insert(stream);
+                            }
+                        }
+                        Some(new) => {
+                            updates.push((
+                                key,
+                                position,
+                                position.with_address(new, position.len()),
+                            ));
                         }
                     }
-                    Some(new) => {
-                        updates.push((key, position, position.with_address(new, position.len())));
-                    }
                 }
+                break;
             }
             if updates.is_empty() {
                 continue;
@@ -503,7 +520,6 @@ impl ConcurrentRemoteDatabase {
                 targets,
             )?;
             core.table.flush_repointed_cell(*keyspace, cell)?;
-            updates.clear();
         }
         Ok(())
     }
