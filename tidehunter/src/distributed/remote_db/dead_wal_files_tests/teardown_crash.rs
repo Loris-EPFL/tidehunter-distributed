@@ -533,18 +533,22 @@ fn reads_during_teardown_and_retirement_survive_coordinator_and_owner_crashes() 
     let rounds = env_number("TH_TEARDOWN_CRASH_ROUNDS", DEFAULT_ROUNDS);
     let base = env_number("TH_TEARDOWN_CRASH_SEED", DEFAULT_SEED);
     let mut overlaps = [0; 2];
-    for index in 0..rounds {
-        for (count, overlapped) in overlaps.iter_mut().zip(round(index, base + index)) {
+    let mut run = 0;
+    // Whether a cut overlaps depends on the machine's speed, so a kind that
+    // never did gets further seeds, up to four times the rounds asked for.
+    while run < rounds || (overlaps.contains(&0) && run < 4 * rounds) {
+        for (count, overlapped) in overlaps.iter_mut().zip(round(run, base + run)) {
             *count += usize::from(overlapped);
         }
+        run += 1;
     }
     let [coordinator, owner] = overlaps;
     eprintln!(
-        "teardown-crash rounds={rounds} overlapping_coordinator_cuts={coordinator} \
+        "teardown-crash rounds={run} overlapping_coordinator_cuts={coordinator} \
          overlapping_owner_cuts={owner}"
     );
     assert!(
         coordinator > 0 && owner > 0,
-        "a kind of death never met teardown, pins and retirement in {rounds} rounds from {base}"
+        "a kind of death never met teardown, pins and retirement in {run} rounds from {base}"
     );
 }
