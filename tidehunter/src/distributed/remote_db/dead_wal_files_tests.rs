@@ -406,11 +406,14 @@ impl Fixture {
             .live_serving_files_for_test()
     }
 
+    /// The owner's directory of `generation`, gone once an open has trimmed it.
+    fn generation_directory(&self, generation: u64) -> PathBuf {
+        self.database_root()
+            .join(format!("epoch_{generation:016x}"))
+    }
+
     fn wal_files(&self, generation: u64) -> Vec<u64> {
-        let directory = self
-            .database_root()
-            .join(format!("epoch_{generation:016x}"));
-        let mut files: Vec<u64> = fs::read_dir(directory)
+        let mut files: Vec<u64> = fs::read_dir(self.generation_directory(generation))
             .unwrap()
             .flatten()
             .filter_map(|entry| {
@@ -1134,9 +1137,12 @@ fn older_generation_crash_cuts_under_writes_keep_every_acknowledged_write() {
             state == model(written) || state == model(written + 1),
             "{cut:?}: an acknowledged write is missing or wrong after {written} writes"
         );
-        // The interrupted retirement is repeatable to its end.
+        // The interrupted retirement is repeatable to its end. The reopen trims
+        // the whole generation when all its files were retired by then, and
+        // its directory is gone with them.
+        let directory = fixture.generation_directory(older);
         let deadline = Instant::now() + Duration::from_secs(120);
-        while fixture.wal_files(older).contains(&0) {
+        while directory.try_exists().unwrap() && fixture.wal_files(older).contains(&0) {
             retire(&db).unwrap();
             assert!(
                 Instant::now() < deadline,
@@ -1144,6 +1150,9 @@ fn older_generation_crash_cuts_under_writes_keep_every_acknowledged_write() {
             );
         }
         assert_eq!(logical_state(&db), state, "{cut:?}");
+        // Nothing may still need the retired files or a trimmed generation.
+        let db = fixture.crash(db);
+        assert_eq!(logical_state(&db), state, "{cut:?}: after one more reopen");
         db.shutdown().unwrap();
     }
 }
