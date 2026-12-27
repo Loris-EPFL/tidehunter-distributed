@@ -731,6 +731,9 @@ class MaxRun:
             options = store_trial_case.overridden(options, self.remote_overrides)
         keys = self.job["keys"]
         deadline = keys // max(1, self.job["fill_floor_keys_per_second"]) + 3600
+        if self.job.get("default_rewrite"):
+            # Logs are rewritten between cells while the clients wait.
+            deadline += 1800
         return store_trial_case.client_config(self.job, options,
                                               self.controller.config["source_revision"],
                                               deadline, cells)
@@ -826,6 +829,16 @@ class MaxRun:
                 if (cell["mix"]["put"] or cell["mix"]["put_batch"]) and not writing:
                     writing = True
                     self._start_writes(directory)
+                if (self.job.get("default_rewrite")
+                        and (cell["mix"]["put"] or cell["mix"]["put_batch"])):
+                    import store_trial_rewrite
+                    if not store_trial_rewrite.make_room(
+                            self.hosts, self.job,
+                            store_trial_rewrite.admin_endpoints(self.options, self.job["backend"]),
+                            cell["seconds"], self._tick, self.report):
+                        self.report["errors"].append(f"{name}: not run, no room on a server's disk")
+                        session.answer("skip", name)
+                        continue
                 length = cell["seconds"]
                 seconds = length + CELL_DRAIN_SECONDS
                 lead = max(0.2, length / 10)
