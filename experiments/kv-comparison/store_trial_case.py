@@ -182,7 +182,9 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     # Each caller issues its own calls on a thread of its own, the same for
     # every store: handing them over from one dispatcher costs more than a call.
     execution = {"mode": "closed_loop", "concurrency": store_trial.FILL_CALLERS,
-                 "queue_capacity": 128, "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "offered_ops_per_second": None,
+                 # The client refuses a cell with more callers than this.
+                 "queue_capacity": max([128] + [cell["concurrency"] for cell in cells]),
+                 "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "offered_ops_per_second": None,
                  "client_shards": store_trial.FILL_CALLERS, "caller_dispatch": True}
     return {
         "schema_version": 1, "case_id": job["case_id"], "source_revision": revision,
