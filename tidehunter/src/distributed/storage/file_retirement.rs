@@ -824,6 +824,8 @@ impl PartitionLog {
             File::open(&self.path)?.sync_all()?;
         }
         #[cfg(test)]
+        self.pause_live_at(LivePausePoint::RetirementAfterUnlink);
+        #[cfg(test)]
         self.crash_at(CrashCut::AfterDirectorySync)?;
         Ok(())
     }
