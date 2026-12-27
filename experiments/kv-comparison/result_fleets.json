@@ -114,6 +114,12 @@
         "C65536-garnet-net": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no disk cleaning (compaction none; garnet#2510)", "smaller data set (240 GB)"]}
       }
     },
+    "out-mmax-garnet-0755": {
+      "why": "Garnet maximum fleet: 16 KiB single reads and writes on the large machine, 0 errors (its 4 KiB maxima are read from its table)",
+      "cases": {
+        "C16384-garnet-16k": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no disk cleaning (compaction none; garnet#2510)", "slower client machine (2.9 GHz)"]}
+      }
+    },
     "out-mvalkey-1449": {
       "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
       "cases": {
