@@ -39,11 +39,14 @@ CLIENT_LIMITED_BELOW = 0.95
 SMALL_CLIENT = "z4m-highmem-16"
 # A 30-minute cell also gives the lowest and highest mean rate of its windows.
 LONG_CELL, WINDOW_S, LONG_S = "1800s", 300, 1800
+# tikv-client 0.4.0 batch_put can report keys it never sent, so no rate of a TiKV
+# batched write is published.
+NOT_PUBLISHED = "stock client, may drop keys, not published"
 DURABILITY = {
     "TideHunter": "page cache",
     "TideHunter single-node": "page cache",
     "Kvrocks": "page cache",
-    "Valkey": "synced every second",
+    "Valkey": "process memory, log synced every second",
     "TiKV": "synced log",
     "Aerospike": "process memory",
     "Garnet": "process memory",
@@ -198,6 +201,8 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
         unverified = spec.get("not_verified", {})
         if key in unverified.get("cells", ()):
             marks.append(f"not verified: {unverified['why']}")
+        if spec["store"] == "TiKV" and parts["op"] == "write" and batch > 1:
+            marks.append(NOT_PUBLISHED)
         provisional = spec.get("provisional", {})
         if key in provisional.get("cells", ()):
             marks.append(f"provisional: {provisional['why']}")

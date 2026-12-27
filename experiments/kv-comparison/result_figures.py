@@ -78,7 +78,7 @@ plt.rcParams.update({
 class Data:
     def __init__(self, path: Path):
         with path.open() as f:
-            self.rows = list(csv.DictReader(f))
+            self.rows = [r for r in csv.DictReader(f) if "not published" not in r["marks"]]
 
     def get(self, series: str, cell: str, size: int, use: str | None = None) -> dict | None:
         found = [r for r in self.rows if r["series"] == series and r["cell"] == cell

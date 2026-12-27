@@ -84,6 +84,30 @@
         "C65536-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)", "smaller data set (240 GB)"]}
       }
     },
+    "out-mgarnet-1k-0359": {
+      "why": "Garnet 1 KiB, 3 rounds, 0 errors",
+      "cases": {
+        "C1024-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"]}
+      }
+    },
+    "out-mkvrocks-1k-1225": {
+      "why": "Kvrocks 1 KiB without value files, 8 subcompactions, 3 rounds, 0 errors",
+      "cases": {
+        "C1024-kvrocks-sub8": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "marks": ["no value files", "level base 1 GiB, WAL limit 3 GiB", "8 subcompactions"]}
+      }
+    },
+    "out-mtikv-1k-0415": {
+      "why": "TiKV 1 KiB, two application machines, 3 rounds, 0 errors",
+      "cases": {
+        "C1024-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "sizes"], "marks": ["two application machines", "grpc-concurrency 12"]}
+      }
+    },
+    "out-mvalkey-1k-1240": {
+      "why": "Valkey over RDMA 1 KiB, 2 processes per server, 1 I/O thread each, 3 rounds, 0 errors",
+      "cases": {
+        "C1024-valkey": {"store": "Valkey", "transport": "RDMA", "series": "valkey", "use": ["callers", "batches", "sizes"], "marks": ["2 processes per server", "one server on a slower CPU (3400 against 4000 MHz)"]}
+      }
+    },
     "out-maerospike-1k-2326": {
       "why": "Aerospike 1 KiB, 3 rounds, 0 errors",
       "cases": {
