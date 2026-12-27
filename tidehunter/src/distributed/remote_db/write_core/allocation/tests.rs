@@ -116,9 +116,45 @@ fn a_capacity_of_one_still_advances() {
     queue.reserve(version(3), 200, 300);
     queue.drain_to(version(3));
     assert_eq!(replay_from(&view), 200);
+    // Batch 4 joins the run of batch 3.
     queue.reserve(version(4), 300, 400);
     queue.drain_to(version(4));
-    assert_eq!(replay_from(&view), 300);
+    assert_eq!(replay_from(&view), 200);
+    queue.drain_to(version(5));
+    assert_eq!(replay_from(&view), 400);
+}
+
+/// A cut that trails the writes by far more than the queue holds: the start
+/// follows it within a run, store after store.
+#[test]
+fn the_start_follows_a_cut_that_trails_far_behind() {
+    // (entries, batches per store, batches the cut trails by)
+    let mut cases = vec![(64, 64, 512), (64, 64, 4096)];
+    if !cfg!(miri) {
+        cases.push((16_384, 16_384, 16 * 16_384));
+    }
+    for (limit, per_store, trail) in cases {
+        let view = view();
+        let mut queue = queue(&view, 2 * limit);
+        // Twice the queued batches over the entries is one run; twice that here.
+        let bound = 4 * (trail + per_store) / limit as u64;
+        let mut next = 0;
+        for store in 0..80 {
+            for _ in 0..per_store {
+                queue.reserve(version(next), next * 100, (next + 1) * 100);
+                next += 1;
+            }
+            let Some(cut) = next.checked_sub(trail) else {
+                continue;
+            };
+            queue.drain_to(version(cut));
+            let start = replay_from(&view) / 100;
+            assert!(
+                start <= cut && cut - start <= bound,
+                "limit {limit} trail {trail} store {store}: cut {cut}, start {start}"
+            );
+        }
+    }
 }
 
 /// Continuous writes at the cap with a drain that trails them: the start must
