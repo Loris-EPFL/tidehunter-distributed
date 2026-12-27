@@ -2,8 +2,9 @@
 files, 64 KiB values, client on the same machine. A: target file 128 MiB, level
 base 1 GiB (what mmax-kvrocks-blob-1615 ran); B: 1 MiB and 8 MiB. One settled
 fill, restored by hard links (RocksDB never rewrites a table or value file), so
-every run starts from the same state. Runs go in pairs, A B then B A, and no
-pair starts that cannot end before the deadline.
+every run starts from the same state. Runs go in pairs of alternating order and
+no pair starts that cannot end before the deadline; a second start in the same
+root keeps the fill and the finished runs.
 
 `all ROOT CLIENT` runs on a dedicated machine or, scaled down, in a desktop
 slot; `report ROOT` prints the table."""
@@ -29,7 +30,7 @@ PORT = resp.PORT
 SIZE = 65536
 MIB = 1024**2
 ARMS = {"A": (128, 1024), "B": (1, 8)}
-ORDER = [("A", "B"), ("B", "A"), ("A", "B")]
+ORDER = [("B", "A"), ("A", "B"), ("B", "A")]
 ARGS = None
 
 
@@ -104,13 +105,19 @@ def session(directory, client, keys, reopen_cells, label):
     options = store_trial_case.server_options("kvrocks-blob", "kvrocks", ["127.0.0.1"], None)
     options.update(nodes=[f"127.0.0.1:{PORT}"], required_primary_nodes=1)
     config = store_trial_case.client_config(job, options, "0" * 40, 3600, reopen_cells)
-    (directory / "config.json").write_text(json.dumps(config))
+    # A stalled server holds a batch for minutes. The client ends a case at its
+    # first timeout, so a cell waits the stall out and shows it in its rates.
+    (directory / "config.json").write_text(json.dumps(config).replace('"request_timeout_ms": 60000',
+                                                                     '"request_timeout_ms": 300000'))
     with (directory / "client.log").open("w") as log:
         status = subprocess.run(["taskset", "-c", ARGS.client_cpus, client, "--config", directory / "config.json",
                                  "--output", directory / "result"], stdout=log, stderr=log).returncode
-    if status:
+    cells = directory / "result/cells.json"
+    if status and reopen_cells and cells.exists():
+        note(f"MARK {label}: the client failed after finishing some cells")
+    elif status:
         raise RuntimeError(f"client failed with {status}: {(directory / 'client.log').read_text()[-1500:]}")
-    return json.loads((directory / "result/cells.json").read_text())
+    return json.loads(cells.read_text())
 
 
 def device_of(path):
@@ -168,7 +175,7 @@ def sample(device, root, stop, rows):
             # This sampler's own two requests count too.
             if count - served > 4:
                 moved = time.monotonic()
-            served = count
+            served = row["served"] = count
         except (OSError, KeyError, ValueError):
             pass
         quiet = time.monotonic() - moved
@@ -269,6 +276,9 @@ def restore(snapshot, work):
 
 def run(root, arm, repeat, client, keys):
     output = root / f"{arm}-r{repeat}"
+    if (output / "run.json").exists():
+        return
+    subprocess.run(["rm", "-rf", str(output)], check=True)
     output.mkdir()
     work = root / "work"
     restore(root / "snapshot", work)
@@ -319,13 +329,14 @@ def run(root, arm, repeat, client, keys):
     (output / "run.json").write_text(json.dumps(record))
     report(root)
     if any(cell["bad"] for cell in record["cells"]) or record["kernel_bad_lines"]:
-        raise RuntimeError("a wrong value, a failed call or a kernel line: see the report")
+        note(f"MARK {arm} r{repeat}: a wrong value, a failed or timed-out call or a kernel line")
 
 
 def run_all(root, client):
     """The fill, then the pairs; a pair starts only if one as long as the last
     fits before the deadline."""
-    keys = fill(root, client)
+    done = root / "fill.json"
+    keys = json.loads(done.read_text())["keys"] if done.exists() else fill(root, client)
     pair_seconds = 2 * (2 * ARGS.write_seconds + 2 * ARGS.read_seconds + 120)
     for repeat, pair in enumerate(ORDER[:ARGS.repeats], 1):
         left = ARGS.deadline - time.time()
