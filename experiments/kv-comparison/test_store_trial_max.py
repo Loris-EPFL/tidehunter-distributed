@@ -372,7 +372,8 @@ class CaseTest(unittest.TestCase):
         _, check = store_matrix.custom_jobs("s", "kvrocks-1k")
         self.assertEqual(check["value_size"], 4096)
         self.assertNotIn("machine", store_matrix.CUSTOM_FLEET_FIELDS.get("kvrocks-1k", {}))
-        self.assertEqual(check["settings_override"], store_matrix.KVROCKS_COMPANIONS)
+        self.assertEqual(check["settings_override"], {**store_matrix.KVROCKS_COMPANIONS,
+                                                      **store_matrix.KVROCKS_SUBCOMPACTIONS})
         self.assertEqual(self.names(check),
                          [f"write-c{callers}-r{repeat}" for repeat in (1, 2, 3)
                           for callers in (16, 64)] + ["write-c64-1800s"])
@@ -386,14 +387,21 @@ class CaseTest(unittest.TestCase):
                          [name for name in self.names(partner) if name.startswith("write-")])
 
     def test_value_files_on_run_the_cells_of_kvrocks_large_net(self):
-        _, *added, _hot_key = store_matrix.custom_jobs("s", "max-kvrocks-blob")
+        _, *added, values_off, _hot_key = store_matrix.custom_jobs("s", "max-kvrocks-blob")
         partners = store_matrix.custom_jobs("s", "kvrocks-large-net")
         self.assertEqual([job["value_size"] for job in added], [16384, 65536])
         for job, partner in zip(added, partners):
             self.assertEqual(job["store"], "kvrocks-blob")
             self.assertEqual(self.names(job), self.names(partner))
-            self.assert_same_case(job, {**partner, "keys": job["keys"],
-                                        "settings_override": partner["settings_override"]})
+            self.assert_same_case(job, {**partner, "keys": job["keys"], "settings_override": {
+                **partner["settings_override"], **store_matrix.KVROCKS_SUBCOMPACTIONS}})
+        # And the 64 KiB writes of the rows with value files off, one setting more.
+        partner = partners[1]
+        self.assertEqual(values_off["store"], "kvrocks")
+        self.assert_same_case(values_off, {**partner, "settings_override": {
+            **partner["settings_override"], **store_matrix.KVROCKS_SUBCOMPACTIONS}})
+        self.assertEqual(self.names(values_off),
+                         [name for name in self.names(partner) if name.startswith("write-c16")])
 
 
 if __name__ == "__main__":

@@ -971,8 +971,9 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
         cases[name] = (4096, build)
         fleet_fields[name] = dict(net_fields)
     fleet_fields["max-valkey"]["storage_machine"] = fleet_fields["valkey"]["storage_machine"]
-    # `hot_key_job`: a fill, two read-backs and three cells of a minute.
-    fleet_fields["max-kvrocks-blob"]["job_hours"] = {"aerospike": 0.75}
+    # `hot_key_job`: a fill, two read-backs and three cells of a minute. The
+    # writes with value files off at 64 KiB: a fill of their own and six cells.
+    fleet_fields["max-kvrocks-blob"]["job_hours"] = {"aerospike": 0.75, "kvrocks": 0.35}
 
 
 def finish_job(job):
