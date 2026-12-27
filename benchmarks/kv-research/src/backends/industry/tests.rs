@@ -21,6 +21,14 @@ fn durability_requires_actual_settings() {
     assert!(check_config(Store::Garnet, &c, AckContract::default()).is_err());
 }
 #[test]
+fn one_primary_cluster_needs_a_matching_primary_count() {
+    let mut input = json!({"nodes":["a:6379"],"cluster":true,"required_replication_factor":1,
+            "required_primary_nodes":1,"request_timeout_ms":1000});
+    assert!(validate_options(&input, Store::Kvrocks).is_ok());
+    input["required_primary_nodes"] = json!(3);
+    assert!(validate_options(&input, Store::Kvrocks).is_err());
+}
+#[test]
 fn acknowledgement_contract_is_checked_for_the_selected_store() {
     let mut input = json!({"nodes":["a:6379","b:6379","c:6379","d:6379","e:6379"],
             "cluster":true,"required_replication_factor":1,"required_primary_nodes":5,"request_timeout_ms":1000});
