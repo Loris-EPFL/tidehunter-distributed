@@ -791,7 +791,7 @@ def _large_net(stores):
         for store in stores:
             for size in LARGE_SIZES:
                 cells = _net_cells(size)
-                if store == "kvrocks":
+                if store.startswith("kvrocks"):
                     # Every cell of the size: its settings changed, so its
                     # earlier small-machine rows do not stand beside these.
                     own = cells_of(size, store)
@@ -893,28 +893,42 @@ store_trial_max.add_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of, RELOCATION
                           NET_FIELDS, pinned_cells, NET_CLIENT_CPUS)
 
 
-# Aerospike and Garnet ran their 16 KiB single calls on the small machine only;
-# their maximum fleets measure them on the big client as the `-large` rows do
-# (Main): a second case, on a 16 KiB fill of its own, with no loads.
-LARGE_SINGLE_FLEETS = {"max-aerospike": "aerospike", "max-garnet": "garnet"}
+# The big client is the baseline of 16 and 64 KiB (Main). What no other fleet
+# measures on it are further cases of maximum fleets, on fills of their own,
+# with no loads.
+def _big_settings(store, size):
+    return {**SIZE_SETTINGS.get(store, {}), **store_trial.scaled_settings(store, size)}
 
 
-def _with_large_singles(planned, store):
+def _big_singles(store):
+    """Beside the batched read of the store's `-large-net` fleet at 16 KiB: the
+    single calls, the batched writes and the read of what they left, under the
+    names of its small-machine rows."""
     size = LARGE_SIZES[0]
-    cells = [{**store_trial._cell(operation, 16), "name": f"{operation}-c16-r{repeat}"}
-             for operation in ("read", "write") for repeat in range(1, REPEATS + 1)]
+    names = {"read-c16", "write-c16", "write-c16-b16", store_trial.RECENT_READ["name"]}
+    cells = [found for found in cells_of(size, store)
+             if re.sub(r"-r\d+$", "", found["name"]) in names]
     extra = {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "net_samples": True,
-             "settings_override": {**SIZE_SETTINGS.get(store, {}),
-                                   **store_trial.scaled_settings(store, size)}}
-
-    def cases():
-        return (*planned(), (f"{store}-16k", store, keys_of(store, size), cells, extra, ()))
-    return cases
+             "settings_override": _big_settings(store, size)}
+    return ((f"{store}-16k", store, keys_of(store, size), cells, extra, ()),)
 
 
-for _name, _store in LARGE_SINGLE_FLEETS.items():
+def _big_value_files():
+    """Kvrocks with value files on at 16 and 64 KiB, every cell as
+    `kvrocks-large-net` runs them with value files off."""
+    return tuple(
+        (label, store, keys, cells,
+         {**extra, "settings_override": {**_big_settings(store, extra["value_size"]),
+                                         **KVROCKS_COMPANIONS}}, more)
+        for label, store, keys, cells, extra, more in _large_net(("kvrocks-blob",))[1]())
+
+
+BIG_CLIENT_CASES = {"max-aerospike": lambda: _big_singles("aerospike"),
+                    "max-garnet": lambda: _big_singles("garnet"),
+                    "max-kvrocks-blob": _big_value_files}
+for _name, _added in BIG_CLIENT_CASES.items():
     _size, _planned = CUSTOM_CASES[_name]
-    CUSTOM_CASES[_name] = (_size, _with_large_singles(_planned, _store))
+    CUSTOM_CASES[_name] = (_size, lambda planned=_planned, added=_added: planned() + added())
 # Sui's real multi-gets on TideHunter, a job of its own after that fleet's rows.
 store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 

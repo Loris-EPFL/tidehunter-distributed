@@ -151,9 +151,10 @@ class NumbersTest(unittest.TestCase):
 class JobsTest(unittest.TestCase):
     def test_every_store_has_a_case_on_one_machine_with_its_pinned_cells_first(self):
         for suffix, (store, _) in max_test.CASES.items():
-            # The Sui trace job of `store_trial_sui` follows one fleet's job.
+            # The Sui trace job of `store_trial_sui` follows one fleet's job, and
+            # the big client's 16 and 64 KiB cells (no loads) follow another's.
             job, = [found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
-                    if not found.get("sui_trace")]
+                    if found.get("max_throughput")]
             self.assertEqual(job["store"], store)
             self.assertTrue(job["max_throughput"] and job["restart_test"])
             self.assertNotIn("clients", job)
@@ -323,21 +324,39 @@ class CaseTest(unittest.TestCase):
         self.assertTrue(receipt["cells"])
         self.assertEqual(found["read_back_after_writes"], job["keys"])
 
-    def test_the_added_16_kib_calls_match_the_stores_large_rows(self):
+    def assert_same_case(self, added, partner):
+        """A case added to a maximum fleet runs as its partner rows: same data,
+        memory and settings, the pinned big client, no loads."""
+        for field in ("value_size", "keys", "server_memory_mib", "coordinator_memory_mib",
+                      "settings_override"):
+            self.assertEqual(added[field], partner[field], field)
+        self.assertEqual(added["client_cpus"], store_matrix.NET_CLIENT_CPUS)
+        self.assertFalse({"max_throughput", "restart_test"} & set(added))
+
+    def names(self, job):
+        return [cell["name"] for again in job["rereads"] for cell in again["cells"]]
+
+    def test_the_added_16_kib_cells_match_the_stores_large_rows(self):
         for store in ("aerospike", "garnet"):
             with self.subTest(store):
                 _, added = store_matrix.custom_jobs("s", f"max-{store}")
                 large = next(job for job in store_matrix.custom_jobs("s", f"{store}-large")
                              if job["value_size"] == 16384)
-                for field in ("value_size", "keys", "server_memory_mib",
-                              "coordinator_memory_mib", "settings_override"):
-                    self.assertEqual(added[field], large[field], field)
-                self.assertEqual(added["client_cpus"], store_matrix.NET_CLIENT_CPUS)
-                self.assertFalse({"max_throughput", "restart_test"} & set(added))
-                self.assertEqual(
-                    [cell["name"] for again in added["rereads"] for cell in again["cells"]],
-                    [f"{kind}-c16-r{repeat}" for kind in ("read", "write")
-                     for repeat in (1, 2, 3)])
+                self.assert_same_case(added, large)
+                # Every large-row cell but the batched read, which `-large-net` has.
+                self.assertEqual(self.names(added),
+                                 [name for name in self.names(large)
+                                  if not name.startswith("read-c16-b16")])
+
+    def test_value_files_on_run_the_cells_of_kvrocks_large_net(self):
+        _, *added = store_matrix.custom_jobs("s", "max-kvrocks-blob")
+        partners = store_matrix.custom_jobs("s", "kvrocks-large-net")
+        self.assertEqual([job["value_size"] for job in added], [16384, 65536])
+        for job, partner in zip(added, partners):
+            self.assertEqual(job["store"], "kvrocks-blob")
+            self.assertEqual(self.names(job), self.names(partner))
+            self.assert_same_case(job, {**partner, "keys": job["keys"],
+                                        "settings_override": partner["settings_override"]})
 
 
 if __name__ == "__main__":
