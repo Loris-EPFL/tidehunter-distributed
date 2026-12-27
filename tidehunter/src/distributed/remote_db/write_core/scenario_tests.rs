@@ -654,10 +654,9 @@ fn uncertain_append_fail_stops_with_unknown_everywhere() {
 /// group B is appended at the owner. The leased queue holds the CQEs of both
 /// frame writes (A, then B)
 /// until both writes are reaped, so B is in the owner WAL before A can
-/// publish. B's completion is then either delivered first (its receipt still
-/// waits behind A: leased receipts release in frame order) or withheld, so
-/// the worker stops with B's flight outstanding and tears its completion down
-/// after the fail-stop. Recovery replays B exactly once.
+/// publish. B's completion is then either delivered first, while A's is held,
+/// or withheld, so the worker stops with B's flight outstanding and tears its
+/// completion down after the fail-stop. Recovery replays B exactly once.
 #[test]
 fn publication_failure_with_appended_successor_group_recovers_it_once() {
     for successor_first in [false, true] {
@@ -730,10 +729,12 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
             connection.lock().leased_test_reaped_writes() >= reaped + 2
         });
         if successor_first {
-            // Deliver B's completion while A stays held. Leased receipts
-            // release in frame order, so B is not accepted before A.
+            // Deliver B's completion while A stays held: B is accepted on its
+            // own completion, before A.
             connection.lock().leased_test_release(held_b);
-            assert!(core.durable_receipt(4).is_none());
+            wait_for("B's receipt while A is held", || {
+                core.durable_receipt(4).is_some()
+            });
             connection.lock().leased_test_release(held_a);
         } else {
             // Deliver A; B stays held through the fail-stop.
