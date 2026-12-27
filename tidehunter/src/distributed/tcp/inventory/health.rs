@@ -4,6 +4,7 @@
 use crate::distributed::storage::PartitionLog;
 use arc_swap::ArcSwapOption;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The active epoch and its log while the owner is healthy. `None` means: ask
 /// the locked inventory. Written only under the inventory lock.
@@ -12,6 +13,8 @@ pub(in crate::distributed::tcp) type ActiveStream = Arc<ArcSwapOption<(u64, Arc<
 pub(super) struct Health {
     healthy: bool,
     active: ActiveStream,
+    /// The first failure that only a restart clears, and when it happened.
+    failure: Option<(String, Instant)>,
 }
 
 impl Health {
@@ -20,6 +23,7 @@ impl Health {
         Self {
             healthy: true,
             active: Arc::default(),
+            failure: None,
         }
     }
 
@@ -32,6 +36,17 @@ impl Health {
     pub(super) fn set(&mut self, healthy: bool, active: Option<(u64, Arc<PartitionLog>)>) {
         self.healthy = healthy;
         self.active.store(active.map(Arc::new));
+        if healthy {
+            self.failure = None;
+        }
+    }
+
+    pub(super) fn record_failure(&mut self, cause: String) {
+        self.failure.get_or_insert_with(|| (cause, Instant::now()));
+    }
+
+    pub(super) fn failure(&self) -> Option<&(String, Instant)> {
+        self.failure.as_ref()
     }
 
     pub(super) fn stream(&self) -> ActiveStream {

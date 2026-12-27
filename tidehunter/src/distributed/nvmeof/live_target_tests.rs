@@ -909,6 +909,8 @@ struct FakeCommissioning {
     /// that accepted the command and did not apply the policy.
     applies: bool,
     policy: bool,
+    /// The errno and count of the connects the target rejects first.
+    refusals: (i32, u32),
 }
 
 impl FakeCommissioning {
@@ -919,6 +921,7 @@ impl FakeCommissioning {
             reported_uuid: None,
             applies: true,
             policy: false,
+            refusals: (0, 0),
         }
     }
 }
@@ -934,6 +937,11 @@ impl super::CommissioningDouble for FakeCommissioning {
             nqn: target.nqn.clone(),
             host: host_nqn.to_owned(),
         });
+        let (errno, left) = &mut self.refusals;
+        if *left > 0 {
+            *left -= 1;
+            return Err(super::super::live_connect::definitive_rejection_of_errno_for_test(*errno));
+        }
         Ok(())
     }
 
@@ -1081,6 +1089,67 @@ fn write_protect_runs_the_admin_sequence_for_every_namespace_of_a_subsystem() {
         "{error}"
     );
     manager.shutdown().unwrap();
+}
+
+/// A rejected connect (the target answers `EIO` when it cannot allocate a
+/// queue) is made again, and the protection is then applied and read back.
+#[test]
+fn write_protect_connects_again_after_rejected_connects() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let binding = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let mut fake = FakeCommissioning::new(steps.clone());
+    fake.refusals = (libc::EIO, 3);
+    manager.set_commissioning_double(Box::new(fake));
+    manager
+        .write_protect(std::slice::from_ref(&binding))
+        .unwrap();
+    let steps = steps.lock().unwrap();
+    let connects = steps
+        .iter()
+        .filter(|step| matches!(step, AdminStep::Connect { .. }))
+        .count();
+    assert_eq!(
+        connects, 4,
+        "three rejections, then one controller: {steps:?}"
+    );
+    assert!(
+        steps.contains(&AdminStep::SetFeatures {
+            nsid: binding.nsid,
+            fid: 0x84,
+            value: 1,
+        }),
+        "{steps:?}"
+    );
+    assert_eq!(
+        manager.sealed_file(&f.file.path).unwrap(),
+        Some(f.file.clone()),
+        "write protection must leave a durable sealed marker"
+    );
+    assert_eq!(manager.poisoned, None, "nothing failed for good");
+    manager.shutdown().unwrap();
+}
+
+/// An errno that cannot pass by itself stops the target at the first attempt.
+#[test]
+fn write_protect_does_not_retry_an_invalid_connect() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let binding = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let mut fake = FakeCommissioning::new(steps.clone());
+    fake.refusals = (libc::EINVAL, 1);
+    manager.set_commissioning_double(Box::new(fake));
+    manager
+        .write_protect(std::slice::from_ref(&binding))
+        .unwrap_err();
+    assert_eq!(steps.lock().unwrap().len(), 1, "one connect only");
+    assert!(manager.poisoned.is_some());
 }
 
 /// A device that accepts Set Features 0x84 without applying it fails the fence:

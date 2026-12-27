@@ -14,6 +14,7 @@
 //! namespace write protection can be changed by an authorized controller.
 use super::live_connect::{
     LiveConnectTarget, LiveConnectionRegistry, LiveController, RegistryMode,
+    is_retryable_protect_connect, retry_connect_while,
 };
 use super::live_storage::LiveTargetBinding;
 use super::{LiveTargetConfig, LiveTargetStats, NvmeofTransport};
@@ -1211,7 +1212,15 @@ impl LiveTargetManager {
         // Admin-only connection: another host's controller may already be
         // attached to this subsystem, so the write-protect path must not open
         // the shared namespace block device.
-        let mut controller = self.commissioning_controller(&local, &host_nqn, deadline)?;
+        // A rejected connect left no controller, so it is made again until
+        // `deadline`. The caller's lifecycle gate stays held for at most that
+        // long, as for one slow connect.
+        let mut controller = retry_connect_while(
+            is_retryable_protect_connect,
+            &local.nqn,
+            || Some(deadline),
+            || self.commissioning_controller(&local, &host_nqn, deadline),
+        )?;
         let checked = bindings.iter().try_for_each(|binding| {
             controller.set_read_only_member(binding.nsid, binding.uuid, deadline)
         });
