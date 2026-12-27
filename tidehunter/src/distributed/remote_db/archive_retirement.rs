@@ -47,13 +47,22 @@ fn proofs_for(victims: &[ArchiveRetirementVictim], bytes: u64) -> Vec<RetireProo
         .collect()
 }
 
+/// What a retirement reached inside its time budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ArchiveRetirement {
+    Done,
+    /// An owner has not confirmed every file. Its durable retirement root
+    /// names them, so the trim of a later open unlinks what is left.
+    Deferred,
+}
+
 /// Retire every archived file of `generation` on every owner that holds it.
-/// Returns `Ok(())` when the generation is not archived.
+/// Returns `Done` when the generation is not archived.
 pub(super) fn retire_archived_generation(
     core: &WriteCore,
     generation: u64,
     #[cfg(test)] crash: Option<super::fencing_generations::TrimCrash>,
-) -> Result<(), LocalDbError> {
+) -> Result<ArchiveRetirement, LocalDbError> {
     let epoch = core.epoch;
     let bytes = core.config.storage.wal_file_bytes;
     let mut owners: Vec<(usize, Vec<u64>)> = Vec::new();
@@ -72,7 +81,7 @@ pub(super) fn retire_archived_generation(
         }
     }
     // One thread per owner: each waits for its own owner's roots and revokes.
-    super::endpoint_map(&mut owners, |_, (node, files)| {
+    let reached = super::endpoint_map(&mut owners, |_, (node, files)| {
         retire_owner_generation(
             core,
             *node,
@@ -83,7 +92,11 @@ pub(super) fn retire_archived_generation(
             crash,
         )
     })?;
-    Ok(())
+    Ok(if reached.contains(&ArchiveRetirement::Deferred) {
+        ArchiveRetirement::Deferred
+    } else {
+        ArchiveRetirement::Done
+    })
 }
 
 fn retire_owner_generation(
@@ -93,7 +106,7 @@ fn retire_owner_generation(
     files: &[u64],
     bytes: u64,
     #[cfg(test)] crash: Option<super::fencing_generations::TrimCrash>,
-) -> Result<(), LocalDbError> {
+) -> Result<ArchiveRetirement, LocalDbError> {
     let epoch = core.epoch;
     let deadline = Instant::now() + core.config.timeout;
     let client: Arc<Mutex<Client>> = Arc::clone(&core.clients[node].client);
@@ -114,7 +127,7 @@ fn retire_owner_generation(
     archived_files
         .retain(|&file| states.get(&(generation, file)) != Some(&ArchiveRetirementState::Removed));
     if archived_files.is_empty() {
-        return Ok(());
+        return Ok(ArchiveRetirement::Done);
     }
     let mut chunks = Vec::new();
     let chunk_files = archived_files.clone();
@@ -239,6 +252,14 @@ fn retire_owner_generation(
             "archive retirement could not detach read lanes",
         ));
     }
+    // A budget of its own: a slow durable root must not leave the owner
+    // without its acknowledgement.
+    let deadline = Instant::now() + core.config.timeout;
+    #[cfg(test)]
+    let deadline = match crash {
+        Some(super::fencing_generations::TrimCrash::ArchiveAckTimeout) => Instant::now(),
+        _ => deadline,
+    };
     for (request_id, victims) in &chunks {
         let mut pending: Vec<(u64, u64)> = victims
             .iter()
@@ -246,9 +267,13 @@ fn retire_owner_generation(
             .collect();
         loop {
             if Instant::now() >= deadline {
-                return Err(LocalDbError::new(
-                    "archive retirement acknowledgement timed out",
-                ));
+                // No request is in flight here, and nothing was unlinked
+                // without a durable root: leave the rest for a later open.
+                eprintln!(
+                    "owner {} has not acknowledged the archive retirement of generation {generation}: deferred to a later open",
+                    core.config.endpoints[node].partition
+                );
+                return Ok(ArchiveRetirement::Deferred);
             }
             let result = client.lock().ack_archive_retirement(
                 epoch,
@@ -320,6 +345,9 @@ fn retire_owner_generation(
             }
         }
     }
+    // Every file is acknowledged: a last acknowledgement that used up its
+    // budget must not fail the confirmation before it is asked for.
+    let deadline = Instant::now() + core.config.timeout;
     let (states, shards, _) = wait_removed(&client, epoch, generation, &archived_files, deadline)?;
     for shard in &shards {
         if shard.live_namespaces != 0 {
@@ -341,7 +369,7 @@ fn retire_owner_generation(
             .map_err(transport_error)?;
     }
     let _ = states;
-    Ok(())
+    Ok(ArchiveRetirement::Done)
 }
 
 fn poll_status_now(

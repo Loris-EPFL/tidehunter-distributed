@@ -296,6 +296,9 @@ pub(crate) enum TrimCrash {
     /// The archive retirement request was accepted; the coordinator has not
     /// acknowledged it yet.
     AfterArchiveRetireRequest,
+    /// No crash: the budget of the archive retirement acknowledgement is
+    /// already spent.
+    ArchiveAckTimeout,
     /// Every owner reported readiness; nothing was committed.
     BeforeCommit,
     /// The manifest excludes the generation and names it in `trim_pending`.
@@ -343,12 +346,15 @@ pub(super) fn maintain(
         // protocol before the trim intent is committed: the owner revokes the
         // archive namespace, unlinks the file and clears the cleanup root.
         // The helper is idempotent, so a crash-cut retry repeats it safely.
-        super::archive_retirement::retire_archived_generation(
+        let retirement = super::archive_retirement::retire_archived_generation(
             core,
             generation,
             #[cfg(test)]
             crash,
         )?;
+        if retirement == super::archive_retirement::ArchiveRetirement::Deferred {
+            continue;
+        }
         #[cfg(test)]
         if crash == Some(TrimCrash::AfterArchiveRetire) {
             return Err(injected(core, "after archive retire"));
