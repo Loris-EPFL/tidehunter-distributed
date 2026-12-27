@@ -129,7 +129,7 @@
     "out-mkvrocks-large-net-0256": {
       "why": "Kvrocks 16 and 64 KiB without value files on the large machine, with the two documented companion settings, 0 errors",
       "cases": {
-        "C16384-kvrocks-net": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB"]},
+        "C16384-kvrocks-net": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB"], "only": ["read-c16", "read-c16-b16", "read-c64-recent"]},
         "C65536-kvrocks-net": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB", "smaller data set (240 GB)"]}
       }
     },
@@ -138,6 +138,12 @@
       "cases": {
         "C16384-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "one application machine", "grpc-concurrency 12"], "only": ["read-c16", "read-c16-b16", "write-c16", "write-c16-b16", "read-c64-recent"], "not_verified": {"cells": ["write-c16-b16"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent; batched writes not version-verified"}},
         "C65536-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "one application machine", "grpc-concurrency 12", "smaller data set (240 GB)"], "only": ["read-c16", "read-c16-b16", "write-c16", "write-c16-b16", "read-c64-recent"], "not_verified": {"cells": ["write-c16-b16"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent; batched writes not version-verified"}}
+      }
+    },
+    "out-mmax-kvrocks-0957": {
+      "why": "Kvrocks 16 KiB writes with 8 subcompactions, which replace the writes of mkvrocks-large-net-0256 at 16 KiB (its 4 KiB maxima are read from its table), 0 errors",
+      "cases": {
+        "C16384-kvrocks-sub8": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB", "8 subcompactions"], "only": ["write-c16", "write-c16-b16"]}
       }
     },
     "out-mvalkey-1449": {
