@@ -185,13 +185,20 @@ fn a_close_during_a_pass_loses_no_value() {
         let (fixture, db) = fixture_and_data();
         let epoch = serving_epoch(&db);
         let parked = park_pass(&db, at);
-        db.remote_for_test().write_core().test_hooks.lock().stop_timeout =
-            matches!(at, Park::Cell).then_some(Duration::ZERO);
+        db.remote_for_test()
+            .write_core()
+            .test_hooks
+            .lock()
+            .stop_timeout = matches!(at, Park::Cell).then_some(Duration::ZERO);
         // Relaxed: the pass reads it as a hint, as at a shutdown.
         parked.cancel.store(true, Ordering::Relaxed);
         assert!(!parked.resume(), "{at:?}: a cancelled pass");
         assert!(owner_wal_exists(&fixture, 0, epoch, 0), "{at:?}");
-        db.remote_for_test().write_core().test_hooks.lock().stop_timeout = None;
+        db.remote_for_test()
+            .write_core()
+            .test_hooks
+            .lock()
+            .stop_timeout = None;
         close(db)();
         let db = open(&fixture);
         finish(&fixture, db, epoch, |sequence| sequence, "after the reopen");
@@ -243,6 +250,47 @@ fn a_checkpoint_taken_during_the_copy_keeps_its_values() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// A checkpoint held from the copy on, overwrites, and a crash or a power cut
+/// of the owner: with the pass still copying, and after it has stored and
+/// retired under the checkpoint.
+#[test]
+fn a_crash_with_a_checkpoint_held_during_the_copy_loses_no_value() {
+    for (lost, passed) in [(None, false), (Some(0), false), (None, true), (Some(0), true)] {
+        let context = format!("lost {lost:?}, passed {passed}");
+        let (mut fixture, db) = fixture_and_data();
+        let epoch = serving_epoch(&db);
+        let parked = park_pass(&db, Park::Copy);
+        let checkpoint = db.checkpoint();
+        for sequence in 0..KEYS {
+            write(&db, sequence, 1000 + sequence);
+        }
+        flush_durable(&db);
+        let parked = if passed {
+            assert!(parked.resume(), "{context}: the pass stores");
+            None
+        } else {
+            Some(parked)
+        };
+        let (db, _) = crash(&mut fixture, epoch, lost, move || {
+            drop(checkpoint);
+            if let Some(parked) = parked {
+                let _ = parked.resume();
+            }
+            let _ = db.wait_for_background_threads_to_finish();
+        });
+        let value = |sequence| 1000 + sequence;
+        if passed {
+            // The pass left nothing to move.
+            assert_data(&db, value, &context);
+            pass(&db);
+            assert_data(&db, value, &context);
+            db.wait_for_background_threads_to_finish().unwrap();
+        } else {
+            finish(&fixture, db, epoch, value, &context);
+        }
+    }
+}
+
 /// Another coordinator takes the database over, from a copy of the authority's
 /// files, while the pass of this one is parked and this one is alive. The stale
 /// pass retires nothing, and the new coordinator finishes.
@@ -277,7 +325,13 @@ fn a_takeover_during_a_pass_loses_no_value() {
             .lock()
             .skip_shutdown_checkpoint = true;
         drop(db);
-        finish(&fixture, taken, epoch, |sequence| sequence, "after the takeover");
+        finish(
+            &fixture,
+            taken,
+            epoch,
+            |sequence| sequence,
+            "after the takeover",
+        );
     }
 }
 
