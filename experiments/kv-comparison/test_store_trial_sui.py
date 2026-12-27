@@ -147,8 +147,9 @@ class PlanTests(unittest.TestCase):
     def test_the_job_follows_the_rows_of_the_max_fleet(self):
         jobs = store_matrix.custom_jobs("selection", "max-tidehunter")
         # Main's ceiling for the job.
-        self.assertLessEqual(jobs[0]["case_limit_seconds"] * 4 * store_matrix.VM_USD_PER_HOUR,
-                             13 * 3600)
+        # The hold before the first fill is Main's look into the machines, not the job.
+        seconds = jobs[0]["case_limit_seconds"] - jobs[0]["hold_before_fill_seconds"]
+        self.assertLessEqual(seconds * 4 * store_matrix.VM_USD_PER_HOUR, 13 * 3600)
         # The trace runs first: the maximum case's last parts may leave the fleet unfit.
         self.assertEqual([bool(job.get("sui_trace")) for job in jobs], [True, False])
         trace, rows = jobs

@@ -514,7 +514,7 @@ def run_case(controller, job, api_module):
         receipt["error"] = f"{type(error).__name__}: {error}"[:4000]
         if controller.local_mode is None and not (controller.root / "campaign-stop").is_file():
             receipt["evidence_wait_seconds"] = store_trial_case.hold_open(
-                directory, floors["evidence_wait_seconds"])
+                directory / "release", floors["evidence_wait_seconds"])
     finally:
         teardown = []
         for client in clients:

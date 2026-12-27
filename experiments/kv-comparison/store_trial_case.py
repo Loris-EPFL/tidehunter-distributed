@@ -424,12 +424,11 @@ def refused_connect(directory):
 REOPEN_RETRIED = (REFUSED_CONNECT, "remote read deadline expired")
 
 
-def hold_open(directory, seconds):
-    """Keep the servers and their data up for work by hand until
-    `directory/release` exists or `seconds` passed. Returns the seconds held."""
-    release = directory / "release"
+def hold_open(release, seconds, what="the filled database"):
+    """Keep the machines as they are for work by hand until the file `release`
+    exists or `seconds` passed. Returns the seconds held."""
     started = time.monotonic()
-    print(f"store-trial: holding the filled database; touch {release} to release", flush=True)
+    print(f"store-trial: holding {what}; touch {release} to release", flush=True)
     while not release.exists() and time.monotonic() - started < seconds:
         time.sleep(10)
     return round(time.monotonic() - started)
@@ -1150,6 +1149,9 @@ def run_case(controller, job, api_module):
             and controller.tide_cleanup_forbidden):
         raise RuntimeError("not started on owners an earlier case left behind: "
                            f"{controller.tide_cleanup_forbidden}")
+    if (seconds := job.get("hold_before_fill_seconds")) and controller.local_mode is None:
+        # Main looks into the machines before the first fill.
+        hold_open(Path("/run/th-release-fill"), seconds, "before the fill")
     if job.get("sui_trace"):
         import store_trial_sui
         return store_trial_sui.run_case(controller, job, api_module)
@@ -1762,7 +1764,7 @@ def run_case(controller, job, api_module):
         if max_run and "writes" in parts:
             max_run.writes()
         if seconds := job.get("hold_seconds"):
-            receipt["held_seconds"] = hold_open(directory, seconds)
+            receipt["held_seconds"] = hold_open(directory / "release", seconds)
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
@@ -1884,7 +1886,8 @@ def run_case(controller, job, api_module):
                     receipt.setdefault("diagnose_errors", []).append(
                         f"host {index + 1}: {cause}"[:400])
         if controller.local_mode is None and not (controller.root / "campaign-stop").is_file():
-            receipt["evidence_wait_seconds"] = hold_open(directory, floors["evidence_wait_seconds"])
+            receipt["evidence_wait_seconds"] = hold_open(directory / "release",
+                                                         floors["evidence_wait_seconds"])
     finally:
         teardown = []
         if kind in ("tidehunter", "single"):

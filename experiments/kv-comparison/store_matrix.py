@@ -1291,10 +1291,30 @@ CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
 CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
 
 
+# The size rows of the big client with its cells as they are (`tidehunter-large`
+# on the z4m-48, pinned); registered last, so that no window number moves.
+CUSTOM_CASES["tidehunter-large-tuned"] = CUSTOM_CASES["tidehunter-large"]
+# The TideHunter block's fleets: each holds before its first fill until Main has
+# looked into its machines (`touch /run/th-release-fill` on the client), at most
+# this long.
+HOLD_BEFORE_FILL_SECONDS = 600
+HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
+               "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
+               "max-tidehunter-tcp")
+
+
+def held(name, jobs):
+    """`jobs` with the first one holding before its fill where the fleet does."""
+    if name in HELD_FLEETS:
+        jobs[0]["hold_before_fill_seconds"] = HOLD_BEFORE_FILL_SECONDS
+        jobs[0]["case_limit_seconds"] += HOLD_BEFORE_FILL_SECONDS
+    return jobs
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     if name == "tidehunter-final":
-        return _tidehunter_final(selection)
+        return held(name, _tidehunter_final(selection))
     value_size, cases = CUSTOM_CASES[name]
     jobs = []
     for label, store, keys, cells, extra, more_queues in cases():
@@ -1375,7 +1395,7 @@ def custom_jobs(selection, name):
         if name in ("tidehunter-main-tuned", "tidehunter-tcp-tuned"):
             _late_reads(job)
         jobs.append(job)
-    return jobs
+    return held(name, jobs)
 
 
 def case_hours(store, value_size):
