@@ -175,7 +175,7 @@ def fixed_cell(fixed, seconds, name):
     return cell
 
 
-def plan(loads, seconds, fixed=(), fixed_seconds=FIXED_SECONDS):
+def plan(loads, seconds, fixed=(), fixed_seconds=FIXED_SECONDS, repeats=FIXED_REPEATS):
     """Every cell a session of `loads` and `fixed` may run, in gate order, and
     per name its `(load, callers, kind, number)`, or `(fixed, number)`."""
     cells, table = [], {}
@@ -186,7 +186,7 @@ def plan(loads, seconds, fixed=(), fixed_seconds=FIXED_SECONDS):
                     name = cell_name(load, callers, kind, number)
                     cells.append(cell_of(load, callers, seconds, name))
                     table[name] = (load, callers, kind, number)
-    for number in range(1, FIXED_REPEATS + 1):
+    for number in range(1, repeats + 1):
         for found in fixed:
             name = f"max-{found.name}-r{number}"
             cells.append(fixed_cell(found, fixed_seconds, name))
@@ -212,9 +212,9 @@ def offered_rate(fixed, records):
     return float(fixed.rate), None
 
 
-def fixed_pending(fixed, records):
+def fixed_pending(fixed, records, repeats=FIXED_REPEATS):
     """Whether `fixed` has a run left that a later session could make."""
-    if len(records[fixed.name]) >= FIXED_REPEATS:
+    if len(records[fixed.name]) >= repeats:
         return False
     if not fixed.of or wanted(load_named(fixed.of), records[fixed.of]):
         return True
@@ -235,6 +235,8 @@ def summarize_fixed(fixed, records):
     if not valid:
         return {**result, "no_result": "no valid run"}
     result["calls_per_second"] = [found["rate"] for found in valid]
+    # Calls the server refused as busy, retried within their latency.
+    result["refused_retries"] = [found["refused_retries"] for found in valid]
     if fixed.of:
         # Callers that fell behind made the rate lower than offered: the latency
         # is then that of an overloaded store or client.
@@ -385,6 +387,7 @@ def measure(parts, value_size):
               "errors": merged.get("errors_or_wrong_values", 0),
               "timeouts": merged.get("timeouts_or_unknown_mutations", 0),
               "rejected": merged.get("rejected", 0),
+              "refused_retries": merged.get("refused_retries"),
               "client": {"processes": len(parts)},
               "servers": []}
     if merged.get("error"):
@@ -632,8 +635,13 @@ class MaxRun:
         self.remote_overrides = settings.get("remote_overrides")
         self.fixed_seconds = settings.get("fixed_seconds", FIXED_SECONDS)
         common = settings.get("common_rates", COMMON_RATES)
+        # A job may run some of the loads only (`hot_key_job`).
+        names = settings.get("loads")
+        self.loads = tuple(load for load in LOADS if names is None or load.name in names)
+        names = settings.get("fixed")
         self.fixed = tuple(replace(found, rate=common[found.of]) if found.rate else found
-                           for found in FIXED)
+                           for found in FIXED if names is None or found.name in names)
+        self.fixed_repeats = settings.get("fixed_repeats", FIXED_REPEATS)
         self.server_nic_gbit = settings.get("server_nic_gbit", NIC_GBIT)
         self.records = {load.name: [] for load in (*LOADS, *FIXED)}
         self.sessions = 0
@@ -657,12 +665,15 @@ class MaxRun:
 
     def verdict(self):
         """Raise where the loads did not deliver: a maximum of every load asked
-        for and, after writes, the read of every key. Called after everything
-        else of the case has run, so that a failed load costs no other
-        measurement."""
-        problems = [f"no maximum of {load.name}" for load in LOADS
+        for (of a job without searched loads, a run of every fixed one) and,
+        after writes, the read of every key. Called after everything else of
+        the case has run, so that a failed load costs no other measurement."""
+        problems = [f"no maximum of {load.name}" for load in self.loads
                     if load.operation in self.asked
                     and "calls_per_second" not in self.report["loads"].get(load.name, {})]
+        if not self.loads:
+            problems += [f"no result of {found.name}" for found in self.fixed
+                         if "calls_per_second" not in self.report["fixed"].get(found.name, {})]
         if "write" in self.asked and "read_back_after_writes" not in self.report:
             problems.append("no read of every key after the writes")
         if problems:
@@ -692,11 +703,12 @@ class MaxRun:
 
     def _loads(self, operations):
         """Every load of these operations, in as many sessions as errors need."""
-        loads = [load for load in LOADS if load.operation in operations]
+        loads = [load for load in self.loads if load.operation in operations]
         fixed = [found for found in self.fixed if found.operation in operations]
         for _ in range(MAX_SESSIONS):
             pending = [load for load in loads if wanted(load, self.records[load.name])]
-            left = [found for found in fixed if fixed_pending(found, self.records)]
+            left = [found for found in fixed
+                    if fixed_pending(found, self.records, self.fixed_repeats)]
             if not pending and not left:
                 break
             self._session(pending, left)
@@ -783,7 +795,7 @@ class MaxRun:
         return None if rate is None else f"{name} {rate / self.processes!r}"
 
     def _session(self, loads, fixed):
-        cells, table = plan(loads, self.seconds, fixed, self.fixed_seconds)
+        cells, table = plan(loads, self.seconds, fixed, self.fixed_seconds, self.fixed_repeats)
         session, directory, deadline = self._open(cells)
         script = (Path(self.controller.config["repository_root"])
                   / "experiments/kv-comparison/store_trial_max_sample.py")
@@ -962,19 +974,37 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
 
 
 def finish_job(job):
-    """Put the pinned cells before every other session of a `max-*` case and add
-    the time the loads take."""
-    pinned = job.pop("pinned_session")
+    """Put the pinned cells, where the case has them, before every other session
+    of a `max-*` case and add the time the loads take."""
+    pinned = job.pop("pinned_session", None)
     planned = [] if job.pop("no_planned_cells", False) else job["rereads"]
-    job["rereads"] = [pinned, *planned]
-    job["case_limit_seconds"] += extra_seconds(job) + store_trial.case_seconds(
-        job["keys"], job["fill_floor_keys_per_second"], pinned["cells"])
+    job["rereads"] = [pinned, *planned] if pinned else planned
+    job["case_limit_seconds"] += extra_seconds(job)
+    if pinned:
+        job["case_limit_seconds"] += store_trial.case_seconds(
+            job["keys"], job["fill_floor_keys_per_second"], pinned["cells"])
 
 
 def extra_seconds(job):
-    """What the loads add to a case: three reopened sessions, each reading every
-    key back, and the cells."""
+    """What the loads add to a case: a reopened session per part and one for the
+    read-back, each reading every key back, and the cells."""
+    settings = job["max_throughput"] if isinstance(job["max_throughput"], dict) else {}
     reopen = job["keys"] // max(1, job["fill_floor_keys_per_second"]) + 900
-    cells = sum(len(load.callers) + REPEATS for load in LOADS)
-    fixed = len(FIXED) * FIXED_REPEATS
-    return 3 * reopen + cells * (SECONDS + 30) + fixed * (FIXED_SECONDS + 30) + 900
+    names = settings.get("loads")
+    cells = sum(len(load.callers) + REPEATS
+                for load in LOADS if names is None or load.name in names)
+    names = settings.get("fixed")
+    fixed = (len([found for found in FIXED if names is None or found.name in names])
+             * settings.get("fixed_repeats", FIXED_REPEATS))
+    sessions = 1 + len(job.get("max_parts", ("reads", "writes")))
+    return sessions * reopen + cells * (SECONDS + 30) + fixed * (FIXED_SECONDS + 30) + 900
+
+
+def hot_key_job(keys_of):
+    """Aerospike's Zipfian mix of the `max-*` cases three times more, on a fill
+    of its own: its fleet ran without the retry of a put refused as "hot key"
+    and lost it."""
+    extra = {"max_throughput": {"loads": [], "fixed": ["zipf-mixed"], "fixed_repeats": 3},
+             "max_parts": ["writes"], "no_planned_cells": True, "net_samples": True,
+             "settings_override": dict(REPLACED["aerospike"][1])}
+    return (("aerospike-zipf", "aerospike", keys_of("aerospike", 4096), [], extra, ()),)

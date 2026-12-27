@@ -93,7 +93,7 @@ fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
 /// Timeouts stay recognizable as `io::ErrorKind::TimedOut`, cause retained.
 fn client_error(error: client::Error) -> Box<dyn std::error::Error + Send + Sync> {
     // A refusal that outlasted its retries is reported as what it is.
-    if !overloaded(&error)
+    if !refused_unapplied(&error)
         && (error.is_client_timeout() || error.server_result_code() == Some(ResultCode::Timeout))
     {
         io::Error::new(io::ErrorKind::TimedOut, error).into()
@@ -153,11 +153,15 @@ fn value_of(mut bins: IndexMap<String, Value>) -> BackendResult<Bytes> {
     }
 }
 
-/// The server's definite "not applied": its queue to the device is full. With no
-/// client retry the answer arrives wrapped as "retries exceeded", so the whole
-/// cause chain is searched.
-fn overloaded(error: &client::Error) -> bool {
-    error.matches(&[ResultCode::DeviceOverload])
+/// The server's definite "not applied": its queue to the device is full, or a
+/// key already has as many writes waiting as the namespace allows
+/// (`transaction-pending-limit`, "hot key").
+const NOT_APPLIED: [ResultCode; 2] = [ResultCode::DeviceOverload, ResultCode::KeyBusy];
+
+/// Whether `error` is one of `NOT_APPLIED`. With no client retry the answer
+/// arrives wrapped as "retries exceeded", so the whole cause chain is searched.
+fn refused_unapplied(error: &client::Error) -> bool {
+    error.matches(&NOT_APPLIED)
 }
 
 /// `None` only for the server's "key not found"; every other failure is an error.
@@ -356,7 +360,7 @@ impl AerospikeBackend {
                 "request_timeout_ms": deadline,
                 "client_retries": 0,
                 "open_attempts": open_attempts,
-                "refused_write_retry": "DeviceOverload only: backoff 1 to 50 ms for at most four fifths of the request timeout, inside the call's latency",
+                "refused_write_retry": "DeviceOverload and KeyBusy (hot key) only: backoff 1 to 50 ms for at most four fifths of the request timeout, inside the call's latency",
                 "connection_pools_per_node": CONNECTION_POOLS_PER_NODE,
                 "put_batch_strategy": "client batch write: one request per node, in parallel; each record independent",
                 "mutation_uncertainty": "a failed or timed out write, or a failed batch, can have stored some records",
@@ -415,7 +419,7 @@ impl KvBackend for AerospikeBackend {
         let mut refused = self.refusals.call(self.refusal_limit);
         loop {
             match self.client.put(&self.write, &key, &bins).await {
-                Err(error) if overloaded(&error) && refused.wait().await => {}
+                Err(error) if refused_unapplied(&error) && refused.wait().await => {}
                 outcome => return outcome.map_err(client_error),
             }
         }
@@ -427,7 +431,7 @@ impl KvBackend for AerospikeBackend {
         loop {
             // `false` means the record did not exist, which is not a failure.
             match self.client.delete(&self.write, &key).await {
-                Err(error) if overloaded(&error) && refused.wait().await => {}
+                Err(error) if refused_unapplied(&error) && refused.wait().await => {}
                 outcome => return outcome.map(|_| ()).map_err(client_error),
             }
         }
@@ -475,7 +479,7 @@ impl KvBackend for AerospikeBackend {
                 })
                 .collect::<BackendResult<Vec<_>>>()?;
             match self.client.batch(&self.batch, &mut rows).await {
-                Err(error) if overloaded(&error) && refused.wait().await => continue,
+                Err(error) if refused_unapplied(&error) && refused.wait().await => continue,
                 outcome => outcome.map_err(client_error)?,
             }
             // A successful batch call can still carry failed rows. Only the
@@ -486,7 +490,7 @@ impl KvBackend for AerospikeBackend {
                 let row = row.batch_record();
                 match row.result_code() {
                     Some(ResultCode::Ok) => {}
-                    code @ Some(ResultCode::DeviceOverload) => {
+                    code @ Some(found) if NOT_APPLIED.contains(&found) => {
                         busy.push(*entry);
                         refusal = Some(row_error(code, row.error()));
                     }

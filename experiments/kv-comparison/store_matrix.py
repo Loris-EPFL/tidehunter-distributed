@@ -951,7 +951,8 @@ def _kvrocks_subcompactions():
 BIG_CLIENT_CASES = {"max-aerospike": lambda: _big_singles("aerospike"),
                     "max-garnet": lambda: _big_singles("garnet"),
                     "max-kvrocks": _kvrocks_subcompactions,
-                    "max-kvrocks-blob": _big_value_files}
+                    "max-kvrocks-blob": lambda: _big_value_files()
+                                                + store_trial_max.hot_key_job(keys_of)}
 # The further cases of each fleet: the big client's and, on the small one,
 # Kvrocks' check beside its 1 KiB rows.
 for _name, _added in {**BIG_CLIENT_CASES, "kvrocks-1k": _kvrocks_writes_check}.items():

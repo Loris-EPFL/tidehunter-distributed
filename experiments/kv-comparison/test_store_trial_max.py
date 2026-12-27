@@ -152,9 +152,9 @@ class JobsTest(unittest.TestCase):
     def test_every_store_has_a_case_on_one_machine_with_its_pinned_cells_first(self):
         for suffix, (store, _) in max_test.CASES.items():
             # The Sui trace job of `store_trial_sui` follows one fleet's job, and
-            # the big client's 16 and 64 KiB cells (no loads) follow another's.
-            job, = [found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
-                    if found.get("max_throughput")]
+            # the big client's 16 and 64 KiB cells (no loads) and Aerospike's
+            # hot-key job follow another's.
+            job = store_matrix.custom_jobs("x", f"max-{suffix}")[0]
             self.assertEqual(job["store"], store)
             self.assertTrue(job["max_throughput"])
             self.assertEqual("restart_test" in job, store not in ("kvrocks-blob", "tidehunter-tcp"))
@@ -236,7 +236,7 @@ class StandInProcess:
                 "exposure_ns": cell["seconds"] * 10**9, "started_unix_s": time.time(),
                 "rejected": 0, "timeouts_or_unknown_mutations": 0, "errors_or_wrong_values": 0,
                 "end": "time", "drain_seconds": 0.0,
-                "refused_retries": {"retries": 0, "waited_ns": 0},
+                "refused_retries": {"retries": 2, "waited_ns": 3000},
                 **({"offered_ops_per_second": rate} if rate else {}),
                 "histograms": {f"{operation}.{kind}.success": histogram
                                for operation in operations for kind in kinds},
@@ -259,12 +259,13 @@ class FailingProcess(StandInProcess):
 
 
 class CaseTest(unittest.TestCase):
-    def run_aerospike(self, process):
-        """The `max-aerospike` case through the controller with `process` as its
-        clients; returns the case's receipt as written."""
-        job, _ = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
-                    for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
-                    if fleet["key"].endswith("max-aerospike"))
+    def run_aerospike(self, process, fleet_key="max-aerospike", case="C4096-max-aerospike"):
+        """The case `case` of the fleet `fleet_key` through the controller with
+        `process` as its clients; returns the case's receipt as written."""
+        job = next(job for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
+                   if fleet["key"].endswith(fleet_key)
+                   for job in case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
+                   if job["case_id"] == case)
         job = {key: value for key, value in job.items() if key != "restart_test"}
         StandInProcess.started = []
         with (tempfile.TemporaryDirectory() as temporary,
@@ -293,6 +294,17 @@ class CaseTest(unittest.TestCase):
         self.assertEqual(receipt["status"], "failed")
         self.assertIn("no maximum of get1", receipt["error"])
         self.assertIn("no read of every key after the writes", receipt["error"])
+
+    def test_the_hot_key_job_runs_the_zipfian_mix_three_times_and_counts_refusals(self):
+        _, receipt = self.run_aerospike(StandInProcess, "max-kvrocks-blob",
+                                        "C4096-aerospike-zipf")
+        self.assertEqual(receipt["status"], "completed")
+        found = receipt["max_throughput"]
+        self.assertEqual([cell["name"] for cell in found["cells"]],
+                         [f"max-zipf-mixed-r{number}" for number in (1, 2, 3)])
+        # Summed over the eight processes of each run.
+        self.assertEqual(found["fixed"]["zipf-mixed"]["refused_retries"],
+                         [{"retries": 16, "waited_ns": 24000}] * 3)
 
     def test_a_case_keeps_its_cells_and_measures_reads_before_writes(self):
         job, receipt = self.run_aerospike(StandInProcess)
@@ -367,7 +379,7 @@ class CaseTest(unittest.TestCase):
                          [name for name in self.names(partner) if name.startswith("write-")])
 
     def test_value_files_on_run_the_cells_of_kvrocks_large_net(self):
-        _, *added = store_matrix.custom_jobs("s", "max-kvrocks-blob")
+        _, *added, _hot_key = store_matrix.custom_jobs("s", "max-kvrocks-blob")
         partners = store_matrix.custom_jobs("s", "kvrocks-large-net")
         self.assertEqual([job["value_size"] for job in added], [16384, 65536])
         for job, partner in zip(added, partners):
