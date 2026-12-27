@@ -62,8 +62,6 @@ STOP_SECONDS = 40
 VERIFY_LIMIT_SECONDS = 1200
 MIGRATION_LIMIT_SECONDS = 600
 TESTS = ("k1-server", "k2-application")
-# What the two tests may take, added to the case's limit.
-EXTRA_SECONDS = 2 * (DEFAULTS["pre_seconds"] + DEFAULTS["recover_limit_seconds"]) + 900
 # A test is not started with less left of the fleet's time, and stops watching
 # while the case can still end in order.
 TEST_SECONDS = 1200
@@ -71,14 +69,16 @@ END_MARGIN_SECONDS = 600
 
 
 def extra_seconds(job):
-    return EXTRA_SECONDS
+    """What the two tests may take, added to the case's limit."""
+    chosen = settings(job)
+    return 2 * (chosen["pre_seconds"] + chosen["recover_limit_seconds"]) + 900
 
 
 def settings(job):
     found = job["restart_test"] if isinstance(job["restart_test"], dict) else {}
     if set(found) - set(DEFAULTS):
         raise ValueError(f"unknown settings of the recovery test: {sorted(set(found) - set(DEFAULTS))}")
-    if set(found) - {"garnet_recover", "drop_every"} and "test_limits" not in job:
+    if set(found) - {"garnet_recover", "drop_every", "recover_limit_seconds"} and "test_limits" not in job:
         raise ValueError("only a rehearsal changes the recovery test")
     return {**DEFAULTS, **found}
 

@@ -1267,6 +1267,9 @@ def custom_jobs(selection, name):
         if job.get("restart_test"):
             import store_trial_restart
             job["case_limit_seconds"] += store_trial_restart.extra_seconds(job)
+        if job.get("default_rewrite"):
+            import store_trial_rewrite
+            job["case_limit_seconds"] += store_trial_rewrite.EXTRA_SECONDS
         if name == "tikv-large" and not jobs:
             import tikv_two
             job = tikv_two.sweep(job, tikv_two.SIZE_VARIANTS)

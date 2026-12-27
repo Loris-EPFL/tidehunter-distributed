@@ -904,7 +904,10 @@ class MaxRun:
 CASES = {
     "kvrocks": ("kvrocks", {}),
     "kvrocks-blob": ("kvrocks-blob", {"settings_override": {"workers": "128"}}),
-    "valkey": ("valkey", {"settings_override": {"processes": "2"},
+    # Its log is never rewritten in any other case: here the default is, before
+    # the recovery test, which then replays what a running server would.
+    "valkey": ("valkey", {"settings_override": {"processes": "2"}, "default_rewrite": True,
+                          "restart_test": {"recover_limit_seconds": 1800},
                           # The NIC of the larger storage machines is not stated.
                           "max_throughput": {"server_nic_gbit": None}}),
     # Filled with single puts as `tikv-two`: its group16 keys were not written
