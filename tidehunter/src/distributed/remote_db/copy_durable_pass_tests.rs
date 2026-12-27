@@ -3729,6 +3729,8 @@ fn a_held_checkpoint_during_a_stripe_defers_after_the_first_stripe() {
 
 #[path = "cleanup_save_tests.rs"]
 mod cleanup_save_tests;
+#[path = "drain_latch_tests.rs"]
+mod drain_latch_tests;
 #[path = "extent_cap_tests.rs"]
 mod extent_cap_tests;
 #[path = "log_order_crash_tests.rs"]

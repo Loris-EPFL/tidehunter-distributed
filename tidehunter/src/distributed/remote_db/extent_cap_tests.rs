@@ -81,17 +81,13 @@ fn crash_and_read(fixture: &mut Fixture, db: Arc<Db>, end: u64) -> Arc<Db> {
 }
 
 /// A relocation pass whose covering store fails after it drained the queue: the
-/// database goes on with the region of the store before.
+/// region of the store before stays.
 fn fail_a_store_after_its_drain(db: &Arc<Db>) {
     inject_snapshot_fault(SnapshotBoundary::AfterDrain);
     let failed = db
         .remote_for_test()
         .relocation_pass(false, &AtomicBool::new(false));
     assert!(failed.is_err(), "premise: the store failed: {failed:?}");
-    db.remote_for_test()
-        .write_core()
-        .ensure_healthy()
-        .expect("premise: the database goes on");
 }
 
 #[test]
@@ -148,30 +144,22 @@ fn a_full_queue_then_a_crash_keeps_every_value() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// The queue dropped the extents below the failed store's cut: the next crash
-/// replays from the region before, and the next store from what is left.
+/// The queue dropped the extents below the failed store's cut: the database
+/// stops, and the next open replays from the region before.
 #[test]
 fn a_store_that_fails_after_its_drain_loses_nothing() {
-    for store_again in [false, true] {
-        let mut fixture = capped_fixture();
-        let db = open(&fixture);
-        write_round(&db, 0);
-        flush_index(&db);
-        let mut end = store_below_the_head(&db, WRITES);
-        // The pass reclaims below this Stop.
-        stop_marker(&db);
-        flush_durable(&db);
-        assert_queue_was_full(&db);
-        fail_a_store_after_its_drain(&db);
-        if store_again {
-            write_round(&db, end);
-            end += WRITES;
-            flush_index(&db);
-        }
-        flush_durable(&db);
-        let db = crash_and_read(&mut fixture, db, end);
-        db.wait_for_background_threads_to_finish().unwrap();
-    }
+    let mut fixture = capped_fixture();
+    let db = open(&fixture);
+    write_round(&db, 0);
+    flush_index(&db);
+    let end = store_below_the_head(&db, WRITES);
+    // The pass reclaims below this Stop.
+    stop_marker(&db);
+    flush_durable(&db);
+    assert_queue_was_full(&db);
+    fail_a_store_after_its_drain(&db);
+    let db = crash_and_read(&mut fixture, db, end);
+    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 /// Keys no later round writes: what a pass copies.
