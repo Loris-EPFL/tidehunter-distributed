@@ -5,7 +5,12 @@
 //! and pauses while callers are busy writing. Only the relocation thread
 //! waits, with no row or region lock; it keeps the single-flight pass lock,
 //! which no put takes. The order of the durable steps is that of the unpaced
-//! save.
+//! save. After a bound it goes on in chunks without pauses, a little slower
+//! than the unpaced save.
+//!
+//! Memory needs no bound here: a paced save holds no state of its own, the
+//! re-points were written during the copy, and writes still flush a cell by
+//! its size.
 
 use super::table::TableInner;
 use crate::distributed::storage::LocalDbError;

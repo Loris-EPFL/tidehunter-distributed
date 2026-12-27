@@ -243,11 +243,17 @@ fn non_default_native_values_reach_the_table() {
         num_flusher_threads: 2,
         ..crate::config::Config::default()
     };
-    let config = fixture.config.clone().with_native_index(&native);
+    let mut config = fixture.config.clone();
+    config.index.paced_cleanup_save = true;
+    let config = config.with_native_index(&native);
     let db = fixture
         .try_open_with(config)
         .expect("open with native values");
     let table = db.core.table.config();
+    assert!(
+        table.paced_cleanup_save,
+        "a setting native has not survives"
+    );
     assert_eq!(table.max_dirty_keys, 77);
     assert_eq!(table.snapshot_written_bytes, 123 * 1024 * 1024);
     assert_eq!(table.snapshot_unload_threshold, 100 * 1024 * 1024);
