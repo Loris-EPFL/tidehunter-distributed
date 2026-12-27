@@ -2083,6 +2083,129 @@ pub(super) mod live_fencing {
         shutdown(&node, 2);
     }
 
+    /// Two sealed older streams, the retirement of the first held inside its
+    /// handler, and behind it set aside in this order: a pin release, the
+    /// second stream's retirement, another pin release (request ids 4, 2, 5
+    /// behind 1). Returns what resumes the first and the one channel all
+    /// replies go to, which has room for a duplicate.
+    fn set_aside_behind_an_older_retirement(
+        config: &NodeConfig,
+        node: &StorageNode,
+    ) -> (
+        mpsc::SyncSender<()>,
+        mpsc::SyncSender<reactor::WorkCompletion>,
+        mpsc::Receiver<reactor::WorkCompletion>,
+    ) {
+        use crate::distributed::storage::{LivePausePoint, RetireProof};
+
+        leased_history(node, config, 1);
+        let older = lease(node, 2);
+        adopt_leased_frame(node, config, &older, 0, older.extent.start);
+        fence_prepared(node, 3);
+        let retire = |epoch| Request::RetireWalFiles {
+            authority_epoch: 3,
+            epoch,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        };
+        let release = || Request::ReleaseLiveEpochPin {
+            epoch: 3,
+            token: [7; 16],
+        };
+        let (entered, resume) = node
+            .sealed_log_for_test(1)
+            .pause_live(LivePausePoint::RetirementPersistenceLocked);
+        let (done, completions) = mpsc::sync_channel(16);
+        assert!(command(node, 1, retire(1), 4096, &done).is_ok());
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
+        assert!(command(node, 4, release(), 1, &done).is_ok());
+        assert!(command(node, 2, retire(2), 4096, &done).is_ok());
+        assert!(command(node, 5, release(), 1, &done).is_ok());
+        let gated: Vec<u64> = node
+            .control
+            .shared
+            .queue
+            .lock()
+            .gated
+            .iter()
+            .map(|work| work.id)
+            .collect();
+        assert_eq!(gated, [4, 2, 5], "the requests behind the retirement");
+        (resume, done, completions)
+    }
+
+    /// A fence that queues behind set-aside requests replies after all of
+    /// them: they go back ahead of it, in the order they arrived.
+    #[test]
+    fn a_fence_behind_set_aside_requests_replies_after_them() {
+        let temp = tempdir::TempDir::new("fence-behind-set-aside").unwrap();
+        let (config, node) = open_live(temp.path());
+        let (resume, done, completions) = set_aside_behind_an_older_retirement(&config, &node);
+        let fence = Request::Fence {
+            epoch: 4,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        };
+        assert!(command(&node, 6, fence, 1, &done).is_ok());
+        {
+            let queue = node.control.shared.queue.lock();
+            assert!(
+                queue.work.iter().map(|work| work.id).eq([6]) && queue.runnable().is_none(),
+                "the fence started beside an older stream's retirement"
+            );
+        }
+        resume.send(()).unwrap();
+        // Each of these starts only when the one before it has left, so the
+        // order of the replies is the order of the queue.
+        for (id, succeeds) in [(1, true), (4, false), (2, true), (5, false), (6, true)] {
+            let response = receive(&completions, id).response;
+            assert_eq!(response.is_ok(), succeeds, "request {id}");
+        }
+        wait_prepared(&node.log_for_test(4), 1);
+        shutdown(&node, 4);
+    }
+
+    /// Dropping the control owner while requests are set aside answers each
+    /// of them once: the worker that ends the retirement serves them before it
+    /// stops.
+    #[test]
+    fn dropping_the_owner_answers_every_set_aside_request_once() {
+        let temp = tempdir::TempDir::new("drop-with-set-aside").unwrap();
+        let (config, node) = open_live(temp.path());
+        let (resume, done, completions) = set_aside_behind_an_older_retirement(&config, &node);
+        let shared = Arc::clone(&node.control.shared);
+        let dropping = std::thread::spawn(move || drop(node));
+        // The drop has told the workers to stop and now joins them.
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while !shared.queue.lock().stopped {
+            assert!(
+                Instant::now() < deadline,
+                "the drop never stopped the queue"
+            );
+            std::thread::yield_now();
+        }
+        resume.send(()).unwrap();
+        dropping.join().unwrap();
+        drop(shared);
+        drop(done);
+        let mut answered = Vec::new();
+        loop {
+            match completions.recv_timeout(PROGRESS_CAP) {
+                Ok(completion) => answered.push(completion.id),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("a request is still held after the drop: {answered:?}")
+                }
+            }
+        }
+        answered.sort_unstable();
+        assert_eq!(answered, [1, 2, 4, 5], "each request once after the drop");
+    }
+
     #[test]
     fn permanent_owner_resolves_active_record_resolution() {
         let temp = tempdir::TempDir::new("permanent-controls").unwrap();
