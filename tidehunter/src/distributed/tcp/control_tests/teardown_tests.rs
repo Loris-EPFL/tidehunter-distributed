@@ -233,8 +233,9 @@ fn reads_and_grants_go_through_while_the_teardown_holds_the_lifecycle_gate() {
         "the request waited {waited:?}, for {removed} of {before} removals"
     );
 
-    // Seal and target shutdown while the teardown still runs.
-    shutdown(&node, 2);
+    // Fence, seal and target shutdown while the teardown still runs.
+    fence(&node, 3).expect("a fence during the teardown");
+    shutdown(&node, 3);
     // The target that was shut down refuses the rest of the teardown.
     let _ = node.join_archive_revoker_for_test();
 }
@@ -314,6 +315,59 @@ fn a_retirement_during_a_teardown_answers_after_one_removal() {
     );
     node.join_archive_revoker_for_test()
         .expect("the teardown finds the file gone and succeeds");
+    shutdown(&node, 2);
+}
+
+/// A retirement whose removal of a superseded export fails has unlinked
+/// nothing, and the owner accepts the retry.
+#[test]
+fn a_failed_removal_of_a_superseded_export_leaves_the_file_for_a_retry() {
+    let temp = tempdir::TempDir::new("retire-removal-fails").unwrap();
+    let (_, node, file, _) = reopened(temp.path());
+    let teardown = blocked_revoker(&node);
+    open_archive(&node);
+    node.with_live_target(|target| {
+        let mut failed = false;
+        target.set_configfs_hook(Box::new(move |_| {
+            if std::mem::replace(&mut failed, true) {
+                return Ok(());
+            }
+            Err(io::Error::other("injected removal failure"))
+        }));
+    });
+    let retire = || Request::RetireWalFiles {
+        authority_epoch: 2,
+        epoch: 1,
+        files: vec![RetireProof {
+            file_start: 0,
+            inode: None,
+            seal_generation: None,
+        }],
+        witness: None,
+    };
+    let (done, completions) = mpsc::sync_channel(1);
+    assert!(command(&node, 1, retire(), 4096, &done).is_ok());
+    let Err(error) = receive(&completions, 1).response else {
+        panic!("the retirement ignored the failed removal");
+    };
+    assert!(
+        error.to_string().contains("injected removal failure"),
+        "another failure: {error}"
+    );
+    assert!(file.exists(), "a file that is still exported was unlinked");
+    assert!(
+        matches!(
+            extent_exchange(&node, retire()),
+            Response::Retired(RetirementOutcome::Completed)
+        ),
+        "the retry did not complete"
+    );
+    assert_eq!(
+        exports_of(temp.path(), &file),
+        0,
+        "a namespace still exports the unlinked file"
+    );
+    teardown.send(()).unwrap();
     shutdown(&node, 2);
 }
 
@@ -450,7 +504,9 @@ fn an_older_stream_retirement_removes_only_its_own_superseded_exports() {
         "the file is in the archive and in its superseded subsystem"
     );
     let (_, serving) = written_member(&node, &config, 2);
-    let (done, completions) = mpsc::sync_channel(2);
+    // One channel per request: the set-aside resolve may reply first.
+    let (done, completions) = mpsc::sync_channel(1);
+    let (resolved, resolutions) = mpsc::sync_channel(1);
     let retire = || Request::RetireWalFiles {
         authority_epoch: 2,
         epoch: 1,
@@ -481,7 +537,7 @@ fn an_older_stream_retirement_removes_only_its_own_superseded_exports() {
     );
 
     assert!(command(&node, 1, retire(), 4096, &done).is_ok());
-    assert!(command(&node, 2, resolve(serving), 4096, &done).is_ok());
+    assert!(command(&node, 2, resolve(serving), 4096, &resolved).is_ok());
     // Both replies arrive while the teardown is still blocked.
     assert!(
         matches!(
@@ -490,7 +546,7 @@ fn an_older_stream_retirement_removes_only_its_own_superseded_exports() {
         ),
         "the retirement did not complete"
     );
-    release(&node, receive(&completions, 2).response);
+    release(&node, receive(&resolutions, 2).response);
     assert!(!file.exists(), "the retired file is still linked");
     assert_eq!(
         exports_of(temp.path(), &file),

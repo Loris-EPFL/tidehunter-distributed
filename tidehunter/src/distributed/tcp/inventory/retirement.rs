@@ -62,21 +62,20 @@ impl NodeInventory {
             if let Some(target) = target {
                 // A superseded subsystem that waits for the deferred teardown
                 // can still export a file that is unlinked below: a victim, or
-                // one an earlier retirement left pending.
-                let superseded = inventory.released(|| {
-                    let pending = log.pending_file_retirements();
-                    files
-                        .iter()
-                        .copied()
-                        .chain(pending.iter().map(|entry| entry.start))
-                        .try_for_each(|start| {
-                            target.revoke_unpublished_file(&log.wal_file_path(start))
-                        })
-                });
-                if let Err(error) = superseded {
-                    inventory.set_healthy(false);
-                    return Err(TcpError::component(error));
-                }
+                // one an earlier retirement left pending. Nothing is committed
+                // yet, so a failure leaves the owner healthy for a retry.
+                inventory
+                    .released(|| {
+                        let pending = log.pending_file_retirements();
+                        files
+                            .iter()
+                            .copied()
+                            .chain(pending.iter().map(|entry| entry.start))
+                            .try_for_each(|start| {
+                                target.revoke_unpublished_file(&log.wal_file_path(start))
+                            })
+                    })
+                    .map_err(TcpError::component)?;
                 if let Err(error) = Self::revoke_live_files(inventory, target, epoch, &files) {
                     inventory.set_healthy(false);
                     return Err(error);

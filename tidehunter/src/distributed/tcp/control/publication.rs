@@ -51,6 +51,14 @@ impl ControlContext {
             inventory = self.inventory.lock();
             inventory.active(epoch)?;
         }
+        // Looked up before the pin: a refusal must not leave one behind.
+        let target = match lifecycle.as_mut() {
+            Some(slot) => Some(
+                slot.as_mut()
+                    .ok_or_else(|| TcpError::new("live target not configured"))?,
+            ),
+            None => None,
+        };
         if inventory.live_pins.len() >= crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
         {
             return Err(TcpError::new("live pin capacity reached"));
@@ -92,7 +100,8 @@ impl ControlContext {
             );
         }
         let mut locations = Vec::with_capacity(metadata.len());
-        if exported {
+        let Some(target) = target else {
+            // No export was needed: every binding is published.
             locations.extend(
                 metadata
                     .into_iter()
@@ -100,11 +109,7 @@ impl ControlContext {
                     .map(|((segment, offset, len), binding)| (segment, binding, offset, len)),
             );
             return Ok((token, locations));
-        }
-        let target = lifecycle
-            .as_mut()
-            .and_then(|slot| slot.as_mut())
-            .ok_or_else(|| TcpError::new("live target not configured"))?;
+        };
         for (segment, offset, len) in metadata {
             let binding = if let Some(binding) =
                 inventory.live_archive_binding(segment.generation, segment.file_index)
