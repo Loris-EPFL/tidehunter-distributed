@@ -22,8 +22,8 @@ from pathlib import Path
 
 import store_trial
 
-# A server that takes writes at the rate while a key that failed stays
-# unreadable this long after the kill has come back without it.
+# Garnet without `--recover` takes writes again and has lost its keys: once it
+# has done so this long after the kill, waiting longer shows nothing.
 GONE_AFTER_SECONDS = 180
 DEFAULTS = {
     "write_rate": 10_000, "read_rate": 7_000, "probe_rate": 3_000, "probe_keys": 300,
@@ -53,9 +53,14 @@ SERVER = 0
 OPEN_LIMIT_SECONDS = 900
 STOP_SECONDS = 40
 VERIFY_LIMIT_SECONDS = 1200
+MIGRATION_LIMIT_SECONDS = 600
 TESTS = ("k1-server", "k2-application")
-# What the two tests may take; a case with less time left skips them.
+# What the two tests may take, added to the case's limit.
 EXTRA_SECONDS = 2 * (DEFAULTS["pre_seconds"] + DEFAULTS["recover_limit_seconds"]) + 900
+# A test is not started with less left of the fleet's time, and stops watching
+# while the case can still end in order.
+TEST_SECONDS = 1200
+END_MARGIN_SECONDS = 600
 
 
 def extra_seconds(job):
@@ -177,6 +182,7 @@ def analyze(timeline, events, t_kill, client_killed):
                      **{f"{field}_per_s": round(rate(timeline, field, t_kill + 1, until), 1)
                         for field in ("reads_ok", "reads_failed", "writes_ok", "writes_failed")}}
     return {
+        "probe_keys_still_unreadable": len(failed) - len(back),
         "reads_per_s_before": round(pre["reads_ok"], 1),
         "writes_per_s_before": round(pre["writes_ok"], 1),
         "first_read_s": None if first is None else round(first - t_kill, 2),
@@ -301,6 +307,10 @@ class Test:
         deadline = time.monotonic() + OPEN_LIMIT_SECONDS
         refused = 0
         while True:
+            if self.kind == "tidehunter":
+                # Queue pairs need contiguous memory on the owners, as before
+                # each session of the case.
+                self.hosts.servers_call("compact")
             application = Application(self, self.directory, run)
             while application.alive() and not application.ready():
                 self.tick()
@@ -323,18 +333,28 @@ class Test:
 
     def kill_server(self):
         """K1. Returns what the host action saw."""
-        extra = {}
         if self.kind == "tidehunter":
-            if self.controller.local_mode is not None:
-                return restart_local_owner(self.controller.local_mode, self.job["case_id"], SERVER)
-            import cloud_controller
-            extra = {"unit": cloud_controller.unit_name(self.controller.config, self.job["case_id"],
-                                                        f"storage-{SERVER}"),
-                     "node": str(Path(self.controller.config["fleet"]["data_root"]) / "cells"
-                                 / self.job["case_id"] / f"node-{SERVER}")}
+            return restart_owner(self.controller, self.job, self.hosts, SERVER)
+        extra = {}
         if self.job["store"] == "garnet" and self.settings["garnet_recover"]:
             extra["recover"] = True
         return self.hosts.call(SERVER, "restart_kill", timeout=600, **extra)
+
+    def await_cluster(self, t_kill):
+        """Aerospike moves partitions back to a returned server: what a key
+        holds is settled only when no migration is left."""
+        deadline = time.monotonic() + MIGRATION_LIMIT_SECONDS
+        while True:
+            self.tick()
+            try:
+                self.hosts.call(-1, "cluster", timeout=300)
+            except RuntimeError as error:
+                if time.monotonic() >= deadline:
+                    self.note(f"checked although the cluster is not settled: {error}"[:300])
+                    return
+                continue
+            self.record["cluster_settled_s"] = round(time.time() - t_kill, 1)
+            return
 
     def run(self):
         application = None
@@ -375,6 +395,8 @@ class Test:
                     (self.directory / "acks.bin").read_bytes(), drop, self.since_ns(t_kill))
             self.note(f"first read after {self.record['first_read_s']} s, rates back after "
                       f"{self.record['rates_recovered_s']} s; reading the acknowledged keys")
+            if self.job["store"] == "aerospike":
+                self.await_cluster(t_kill)
             self.record["verify"] = self.verify(run, t_kill)
             found = self.record["verify"]
             self.note(f"{found['keys_checked']} keys checked: {found['missing']} missing, "
@@ -402,11 +424,17 @@ class Test:
             if now - t_kill >= self.settings["recover_limit_seconds"]:
                 self.note("the rates did not come back within the limit")
                 return run
-            if (now - t_kill >= self.settings["gone_after_seconds"]
-                    and found["probe_keys_with_failed_reads"] and found["first_read_s"] is None
+            if (self.job["store"] == "garnet" and not self.settings["garnet_recover"]
+                    and not client_killed
+                    and now - t_kill >= self.settings["gone_after_seconds"]
+                    and found["probe_keys_still_unreadable"]
                     and rate(timeline, "writes_ok", now - 60, now)
                     >= RECOVERED * found["writes_per_s_before"]):
-                self.note("the server takes writes but not one failed key is read again")
+                self.note("the server takes writes again but its keys stay unreadable")
+                return run
+            if (self.controller.local_mode is None
+                    and self.controller.remaining() < END_MARGIN_SECONDS):
+                self.note("the fleet's time ends: stopped watching")
                 return run
             again = None
             if not self.application.alive():
@@ -463,6 +491,18 @@ def injected_losses(log, drop_every, since_ns):
         if at_ns >= since_ns and (version & (1 << 40) - 1) % drop_every == drop_every - 1:
             keys.add(key)
     return len(keys)
+
+
+def restart_owner(controller, job, hosts, index):
+    """SIGKILL the owner of TideHunter's host `index` and start it again."""
+    if controller.local_mode is not None:
+        return restart_local_owner(controller.local_mode, job["case_id"], index)
+    import cloud_controller
+    return hosts.call(
+        index, "restart_kill", timeout=600,
+        unit=cloud_controller.unit_name(controller.config, job["case_id"], f"storage-{index}"),
+        node=str(Path(controller.config["fleet"]["data_root"]) / "cells" / job["case_id"]
+                 / f"node-{index}"))
 
 
 def restart_local_owner(mode, case, index):
@@ -570,10 +610,10 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
         report["settings"] = chosen = settings(job)
         if store_trial.STORES[job["store"]]["kind"] == "single":
             raise ValueError("the single-node engine has no server to restart")
-        if controller.local_mode is None and controller.remaining() < EXTRA_SECONDS:
-            report["skipped"] = f"{controller.remaining():.0f} s are left"
-            return
         for number in range(len(TESTS)):
+            if controller.local_mode is None and controller.remaining() < TEST_SECONDS:
+                report["skipped"] = f"{TESTS[number]}: {controller.remaining():.0f} s are left"
+                break
             test = Test(controller, job, hosts, options, directory / "restart", api_module, number)
             report["tests"].append(test.record)
             try:
@@ -597,6 +637,13 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
                                            {"restart_test": test.record, "settings": chosen})
                 except Exception as error:  # noqa: BLE001 - the receipt holds it too
                     test.note(f"not exported: {error!r}"[:300])
+        if (store_trial.STORES[job["store"]]["kind"] == "tidehunter"
+                and any("error" in test for test in report["tests"])):
+            # An owner a failed test left unhealthy refuses the clean stop the
+            # case ends with: fresh processes take it.
+            report["owners_restarted_after_error"] = [
+                restart_owner(controller, job, hosts, index)["t_ready"]
+                for index in range(len(hosts.servers))]
     except Exception as error:  # noqa: BLE001 - kept with the case
         report["error"] = f"{type(error).__name__}: {error}"[:4000]
         print(f"store-trial {job['case_id']}: restart test failed: {report['error']}", flush=True)

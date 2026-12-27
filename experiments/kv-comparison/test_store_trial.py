@@ -279,6 +279,11 @@ class Memory(unittest.TestCase):
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
 
+    def test_an_arm_without_one_of_its_cells_is_not_chosen_and_stops_nothing(self):
+        rates = {"A1": {"read": 100.0, "write": 100.0}, "A1b": {"read": 100.0},
+                 "A2": {"read": 500.0}, "A3": {"read": 130.0, "write": 130.0}}
+        self.assertEqual(store_trial_case.link_choice(rates), "A3")
+
     def test_the_window_is_the_smallest_with_most_of_the_gain_and_no_longer_tail(self):
         def arm(window, rate, p999):
             return [{"name": f"write-c16-60s-win{window}-r{repeat}", "succeeded": rate * repeat // 2,

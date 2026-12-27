@@ -327,6 +327,12 @@ def reread(controller, job, again, options, floors, directory, environment, each
         if remote and not observed and measuring(directory / "result"):
             arm_check(f"a cell started without the {queues} archive I/O queues")
         each_tick(directory / "result")
+        # A window arm's counters as its first cell starts, beside those at its
+        # end.
+        if (again.get("window_arm") and measuring(directory / "result")
+                and not (start := directory / "result/live-start.prom").is_file()
+                and (live := directory / "result/live.prom").is_file()):
+            start.write_bytes(live.read_bytes())
         if job.get("write_memory") and not raised and measuring(directory / "result"):
             done = len(cells_so_far(directory / "result"))
             if done < len(cells) and writes(cells[done]):
@@ -645,12 +651,17 @@ def arm_record(window, config, directory, found, samples):
 
     remote = config["backend"]["options"]["external_remote_config"] if config else {}
     manifest = text("result/manifest.json")
+    log = text("client.log")
     return {"window_arm": window,
             "asked": {"target_inflight": remote.get("target_inflight"),
                       "max_inflight_bytes": remote.get("live_nvme", {}).get("max_inflight_bytes")},
             "opened": json.loads(manifest)["backend_info"]["configuration"].get("client")
             if manifest else None,
-            "client_log": text("client.log"), "metrics": text("result/metrics.prom"),
+            # The archive queues the client says it opened per owner.
+            "archive_geometry": [line for line in (log or "").splitlines()
+                                 if line.startswith("live archive geometry")],
+            "client_log": log, "metrics": text("result/metrics.prom"),
+            "metrics_at_start": text("result/live-start.prom"),
             "live_metrics": text("result/live.prom"), "cells": found, "host_samples": samples}
 
 
@@ -901,10 +912,13 @@ def link_choice(rates):
     if "A1" not in rates:
         return None
     base = {cell: sum(found) / len(found) for cell, found in
-            ((cell, [rates[arm][cell] for arm in ("A1", "A1b") if arm in rates])
+            ((cell, [rates[arm][cell] for arm in ("A1", "A1b")
+                     if arm in rates and cell in rates[arm]])
              for cell in rates["A1"])}
-    kept = {arm: geometric_mean(found.values()) for arm, found in rates.items()
-            if arm not in ("A1", "A1b") and all(found[cell] >= 0.9 * base[cell] for cell in base)}
+    # An arm without a cell of the base is not compared: it did not finish.
+    kept = {arm: geometric_mean(found[cell] for cell in base) for arm, found in rates.items()
+            if arm not in ("A1", "A1b")
+            and all(cell in found and found[cell] >= 0.9 * base[cell] for cell in base)}
     best = max(kept, key=kept.get, default=None)
     return best if best and kept[best] >= 1.1 * geometric_mean(base.values()) else None
 
@@ -1420,6 +1434,8 @@ def run_case(controller, job, api_module):
         worker_scores = {}
         variant_scores = {}
         link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
+        link_rings = {}
+
         def data_files():
             """Per owner, the WAL files that hold data."""
             root = str(Path(controller.config["fleet"]["data_root"]) / "cells" / job["case_id"])
@@ -1427,7 +1443,6 @@ def run_case(controller, job, api_module):
             if not all(found):
                 raise RuntimeError(f"an owner without a WAL file below {root}: {found}")
             return found
-
         window_cells = {}
         own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
@@ -1496,6 +1511,11 @@ def run_case(controller, job, api_module):
                 if wanted := again.get("server_link"):
                     if wanted == "best-link":
                         wanted = link_settings[chosen_link]
+                        # An arm measured with a client ring of its own carries
+                        # it into the matrix.
+                        if ring := link_rings.get(chosen_link):
+                            receipt.setdefault("client_links", {})["matrix"] = hosts.call(
+                                -1, "link", role="link", **ring)
                     rows = [hosts.call(index, "link", role="link", **wanted)
                             for index in range(len(hosts.servers))]
                     if controller.local_mode is None and any("skipped" in row for row in rows):
@@ -1563,14 +1583,21 @@ def run_case(controller, job, api_module):
                     samples_of, [cell["name"] for cell in found],
                     [hosts.coordinator, *hosts.servers]))
             if window := again.get("window_arm"):
-                run_path = path if (path / "config.json").is_file() else path.with_name(path.name + "-retry")
+                # The session whose cells these are: a refused reopen left the
+                # first directory without them.
+                retry = path.with_name(path.name + "-retry")
+                run_path = retry if retry.is_dir() else path
                 used = run_path / "config.json"
-                try:
-                    controller.export_cell(job["case_id"], run_path.name, 10_000, arm_record(
-                        window, json.loads(used.read_text()) if used.is_file() else None,
-                        run_path, found, samples_of))
-                except Exception as error:
-                    receipt.setdefault("cell_export_errors", []).append(repr(error))
+                record = arm_record(window, json.loads(used.read_text()) if used.is_file() else None,
+                                    run_path, found, samples_of)
+                # Once more before the next reopen: the record is nowhere else
+                # until the case ends.
+                for attempt in (1, 2):
+                    try:
+                        controller.export_cell(job["case_id"], run_path.name, 10_000, record)
+                        break
+                    except Exception as error:
+                        receipt.setdefault("cell_export_errors", []).append(repr(error))
             if failed := sorted({cell["arm_check_failed"] for cell in found
                                  if "arm_check_failed" in cell}):
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = "; ".join(failed)
@@ -1637,6 +1664,7 @@ def run_case(controller, job, api_module):
             if "link_arm" in again and found and sound:
                 arm = again["link_arm"]
                 link_rates[arm], link_settings[arm] = rates_by_cell(found, arm), again["server_link"]
+                link_rings[arm] = again.get("client_link")
                 if stalled(found):
                     stalled_arms.add(arm)
                 receipt["link_rates"] = link_rates
