@@ -31,7 +31,8 @@ enum Stop {
     /// Writes while the covering store runs, which leaves young cells dirty;
     /// the store then retires files and the crash comes after it.
     Written,
-    /// In a pause of a paced save, some cells saved and others not.
+    /// Writes during a pause of a paced save, to cells it saved and cells it
+    /// did not; the save then stores, retires files and the crash comes.
     Pause,
 }
 
@@ -126,6 +127,17 @@ fn verify(db: &Db, model: &mut Model, context: &str) {
     }
 }
 
+/// The key of "s" cell `cell` above the pass's Stop.
+fn past_stop_key(cell: u64) -> Vec<u8> {
+    key((cell << 62) | 1)
+}
+
+fn write_past_stop(db: &Arc<Db>, cell: u64, sequence: u64) {
+    let mut batch = db.write_batch();
+    batch.write(db.ks("s"), past_stop_key(cell), fill_value(sequence));
+    batch.commit().expect("write past the stop");
+}
+
 /// One pass stopped at `stop` with writes there, synced if `certify`, then a
 /// crash of the coordinator and, with `lost`, a power cut of that owner.
 /// Returns the pauses its save started.
@@ -152,10 +164,8 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
     stop_marker(&db);
     // Above the Stop, so the pass moves nothing of them: cells of "s" the
     // save writes, several chunks of them.
-    for cell in 0..4u64 {
-        let mut batch = db.write_batch();
-        batch.write(db.ks("s"), key((cell << 62) | 1), fill_value(cell));
-        batch.commit().expect("write past the stop");
+    for cell in 0..4 {
+        write_past_stop(&db, cell, cell);
     }
     flush_durable(&db);
     let epoch = serving_epoch(&db);
@@ -238,9 +248,22 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
         let _ = entered.try_send(());
         let _ = finished.send(failed);
     });
+    // The values of "s" above the Stop that the crash may leave.
+    let mut past_stop: Vec<(u64, Vec<u64>)> = (0..4).map(|cell| (cell, vec![cell])).collect();
     // A round whose pass does not reach its stop tests nothing.
-    if let Some((parked, resume)) = storing {
+    if matches!(stop, Stop::Written | Stop::Pause) {
+        let (parked, resume) = storing.unwrap_or_else(|| (parked, release.clone()));
         parked.recv_timeout(WAIT).expect("the covering store parks");
+        if matches!(stop, Stop::Pause) {
+            // Cells of "s" are what the save writes in chunks.
+            for (cell, allowed) in &mut past_stop {
+                write_past_stop(&db, *cell, *cell + 10);
+                allowed.push(*cell + 10);
+                if certify {
+                    allowed.remove(0);
+                }
+            }
+        }
         mutate(&db, &mut model, &mut random, CELLS * 2, certify);
         resume.send(()).expect("resume the store");
         assert_eq!(
@@ -249,7 +272,7 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
             "{context}: the pass failed"
         );
         assert!(
-            core.table.large_table().dirty_cells_for_test() > 0,
+            matches!(stop, Stop::Pause) || core.table.large_table().dirty_cells_for_test() > 0,
             "{context}: the store left no written cell dirty"
         );
     } else {
@@ -257,7 +280,7 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
             .recv_timeout(WAIT)
             .unwrap_or_else(|_| panic!("{context}: the pass neither stopped nor ended"));
         match stop {
-            Stop::Copied | Stop::CellFlush(_) | Stop::Pause => assert!(
+            Stop::Copied | Stop::CellFlush(_) => assert!(
                 outcome.try_recv().is_err(),
                 "{context}: the pass ended before its stop"
             ),
@@ -277,6 +300,18 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool, paced: bool)
         let _ = db.wait_for_background_threads_to_finish();
     });
     verify(&db, &mut model, &context);
+    for (cell, allowed) in past_stop {
+        let value = db
+            .get(db.ks("s"), &past_stop_key(cell))
+            .expect("read")
+            .unwrap_or_else(|| panic!("{context}: lost the key past the stop of cell {cell}"));
+        assert!(
+            allowed
+                .iter()
+                .any(|&sequence| value.as_ref() == fill_value(sequence)),
+            "{context}: wrong value past the stop of cell {cell}"
+        );
+    }
     // The next cleanup reclaims from what the images hold.
     mutate(&db, &mut model, &mut random, CELLS * KEYS_PER_CELL, true);
     stop_marker(&db);
@@ -301,6 +336,8 @@ fn cleanup_crash_sweep() {
     let seeds = number("TH_CLEANUP_SEEDS", 1);
     let paced = number("TH_CLEANUP_PACED", 0) == 1;
     for seed in first..first + seeds {
+        // Pauses outside `Stop::Pause`, which `TH_CLEANUP_PACED` must reach.
+        let mut other_pauses = 0;
         for (at, stop) in STOPS.into_iter().enumerate() {
             let owner = (seed as usize + at) % 2;
             for (lost, certify) in [(None, true), (Some(owner), true), (Some(owner), false)] {
@@ -310,8 +347,16 @@ fn cleanup_crash_sweep() {
                     "{stop:?} lost {lost:?} certified {certify} pauses {pauses}: {:?}",
                     started.elapsed()
                 );
+                match stop {
+                    Stop::Pause => assert!(pauses > 0, "seed {seed}: no pause"),
+                    _ => other_pauses += pauses,
+                }
             }
         }
+        assert!(
+            !paced || other_pauses > 0,
+            "seed {seed}: no other paced round paused"
+        );
         eprintln!("cleanup crash sweep: seed {seed} done");
     }
 }

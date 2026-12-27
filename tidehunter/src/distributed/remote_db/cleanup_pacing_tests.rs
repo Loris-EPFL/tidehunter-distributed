@@ -156,9 +156,9 @@ fn a_paced_save_has_at_most_one_chunk_of_flushes_pending() {
 
 #[test]
 fn a_cancel_in_a_pause_stores_and_retires_nothing() {
-    let fixture = paced_fixture();
+    let mut fixture = paced_fixture();
     let db = open(&fixture);
-    lay_out(&db);
+    let values = lay_out(&db);
     let (_, paused) = pace(&db, 1, Duration::from_secs(3600));
     let core = db.remote_for_test().write_core();
     let epoch = serving_epoch(&db);
@@ -179,6 +179,59 @@ fn a_cancel_in_a_pause_stores_and_retires_nothing() {
     );
     assert_eq!(pause_ends(&db, "cancel"), 1);
     core.ensure_healthy().expect("a cancel is no failure");
+    // The next pass finds the re-points written, stores and retires.
+    core.table
+        .save_pace_test()
+        .as_mut()
+        .expect("set above")
+        .busy = false;
+    stored(spawn_pass(&db, &Arc::default()));
+    assert!(
+        !owner_wal_exists(&fixture, 0, epoch, 0),
+        "the file is never retired"
+    );
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    assert_values(&db, &values);
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A checkpoint held across a paced save: the save stores, and the view still
+/// reads the value it was taken at, from the copy.
+#[test]
+fn a_paced_save_under_a_held_checkpoint_stores_and_keeps_its_values() {
+    let fixture = paced_fixture();
+    let db = open(&fixture);
+    let values = lay_out(&db);
+    let core = db.remote_for_test().write_core();
+    let epoch = serving_epoch(&db);
+    let (cut, latch) = core.table.pin_checkpoint();
+    let moved = cell_key(1, 1);
+    put_on(&db, 0, moved, 0x55);
+    flush_durable(&db);
+    let (pauses, _paused) = pace(&db, 1, Duration::ZERO);
+    stored(spawn_pass(&db, &Arc::default()));
+    // Relaxed: the pass ended.
+    assert!(pauses.load(Ordering::Relaxed) > 0, "premise: paced");
+    assert!(!owner_wal_exists(&fixture, 0, epoch, 0), "premise: retired");
+    let ks = db.ks("a");
+    let seen = core
+        .table
+        .get(ks, &key(moved), cut)
+        .expect("checkpoint lookup")
+        .expect("indexed at the checkpoint");
+    let (member, _) = db
+        .remote_for_test()
+        .value_reader()
+        .read_source_record(core.table.shape().ks(ks), &key(moved), seen)
+        .expect("read at the checkpoint");
+    let (_, value) = member.expect("a put");
+    assert_eq!(value.as_ref(), vec![0x11; VALUE], "the checkpoint's value");
+    assert_eq!(value_of(&db, moved), Some(vec![0x55; VALUE]));
+    drop(latch);
+    for &(sequence, byte) in &values {
+        let byte = if sequence == moved { 0x55 } else { byte };
+        assert_eq!(value_of(&db, sequence), Some(vec![byte; VALUE]));
+    }
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
