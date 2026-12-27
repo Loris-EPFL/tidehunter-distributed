@@ -574,6 +574,18 @@ def _redo(store, size, first_missing):
     return size, cases
 
 
+def _garnet_checkpoint():
+    """Garnet's long overwrite once more with the maker's scheduled checkpoint,
+    which cuts the append-only file so that a restart replays little: a fill, one
+    minute of writes, the long overwrite and the recovery tests (Main)."""
+    names = {"write-c64-r1", f"write-c64-{store_trial.LONG_OVERWRITE_SECONDS}s"}
+    cells = [cell for cell in cells_of(4096, "garnet") if cell["name"] in names]
+    # The recovery tests read `max_throughput`; False: no loads.
+    extra = {"settings_override": {"--checkpoint-freq": "300"}, "max_throughput": False,
+             "restart_test": {"garnet_recover": True}}
+    return (("garnet-ckpt", "garnet", keys_of("garnet", 4096), cells, extra, ()),)
+
+
 # Kvrocks' compaction threads, set at run time on the filled data, and more
 # workers than the 4 KiB sweep had.
 TUNE_WORKERS = (128, 192, 256)
@@ -767,6 +779,11 @@ def pinned_cells(store):
 KVROCKS_COMPANIONS = {"rocksdb.max_bytes_for_level_base": str(1024**3),
                       "rocksdb.max_total_wal_size": "3072"}
 KVROCKS_COMPANION_FLEETS = ("kvrocks-large-net", "max-kvrocks", "kvrocks-1k")
+# Under the default, writes pause for seconds. With eight subcompactions no
+# second without a write was seen so far: 6 minutes at 16 KiB, the compaction
+# backlog still rising, and `kvrocks-1k` (KvrocksBlob). Rows run with it carry
+# `-sub8` in their case's name.
+KVROCKS_SUBCOMPACTIONS = {"rocksdb.max_subcompactions": "8"}
 KVROCKS_OVERWRITE_SECONDS = 600
 
 
@@ -915,11 +932,12 @@ def _big_singles(store):
 
 def _big_value_files():
     """Kvrocks with value files on at 16 and 64 KiB, every cell as
-    `kvrocks-large-net` runs them with value files off."""
+    `kvrocks-large-net` runs them with value files off, with eight
+    subcompactions."""
     return tuple(
-        (label, store, keys, cells,
+        (f"{label}-sub8", store, keys, cells,
          {**extra, "settings_override": {**_big_settings(store, extra["value_size"]),
-                                         **KVROCKS_COMPANIONS}}, more)
+                                         **KVROCKS_COMPANIONS, **KVROCKS_SUBCOMPACTIONS}}, more)
         for label, store, keys, cells, extra, more in _large_net(("kvrocks-blob",))[1]())
 
 
@@ -931,27 +949,30 @@ def _kvrocks_writes_check():
     names = {"write-c16", "write-c64", f"write-c64-{store_trial.LONG_OVERWRITE_SECONDS}s"}
     cells = [found for found in cells_of(4096, "kvrocks")
              if re.sub(r"-r\d+$", "", found["name"]) in names]
-    extra = {"value_size": 4096, "settings_override": dict(KVROCKS_COMPANIONS)}
+    # `extra` replaces the job's settings: eight subcompactions belong in it too.
+    extra = {"value_size": 4096,
+             "settings_override": {**KVROCKS_COMPANIONS, **KVROCKS_SUBCOMPACTIONS}}
     return (("kvrocks-4k-check", "kvrocks", keys_of("kvrocks", 4096), cells, extra, ()),)
 
 
-def _kvrocks_subcompactions():
-    """The 16 KiB writes of `kvrocks-large-net` once more with eight
+def _kvrocks_subcompactions(size=LARGE_SIZES[0]):
+    """The writes of `kvrocks-large-net` at `size` once more with eight
     subcompactions per compaction, values in the tree (Main)."""
-    size = LARGE_SIZES[0]
     names = {"write-c16", "write-c16-b16"}
     cells = [found for found in cells_of(size, "kvrocks")
              if re.sub(r"-r\d+$", "", found["name"]) in names]
     extra = {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "net_samples": True,
              "settings_override": {**_big_settings("kvrocks", size), **KVROCKS_COMPANIONS,
-                                   "rocksdb.max_subcompactions": "8"}}
+                                   **KVROCKS_SUBCOMPACTIONS}}
     return (("kvrocks-sub8", "kvrocks", keys_of("kvrocks", size), cells, extra, ()),)
 
 
 BIG_CLIENT_CASES = {"max-aerospike": lambda: _big_singles("aerospike"),
                     "max-garnet": lambda: _big_singles("garnet"),
                     "max-kvrocks": _kvrocks_subcompactions,
-                    "max-kvrocks-blob": _big_value_files}
+                    "max-kvrocks-blob": lambda: _big_value_files()
+                                                + _kvrocks_subcompactions(LARGE_SIZES[1])
+                                                + store_trial_max.hot_key_job(keys_of)}
 # The further cases of each fleet: the big client's and, on the small one,
 # Kvrocks' check beside its 1 KiB rows.
 for _name, _added in {**BIG_CLIENT_CASES, "kvrocks-1k": _kvrocks_writes_check}.items():
@@ -1283,6 +1304,10 @@ def _tidehunter_final(selection):
 CUSTOM_CASES["tidehunter-final"] = (
     4096, lambda: (("tidehunter-final", "tidehunter", keys_of("tidehunter", 4096), [], {}, ()),))
 CUSTOM_FLEET_FIELDS["tidehunter-final"] = dict(NET_FIELDS)
+# Last, so that no other fleet's window number moves. The model charges a store
+# its whole matrix; this case runs two cells. The window holds the case's limit.
+CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
+CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
 
 
 def custom_jobs(selection, name):
@@ -1296,6 +1321,8 @@ def custom_jobs(selection, name):
         # A tuning case has no cells of its own: its sweep brings them.
         if name.endswith("-tuned"):
             label = f"{label}-tuned"
+        if name == "kvrocks-1k":
+            label = f"{label}-sub8"
         job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
                                         cells or [store_trial.RECENT_READ])
         if name.removesuffix("-tuned").removesuffix("-net") in SIZE_CASES:
@@ -1308,6 +1335,8 @@ def custom_jobs(selection, name):
             job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
         if name in KVROCKS_COMPANION_FLEETS and store == "kvrocks":
             job["settings_override"] = {**job["settings_override"], **KVROCKS_COMPANIONS}
+        if name == "kvrocks-1k":
+            job["settings_override"] = {**job["settings_override"], **KVROCKS_SUBCOMPACTIONS}
         if name in NET_PINNED_FLEETS:
             job["client_cpus"] = NET_CLIENT_CPUS
             job["clients"] = 1
@@ -1323,6 +1352,9 @@ def custom_jobs(selection, name):
         if job.get("restart_test"):
             import store_trial_restart
             job["case_limit_seconds"] += store_trial_restart.extra_seconds(job)
+        if job.get("default_rewrite"):
+            import store_trial_rewrite
+            job["case_limit_seconds"] += store_trial_rewrite.EXTRA_SECONDS
         if name == "tikv-large" and not jobs:
             import tikv_two
             job = tikv_two.sweep(job, tikv_two.SIZE_VARIANTS)

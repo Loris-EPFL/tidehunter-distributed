@@ -1,6 +1,6 @@
 //! Retries of calls a server refused as busy without applying them: Aerospike's
-//! `DeviceOverload` and TiKV's `ServerIsBusy`. An outcome that is unknown is
-//! never retried. The wait is part of the refused call's latency.
+//! `DeviceOverload` and `KeyBusy` and TiKV's `ServerIsBusy`. An outcome that is
+//! unknown is never retried. The wait is part of the refused call's latency.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},

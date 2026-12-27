@@ -143,6 +143,16 @@ class OwnersNotStopped(unittest.TestCase):
             self.run_case(temporary, restart_test=False, forbidden="cleanup incomplete")
 
 
+class Completeness(unittest.TestCase):
+    def test_a_part_without_a_check_or_a_test_is_incomplete(self):
+        checked = {"verify": {"missing": 0}}
+        self.assertEqual(restart.status([checked, checked]), "complete")
+        self.assertIn("k1-server: the verify client refused",
+                      restart.status([{"error": "the verify client refused"}, checked]))
+        self.assertIn("k2-application: no check", restart.status([checked, {}]))
+        self.assertIn("k2-application: not run", restart.status([checked]))
+
+
 class Settings(unittest.TestCase):
     def test_a_fleet_changes_nothing_but_the_injection_and_garnets_flag(self):
         self.assertEqual(restart.settings({"restart_test": True}), restart.DEFAULTS)

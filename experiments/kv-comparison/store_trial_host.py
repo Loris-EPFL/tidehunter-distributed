@@ -28,6 +28,7 @@ import local
 import store_trial
 import store_trial_max_sample
 import store_trial_restart
+import store_trial_rewrite
 import valkey_group
 
 LABEL = "io.tidehunter.store-trial"
@@ -938,7 +939,7 @@ def writes_memory(request):
 
 
 ACTIONS = {"max_sample": store_trial_max_sample.sample,
-           "restart_kill": store_trial_restart.restart_kill,
+           "restart_kill": store_trial_restart.restart_kill, "disk": store_trial_rewrite.disk,
            "images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,

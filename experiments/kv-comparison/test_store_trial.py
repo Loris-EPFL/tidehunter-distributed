@@ -21,6 +21,7 @@ import store_trial
 import two_clients
 import store_trial_case
 import store_trial_max
+import store_trial_rewrite
 import shipped_images
 import store_trial_host
 from observability import campaign_monitor
@@ -685,6 +686,7 @@ def fake_host(argv, **_):
         "activity": {"connections": None, "threads": {}, "cpu_busy": 1.0},
         "memory": {"off": True},
         "net": {},
+        "disk": {"used_bytes": 0, "total_bytes": 3 * 10**12, "free_bytes": 3 * 10**12},
     }
     return json.dumps(answers.get(operation, {}))
 
@@ -789,16 +791,99 @@ class ControllerPath(unittest.TestCase):
                         controller = FleetController(Path(temporary), fleet["selection"], job)
                         receipt = store_trial_case.run_case(controller, dict(job), cloud_controller)
                         self.assertEqual(receipt["status"], "completed")
+                        if job.get("default_rewrite"):
+                            found = receipt["default_rewrite"]
+                            self.assertEqual((found.get("error"), found["servers_down"]), (None, []))
+                            self.assertEqual(len(found["rewrites"]), 6)
+                            self.assertEqual([cell["name"] for cell in found["cells"]],
+                                             [store_trial_rewrite.CELL])
 
 
 def fake_config_command(values):
-    """`CONFIG SET` and `CONFIG GET` of one server."""
-    def request(endpoint, _config, operation, name, value=None):
+    """`CONFIG SET`, `CONFIG GET` and a finished log rewrite of one server."""
+    def request(endpoint, command, operation=None, name=None, value=None):
+        if command == "INFO":
+            return ("aof_rewrite_in_progress:0\naof_last_bgrewrite_status:ok\n"
+                    "aof_current_size:1\n")
+        if command in ("PING", "BGREWRITEAOF"):
+            return "OK"
         if operation == "SET":
             values[endpoint, name] = str(value)
             return "OK"
-        return [name, values[endpoint, name]]
+        return [name, values.get((endpoint, name), "0")]
     return request
+
+
+class RewriteRoom(unittest.TestCase):
+    def test_a_write_cell_that_could_fill_a_disk_rewrites_the_logs_first(self):
+        job = {"case_id": "c", "keys": 87_890_625, "value_size": 4096, "default_rewrite": True}
+        total = 3000 * 1024**3
+
+        class Hosts:
+            servers = [1, 2, 3]
+
+            def __init__(self, used):
+                self.used = used
+
+            def call(self, _index, _operation):
+                return {"used_bytes": self.used[0], "total_bytes": total,
+                        "free_bytes": total - self.used[0]}
+
+        def rewrite(endpoint, _tick):
+            used[0] = after[0]
+            return {"endpoint": endpoint}
+
+        for before, after, cell, expected, rewritten in (
+                # Room for the cell at the link's rate: nothing is done.
+                (total // 2, None, 30, True, False),
+                (int(total * 0.8), [total // 10], 60, True, True),
+                # A rewrite that frees nothing: the cell is not run.
+                (int(total * 0.88), [int(total * 0.88)], 60, False, True)):
+            used, record = [before], {}
+            with mock.patch.object(store_trial_rewrite, "rewrite", rewrite):
+                found = store_trial_rewrite.make_room(Hosts(used), job, ["a", "b"], cell,
+                                                      lambda: None, record)
+            self.assertEqual((found, "room_rewrites" in record), (expected, rewritten))
+
+    def test_an_unreachable_process_skips_the_step_and_nothing_else(self):
+        job = {"case_id": "c", "backend": "valkey_rdma", "default_rewrite": True}
+        asked, receipt = [], {}
+
+        def request(endpoint, *args):
+            asked.append(endpoint)
+            raise OSError("connection refused")
+
+        api = mock.Mock(SafetyError=cloud_controller.SafetyError)
+        with mock.patch.object(store_trial_rewrite.industry_service, "request", request):
+            store_trial_rewrite.admit(job, None, {"nodes": ["10.0.0.2:6480"]}, api, receipt)
+        # The admin port is the server's TCP port beside its RDMA port.
+        self.assertEqual(asked, ["10.0.0.2:6479"])
+        self.assertIn("connection refused", receipt["default_rewrite"]["skipped"])
+        self.assertIsNone(job["default_rewrite"])
+
+        # Its write cells stay guarded: no rewrite is tried, and a cell that
+        # could fill a disk is not run.
+        class Hosts:
+            servers = [1]
+
+            def call(self, *_):
+                return {"used_bytes": used, "total_bytes": 3000 * 1024**3}
+
+        job.update(keys=87_890_625, value_size=4096)
+        with mock.patch.object(store_trial_rewrite, "rewrite", side_effect=AssertionError):
+            for used, expected in ((0, True), (2900 * 1024**3, False)):
+                self.assertEqual(store_trial_rewrite.make_room(
+                    Hosts(), job, ["a"], 30, lambda: None, {}), expected)
+
+    def test_a_full_disk_stops_the_cell(self):
+        class Hosts:
+            servers = [1]
+
+            def call(self, *_):
+                return {"used_bytes": 91, "total_bytes": 100}
+
+        with self.assertRaisesRegex(RuntimeError, "91% full"):
+            store_trial_rewrite.DiskGuard(Hosts())()
 
 
 class LaunchableFleets(unittest.TestCase):

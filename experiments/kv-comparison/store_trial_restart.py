@@ -61,9 +61,9 @@ OPEN_LIMIT_SECONDS = 900
 STOP_SECONDS = 40
 VERIFY_LIMIT_SECONDS = 1200
 MIGRATION_LIMIT_SECONDS = 600
+# Stores whose servers form a cluster: their verify client needs every link.
+CLUSTER_KINDS = ("aerospike", "garnet", "valkey", "kvrocks")
 TESTS = ("k1-server", "k2-application")
-# What the two tests may take, added to the case's limit.
-EXTRA_SECONDS = 2 * (DEFAULTS["pre_seconds"] + DEFAULTS["recover_limit_seconds"]) + 900
 # A test is not started with less left of the fleet's time, and stops watching
 # while the case can still end in order.
 TEST_SECONDS = 1200
@@ -71,14 +71,16 @@ END_MARGIN_SECONDS = 600
 
 
 def extra_seconds(job):
-    return EXTRA_SECONDS
+    """What the two tests may take, added to the case's limit."""
+    chosen = settings(job)
+    return 2 * (chosen["pre_seconds"] + chosen["recover_limit_seconds"]) + 900
 
 
 def settings(job):
     found = job["restart_test"] if isinstance(job["restart_test"], dict) else {}
     if set(found) - set(DEFAULTS):
         raise ValueError(f"unknown settings of the recovery test: {sorted(set(found) - set(DEFAULTS))}")
-    if set(found) - {"garnet_recover", "drop_every"} and "test_limits" not in job:
+    if set(found) - {"garnet_recover", "drop_every", "recover_limit_seconds"} and "test_limits" not in job:
         raise ValueError("only a rehearsal changes the recovery test")
     return {**DEFAULTS, **found}
 
@@ -365,9 +367,14 @@ class Test:
         return self.hosts.call(SERVER, "restart_kill", timeout=600, **extra)
 
     def await_cluster(self, t_kill):
-        """Aerospike moves partitions back to a returned server: what a key
-        holds is settled only when no migration is left."""
-        deadline = time.monotonic() + MIGRATION_LIMIT_SECONDS
+        """A returned server answers before it is a member again: the verify
+        client connects only when every server sees every other with its link
+        up, and Aerospike moves partitions back before what a key holds is
+        settled. The time until then is recovery time, within the recovery
+        limit (Aerospike's migration within its own)."""
+        limit = (MIGRATION_LIMIT_SECONDS if self.kind == "aerospike"
+                 else max(60, t_kill + self.settings["recover_limit_seconds"] - time.time()))
+        deadline = time.monotonic() + limit
         while True:
             self.tick()
             try:
@@ -419,7 +426,7 @@ class Test:
                     (self.directory / "acks.bin").read_bytes(), drop, self.since_ns(t_kill))
             self.note(f"first read after {self.record['first_read_s']} s, rates back after "
                       f"{self.record['rates_recovered_s']} s; reading the acknowledged keys")
-            if self.job["store"] == "aerospike":
+            if self.kind in CLUSTER_KINDS:
                 self.await_cluster(t_kill)
             self.record["verify"] = self.verify(run, t_kill)
             found = self.record["verify"]
@@ -627,6 +634,14 @@ def restart_kill(request):
             **({"command": command} if command else {})}
 
 
+def status(tests):
+    """`complete` only if both tests ran and each checked the acknowledged keys."""
+    missing = [f"{name}: {test.get('error', 'no check of the keys')}"
+               for name, test in zip(TESTS, tests) if "error" in test or "verify" not in test]
+    missing += [f"{name}: not run" for name in TESTS[len(tests):]]
+    return f"INCOMPLETE: {'; '.join(missing)}"[:1000] if missing else "complete"
+
+
 def run(controller, job, hosts, options, directory, api_module, receipt):
     """Both tests at the end of a case. Nothing raises: the case's cells were
     checked before, and a failure here is kept with the case."""
@@ -679,3 +694,6 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
     except Exception as error:  # noqa: BLE001 - kept with the case
         report["error"] = f"{type(error).__name__}: {error}"[:4000]
         print(f"store-trial {job['case_id']}: restart test failed: {report['error']}", flush=True)
+    report["status"] = status(report["tests"])
+    if report["status"] != "complete":
+        print(f"store-trial {job['case_id']}: restart test {report['status']}", flush=True)

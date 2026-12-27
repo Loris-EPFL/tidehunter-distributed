@@ -163,7 +163,9 @@ STORES = {
                   "atomic_batches": False, "reply_after": _PROCESS_MEMORY},
     # A reference in memory: a smaller data set, more memory per server.
     "valkey": {"kind": "valkey", "chart": "memory", "settings": _VALKEY, "reference": True,
-               "memory_mib": 205 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
+               # `appendfsync everysec`: the reply leaves before the append-only
+               # file's buffer need have reached the kernel.
+               "memory_mib": 205 * 1024, "atomic_batches": False, "reply_after": _PROCESS_MEMORY},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
