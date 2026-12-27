@@ -919,6 +919,74 @@ for _name, _store in LARGE_SINGLE_FLEETS.items():
 store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 
 
+# The gain fleet (Main): what the next engine revision's candidates are worth,
+# on one fill on the small client, in this order so that no measurement moves
+# the data of an earlier one:
+#   1. grouped reads of the data as filled;
+#   2. relocation free to reclaim all it can, with overwrites of a junk range
+#      only (a pass acts only on writes newer than its cut), until no WAL file
+#      of the fill is left, or `GAIN_MOVE_SESSIONS` sessions;
+#   3. the same grouped reads, every key read back first;
+#   4. reads under 3 and 1024 mapped index files (#728);
+#   5. the page-write window pick (#727), relocation off;
+#   6. the long overwrite with relocation at 8 and at 2 index flush threads;
+#   7. a read of every key.
+GAIN_GROUPS = (16, 64)
+GAIN_MOVE_SESSIONS = 6
+GAIN_MOVE_SECONDS = 300
+GAIN_JUNK_KEYS = 10_000
+GAIN_FLUSHERS = (8, 2)
+# Long enough for at least six relocation steps at one every 90 s.
+GAIN_FLUSHER_SECONDS = 720
+
+
+def _tidehunter_gain():
+    return (("tidehunter-gain", "tidehunter", keys_of("tidehunter", 4096),
+             [store_trial.RECENT_READ], {"gain": True}, ()),)
+
+
+def _gain_sessions(job):
+    cell = store_trial._cell
+    plain = {"archive_io_queues": None, "relocation": None}
+    measure = {**plain, "unverified": True}
+    relocating = {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0}
+
+    def named(cells, queues, repeats=(1, 2)):
+        return [{**found, "name": f"{found['name']}-{queues}-r{repeat}"}
+                for repeat in repeats for found in cells]
+
+    def grouped(queues):
+        return {**plain, "queues": queues, "client_reads": True,
+                "cells": named([_grouped(size) for size in GAIN_GROUPS], queues)}
+
+    first = (job["keys"] - GAIN_JUNK_KEYS) // store_trial.GROUP_KEYS * store_trial.GROUP_KEYS
+    junk = {**cell("write", 16, GAIN_MOVE_SECONDS), "key_range": [first, job["keys"]]}
+    move = [{**measure, "queues": f"move{number}", "relocation": relocating, "move": True,
+             "options": {"relocation_max_reclaim_pct": 100},
+             "cells": [{**junk, "name": f"{junk['name']}-move{number}"}]}
+            for number in range(1, GAIN_MOVE_SESSIONS + 1)]
+    reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
+    maps = [{**measure, "queues": arm, "index_maps": bound, "client_reads": True,
+             "cells": named(reads, arm)}
+            for arm, bound in INDEX_MAP_ARMS]
+    long = cell("write", 64, GAIN_FLUSHER_SECONDS)
+    flushers = [{**measure, "queues": f"flushers{count}", "relocation": relocating,
+                 "engine_flushers": count,
+                 "cells": [{**long, "name": f"{long['name']}-flushers{count}"}]}
+                for count in GAIN_FLUSHERS]
+    job["rereads"] = [grouped("before"), *move, grouped("after"), *maps,
+                      *window_pick_sessions(), *flushers,
+                      {**plain, "queues": "readback", "cells": [cell("read", 16, 30)]}]
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
+                                     for again in job["rereads"])
+
+
+CUSTOM_CASES["tidehunter-gain"] = (4096, _tidehunter_gain)
+# Expected about 2 h; the launcher holds a fleet for its reservation at most.
+CUSTOM_FLEET_FIELDS["tidehunter-gain"] = {"reservation_hours": 3}
+
+
 # `(target_inflight, archive_io_queues)` from `tidehunter-window`, for the
 # repeats labelled with them and for TideHunter's small sizes; `None` until it
 # has shown more than 10% on writes or reads (Main).
@@ -1219,6 +1287,8 @@ def custom_jobs(selection, name):
             _fq_session(job)
         if job.get("window_steps"):
             _window_steps(job)
+        if job.get("gain"):
+            _gain_sessions(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})

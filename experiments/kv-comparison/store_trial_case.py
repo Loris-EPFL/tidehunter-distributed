@@ -1413,6 +1413,14 @@ def run_case(controller, job, api_module):
         worker_scores = {}
         variant_scores = {}
         link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
+        def data_files():
+            """Per owner, the WAL files that hold data."""
+            root = str(Path(controller.config["fleet"]["data_root"]) / "cells" / job["case_id"])
+            found = [row["files"] for row in hosts.servers_call("wal_files", root=root)]
+            if not all(found):
+                raise RuntimeError(f"an owner without a WAL file below {root}: {found}")
+            return found
+
         window_cells = {}
         own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
@@ -1434,6 +1442,12 @@ def run_case(controller, job, api_module):
             if (bound := again.get("index_maps")) is not None:
                 again = {**again, "remote_overrides": {**again.get("remote_overrides", {}),
                                                        "index": {"max_index_maps": bound}}}
+            if again.get("move"):
+                # The WAL files of the fill: what no session before this one wrote.
+                if "move" not in receipt:
+                    receipt["move"] = {"files_before": data_files(), "sessions": 0}
+                elif not any(receipt["move"]["files_left"]):
+                    continue
             path = directory / f"reread-a{again['queues']}"
             if (variant := again.get("server_settings")) is not None:
                 if variant == "best-variant":
@@ -1582,6 +1596,17 @@ def run_case(controller, job, api_module):
             cells += found
             planned += [cell["name"] for cell in found]
             sound = not (over or failed)
+            if again.get("move"):
+                left = [sorted(set(old) & set(new)) for old, new
+                        in zip(receipt["move"]["files_before"], data_files())]
+                receipt["move"].update(files_left=left, sessions=receipt["move"]["sessions"] + 1)
+                print(f"store-trial {job['case_id']}: {sum(map(len, left))} WAL files of the fill "
+                      f"left after {again['queues']}", flush=True)
+            if again.get("relocation") and (metrics := path / "result/live.prom").is_file():
+                # The counter starts at zero in every session.
+                receipt.setdefault("relocation_steps", {})[path.name] = next(
+                    (int(line.split()[1]) for line in metrics.read_text().splitlines()
+                     if line.startswith("relocation_stripes ")), None)
             if window and sound:
                 window_cells.setdefault(window, []).extend(found)
             if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found and sound:

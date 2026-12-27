@@ -494,12 +494,12 @@ class Admission(unittest.TestCase):
         self.assertEqual(spec["hard_deadline_seconds"], 3 * 3600)
         tidehunter = jobs[0]
         # Reads right after the overwrites, then the read pair after a reopen with
-        # the engine's eight archive queues and with four.
+        # the engine's sixteen archive queues and with four.
         self.assertEqual([cell["name"] for cell in tidehunter["cells"][-2:]],
                          ["write-c64", "read-c64-after-writes"])
         self.assertEqual([(again["archive_io_queues"], [cell["name"] for cell in again["cells"]])
                           for again in tidehunter["rereads"]],
-                         [(None, ["read-c64-a8", "read-c16-b16-a8"]),
+                         [(None, ["read-c64-a16", "read-c16-b16-a16"]),
                           (4, ["read-c64-a4", "read-c16-b16-a4"])])
         self.assertEqual(cloud_campaign.active_owner_count(tidehunter), 3)
         json.dumps(jobs)
@@ -853,6 +853,69 @@ class FleetImages(unittest.TestCase):
                                     "memory_mib": 1024, "settings": {}, "wrong_settings": {}})
                                 self.assertTrue(set(argv) & set(host.images),
                                                 f"{store} {role} runs an image the host lacks: {argv}")
+
+
+class GainController(FleetController):
+    def prepare_tide(self, job, directory):
+        """The remote options every TideHunter session is derived from."""
+        return {"external_remote_config": {"live_nvme": {}}, "engine": {}}
+
+
+class GainCaseTest(unittest.TestCase):
+    def test_the_move_stops_once_no_file_of_the_fill_is_left_and_the_arms_run_without_relocation(self):
+        job, = next_fleet_campaign.fleet_cells("fair_store_matrix_tidehunter-gain")
+        listings, sessions = [], []
+
+        def host(argv, **kwargs):
+            if argv[-2] == "wal_files":
+                listings.append(1)
+                # One listing asks the three owners: the fill's files are listed
+                # before the move and after its first session, and are gone after
+                # the second.
+                return json.dumps({"files": ["wal_0"] if len(listings) <= 6 else ["wal_1"]})
+            return fake_host(argv, **kwargs)
+
+        def client(controller, job, config, directory, *rest):
+            sessions.append((directory.name, config["backend"]["options"]))
+            fake_client(controller, job, config, directory, *rest)
+            # What the client of a window arm says it opened with.
+            (directory / "client.log").write_text("")
+            manifest = json.loads((directory / "result/manifest.json").read_text())
+            opened = config["backend"]["options"]["external_remote_config"].get("target_inflight")
+            manifest["backend_info"]["configuration"]["client"] = {"target_inflight": opened}
+            (directory / "result/manifest.json").write_text(json.dumps(manifest))
+
+        with (tempfile.TemporaryDirectory() as temporary,
+              mock.patch.object(cloud_controller, "command", host),
+              mock.patch.object(cloud_controller, "guarded", lambda path, *_, **__: Path(path)),
+              mock.patch.object(cloud_controller, "case_owner_job", lambda *_: {}),
+              mock.patch.object(store_trial_case, "run_client", client),
+              mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
+              mock.patch.object(store_trial_case.time, "sleep", lambda _: None)):
+            FAKE_VALUE_SIZE[0] = job["value_size"]
+            controller = GainController(Path(temporary), job["selection"], job)
+            try:
+                store_trial_case.run_case(controller, dict(job), cloud_controller)
+            except RuntimeError:
+                pass  # the fake client's results may fail the case's last checks
+            receipt = json.loads(
+                (Path(temporary) / "cases" / job["case_id"] / "receipt.json").read_text())
+        names = [name.removeprefix("reread-a") for name, _ in sessions]
+        arms = [name for name in names if name.startswith("win")]
+        self.assertEqual([name for name in names if name.startswith(("before", "move", "after"))],
+                         ["before", "move1", "move2", "after"])
+        self.assertEqual(receipt["move"]["sessions"], 2)
+        self.assertEqual(sum(map(len, receipt["move"]["files_left"])), 0)
+        self.assertEqual(len(arms), 12)
+        self.assertLess(names.index("after"), names.index(arms[0]))
+        for name, options in zip(names, (options for _, options in sessions)):
+            relocating = name.startswith(("move", "flushers"))
+            self.assertEqual("relocation" in options, relocating, name)
+        flushers = {name: options["engine"]["flushers"] for name, options in
+                    zip(names, (options for _, options in sessions))
+                    if name.startswith("flushers")}
+        self.assertEqual(flushers, {"flushers8": 8, "flushers2": 2})
+        self.assertEqual(names[-1], "readback")
 
 
 if __name__ == "__main__":

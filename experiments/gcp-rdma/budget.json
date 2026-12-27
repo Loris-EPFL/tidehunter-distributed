@@ -79,6 +79,7 @@
    "fair_store_matrix_max-kvrocks-blob": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_max-valkey": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_max-tikv": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
+   "fair_store_matrix_tidehunter-gain": "Approved by Main (2026-12-27), launch only on Main's GO: what the next engine revision's candidates are worth, about USD 31, ceiling 48. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_kvrocks-large": "Approved by Main for the user (2026-12-26): kvrocks-large, other value sizes. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
    "fair_store_matrix_tikv-1k": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_tikv-256": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
@@ -346,6 +347,10 @@
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_max-tikv": {
+    "cap_usd": 3000.0,
+    "watch_stop_usd": 3000.0
+   },
+   "fair_store_matrix_tidehunter-gain": {
     "cap_usd": 3000.0,
     "watch_stop_usd": 3000.0
    },

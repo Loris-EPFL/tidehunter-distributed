@@ -367,7 +367,8 @@ def trial_cells():
 # many I/O queues per owner: the engine's default on RDMA, and half of it. A
 # session reads what it wrote itself over the write queues, so each count is
 # measured after a reopen.
-DEFAULT_ARCHIVE_IO_QUEUES = 8
+# 16 since #725, which this branch's engine has.
+DEFAULT_ARCHIVE_IO_QUEUES = 16
 COMPARED_ARCHIVE_IO_QUEUES = (DEFAULT_ARCHIVE_IO_QUEUES, 4)
 
 
