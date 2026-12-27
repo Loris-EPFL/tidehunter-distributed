@@ -698,11 +698,7 @@ CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name
 
 # 16M keys of 4 KiB: the fill and each step's read-back stay short.
 LOSS_KEYS = 16_000_000
-# The model charges a store its whole matrix; this case runs two cells. The
-# window holds the case's limit (the fill at its floor and a slow recovery).
-CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 4}
-CUSTOM_CASES = {"garnet-ckpt": (4096, _garnet_checkpoint),
-                "kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
+CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
                 "valkey-tcp": (4096, _valkey_tcp),
                 "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune("kvrocks")),
@@ -1215,6 +1211,10 @@ def _tidehunter_final(selection):
 CUSTOM_CASES["tidehunter-final"] = (
     4096, lambda: (("tidehunter-final", "tidehunter", keys_of("tidehunter", 4096), [], {}, ()),))
 CUSTOM_FLEET_FIELDS["tidehunter-final"] = dict(NET_FIELDS)
+# Last, so that no other fleet's window number moves. The model charges a store
+# its whole matrix; this case runs two cells. The window holds the case's limit.
+CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
+CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 4}
 
 
 def custom_jobs(selection, name):
