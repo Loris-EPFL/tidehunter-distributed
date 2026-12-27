@@ -19,6 +19,7 @@ import gcp_image
 import store_matrix
 import store_trial
 import store_trial_case
+import store_trial_max
 import shipped_images
 import store_trial_host
 from observability import campaign_monitor
@@ -733,6 +734,8 @@ class FleetController:
 
 class ControllerPath(unittest.TestCase):
     def test_every_case_of_every_launched_fleet_reaches_its_end(self):
+        # The stand-in client of the max-throughput loads; it imports this module.
+        from test_store_trial_max import StandInProcess
         fleets = [next_fleet_campaign.FLEET_BY_KEY["m07"],
                   *(fleet for fleet in next_fleet_campaign.CUSTOM_FLEETS
                     # The distributed TideHunter needs its owners.
@@ -748,6 +751,7 @@ class ControllerPath(unittest.TestCase):
                           mock.patch.object(cloud_controller, "case_owner_job", lambda *_: {}),
                           mock.patch.object(store_trial_case, "run_client", fake_client),
                           mock.patch.object(store_trial_case, "run_two_clients", fake_client),
+                          mock.patch.object(store_trial_max, "Process", StandInProcess),
                           mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
                           mock.patch.object(store_trial_case.aerospike_store, "apply", lambda *_: None),
                           mock.patch.object(store_trial_case.industry_service, "request",

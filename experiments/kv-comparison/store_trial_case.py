@@ -1665,6 +1665,8 @@ def run_case(controller, job, api_module):
                 controller, job, hosts,
                 final_options(options, settings) if isinstance(settings, dict) else options,
                 directory, api_module, receipt)
+        if max_run:
+            max_run.verdict()
         receipt["status"] = "completed"
     except BaseException as error:
         failure = error

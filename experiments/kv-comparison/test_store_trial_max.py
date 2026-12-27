@@ -1,5 +1,6 @@
 """The rule of the max-throughput loads, the numbers it is fed, and a case that
 runs them through the controller with stand-in clients."""
+import json
 import tempfile
 import time
 import unittest
@@ -247,11 +248,21 @@ class StandInProcess:
         pass
 
 
+class FailingProcess(StandInProcess):
+    """A client that ends before its first gate, as a missing binary does."""
+
+    def _gate(self):
+        self.code = 127
+
+
 class CaseTest(unittest.TestCase):
-    def test_a_case_keeps_its_cells_and_measures_reads_before_writes(self):
+    def run_aerospike(self, process):
+        """The `max-aerospike` case through the controller with `process` as its
+        clients; returns the case's receipt as written."""
         job, = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
                     for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
                     if fleet["key"].endswith("max-aerospike"))
+        job = {key: value for key, value in job.items() if key != "restart_test"}
         StandInProcess.started = []
         with (tempfile.TemporaryDirectory() as temporary,
               mock.patch.object(cloud_controller, "command", case_test.fake_host),
@@ -263,10 +274,25 @@ class CaseTest(unittest.TestCase):
               mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
               mock.patch.object(store_trial_case.aerospike_store, "apply", lambda *_: None),
               mock.patch.object(store_trial_case.time, "sleep", lambda _: None),
-              mock.patch.object(max_test, "Process", StandInProcess)):
+              mock.patch.object(max_test, "Process", process)):
             case_test.FAKE_VALUE_SIZE[0] = job["value_size"]
             controller = case_test.FleetController(Path(temporary), job["selection"], job)
-            receipt = store_trial_case.run_case(controller, dict(job), cloud_controller)
+            written = Path(temporary) / "cases" / job["case_id"] / "receipt.json"
+            try:
+                store_trial_case.run_case(controller, dict(job), cloud_controller)
+            except RuntimeError:
+                pass  # the receipt says what failed
+            return job, json.loads(written.read_text())
+
+    def test_a_case_whose_loads_never_ran_keeps_its_cells_and_fails(self):
+        _, receipt = self.run_aerospike(FailingProcess)
+        self.assertTrue(receipt["cells"])
+        self.assertEqual(receipt["status"], "failed")
+        self.assertIn("no maximum of get1", receipt["error"])
+        self.assertIn("no read of every key after the writes", receipt["error"])
+
+    def test_a_case_keeps_its_cells_and_measures_reads_before_writes(self):
+        job, receipt = self.run_aerospike(StandInProcess)
         self.assertEqual(receipt["status"], "completed")
         found = receipt["max_throughput"]
         self.assertEqual(found["errors"], [])
