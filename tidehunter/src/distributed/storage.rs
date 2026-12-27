@@ -436,6 +436,9 @@ pub(crate) enum LivePausePoint {
     RetirementBeforePersistence,
     AppendedPersistenceLocked,
     RetirementPersistenceLocked,
+    /// Retired files are unlinked and their directory synced; nothing is
+    /// cleared and nobody has been answered.
+    RetirementAfterUnlink,
 }
 
 #[cfg(test)]
