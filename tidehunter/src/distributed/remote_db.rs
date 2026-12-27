@@ -168,6 +168,18 @@ pub(crate) fn expected_controller_nqns(
     (expected, scope_prefixes)
 }
 
+/// The module parameter that `open` warns about when it is off.
+const NVME_TCP_WQ_UNBOUND: &str = "/sys/module/nvme_tcp/parameters/wq_unbound";
+
+/// The warning for an NVMe/TCP host whose `wq_unbound` reads off. `None` when it
+/// is on, and on a kernel without the parameter.
+fn bound_nvme_tcp_warning(wq_unbound: std::io::Result<String>) -> Option<&'static str> {
+    (wq_unbound.ok()?.trim_end() == "N").then_some(
+        "warning: nvme_tcp runs with wq_unbound=N, its I/O worker starves beside busy callers; \
+         see docs/distributed-read-tuning.md, NVMe/TCP host settings",
+    )
+}
+
 /// Distinct packed page writes in flight per extent when `target_inflight` is
 /// absent: the design's §19.2 default. Two lets a rewrite of an open page
 /// overlap a write of the fresh page above it; one reproduces the
@@ -1879,6 +1891,7 @@ impl RemoteDatabase {
         // current exports and ask the pool for its device budget: RDMA uses
         // the device limits, TCP has no MR/QP limit.
         let mut archive_budget = None;
+        let mut nvme_tcp = false;
         if let Some(pool) = live_pool.as_ref() {
             // Ask every owner at once. The first fabric in endpoint order
             // sizes the archive budget.
@@ -1892,6 +1905,7 @@ impl RemoteDatabase {
                 Ok(client.live_fabric())
             })?;
             if let Some((transport, address, service)) = fabrics.into_iter().flatten().next() {
+                nvme_tcp = transport == super::nvmeof::NvmeofTransport::Tcp;
                 archive_budget = pool
                     .resource_budget(transport, (&address, service))
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
@@ -2304,6 +2318,13 @@ impl RemoteDatabase {
         recovery_stats.controller_connect_ns = live_metrics
             .as_ref()
             .map_or(0, |metrics| metrics.controller_connect_ns());
+        // After the connects of this open: the first one loads `nvme_tcp`.
+        if nvme_tcp
+            && let Some(warning) =
+                bound_nvme_tcp_warning(std::fs::read_to_string(NVME_TCP_WQ_UNBOUND))
+        {
+            eprintln!("{warning}");
+        }
         recovery_stats.created_connections += prepared_reads.clients.len() as u64;
         let lanes_per_owner = RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
         for (index, client) in prepared_reads.clients.iter_mut().enumerate() {

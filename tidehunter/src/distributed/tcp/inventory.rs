@@ -200,7 +200,9 @@ pub(super) trait InventoryAccess: std::ops::DerefMut<Target = NodeInventory> {
 }
 
 /// A shared inventory: release the mutex across the I/O. The caller holds the
-/// lifecycle gate, so between the two halves other threads can only read.
+/// lifecycle gate, so between the two halves no other thread changes bindings,
+/// epochs or read pins; work that takes only the inventory, such as a grant of a
+/// published file, goes on.
 impl InventoryAccess for parking_lot::MutexGuard<'_, NodeInventory> {
     fn released<R>(&mut self, io: impl FnOnce() -> R) -> R {
         parking_lot::MutexGuard::unlocked(self, io)

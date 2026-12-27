@@ -396,11 +396,22 @@ fn rebuild(
     // A relocation re-point puts copies above its cell's frontier, so their
     // floor is read too, after the capture: a re-point the capture saw raised it
     // before. A published frontier never covers a frame still in flight.
+    //
+    // A blob can also hold an older row than the latest write below its cut:
+    // a version it would have held was dropped as superseded
+    // (`IndexTable::insert_settled`) by a write at or above that cut. That
+    // write is below the applied cut, read after the capture, so a power cut
+    // cannot leave the older row without the write that replaced it.
     let named_through = snapshot
         .data
         .iter_cells()
         .map(|cell| cell.last_processed)
-        .fold(stored_head.max(table.relocation_floor()), Ord::max);
+        .fold(
+            stored_head
+                .max(table.relocation_floor())
+                .max(table.cuts().applied()),
+            Ord::max,
+        );
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass

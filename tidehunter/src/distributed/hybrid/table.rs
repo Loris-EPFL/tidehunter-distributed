@@ -922,6 +922,10 @@ impl TableInner {
     /// [`Self::resolve_value`] that also puts into `stamp` what a refill of
     /// the answered position needs, when the keyspace has a value cache and a
     /// live read walks the on-disk index for it.
+    ///
+    /// A `cut` other than [`LIVE_CUT`] must be held by a latch
+    /// ([`Self::pin_checkpoint`]): an overwrite drops the versions no held or
+    /// later cut reads.
     pub(crate) fn resolve_value_stamped(
         &self,
         ks: KeySpace,

@@ -169,3 +169,51 @@ archive fills the device, the limit falls to zero; the database then opens and
 reads, and every write is refused, relocation and cell drops too, so nothing
 in the database shrinks the archive. Only a device with more MRs, or fewer
 owners per device, raises the limit again.
+
+## 6. NVMe/TCP host settings
+
+The engine changes no host setting. This section states what was measured; it
+claims no best set of host settings. Set the application host setting before a
+database serves load over NVMe/TCP.
+
+### Application host: `nvme_tcp wq_unbound=1`
+
+By default the kernel's `nvme_tcp` I/O worker of a queue is bound to one CPU.
+Callers that keep that CPU busy starve it, and replies wait in the socket. In a
+diagnosis run (three storage hosts, 4 KiB values, 64 callers, el9 5.14 kernel)
+the unbound worker raised single reads from 242,000 to 440,000 per second and
+lowered their p99 from 3.9 ms to 0.64 ms. In two full runs of the store
+comparison, the same row was 270,000 per second without it and 362,000 with it.
+
+The kernel reads the parameter when the module loads. Set it before the first
+connection:
+
+```text
+# /etc/modprobe.d/nvme-tcp.conf
+options nvme_tcp wq_unbound=1
+```
+
+On a running host, with no NVMe/TCP controller connected:
+
+```sh
+modprobe -r nvme_tcp && modprobe nvme_tcp wq_unbound=1
+```
+
+A later write to `/sys/module/nvme_tcp/parameters/wq_unbound` does not change
+the workqueue, but the parameter then reads `Y`. When it reads `N`, the open of
+a database over NVMe/TCP logs a warning; the open does not fail. The check
+misses two cases: a parameter written later, and an open without sealed data on
+a host that has not loaded `nvme_tcp` yet.
+
+### Storage hosts: the 205 ms stall of large batches
+
+Random batches of 64 keys can stall for 205 ms, the TCP retransmission
+timeout. Cause: burst loss from the storage hosts. Measured on them:
+
+- A cap of 3 Gbit/s per connection (the qdisc `fq` with `maxrate 3gbit`)
+  removed the stalls in one diagnosis run. It also slowed single reads at 64
+  callers, from 440,000 to 380,000 per second.
+- Plain `fq` does not remove them: in a full run with it on every storage host,
+  the p99 of random batches of 64 stayed at 206 ms.
+
+The best storage host setting is not known, so none is advised.

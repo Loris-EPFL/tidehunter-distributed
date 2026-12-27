@@ -56,6 +56,27 @@ fn wide_fixture_with_batch_limit(owners: usize, max_encoded_bytes: usize) -> Fix
     )
 }
 
+/// Flush what was written so far, so that the epoch lease is warm, and wait
+/// until the durable poller of each owner is parked: it then has no request
+/// out. A first sync that takes over a second makes the flush ask again, and
+/// that second request can reach the owner after a later batch and sync it
+/// before the test has looked.
+fn warm_up(db: &RemoteDatabase, owners: usize) {
+    db.core.flush_durable().expect("warm up the epoch lease");
+    let deadline = Instant::now() + PROGRESS_CAP;
+    for owner in 0..owners {
+        // Parked: it entered a park that it has not left. The counts of its
+        // parks before the report that ended the flush are visible here.
+        while db.core.durable_cut_park_entries(owner) <= db.core.durable_cut_park_samples(owner) {
+            assert!(
+                Instant::now() < deadline,
+                "the durable poller of owner {owner} never parked"
+            );
+            std::thread::yield_now();
+        }
+    }
+}
+
 fn put(key: u32, value: u8) -> Mutation {
     Mutation::Put {
         keyspace: KeySpace(0),
@@ -1232,7 +1253,7 @@ fn flush_waits_for_owner_sync_before_returning() {
     let db = fixture.open();
     let epoch = db.epoch();
     on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
-    db.core.flush_durable().expect("warm up the epoch lease");
+    warm_up(&db, 1);
     let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
@@ -1319,7 +1340,7 @@ fn flush_nudges_only_the_lagging_owner() {
     let epoch = db.epoch();
     on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     on_owner(1, || db.write_batch(vec![put(11, 1)])).unwrap();
-    db.core.flush_durable().expect("warm up both owners");
+    warm_up(&db, 2);
     let before = [
         db.core.durable_cut_owner_nudges(0),
         db.core.durable_cut_owner_nudges(1),
@@ -1441,7 +1462,7 @@ fn flush_times_out_with_a_wedged_owner() {
     let db = fixture.open();
     let epoch = db.epoch();
     on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
-    db.core.flush_durable().expect("warm up the epoch lease");
+    warm_up(&db, 1);
     let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
@@ -1538,7 +1559,7 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
     let db = fixture.open();
     let epoch = db.epoch();
     on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
-    db.core.flush_durable().expect("warm up the epoch lease");
+    warm_up(&db, 1);
     let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
