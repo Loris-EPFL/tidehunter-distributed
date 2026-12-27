@@ -1538,6 +1538,9 @@ def run_case(controller, job, api_module):
                 problems.append(problem)
         if problems:
             raise RuntimeError("; ".join(problems))
+        if job.get("restart_test"):
+            import store_trial_restart
+            store_trial_restart.run(controller, job, hosts, options, directory, api_module, receipt)
         receipt["status"] = "completed"
     except BaseException as error:
         failure = error
