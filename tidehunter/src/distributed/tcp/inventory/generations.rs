@@ -683,6 +683,10 @@ impl NodeInventory {
                             super::retirement::finish_pending_files(target, log, &pending)
                         })?;
                     }
+                    #[cfg(test)]
+                    if inventory.take_trim_crash(OwnerTrimCrash::AfterPendingFiles) {
+                        return Err(TcpError::new("injected owner crash after pending files"));
+                    }
                     let mut manifest = inventory.manifest.clone();
                     manifest.epochs.remove(index);
                     manifest.trim_pending = Some(generation);

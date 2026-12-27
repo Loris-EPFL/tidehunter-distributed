@@ -260,6 +260,38 @@ fn retire_owner_generation(
         Some(super::fencing_generations::TrimCrash::ArchiveAckTimeout) => Instant::now(),
         _ => deadline,
     };
+    #[cfg(test)]
+    match crash {
+        Some(super::fencing_generations::TrimCrash::StallBeforeArchiveAck) => {
+            let stall = super::fencing_generations::ACK_STALL.lock().unwrap().take();
+            if let Some((entered, resume)) = stall {
+                entered.send(()).unwrap();
+                resume.recv().unwrap();
+            }
+        }
+        Some(super::fencing_generations::TrimCrash::AfterPartialArchiveAck) => {
+            if node == 0
+                && let Some((request_id, victims)) = chunks.first()
+            {
+                assert!(victims.len() > 1, "premise: a file stays unacknowledged");
+                let first = (victims[0].generation, victims[0].file_index);
+                let acked = client
+                    .lock()
+                    .ack_archive_retirement(epoch, *request_id, vec![first], map_revision)
+                    .map_err(transport_error)?;
+                assert_eq!(
+                    acked.identities,
+                    [first],
+                    "premise: one file is acknowledged"
+                );
+            }
+            return Err(super::fencing_generations::injected(
+                core,
+                "after a partial archive acknowledgement",
+            ));
+        }
+        _ => {}
+    }
     for (request_id, victims) in &chunks {
         let mut pending: Vec<(u64, u64)> = victims
             .iter()
@@ -349,6 +381,13 @@ fn retire_owner_generation(
     // budget must not fail the confirmation before it is asked for.
     let deadline = Instant::now() + core.config.timeout;
     let (states, shards, _) = wait_removed(&client, epoch, generation, &archived_files, deadline)?;
+    #[cfg(test)]
+    if crash == Some(super::fencing_generations::TrimCrash::BeforeArchiveShardDelete) {
+        return Err(super::fencing_generations::injected(
+            core,
+            "before the archive shard delete",
+        ));
+    }
     for shard in &shards {
         if shard.live_namespaces != 0 {
             continue;

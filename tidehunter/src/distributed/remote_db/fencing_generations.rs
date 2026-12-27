@@ -299,6 +299,12 @@ pub(crate) enum TrimCrash {
     /// No crash: the budget of the archive retirement acknowledgement is
     /// already spent.
     ArchiveAckTimeout,
+    /// The first owner acknowledged one file; nothing else is acknowledged.
+    AfterPartialArchiveAck,
+    /// Every file is acknowledged and removed; no archive shard is deleted.
+    BeforeArchiveShardDelete,
+    /// No crash: wait on [`ACK_STALL`] before the first acknowledgement.
+    StallBeforeArchiveAck,
     /// Every owner reported readiness; nothing was committed.
     BeforeCommit,
     /// The manifest excludes the generation and names it in `trim_pending`.
@@ -564,6 +570,16 @@ fn finish_trim(
     })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
 }
+
+/// The channels of the one test that uses [`TrimCrash::StallBeforeArchiveAck`]:
+/// the coordinator reports on the first and waits on the second.
+#[cfg(test)]
+pub(crate) static ACK_STALL: std::sync::Mutex<
+    Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
 
 /// A simulated power cut: every earlier step was installed with a synced
 /// rename, and the graceful shutdown checkpoint is suppressed so the next open
