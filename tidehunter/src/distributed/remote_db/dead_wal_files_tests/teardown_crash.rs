@@ -1,0 +1,406 @@
+//! Seeded crash rounds: reads lease exported files while the deferred teardown
+//! runs and cleanup retires older files, writes go on, and first the
+//! coordinator, then the owner, dies at a seeded step of the target.
+//!
+//! `TH_TEARDOWN_CRASH_ROUNDS` (default 3) and `TH_TEARDOWN_CRASH_SEED` select
+//! the rounds. A seed fixes the cut steps, the injected delays and the keys
+//! each thread picks; the threads' interleaving is the machine's.
+//!
+//! A cut counts as overlapping when at that instant (1) superseded namespaces
+//! still wait for the teardown (they have no port link), (2) the owner holds
+//! read pins and (3) a retirement pass is running or this phase has removed
+//! older files. The test prints each cut and requires at least one overlap.
+use super::*;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+const DEFAULT_ROUNDS: u64 = 3;
+const DEFAULT_SEED: u64 = 0x7ea7_d04e;
+const READERS: usize = 3;
+/// Keys the writer keeps rewriting. The others stay in older files until
+/// cleanup moves them, so reads cover old and new files.
+const HOT: usize = KEYS / 2;
+/// Whole key space rewrites before each reopen of the setup.
+const SETUP_PASSES: usize = 5;
+
+fn env_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |raw| {
+        raw.parse()
+            .unwrap_or_else(|error| panic!("{name} must be an integer: {error}"))
+    })
+}
+
+/// A value that names its key and version, so a foreign or torn read shows.
+fn versioned(index: usize, version: u64) -> Vec<u8> {
+    let mut value = vec![(version % 251) as u8; VALUE];
+    value[..8].copy_from_slice(&(index as u64).to_be_bytes());
+    value[8..16].copy_from_slice(&version.to_be_bytes());
+    value
+}
+
+/// What every key may hold: nothing older than the last acknowledged write and
+/// nothing newer than the last submitted one.
+struct Model {
+    acknowledged: Vec<AtomicU64>,
+    submitted: Vec<AtomicU64>,
+    next: AtomicU64,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self {
+            acknowledged: (0..KEYS).map(|_| AtomicU64::new(0)).collect(),
+            submitted: (0..KEYS).map(|_| AtomicU64::new(0)).collect(),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    /// One writer at a time per key.
+    fn write(&self, db: &ConcurrentRemoteDatabase, index: usize) -> Result<(), LocalDbError> {
+        let version = self.next.fetch_add(1, Ordering::SeqCst);
+        self.submitted[index].store(version, Ordering::SeqCst);
+        db.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key(index).into(),
+            value: versioned(index, version).into(),
+        }])?;
+        self.acknowledged[index].store(version, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Read `index` and check the value against the bounds around the read;
+    /// `floor` overrides the lower bound after a crash. Returns the version.
+    fn read(
+        &self,
+        db: &ConcurrentRemoteDatabase,
+        index: usize,
+        floor: Option<u64>,
+    ) -> Result<u64, LocalDbError> {
+        let low = floor.unwrap_or_else(|| self.acknowledged[index].load(Ordering::SeqCst));
+        let value = db.get(KeySpace(0), &key(index))?;
+        let high = self.submitted[index].load(Ordering::SeqCst);
+        let value = value.unwrap_or_else(|| panic!("key {index} is gone, written as {low}"));
+        let version = u64::from_be_bytes(value[8..16].try_into().unwrap());
+        assert!(
+            value.as_ref() == versioned(index, version),
+            "key {index} read a foreign or torn value (version field {version})"
+        );
+        assert!(
+            (low..=high).contains(&version),
+            "key {index} read version {version}, outside {low}..={high}"
+        );
+        Ok(version)
+    }
+
+    fn acknowledged(&self) -> Vec<u64> {
+        self.acknowledged
+            .iter()
+            .map(|version| version.load(Ordering::SeqCst))
+            .collect()
+    }
+
+    /// Check every key after a crash. What recovered is the new truth: a write
+    /// that was lost must not come back.
+    fn recovered(&self, db: &ConcurrentRemoteDatabase, floor: &[u64]) {
+        for (index, &low) in floor.iter().enumerate() {
+            let version = self
+                .read(db, index, Some(low))
+                .unwrap_or_else(|error| panic!("key {index} after recovery: {error:?}"));
+            self.acknowledged[index].store(version, Ordering::SeqCst);
+            self.submitted[index].store(version, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Slows the teardown of the owner's target, and parks the thread that takes
+/// the armed step until resumed.
+struct Target {
+    /// Target steps left before the cut; zero is disarmed.
+    cut: Arc<AtomicUsize>,
+    parked: mpsc::Receiver<()>,
+    resume: mpsc::SyncSender<()>,
+}
+
+fn slow_target(fixture: &Fixture, delay: Duration) -> Target {
+    let cut = Arc::new(AtomicUsize::new(0));
+    let (entered, parked) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel(1);
+    let armed = cut.clone();
+    fixture.node().with_live_target(|target| {
+        target.set_configfs_hook(Box::new(move |_| {
+            if thread::current().name() == Some("archive-revoker") {
+                thread::sleep(delay);
+            }
+            let last = armed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            }) == Ok(1);
+            if last {
+                let _ = entered.send(());
+                let _ = resumed.recv_timeout(PROGRESS_CAP);
+            }
+            Ok(())
+        }));
+    });
+    Target {
+        cut,
+        parked,
+        resume,
+    }
+}
+
+/// Namespaces of subsystems that have no port link: superseded, not yet removed.
+fn waiting_namespaces(fixture: &Fixture) -> usize {
+    let configfs = fixture.host_config.root.with_extension("configfs");
+    let ports: Vec<_> = fs::read_dir(configfs.join("ports"))
+        .unwrap()
+        .flatten()
+        .map(|port| port.path().join("subsystems"))
+        .collect();
+    fs::read_dir(configfs.join("subsystems"))
+        .unwrap()
+        .flatten()
+        .filter(|subsystem| {
+            !ports
+                .iter()
+                .any(|port| fs::symlink_metadata(port.join(subsystem.file_name())).is_ok())
+        })
+        .filter_map(|subsystem| fs::read_dir(subsystem.path().join("namespaces")).ok())
+        .map(Iterator::count)
+        .sum()
+}
+
+/// WAL files of the generations before `current`.
+fn older_files(fixture: &Fixture, current: u64) -> usize {
+    (1..current)
+        .filter(|&epoch| fixture.generation_directory(epoch).exists())
+        .map(|epoch| fixture.wal_files(epoch).len())
+        .sum()
+}
+
+struct Cut {
+    /// Acknowledged versions at the cut.
+    floor: Vec<u64>,
+    waiting: usize,
+    pins: usize,
+    retired: usize,
+    retiring: bool,
+    parked: bool,
+}
+
+impl Cut {
+    fn overlaps(&self) -> bool {
+        self.waiting > 0 && self.pins > 0 && (self.retiring || self.retired > 0)
+    }
+}
+
+/// Ends the client loops when the scope's body returns or unwinds: the scope
+/// joins them either way.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Readers, one writer and cleanup run until the target takes its `step`th
+/// step; there the coordinator fail-stops and `at_cut` sees the owner parked.
+fn run_to_cut(
+    fixture: &Fixture,
+    db: &ConcurrentRemoteDatabase,
+    model: &Model,
+    target: &Target,
+    step: usize,
+    seed: u64,
+    at_cut: impl FnOnce(),
+) -> Cut {
+    let stop = AtomicBool::new(false);
+    let retiring = AtomicBool::new(false);
+    let current = db.epoch;
+    let older = older_files(fixture, current);
+    // A failure before the cut is a failure of the test; after it, expected.
+    let failed = |what: &str, error: LocalDbError| {
+        assert!(
+            stop.load(Ordering::SeqCst),
+            "seed {seed}: {what} failed before the cut: {error:?}"
+        );
+    };
+    thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        scope.spawn(|| {
+            let mut rng = StdRng::seed_from_u64(seed);
+            while !stop.load(Ordering::SeqCst) {
+                if let Err(error) = model.write(db, rng.gen_range(0..HOT)) {
+                    failed("a write", error);
+                }
+            }
+        });
+        for reader in 0..READERS {
+            let (stop, failed) = (&stop, &failed);
+            scope.spawn(move || {
+                let mut rng = StdRng::seed_from_u64(seed ^ (reader as u64 + 1) << 32);
+                while !stop.load(Ordering::SeqCst) {
+                    if let Err(error) = model.read(db, rng.gen_range(0..KEYS), None) {
+                        failed("a read", error);
+                    }
+                }
+            });
+        }
+        scope.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                retiring.store(true, Ordering::SeqCst);
+                if let Err(error) = retire(db) {
+                    failed("cleanup", error);
+                }
+                retiring.store(false, Ordering::SeqCst);
+            }
+        });
+
+        target.cut.store(step, Ordering::SeqCst);
+        // Fewer target steps than `step` cut by time instead.
+        let parked = target.parked.recv_timeout(Duration::from_secs(5)).is_ok();
+        let cut = Cut {
+            floor: model.acknowledged(),
+            waiting: waiting_namespaces(fixture),
+            pins: fixture.node().live_pins_for_test(),
+            retired: older.saturating_sub(older_files(fixture, current)),
+            retiring: retiring.load(Ordering::SeqCst),
+            parked,
+        };
+        stop.store(true, Ordering::SeqCst);
+        db.poison(&LocalDbError::new("injected coordinator crash"));
+        at_cut();
+        target.cut.store(0, Ordering::SeqCst);
+        let _ = target.resume.try_send(());
+        cut
+    })
+}
+
+/// The coordinator dies without a checkpoint or a seal; the owner runs on.
+fn kill_coordinator(db: ConcurrentRemoteDatabase) {
+    db.write_core().test_hooks.lock().skip_shutdown_checkpoint = true;
+    drop(db);
+}
+
+/// One round: two reopens pile up superseded exports, then the two cuts.
+/// Returns how many of them overlapped.
+fn round(seed: u64) -> usize {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut fixture = Fixture::new();
+    fixture.config.resume_transient_writes = false;
+    let model = Model::new();
+    let mut db = fixture.open();
+    for _ in 0..2 {
+        for write in 0..SETUP_PASSES * KEYS {
+            model.write(&db, write % KEYS).unwrap();
+        }
+        db.shutdown().unwrap();
+        db = fixture.open();
+    }
+    for write in 0..SETUP_PASSES * KEYS {
+        model.write(&db, write % KEYS).unwrap();
+    }
+    db.shutdown().unwrap();
+    let mut delay = || Duration::from_millis(rng.gen_range(5..=30));
+    let (first_delay, second_delay) = (delay(), delay());
+    let (first_step, second_step) = (rng.gen_range(1..=120), rng.gen_range(1..=120));
+
+    // The coordinator dies; the owner's teardown goes on into the next open.
+    let target = slow_target(&fixture, first_delay);
+    let db = fixture.open();
+    let first = run_to_cut(&fixture, &db, &model, &target, first_step, seed, || {});
+    kill_coordinator(db);
+    let target = slow_target(&fixture, second_delay);
+    let db = fixture.open();
+    model.recovered(&db, &first.floor);
+
+    // The owner dies: its state is frozen while the step is parked.
+    let image = fixture.root.path().join("crash-image");
+    fs::create_dir(&image).unwrap();
+    let second = {
+        let root = fixture.root.path();
+        run_to_cut(
+            &fixture,
+            &db,
+            &model,
+            &target,
+            second_step,
+            seed.rotate_left(17),
+            || {
+                for name in CRASH_STATE {
+                    freeze(&root.join(name), &image.join(name));
+                }
+            },
+        )
+    };
+    let mut owner = fixture.owner.take().unwrap();
+    owner.stop_serving();
+    owner.node.stop_file_preparers_for_test();
+    kill_coordinator(db);
+    drop(owner);
+    for name in CRASH_STATE {
+        restore(&image.join(name), &fixture.root.path().join(name));
+    }
+    fs::remove_dir_all(&image).unwrap();
+    fixture.start_owner();
+    let db = fixture.open();
+    model.recovered(&db, &second.floor);
+
+    // No pin is left over: every older generation gives up its first file.
+    for index in 0..KEYS {
+        model.write(&db, index).unwrap();
+    }
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while (1..db.epoch).any(|epoch| {
+        fixture.generation_directory(epoch).exists() && fixture.wal_files(epoch).contains(&0)
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "seed {seed}: an older file is never retired, {} pins held",
+            fixture.node().live_pins_for_test()
+        );
+        retire(&db).unwrap();
+    }
+    model.recovered(&db, &model.acknowledged());
+    db.shutdown().unwrap();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while fixture.node().live_pins_for_test() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "seed {seed}: {} pins outlive the coordinator",
+            fixture.node().live_pins_for_test()
+        );
+        thread::yield_now();
+    }
+    let db = fixture.open();
+    model.recovered(&db, &model.acknowledged());
+    db.shutdown().unwrap();
+
+    for (death, cut) in [("coordinator", &first), ("owner", &second)] {
+        eprintln!(
+            "teardown-crash seed={seed} death={death} parked={} waiting_namespaces={} pins={} \
+             retired_files={} retiring={} overlap={}",
+            cut.parked,
+            cut.waiting,
+            cut.pins,
+            cut.retired,
+            cut.retiring,
+            cut.overlaps()
+        );
+    }
+    usize::from(first.overlaps()) + usize::from(second.overlaps())
+}
+
+#[test]
+fn reads_during_teardown_and_retirement_survive_coordinator_and_owner_crashes() {
+    let rounds = env_number("TH_TEARDOWN_CRASH_ROUNDS", DEFAULT_ROUNDS);
+    let base = env_number("TH_TEARDOWN_CRASH_SEED", DEFAULT_SEED);
+    let overlaps: usize = (0..rounds).map(|index| round(base + index)).sum();
+    eprintln!("teardown-crash rounds={rounds} overlapping_cuts={overlaps}");
+    assert!(
+        overlaps > 0,
+        "no cut met teardown, pins and retirement at once in {rounds} rounds from seed {base}"
+    );
+}
