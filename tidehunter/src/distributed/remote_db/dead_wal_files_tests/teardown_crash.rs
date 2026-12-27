@@ -15,6 +15,7 @@
 use super::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
@@ -112,6 +113,105 @@ impl Model {
                 .unwrap_or_else(|error| panic!("key {index} after recovery: {error:?}"));
             self.acknowledged[index].store(version, Ordering::SeqCst);
             self.submitted[index].store(version, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The network between the coordinator and the owner. A killed coordinator
+/// sends nothing more, so the link is severed before it is dropped: its pins
+/// can only go with its sessions.
+struct Link {
+    address: String,
+    severed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl Link {
+    /// Forward the fixture's recorded owner address to the owner, which moves
+    /// to a port of its own.
+    fn before_owner_of(fixture: &mut Fixture) -> Self {
+        drop(fixture.owner.take());
+        let address = fixture.address.clone();
+        fixture.address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        fixture.start_owner();
+        Self::between(address, fixture.address.clone())
+    }
+
+    fn between(address: String, owner: String) -> Self {
+        let listener = TcpListener::bind(&address).unwrap();
+        let severed = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let sockets = Arc::new(Mutex::new(Vec::new()));
+        let (cut, stop, open) = (severed.clone(), stopped.clone(), sockets.clone());
+        let accept = thread::spawn(move || {
+            let mut pumps = Vec::new();
+            for inbound in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                // A severed link, or an owner that is down: the dial is dropped.
+                let Ok(inbound) = inbound else { continue };
+                let Ok(outbound) = TcpStream::connect(&owner) else {
+                    continue;
+                };
+                // Held across the check and the registration: a sever in
+                // between cannot miss this connection.
+                let mut sockets = open.lock();
+                if cut.load(Ordering::SeqCst) {
+                    continue;
+                }
+                for (from, to) in [(&inbound, &outbound), (&outbound, &inbound)] {
+                    let mut from = from.try_clone().unwrap();
+                    let mut to = to.try_clone().unwrap();
+                    pumps.push(thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    }));
+                }
+                sockets.extend([inbound, outbound]);
+            }
+            for socket in open.lock().drain(..) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            for pump in pumps {
+                pump.join().unwrap();
+            }
+        });
+        Self {
+            address,
+            severed,
+            stopped,
+            sockets,
+            accept: Some(accept),
+        }
+    }
+
+    fn sever(&self) {
+        let mut sockets = self.sockets.lock();
+        self.severed.store(true, Ordering::SeqCst);
+        for socket in sockets.drain(..) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn mend(&self) {
+        self.severed.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Unblocks the accept loop.
+        let _ = TcpStream::connect(&self.address);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
         }
     }
 }
@@ -300,6 +400,7 @@ fn kill_coordinator(db: ConcurrentRemoteDatabase) {
 fn round(index: u64, seed: u64) -> [bool; 2] {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut fixture = Fixture::new();
+    let link = Link::before_owner_of(&mut fixture);
     fixture.config.resume_transient_writes = false;
     let model = Model::new();
     let fill = |db: &ConcurrentRemoteDatabase| {
@@ -333,9 +434,11 @@ fn round(index: u64, seed: u64) -> [bool; 2] {
     let target = slow_target(&fixture, first_delay);
     let db = fixture.open();
     let first = run_to_cut(&fixture, &db, &model, &target, first_plan, seed, || {});
+    link.sever();
     kill_coordinator(db);
     // Its sessions are closed: none of its pins stays.
     wait_for_no_pins(&fixture, seed);
+    link.mend();
     let db = fixture.open();
     model.recovered(&db, &first.floor);
     // A clean reopen gives the second cut a whole teardown of its own.
