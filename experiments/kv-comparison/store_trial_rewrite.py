@@ -159,15 +159,17 @@ def run(controller, job, hosts, options, directory, api_module, receipt, overwri
     try:
         room("disk_before")
         with sampler:
+            # Still off: with the default set, a log that was never rewritten
+            # would start its own rewrite before the one asked for.
+            for endpoint in endpoints:
+                report["rewrites"].append(rewrite(endpoint, controller.guard))
+                print(f"store-trial {job['case_id']}: rewrite {report['rewrites'][-1]}", flush=True)
+            room("disk_rewritten")
             for endpoint in endpoints:
                 industry_service.request(endpoint, "CONFIG", "SET",
                                          "auto-aof-rewrite-min-size", MIN_SIZE)
                 industry_service.request(endpoint, "CONFIG", "SET",
                                          "auto-aof-rewrite-percentage", PERCENTAGE)
-            for endpoint in endpoints:
-                report["rewrites"].append(rewrite(endpoint, controller.guard))
-                print(f"store-trial {job['case_id']}: rewrite {report['rewrites'][-1]}", flush=True)
-            room("disk_rewritten")
             cell = dict(store_trial._cell("write", 64, seconds), name=CELL)
             report["cells"] = overwrite([cell])
     except (api_module.SafetyError, api_module.InfrastructureError):
@@ -186,4 +188,15 @@ def run(controller, job, hosts, options, directory, api_module, receipt, overwri
             except Exception as error:  # noqa: BLE001 - evidence only
                 report.setdefault("diagnose_errors", []).append(str(error)[:300])
     export(1, {"default_rewrite": report})
+    lines = (directory / "rewrite-samples.jsonl")
+    print(f"store-trial {job['case_id']}: default rewrite summary: " + json.dumps({
+        "error": report.get("error"), "servers_down": report["servers_down"],
+        "cells": [{"name": cell["name"], "succeeded": cell["succeeded"],
+                   "seconds": round(cell["exposure_ns"] / 1e9, 1),
+                   "errors": cell["errors_or_wrong_values"]}
+                  for cell in report.get("cells", ())],
+        "samples": sum(1 for _ in lines.open()) if lines.is_file() else 0,
+        "sample_errors": sampler.errors, "peaks": sampler.peaks,
+        "disk": [report.get(name) for name in ("disk_before", "disk_after")],
+        "export_errors": report.get("export_errors")}), flush=True)
     return not report["servers_down"]
