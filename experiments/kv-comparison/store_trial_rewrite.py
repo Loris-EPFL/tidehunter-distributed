@@ -65,6 +65,23 @@ def disks(hosts):
     return [hosts.call(index, "disk") for index in range(len(hosts.servers))]
 
 
+def admit(job, hosts, options, api_module, receipt):
+    """Before the fill: the read-only calls of the step's path, to every process
+    and host. Where one fails, the case runs without the step and says so."""
+    try:
+        for endpoint in admin_endpoints(options, job["backend"]):
+            state(endpoint)
+            industry_service.request(endpoint, "CONFIG", "GET", "auto-aof-rewrite-percentage")
+        disks(hosts)
+    except api_module.SafetyError:
+        raise
+    except Exception as error:  # noqa: BLE001 - the loads do not need this path
+        receipt["default_rewrite"] = {"skipped": f"{type(error).__name__}: {error}"[:1000]}
+        job["default_rewrite"] = None
+        print(f"store-trial {job['case_id']}: the default rewrite is skipped: "
+              f"{receipt['default_rewrite']['skipped']}", flush=True)
+
+
 def make_room(hosts, job, endpoints, seconds, tick, record, share=ROOM_SHARE):
     """Before a write cell of `seconds`, with the automatic rewrite off: rewrite
     each log, one after the other and outside any measured time, where a cell at
@@ -210,8 +227,6 @@ def run(controller, job, hosts, options, directory, api_module, receipt, overwri
         except RuntimeError as error:
             report[name] = str(error)[:300]
 
-    # A server that dies here must not take the earlier results with it.
-    export(0, {"max_throughput": receipt.get("max_throughput"), "cells": receipt.get("cells")})
     sampler = Sampler(endpoints, directory / "rewrite-samples.jsonl")
     try:
         room("disk_before")
@@ -253,7 +268,7 @@ def run(controller, job, hosts, options, directory, api_module, receipt, overwri
                 hosts.call(index, "diagnose", timeout=300)
             except Exception as error:  # noqa: BLE001 - evidence only
                 report.setdefault("diagnose_errors", []).append(str(error)[:300])
-    export(1, {"default_rewrite": report})
+    export(0, {"default_rewrite": report})
     samples = directory / "rewrite-samples.jsonl"
     print(f"store-trial {job['case_id']}: default rewrite summary: " + json.dumps({
         "error": report.get("error"), "servers_down": report["servers_down"],

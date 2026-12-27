@@ -1191,6 +1191,9 @@ def run_case(controller, job, api_module):
             options = {"path": str(single / "database"), "key_count": job["keys"]}
         else:
             options = start_servers(hosts, store)
+        if job.get("default_rewrite"):
+            import store_trial_rewrite
+            store_trial_rewrite.admit(job, hosts, options, api_module, receipt)
         geometry = []
 
         def observe_queues():
@@ -1705,6 +1708,14 @@ def run_case(controller, job, api_module):
         if problems:
             raise RuntimeError("; ".join(problems))
         restart = job.get("restart_test")
+        if restart:
+            # A server that does not come back must not take the results with it.
+            try:
+                controller.export_cell(job["case_id"], "before-restart", 0,
+                                       {"max_throughput": receipt.get("max_throughput"),
+                                        "cells": receipt.get("cells")})
+            except Exception as error:  # noqa: BLE001 - the receipt holds them too
+                receipt.setdefault("cell_export_errors", []).append(repr(error))
         if job.get("default_rewrite"):
             import store_trial_rewrite
 

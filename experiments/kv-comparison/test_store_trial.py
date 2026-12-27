@@ -803,7 +803,7 @@ def fake_config_command(values):
         if operation == "SET":
             values[endpoint, name] = str(value)
             return "OK"
-        return [name, values[endpoint, name]]
+        return [name, values.get((endpoint, name), "0")]
     return request
 
 
@@ -837,6 +837,22 @@ class RewriteRoom(unittest.TestCase):
                 found = store_trial_rewrite.make_room(Hosts(used), job, ["a", "b"], cell,
                                                       lambda: None, record)
             self.assertEqual((found, "room_rewrites" in record), (expected, rewritten))
+
+    def test_an_unreachable_process_skips_the_step_and_nothing_else(self):
+        job = {"case_id": "c", "backend": "valkey_rdma", "default_rewrite": True}
+        asked, receipt = [], {}
+
+        def request(endpoint, *args):
+            asked.append(endpoint)
+            raise OSError("connection refused")
+
+        api = mock.Mock(SafetyError=cloud_controller.SafetyError)
+        with mock.patch.object(store_trial_rewrite.industry_service, "request", request):
+            store_trial_rewrite.admit(job, None, {"nodes": ["10.0.0.2:6480"]}, api, receipt)
+        # The admin port is the server's TCP port beside its RDMA port.
+        self.assertEqual(asked, ["10.0.0.2:6479"])
+        self.assertIn("connection refused", receipt["default_rewrite"]["skipped"])
+        self.assertIsNone(job["default_rewrite"])
 
     def test_a_full_disk_stops_the_cell(self):
         class Hosts:
