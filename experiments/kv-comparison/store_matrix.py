@@ -1225,10 +1225,48 @@ CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
 CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
 
 
+# The first cells of the fleet for many callers in one client process: today's
+# dispatch (64 client shards) against one shard per caller, then the latter at
+# 512 callers under both admission limits, sampled off the CPU. The case ends
+# after the second session if 256 callers do not write as fast as 64 there.
+MANY_CALLERS = (64, 128, 256, 512)
+
+
+def _max_loads_tidehunter(selection):
+    main = custom_jobs(selection, "tidehunter-main")[0]
+    job = {key: value for key, value in main.items() if key not in ("reclaim_last", "rereads")}
+
+    def session(queues, callers, pending=None, **changed):
+        overrides = {"target_inflight": 8, "live_nvme": {"max_inflight_bytes": WINDOW_PICK_BYTES},
+                     **({"max_pending_batches": pending} if pending else {})}
+        cells = [store_trial._cell("write", count, 20) for count in callers]
+        return {"archive_io_queues": 16, "queues": queues, "relocation": None, "unverified": True,
+                "client_cpus": NET_CLIENT_CPUS, "remote_overrides": overrides,
+                "cells": [{**cell, "name": f"{cell['name']}-{queues}"} for cell in cells], **changed}
+
+    direct = {"client_shards": MANY_CALLERS[-1]}
+    sessions = [session("shards64", MANY_CALLERS),
+                session("direct", MANY_CALLERS, direct_must_scale=True, **direct),
+                *(session(f"pending{pending}", MANY_CALLERS[-1:], pending, off_cpu=True, **direct)
+                  for pending in (128, 512))]
+    job.update(net_samples=True, case_id="C4096-max-loads", rereads=sessions,
+               case_limit_seconds=3600 + sum(store_trial.case_seconds(
+                   job["keys"], job["fill_floor_keys_per_second"], again["cells"])
+                   for again in sessions))
+    return [job]
+
+
+CUSTOM_CASES["max-loads-tidehunter"] = (
+    4096, lambda: (("max-loads", "tidehunter", keys_of("tidehunter", 4096), [], {}, ()),))
+CUSTOM_FLEET_FIELDS["max-loads-tidehunter"] = dict(NET_FIELDS)
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     if name == "tidehunter-final":
         return _tidehunter_final(selection)
+    if name == "max-loads-tidehunter":
+        return _max_loads_tidehunter(selection)
     value_size, cases = CUSTOM_CASES[name]
     jobs = []
     for label, store, keys, cells, extra, more_queues in cases():

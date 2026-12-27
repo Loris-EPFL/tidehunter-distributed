@@ -938,8 +938,55 @@ def writes_memory(request):
             "limit_mib": (info["MemTotal"] - held) // 1024 - CLIENT_KERNEL_RESERVE_MIB}
 
 
+# One line of `perf sched timehist -g`: time, CPU, `name[tid/pid]`, the
+# milliseconds asleep, waiting for a CPU and running, then the stack.
+SWITCH = re.compile(r"^\s*[\d.]+\s+\[\d+\]\s+(.+?)\[\d+(?:/\d+)?\]\s+([\d.]+)\s+([\d.]+)\s+[\d.]+\s*(.*)$")
+CLIENT_THREADS = ("kv-research", "value-wal", "tokio", "flusher", "pending")
+
+
+def long_waits(lines, threshold_ms=10.0):
+    """The switches of the client's threads that slept, or waited for a CPU,
+    for `threshold_ms` or more, summed by thread name, kind and stack."""
+    found, switches = {}, 0
+    for line in lines:
+        match = SWITCH.match(line)
+        if not match or not match[1].startswith(CLIENT_THREADS):
+            continue
+        switches += 1
+        thread = re.sub(r"[-_ ]?\d+$", "", match[1])
+        stack = " <- ".join(frame for frame in match[4].strip().split(" <- ") if frame != "[unknown]")
+        for kind, spent in (("slept", float(match[2])), ("waited for a CPU", float(match[3]))):
+            if spent >= threshold_ms:
+                count, total = found.get((thread, kind, stack), (0, 0.0))
+                found[(thread, kind, stack)] = (count + 1, total + spent)
+    most = sorted(found.items(), key=lambda entry: -entry[1][1])[:40]
+    return {"client_switches": switches,
+            "waits": [{"thread": thread, "kind": kind, "count": count, "total_ms": round(total),
+                       "stack": stack} for (thread, kind, stack), (count, total) in most]}
+
+
+def off_cpu(request):
+    """Every context switch of this host for `seconds`, after `delay` seconds,
+    reduced to the long waits of the client's threads."""
+    data = Path(f"/var/tmp/store-trial-off-cpu-{os.getpid()}.data")
+    time.sleep(request["delay"])
+    try:
+        run(["perf", "sched", "record", "-g", "-o", data, "--", "sleep", request["seconds"]],
+            timeout=request["seconds"] + 60)
+        listing = subprocess.run(
+            ["perf", "sched", "timehist", "-i", str(data), "-g", "--max-stack", "24"],
+            check=True, capture_output=True, text=True, timeout=200)
+    except (OSError, subprocess.SubprocessError) as error:
+        # A host without `perf`, or a rehearsal container that may not use it.
+        return {"off": repr(error)[:500]}
+    finally:
+        data.unlink(missing_ok=True)
+    return {**long_waits(listing.stdout.splitlines()), "warnings": listing.stderr[-1000:]}
+
+
 ACTIONS = {"max_sample": store_trial_max_sample.sample,
            "restart_kill": store_trial_restart.restart_kill, "disk": store_trial_rewrite.disk,
+           "off_cpu": off_cpu,
            "images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,

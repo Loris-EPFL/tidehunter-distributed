@@ -99,6 +99,7 @@
    "fair_store_matrix_single-256": "Approved by Main for the user (2026-12-26): single-256, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
    "fair_store_matrix_single-large": "Approved by Main for the user (2026-12-26): single-large, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
    "fair_store_matrix_garnet-ckpt": "Approved by Main (2026-12-27): Garnet's long overwrite with --checkpoint-freq 300 and the recovery tests, about USD 20. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
+   "fair_store_matrix_max-loads-tidehunter": "NOT approved. TideHunter's write cells at 64 to 512 callers, today's client dispatch against one shard per caller. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_garnet-redo": "Approved by Main for the user (2026-12-26): the cells the Garnet 4 KiB case is missing. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
    "fair_store_matrix_kvrocks-tune": "Approved by Main for the user (2026-12-26): Kvrocks compaction and worker sweep at 4 KiB. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
    "fair_store_matrix_single-rest": "Approved by Main for the user (2026-12-26): the writes the single-node 4 KiB case is missing. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
@@ -433,6 +434,10 @@
    "fair_store_matrix_garnet-ckpt": {
     "cap_usd": 3000.0,
     "watch_stop_usd": 3000.0
+   },
+   "fair_store_matrix_max-loads-tidehunter": {
+    "cap_usd": 3000.0,
+    "watch_stop_usd": 0.0
    },
    "fair_store_matrix_kvrocks-tune": {
     "cap_usd": 3000.0,
