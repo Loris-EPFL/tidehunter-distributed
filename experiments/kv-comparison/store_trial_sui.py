@@ -7,9 +7,11 @@ is written in the frames of the original checkpoints, its multi-gets are read
 same plan then runs on the single-node engine, on the client's machine.
 
 A row is the recorded multi-gets or the same reads in random sets, at a number
-of callers. In a cold row, the main one, every machine that holds data empties
-its page cache every `DROP_SECONDS`: the trace would fit in memory, Sui's data
-does not. A warm row reads from a primed cache. `kv-research sui-trace` holds
+of callers. Before the rows of a state one pass reads every multi-get, so that
+the client's index is loaded, as a running node's is. In a cold row, the main
+one, every machine that holds data then empties its page cache every
+`DROP_SECONDS`: the trace would fit in memory, Sui's data does not. A warm row
+reads from a primed cache. `kv-research sui-trace` holds
 the database open and runs one command of this module at a time; every value it
 reads is checked byte for byte.
 """
@@ -45,6 +47,9 @@ BATCH_RECORDS = 512
 # Junk after the single-node load fills its WAL file (10 GiB), so that relocation
 # can retire it. The owners' files are sealed by the next open already.
 JUNK_BYTES = {"distributed": 0, "single": 11 * 1024**3}
+# Junk after relocation: the single-node engine maps the end of its log, and
+# mapped pages cannot be dropped, so the copies must not lie there.
+JUNK_AFTER = {"distributed": 0, "single": 3 * 1024**3}
 JUNK_WRITERS = 8
 RELOCATION_SECONDS = 900
 RELOCATION_INTERVAL_SECONDS = 10
@@ -158,7 +163,8 @@ def read_rows(client, engine, state, cold, device_bytes, keep, callers=CALLERS,
               seconds=ROW_SECONDS, moved=None, warm=lambda: True):
     """The cold rows, then the warm ones while `warm()`. `cold()` keeps the page
     caches empty around a row and yields the proof of it; `moved` is what
-    relocation did before these rows."""
+    relocation did before these rows. Returns what the first pass, which loads
+    the index, took."""
 
     def one(name, count):
         before = device_bytes()
@@ -172,21 +178,25 @@ def read_rows(client, engine, state, cold, device_bytes, keep, callers=CALLERS,
         keep(row)
         checked(row, f"{engine} {state} {row['temperature']} {row['set']} c{row['callers']}")
 
+    def whole_pass():
+        # Both sets read the same records.
+        found = client.command("read", 3600, set="recorded", callers=max(callers),
+                               millis=1_800_000, once=True)
+        return checked(found, f"{engine} {state} priming")
+
+    first = whole_pass()
     for count in callers:
         for name in SETS:
             with cold() as proof:
                 row = one(name, count)
             done({**row, **proof, "temperature": "cold"})
-    if not warm():
-        return
-    # Both sets read the same records: one whole pass brings them into the cache.
-    primed = client.command("read", 3600, set="recorded", callers=max(callers),
-                            millis=1_800_000, once=True)
-    checked(primed, f"{engine} {state} priming")
-    for count in callers:
-        for name in SETS:
-            done({**one(name, count), "temperature": "warm",
-                  "primed_whole_set": primed["whole_set"]})
+    if warm():
+        primed = whole_pass()
+        for count in callers:
+            for name in SETS:
+                done({**one(name, count), "temperature": "warm",
+                      "primed_whole_set": primed["whole_set"]})
+    return {key: first[key] for key in ("multigets", "values", "elapsed_ns", "whole_set")}
 
 
 def files_left(load_files, now):
@@ -209,7 +219,7 @@ def share_moved(load, load_files, left, before, after):
 
 
 def replay(engine, owners, open_client, start_file, cold, device_bytes, wal_files, keep,
-           junk_bytes, callers=CALLERS, seconds=ROW_SECONDS,
+           junk_bytes, junk_after=0, callers=CALLERS, seconds=ROW_SECONDS,
            relocation_seconds=RELOCATION_SECONDS, time_left=lambda: float("inf")):
     """Load, S0 rows, relocation, S1 rows on one database. `open_client(name,
     relocation)` opens it again for each step, so that every row reads sealed
@@ -255,6 +265,8 @@ def replay(engine, owners, open_client, start_file, cold, device_bytes, wal_file
         found["relocation_seconds"] = time.monotonic() - began
         found["moved"] = share_moved(found["load"], found["load_files"], left, before,
                                      client.command("counters", 600))
+        if junk_after:
+            client.command("junk", 1800, bytes=junk_after, writers=JUNK_WRITERS)
 
     Path(start_file).unlink(missing_ok=True)
     session("load", False, load)
@@ -265,9 +277,12 @@ def replay(engine, owners, open_client, start_file, cold, device_bytes, wal_file
                 # Its rows would be those of S0 under another name.
                 found["s1_skipped"] = "relocation moved nothing"
                 break
-        session(state, False, lambda client, state=state: read_rows(
-            client, engine, state, cold, device_bytes, keep, callers, seconds,
-            found.get("moved"), lambda: time_left() > WARM_NEEDS[state]))
+        def rows(client, state=state):
+            found.setdefault("index_priming", {})[state] = read_rows(
+                client, engine, state, cold, device_bytes, keep, callers, seconds,
+                found.get("moved"), lambda: time_left() > WARM_NEEDS[state])
+
+        session(state, False, rows)
     return found
 
 
@@ -458,6 +473,7 @@ def run_case(controller, job, api_module):
 
         return replay(engine, owner_count, open_client, start_file, cold, device_bytes,
                       wal_files, keep, short.get("junk_bytes", JUNK_BYTES)[engine],
+                      junk_after=short.get("junk_after", JUNK_AFTER)[engine],
                       callers=tuple(short.get("callers", CALLERS)),
                       seconds=short.get("seconds", ROW_SECONDS),
                       time_left=lambda: deadline - time.monotonic())
@@ -519,6 +535,12 @@ def run_case(controller, job, api_module):
             receipt["artifacts_sha256"]["passes.json"] = hashlib.sha256(
                 (directory / "passes.json").read_bytes()).hexdigest()
         (directory / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True))
+        print(f"store-trial {job['case_id']}: sui-trace result: " + json.dumps(
+            {"rows": receipt.get("rows"),
+             **{engine: {key: found.get(key)
+                         for key in ("moved", "s1_skipped", "index_priming")}
+                for engine, found in ((name, receipt.get(name) or {})
+                                      for name in ("distributed", "single"))}}), flush=True)
     if failure is not None:
         if isinstance(failure, (api_module.SafetyError, api_module.InfrastructureError)):
             raise failure

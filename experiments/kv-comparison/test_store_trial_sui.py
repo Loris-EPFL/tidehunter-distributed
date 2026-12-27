@@ -96,8 +96,9 @@ class RowTests(unittest.TestCase):
         self.assertEqual([(row["temperature"], row["set"]) for row in kept],
                          [("cold", "recorded"), ("cold", "shuffled"),
                           ("warm", "recorded"), ("warm", "shuffled")])
-        # One priming command between them, which is no row.
-        self.assertEqual(len(client.commands), 5)
+        # A pass before the cold rows and one before the warm ones are no rows.
+        self.assertEqual([fields["once"] for _, fields in client.commands],
+                         [True, False, False, True, False, False])
         table = store_trial_sui.summaries(kept)
         row = table["distributed-s0-cold-recorded-c1"]
         self.assertEqual((row["values"], row["values_per_multiget"]), (10, 5.0))
@@ -116,8 +117,9 @@ class RowTests(unittest.TestCase):
     def test_a_wrong_value_ends_the_job_after_the_row_is_kept(self):
         client = FakeClient()
         client.command = lambda op, seconds, **fields: {
-            "wrong": 1, "missing": 0, "errors": 0, "first_problem": "record 3", "elapsed_ns": 1,
-            "values": 1}
+            "wrong": 0 if fields["once"] else 1, "missing": 0, "errors": 0,
+            "first_problem": "record 3", "multigets": 1, "values": 1, "elapsed_ns": 1,
+            "whole_set": True}
         kept = []
         with self.assertRaisesRegex(RuntimeError, "record 3"):
             store_trial_sui.read_rows(client, "single", "s1",
