@@ -35,6 +35,7 @@
 //! Everything after the pass-1 barrier is cold: it runs once per
 //! `snapshot_written_bytes` or hour, never on a put or a get.
 
+use super::pacing::{PaceSignals, SavePace, WriterLoad};
 use super::region::{
     HybridControlRegion, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
     older_replay_from, snapshot_due, stale_threshold,
@@ -45,7 +46,7 @@ use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::metrics::TimerExt;
-use crate::wal::position::WalFileId;
+use crate::wal::position::{IndexCut, WalFileId};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,6 +114,11 @@ pub(crate) fn spawn_snapshot_thread(
     // region's `replay_from`; every completed pass resets it to that pass's
     // `replay_from`.
     let mut stored = db.upgrade().map_or(0, |db| db.owner_stream_tail_bytes());
+    // Only paced cleanup saves read the writer signal.
+    let mut load = db
+        .upgrade()
+        .filter(|db| db.paces_cleanup_save())
+        .map(|_| WriterLoad::default());
     thread::Builder::new()
         .name("hybrid-snapshot".to_owned())
         .spawn(move || {
@@ -127,6 +133,11 @@ pub(crate) fn spawn_snapshot_thread(
                         return;
                     }
                     thread::sleep(config.poll);
+                    if let Some(load) = &mut load
+                        && let Some(db) = db.upgrade()
+                    {
+                        db.sample_writer_load(load);
+                    }
                 }
                 let Some(db) = db.upgrade() else {
                     return;
@@ -222,6 +233,53 @@ pub(crate) fn rebuild_control_region(
     durable_ends: &[(u32, &AtomicU64)],
     durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
 ) -> Result<StoredSnapshot, LocalDbError> {
+    // A forced store without a relocation scan covers its whole frontier.
+    let scan_cut = promotion_cut.unwrap_or(<BatchVersion as IndexCut>::NONE);
+    rebuild(
+        table,
+        force_store.then_some(scan_cut),
+        None,
+        promotion_cut,
+        older,
+        durable_ends,
+        durable,
+    )
+}
+
+/// The forced store that covers a relocation stripe: [`rebuild_control_region`]
+/// with the pass's scan cut, which may be below the flush frontier. With
+/// `pace`, its flush pass is spread over time (`super::pacing`).
+pub(crate) fn rebuild_control_region_for_scan(
+    table: &HybridTable,
+    scan_cut: BatchVersion,
+    pace: Option<&PaceSignals<'_>>,
+    promotion_cut: BatchVersion,
+    older: &[OlderStream],
+    durable_ends: &[(u32, &AtomicU64)],
+    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
+) -> Result<StoredSnapshot, LocalDbError> {
+    rebuild(
+        table,
+        Some(scan_cut),
+        pace,
+        Some(promotion_cut),
+        older,
+        durable_ends,
+        durable,
+    )
+}
+
+/// `forced` holds the scan cut of a forced store.
+fn rebuild(
+    table: &HybridTable,
+    forced: Option<BatchVersion>,
+    pace: Option<&PaceSignals<'_>>,
+    promotion_cut: Option<BatchVersion>,
+    older: &[OlderStream],
+    durable_ends: &[(u32, &AtomicU64)],
+    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
+) -> Result<StoredSnapshot, LocalDbError> {
+    let force_store = forced.is_some();
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
     // choosing its head and storing it.
@@ -268,21 +326,38 @@ pub(crate) fn rebuild_control_region(
 
     // Files written by this pass must not enter the relocation candidate set.
     let pre_snapshot_index_position = index_writer.position();
+    // Relocation writes blobs on its own thread during its copy. One in flight
+    // may have written below that position a blob its cell does not name yet,
+    // which the index GC below must see (native `db.rs:2655`).
+    large_table.wait_for_relocation_flushes();
     let layout = index_wal.layout().clone();
 
     // Pass 1: queue async flushes for cells stale by at least the threshold and
     // accumulate per-file live bytes; no I/O under a cell lock. `threshold` is
-    // an inclusive frontier: a cell is skipped when its `last_processed` is
-    // above it. The forced path therefore passes the current byte position (the
-    // hybrid analogue of native's `force_rebuild_control_region` using
-    // `wal_writer.position()`), which flushes every dirty cell — zero would skip
-    // them all, and the re-pointed cells are dirty whatever their byte age.
-    let threshold = if force_store {
-        table.value_bytes()
-    } else {
-        stale_threshold(table.value_bytes(), config.snapshot_unload_threshold)
+    // an inclusive frontier: a cell is skipped when its `flushed_at` is above
+    // it. A forced store takes the same threshold, as native ends a relocation
+    // stripe, and flushes whatever its age every cell behind the scan cut or
+    // with an unwritten re-point.
+    let threshold = stale_threshold(table.value_bytes(), config.snapshot_unload_threshold);
+    let alive_bytes = match (forced, pace) {
+        (Some(scan_cut), Some(signals)) => {
+            // No row or region lock is held while it pauses; a cancelled pass
+            // stores nothing and leaves no flush pending.
+            let mut pace = SavePace::new(table, signals);
+            large_table.flush_for_relocation_in_chunks(
+                loader,
+                &layout,
+                threshold,
+                scan_cut,
+                pace.chunk_cells(),
+                |cells_left, chunk_time| pace.pause(cells_left, chunk_time),
+            )?
+        }
+        (Some(scan_cut), None) => {
+            large_table.flush_and_accumulate_for_relocation(loader, &layout, threshold, scan_cut)
+        }
+        (None, _) => large_table.flush_and_accumulate(loader, &layout, threshold),
     };
-    let alive_bytes = large_table.flush_and_accumulate(loader, &layout, threshold);
     large_table.flusher.barrier();
     #[cfg(test)]
     if let Some(error) = injected(SnapshotBoundary::AfterFlush) {

@@ -1649,24 +1649,119 @@ impl<P: IndexPosition> LargeTable<P> {
         context: &KsContext,
         cell: &CellId,
     ) -> DbResult<RowGuard<'_, P>> {
+        self.lock_cell_waiting_for_flush_checked_with(context, cell, || ())
+            .map(|((), row)| row)
+    }
+
+    /// [`Self::lock_cell_waiting_for_flush_with`] that returns the recorded
+    /// background error instead of waiting for a flush that cannot complete.
+    #[cfg(feature = "experimental-distributed")]
+    fn lock_cell_waiting_for_flush_checked_with<G>(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+        before_lock: impl Fn() -> G,
+    ) -> DbResult<(G, RowGuard<'_, P>)> {
         let mutex = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
 
         loop {
             self.check_background_health()?;
+            let guard = before_lock();
             let mut row = ks_table.lock(mutex, &context.large_table_contention);
 
             if let Some(entry) = row.try_entry_mut(cell)
                 && entry.pending_last_processed.is_some()
             {
                 drop(row);
+                drop(guard);
                 self.fp.fp_waiting_for_flush();
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
 
-            return Ok(row);
+            return Ok((guard, row));
         }
+    }
+
+    /// Writes the re-points of one cell that no blob holds, on the calling
+    /// thread, as native relocation writes them during its copy
+    /// ([`Self::sync_flush_for_relocation`]). The re-points are already in
+    /// the cell's table, so this is an ordinary flush, with the byte stamp a
+    /// distributed flush commits. A cell without an unwritten re-point is left
+    /// alone. A checkpoint latch at or below a re-point keeps it in memory;
+    /// the store that covers the stripe then finds it. Returns the blob
+    /// positions the flush removed.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn flush_repointed_cell<L: Loader<Position = P>>(
+        &self,
+        context: &KsContext,
+        cell_id: &CellId,
+        loader: &L,
+    ) -> Result<LevelPositions, CellUpdateError<L::Error>> {
+        // Only the calling relocation thread marks a re-point, so an unmarked
+        // cell stays so: no wait for it, and not the flush gate.
+        let unmarked = self
+            .ks_rows(&context.ks_config)
+            .lock(
+                context.ks_config.mutex_for_cell(cell_id),
+                &context.large_table_contention,
+            )
+            .try_entry_mut(cell_id)
+            .is_none_or(|entry| entry.extra.unflushed_repoint() == P::Cut::NONE);
+        if unmarked {
+            return Ok(LevelPositions::new());
+        }
+        // `in_flight` as in `sync_flush_for_relocation`: the sparse index GC of
+        // a concurrent store waits for this flush, whose blob the cell does
+        // not name yet.
+        let (in_flight, mut row) = self
+            .lock_cell_waiting_for_flush_checked_with(context, cell_id, || {
+                self.relocation_flushes.read()
+            })
+            .map_err(CellUpdateError::Background)?;
+        let Some(entry) = row.try_entry_mut(cell_id) else {
+            return Ok(LevelPositions::new());
+        };
+        // Read before `promote_pending`, as a flush does.
+        let (last_processed, flushed_at) = loader.last_processed_with_bytes();
+        entry.promote_pending(loader);
+        if entry.extra.unflushed_repoint() == P::Cut::NONE {
+            return Ok(LevelPositions::new());
+        }
+        if context.ks_config.unloading_disabled() {
+            let before = entry.level_positions();
+            entry
+                .sync_flush(loader, RelocationFlush::None)
+                .map_err(CellUpdateError::Loader)?;
+            return Ok(entry.dropped_positions(before));
+        }
+        // A marked cell is dirty: a flush that leaves it clean clears the mark.
+        let Some(flush_kind) = entry.flush_kind(HashSet::new(), last_processed) else {
+            return Ok(LevelPositions::new());
+        };
+        entry.pending_last_processed = Some(last_processed);
+        entry.set_pending_flushed_at(flushed_at);
+        drop(row);
+
+        let pending = PendingRelocationFlush {
+            table: self,
+            context,
+            cell_id,
+            marker_taken: false,
+            _in_flight: Some(in_flight),
+        };
+        let flushed = handle_command(
+            loader,
+            &IndexFlushCommand::new(context.id(), cell_id.clone(), flush_kind),
+            context,
+            RelocationFlush::None,
+        );
+        let Some((original_index, new_levels)) = flushed else {
+            return Ok(LevelPositions::new());
+        };
+        self.fp.fp_relocation_flush_before_completion();
+        Ok(pending.complete_with_loader(loader, original_index, new_levels))
     }
 
     /// Takes `before_lock()` and then the cell's row lock, until the cell has
@@ -2946,6 +3041,158 @@ impl<P: IndexPosition> LargeTable<P> {
         layout: &WalLayout,
         threshold_position: u64,
     ) -> HashMap<WalFileId, u64> {
+        self.walk_and_accumulate(loader, layout, |entry, last_processed, flushed_at| {
+            entry.request_flush_if_behind(
+                &self.flusher,
+                last_processed,
+                flushed_at,
+                threshold_position,
+            );
+        })
+    }
+
+    /// [`Self::flush_and_accumulate`] for the store that covers a relocation
+    /// stripe, native's `rebuild_control_region_from(stripe_end.max(..))`: a
+    /// cell behind `scan_cut` or holding a re-point no blob holds is flushed
+    /// whatever its byte age, so that the stored cut can cover the scan.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn flush_and_accumulate_for_relocation<L: Loader<Position = P>>(
+        &self,
+        loader: &L,
+        layout: &WalLayout,
+        threshold_position: u64,
+        scan_cut: P::Cut,
+    ) -> HashMap<WalFileId, u64> {
+        self.walk_and_accumulate(loader, layout, |entry, last_processed, flushed_at| {
+            let threshold = entry.relocation_threshold(scan_cut, threshold_position);
+            entry.request_flush_if_behind(&self.flusher, last_processed, flushed_at, threshold);
+        })
+    }
+
+    /// [`Self::flush_and_accumulate_for_relocation`] in chunks: at most
+    /// `chunk` flushes are asked for before the flushers finish them and
+    /// `between` runs with the count of cells left and the time the chunk
+    /// took. No row lock is held over that wait or over `between`. The last,
+    /// partial chunk is left to the caller's barrier.
+    ///
+    /// The first walk asks for no flush: it advances every clean cell, so
+    /// that a write landing between two chunks does not add a cell to flush.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn flush_for_relocation_in_chunks<L: Loader<Position = P>, E>(
+        &self,
+        loader: &L,
+        layout: &WalLayout,
+        threshold_position: u64,
+        scan_cut: P::Cut,
+        chunk: usize,
+        mut between: impl FnMut(usize, Duration) -> Result<(), E>,
+    ) -> Result<HashMap<WalFileId, u64>, E> {
+        let mut left = 0usize;
+        let accumulator = self.walk_and_accumulate(loader, layout, |entry, _, _| {
+            let threshold = entry.relocation_threshold(scan_cut, threshold_position);
+            left += usize::from(
+                entry.pending_last_processed.is_none()
+                    && entry.state.is_dirty()
+                    && entry.flushed_at() <= threshold,
+            );
+        });
+        let mut asked = 0;
+        let mut started = Instant::now();
+        for ks_table in self.table.iter() {
+            for mutex in ks_table.rows.mutexes() {
+                // The last cell of this row that a full chunk ended at.
+                let mut seen: Option<CellId> = None;
+                loop {
+                    let mut row = mutex.lock();
+                    let entries = row
+                        .entries
+                        .iter_mut()
+                        .skip_while(|entry| seen.as_ref().is_some_and(|seen| entry.cell <= *seen));
+                    let mut full_at = None;
+                    for entry in entries {
+                        // Read before `promote_pending`, as a flush does.
+                        let (last_processed, flushed_at) = loader.last_processed_with_bytes();
+                        entry.promote_pending(loader);
+                        if entry.pending_last_processed.is_some() {
+                            continue;
+                        }
+                        let threshold = entry.relocation_threshold(scan_cut, threshold_position);
+                        entry.request_flush_if_behind(
+                            &self.flusher,
+                            last_processed,
+                            flushed_at,
+                            threshold,
+                        );
+                        if entry.pending_last_processed.is_none() {
+                            continue;
+                        }
+                        if asked == 0 {
+                            started = Instant::now();
+                        }
+                        asked += 1;
+                        if asked == chunk {
+                            full_at = Some(entry.cell.clone());
+                            break;
+                        }
+                    }
+                    drop(row);
+                    if full_at.is_none() {
+                        break;
+                    }
+                    seen = full_at;
+                    self.flusher.barrier();
+                    left = left.saturating_sub(asked);
+                    asked = 0;
+                    between(left, started.elapsed())?;
+                }
+            }
+        }
+        Ok(accumulator)
+    }
+
+    /// Cells with writes no blob holds.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn dirty_cells_for_test(&self) -> usize {
+        self.table
+            .iter()
+            .flat_map(|ks_table| ks_table.rows.mutexes())
+            .map(|mutex| {
+                mutex
+                    .lock()
+                    .entries
+                    .iter_mut()
+                    .filter(|entry| entry.state.is_dirty())
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Cells marked with a pending flush.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn pending_flushes_for_test(&self) -> usize {
+        self.table
+            .iter()
+            .flat_map(|ks_table| ks_table.rows.mutexes())
+            .map(|mutex| {
+                mutex
+                    .lock()
+                    .entries
+                    .iter_mut()
+                    .filter(|entry| entry.pending_last_processed.is_some())
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Walks every entry as pass 1 does: promotes its pending writes, advances
+    /// a clean frontier, counts the live bytes of its levels, then runs
+    /// `visit` with the frontier and byte stamp read before the promotion.
+    fn walk_and_accumulate<L: Loader<Position = P>>(
+        &self,
+        loader: &L,
+        layout: &WalLayout,
+        mut visit: impl FnMut(&mut LargeTableEntry<P>, P::Cut, u64),
+    ) -> HashMap<WalFileId, u64> {
         let mut accumulator: HashMap<WalFileId, u64> = HashMap::new();
         for ks_table in self.table.iter() {
             for mutex in ks_table.rows.mutexes() {
@@ -2968,12 +3215,7 @@ impl<P: IndexPosition> LargeTable<P> {
                         let file_id = layout.locate_file(pos.offset());
                         *accumulator.entry(file_id).or_insert(0) += pos.frame_len() as u64;
                     }
-                    entry.request_flush_if_behind(
-                        &self.flusher,
-                        loader_last_processed,
-                        loader_flushed_at,
-                        threshold_position,
-                    );
+                    visit(entry, loader_last_processed, loader_flushed_at);
                 }
                 // row lock released immediately — no IO under lock
             }
@@ -3155,6 +3397,24 @@ impl<'a, P: IndexPosition> PendingRelocationFlush<'a, P> {
 }
 
 impl<P: IndexPosition> PendingRelocationFlush<'_, P> {
+    /// [`Self::complete`] for a loader whose cut needs the loader's anchor
+    /// bound to promote pending writes (the hybrid).
+    #[cfg(feature = "experimental-distributed")]
+    fn complete_with_loader<L: Loader<Position = P>>(
+        mut self,
+        loader: &L,
+        original_index: Arc<IndexTable<P>>,
+        new_levels: IndexLevels,
+    ) -> LevelPositions {
+        let marker_taken = &mut self.marker_taken;
+        self.table
+            .with_promoted_entry_with_loader(self.context, self.cell_id, loader, |entry| {
+                let before = entry.level_positions();
+                entry.complete_relocation_flush(original_index, new_levels, marker_taken);
+                entry.dropped_positions(before)
+            })
+    }
+
     fn complete(
         mut self,
         original_index: Arc<IndexTable<P>>,
@@ -3435,6 +3695,18 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.last_processed = cut;
         } else if cut >= self.last_processed {
             self.set_last_processed(cut, flushed_at);
+        }
+    }
+
+    /// The byte threshold of this cell in the store that covers a relocation
+    /// stripe with scan cut `scan_cut`: none for a cell behind the cut or with
+    /// an unwritten re-point.
+    #[cfg(feature = "experimental-distributed")]
+    fn relocation_threshold(&self, scan_cut: P::Cut, threshold_position: u64) -> u64 {
+        if self.last_processed < scan_cut || self.extra.unflushed_repoint() != P::Cut::NONE {
+            u64::MAX
+        } else {
+            threshold_position
         }
     }
 

@@ -1389,6 +1389,19 @@ impl RemoteDatabase {
         self.core.table.owner_stream_tail_bytes()
     }
 
+    /// Whether cleanup saves are paced, so that the snapshot thread samples the
+    /// writer signal.
+    pub(crate) fn paces_cleanup_save(&self) -> bool {
+        self.core.table.config().paced_cleanup_save
+    }
+
+    pub(crate) fn sample_writer_load(
+        &self,
+        load: &mut crate::distributed::hybrid::pacing::WriterLoad,
+    ) {
+        self.core.table.sample_writer_load(load);
+    }
+
     /// Whether a relocation pass is running, which turns off the snapshot
     /// thread's byte trigger (native `Db::relocation_running`). `Acquire`
     /// pairs with the pass's `Release` store; the flag orders no data.

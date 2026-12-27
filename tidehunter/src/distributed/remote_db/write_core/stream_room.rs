@@ -116,6 +116,22 @@ impl StreamRoom {
         }
     }
 
+    /// Whether the stream of `owner`, granted up to `granted_end`, is past half
+    /// of its byte or file limit.
+    pub(in crate::distributed::remote_db) fn past_half(
+        &self,
+        owner: usize,
+        granted_end: u64,
+    ) -> bool {
+        let Some(stream) = self.owners.get(owner) else {
+            return false;
+        };
+        let files = granted_end
+            .div_ceil(self.wal_file_bytes)
+            .saturating_sub(stream.retired_files.load(Relaxed));
+        granted_end > self.byte_limit.load(Relaxed) / 2 || files > self.file_limit.load(Relaxed) / 2
+    }
+
     /// Records that `files` files of the serving stream of `owner` are retired.
     pub(in crate::distributed::remote_db) fn retired(&self, owner: usize, files: u64) {
         if let Some(stream) = self.owners.get(owner) {

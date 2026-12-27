@@ -57,9 +57,12 @@
 //!    dropped, I4b). A copy keeps the logical version and operation index of
 //!    the position it re-points and gets a new address and payload CRC, so the
 //!    winner never changes by version.
-//! 6. Make it durable after each stripe: one snapshot waits until every version
-//!    allocated before it is synced on its owner, so also its copies and every
-//!    write that hid a value, then stores the re-pointed index and the control
+//! 6. Each cell's re-points and drops are written to the index during the copy,
+//!    as native writes them (`relocation/mod.rs` `relocate_stripe`). Make the
+//!    stripe durable after it: one snapshot writes what native's threshold rule
+//!    names plus what the scan cut needs, waits until every version allocated
+//!    before it is synced on its owner, so also its copies and every write that
+//!    hid a value, then stores the re-pointed index and the control
 //!    region (per-stream `replay_from`). One manifest replacement raises the
 //!    callback starts monotonically, then retirement runs under the advanced
 //!    watermark. Bytes below both terms hold no live value, so no `Keep`
@@ -354,11 +357,13 @@ pub(super) fn stripe_plan(spans: &[StripeSpan], range: u64) -> Vec<(u32, u64, u6
 }
 
 impl ConcurrentRemoteDatabase {
-    /// Ends every durable wait of a relocation pass whose cancel flag is set.
+    /// Ends every durable wait and save pause of a relocation pass whose cancel
+    /// flag is set.
     pub(crate) fn wake_relocation_waits(&self) {
         if let Some(cut) = self.write_core().durable_cut.get() {
             cut.wake_waiters();
         }
+        self.write_core().save_pause.wake();
     }
 
     /// One production pass, and the one verdict on its failure. A failure that
@@ -689,11 +694,12 @@ impl ConcurrentRemoteDatabase {
                 .map(|&(partition, generation, end)| ((partition, generation), end))
                 .collect();
             // The durable index, the control-region fronts and the allocation
-            // view the watermark reads, in one native snapshot. The re-points
-            // of this stripe live only in memory until a store writes their
-            // cells: a re-point keeps the old version, so no WAL holds it and
-            // recovery rebuilds every position from the batch's own address.
-            // The store therefore flushes every dirty cell, and rewrites the
+            // view the watermark reads, in one native snapshot. A re-point
+            // keeps the old version, so no WAL holds it and recovery rebuilds
+            // every position from the batch's own address: the stored region
+            // must name a blob that holds it. The copy wrote each cell's
+            // re-points; the store writes what it could not, the cells behind
+            // `q` and those native's threshold names, and rewrites the
             // region even when its cut does not move, as on an idle database
             // or under a held checkpoint latch: native's
             // `rebuild_control_region_from(target)` before `wal.gc`. A stripe
@@ -706,7 +712,7 @@ impl ConcurrentRemoteDatabase {
                 forced,
                 promotion_cut,
                 ..
-            } = core.snapshot_table_for_relocation(q, cancel)?;
+            } = core.snapshot_table_for_stripe(q, cancel)?;
             // The store is usable only when its cut covers the scan cut
             // (Amendment 13a) and every re-point is in a blob it names; a write
             // of another cell during the store does not count. The
@@ -869,6 +875,11 @@ impl ConcurrentRemoteDatabase {
                         &mut blocked,
                     )?;
                 }
+                // As native writes them during the copy: re-points wait in
+                // memory for no more than one cell's copies.
+                self.write_core()
+                    .table
+                    .flush_repointed_cell(keyspace, &cell)?;
                 let Some(next) = self.write_core().table.next_cell(descriptor, &cell, false) else {
                     break;
                 };
