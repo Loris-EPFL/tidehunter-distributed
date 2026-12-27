@@ -5,6 +5,7 @@ use flat::{
 };
 
 use crate::index::index_format::Direction;
+use crate::index::versioned_overlay::Versions;
 use crate::key_shape::KeySpaceDesc;
 #[cfg(test)]
 use crate::primitives::cursor::SliceCursor;
@@ -12,7 +13,7 @@ use crate::primitives::slice_buf::SliceBuf;
 use crate::primitives::var_int::{MAX_U16_VARINT, deserialize_u16_varint, serialize_u16_varint};
 #[cfg(test)]
 use crate::wal::position::LastProcessed;
-use crate::wal::position::{HasOffset, IndexPosition, WalPosition};
+use crate::wal::position::{HasOffset, IndexCut, IndexPosition, WalPosition};
 use bytes::{Buf, BufMut, BytesMut};
 use minibytes::Bytes;
 use smallvec::smallvec;
@@ -190,6 +191,24 @@ pub(super) fn data_latest_per_key<P: IndexPosition>(
         .map(|(k, positions)| (k, positions.last().expect("data positions are never empty")))
 }
 
+/// Drops the versions of one key no read can reach any more: those with a newer
+/// version below `settled`. A cut at or above `settled` resolves that newer one
+/// or a later one.
+fn drop_superseded<P: IndexPosition>(
+    positions: &mut Versions<IndexWalPosition<P>>,
+    settled: P::Cut,
+) {
+    let below = positions.partition_point(|p| P::tagged_position(*p).below(settled));
+    if below > 1 {
+        positions.drain(..below - 1);
+        // Give back the memory of a list that grew under a held cut. A list of
+        // up to four slots is kept, so a hot key does not reallocate.
+        if positions.capacity() > 4 && positions.len() <= 2 {
+            positions.shrink_to_fit();
+        }
+    }
+}
+
 /// The tagged entry a disk tombstone decodes to.
 ///
 /// Comparing a position to `P::INVALID` cannot recognise a disk tombstone: the
@@ -210,12 +229,38 @@ impl<P: IndexPosition> IndexTable<P> {
     /// Records the write of `k` at `v` and reports whether it is the key's
     /// latest position; see `checked_insert`.
     pub fn insert(&mut self, k: Bytes, v: P) -> WriteOrder {
-        self.checked_insert(k, P::tag(v, IndexEntryKind::Modified))
+        self.insert_settled(k, v, || P::Cut::NONE)
     }
 
     /// Records the removal of `k` at `v`; see `insert`.
     pub fn remove(&mut self, k: Bytes, v: P) -> WriteOrder {
-        self.checked_insert(k, P::tag(v, IndexEntryKind::Removed))
+        self.remove_settled(k, v, || P::Cut::NONE)
+    }
+
+    /// [`Self::insert`] that also drops the key's superseded versions, for a
+    /// position type with [`IndexPosition::DROP_SUPERSEDED`].
+    ///
+    /// `settled` is the loader's `last_processed`, now or earlier: every held
+    /// checkpoint and every later one reads at or above it. It is read only
+    /// when the key already has a version here.
+    pub(crate) fn insert_settled(
+        &mut self,
+        k: Bytes,
+        v: P,
+        settled: impl FnOnce() -> P::Cut,
+    ) -> WriteOrder {
+        self.checked_insert(k, P::tag(v, IndexEntryKind::Modified), settled)
+    }
+
+    /// [`Self::remove`] that also drops superseded versions; see
+    /// [`Self::insert_settled`].
+    pub(crate) fn remove_settled(
+        &mut self,
+        k: Bytes,
+        v: P,
+        settled: impl FnOnce() -> P::Cut,
+    ) -> WriteOrder {
+        self.checked_insert(k, P::tag(v, IndexEntryKind::Removed), settled)
     }
 
     /// Records a live write in the `data` overlay.
@@ -249,7 +294,12 @@ impl<P: IndexPosition> IndexTable<P> {
     ///
     /// See test_concurrent_single_value_update for the end-to-end test of
     /// out-of-order writes.
-    fn checked_insert(&mut self, k: Bytes, v: IndexWalPosition<P>) -> WriteOrder {
+    fn checked_insert(
+        &mut self,
+        k: Bytes,
+        v: IndexWalPosition<P>,
+        settled: impl FnOnce() -> P::Cut,
+    ) -> WriteOrder {
         let k = k.into_owned();
 
         // Enforce the recency assertion for keys promoted to flat but not yet
@@ -280,6 +330,11 @@ impl<P: IndexPosition> IndexTable<P> {
 
         match self.data.entry(k) {
             Entry::Occupied(mut oc) => {
+                // Before the push, so a key written again and again stays at
+                // two slots. At least the newest version remains.
+                if P::DROP_SUPERSEDED {
+                    drop_superseded::<P>(oc.get_mut(), settled());
+                }
                 // `positions` is non-empty and ascending by tagged position, so
                 // the latest is its last element.
                 let prev = *oc.get().last().unwrap();
@@ -612,8 +667,11 @@ impl<P: IndexPosition> IndexTable<P> {
             // update_position (kind may differ, but offset+len must match —
             // into_wal_position would collapse all Removed entries to INVALID
             // and wrongly identify distinct tombstones). Originals with no
-            // live match were promoted into flat; route the newest of them to
-            // the flat rebuild (flat holds one entry per key).
+            // live match were promoted into flat, or dropped as superseded by
+            // a later write (`drop_superseded`). Route the newest of them to
+            // the flat rebuild (flat holds one entry per key), which removes a
+            // flat row only if it is that very position: flushed, and so
+            // served from the new blob, in both cases.
             let mut last_unmatched: Option<IndexWalPosition<P>> = None;
             let mut oi = 0;
             live.retain(|sv| {
@@ -1794,6 +1852,12 @@ impl<P: IndexPosition> IndexTable<P> {
     #[cfg(any(test, feature = "experimental-distributed"))]
     pub(crate) fn data_map_entries(&self) -> usize {
         self.data.len()
+    }
+
+    /// Test-only: every version held in the overlay, over all keys.
+    #[cfg(test)]
+    pub(crate) fn data_position_count(&self) -> usize {
+        self.data.values().map(|positions| positions.len()).sum()
     }
 
     /// Bytes of unique keys stored in the dirty/in-flight overlay. O(1).

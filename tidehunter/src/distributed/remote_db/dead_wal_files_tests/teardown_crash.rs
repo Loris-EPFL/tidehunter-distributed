@@ -1,25 +1,29 @@
-//! Seeded crash rounds: reads lease exported files while the deferred teardown
-//! runs and cleanup retires older files, writes go on, and first the
-//! coordinator, then the owner, dies at a seeded step of the target.
+//! Crash rounds: reads lease exported files while the deferred teardown runs
+//! and cleanup retires older files, writes go on, and first the coordinator,
+//! then the owner, dies.
 //!
-//! `TH_TEARDOWN_CRASH_ROUNDS` (default 3) and `TH_TEARDOWN_CRASH_SEED` select
-//! the rounds. A seed fixes the cut steps, the injected delays and the keys
-//! each thread picks; the threads' interleaving is the machine's. In two of
-//! three cuts of each kind the step is armed only after cleanup has removed an
-//! older file.
+//! A cut overlaps when at that instant (1) superseded namespaces still wait for
+//! the teardown (they have no port link), (2) the owner holds read pins and
+//! (3) this phase has removed older files.
 //!
-//! A cut counts as overlapping when at that instant (1) superseded namespaces
-//! still wait for the teardown (they have no port link), (2) the owner holds
-//! read pins and (3) this phase has removed older files. The test prints each
-//! cut and requires an overlap for each kind of death.
+//! The test that always runs holds the overlap still: the teardown parks after
+//! its first removal, every key is read, and the cut is taken while the first
+//! older-stream retirement is parked between its unlink and its reply. Both of
+//! its cuts, one per kind of death, must overlap.
+//!
+//! The seeded test cuts at a seeded step of the target instead, so where a cut
+//! falls is the machine's. It runs only with `TH_TEARDOWN_CRASH_ROUNDS` set to
+//! a number of rounds, `TH_TEARDOWN_CRASH_SEED` choosing the first seed. In two
+//! of three cuts of each kind the step is armed only after cleanup has removed
+//! an older file, and each kind of death must overlap at least once.
 use super::*;
+use crate::distributed::storage::LivePausePoint;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-const DEFAULT_ROUNDS: u64 = 3;
 const DEFAULT_SEED: u64 = 0x7ea7_d04e;
 const READERS: usize = 3;
 /// Keys the writer keeps rewriting. The others stay in older files until
@@ -28,8 +32,8 @@ const HOT: usize = KEYS / 2;
 /// Whole key space rewrites before each reopen of the setup.
 const SETUP_PASSES: usize = 5;
 
-fn env_number(name: &str, default: u64) -> u64 {
-    std::env::var(name).map_or(default, |raw| {
+fn env_number(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|raw| {
         raw.parse()
             .unwrap_or_else(|error| panic!("{name} must be an integer: {error}"))
     })
@@ -314,16 +318,17 @@ struct Plan {
     after_retirement: bool,
 }
 
-/// Readers, one writer and cleanup run until the planned target step; there the
-/// coordinator fail-stops and `at_cut` sees the owner parked.
+/// Readers, one writer and cleanup run until `reach` returns, which says
+/// whether the owner is parked; there the coordinator fail-stops, `at_cut`
+/// sees the state and `release` lets the owner go on.
 fn run_to_cut(
     fixture: &Fixture,
     db: &ConcurrentRemoteDatabase,
     model: &Model,
-    target: &Target,
-    plan: Plan,
     seed: u64,
+    reach: impl FnOnce(usize) -> bool,
     at_cut: impl FnOnce(),
+    release: impl FnOnce(),
 ) -> Cut {
     let stop = AtomicBool::new(false);
     let current = db.epoch;
@@ -364,15 +369,7 @@ fn run_to_cut(
             }
         });
 
-        if plan.after_retirement {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while older_files(fixture, current) >= older && Instant::now() < deadline {
-                thread::yield_now();
-            }
-        }
-        target.cut.store(plan.step, Ordering::SeqCst);
-        // Fewer target steps than planned cut by time instead.
-        let parked = target.parked.recv_timeout(Duration::from_secs(5)).is_ok();
+        let parked = reach(older);
         let cut = Cut {
             floor: model.acknowledged(),
             waiting: waiting_namespaces(fixture),
@@ -383,10 +380,119 @@ fn run_to_cut(
         stop.store(true, Ordering::SeqCst);
         db.poison(&LocalDbError::new("injected coordinator crash"));
         at_cut();
-        target.cut.store(0, Ordering::SeqCst);
-        let _ = target.resume.try_send(());
+        release();
         cut
     })
+}
+
+/// A cut at the planned step of the target.
+fn seeded_cut(
+    fixture: &Fixture,
+    db: &ConcurrentRemoteDatabase,
+    model: &Model,
+    target: &Target,
+    plan: Plan,
+    seed: u64,
+    at_cut: impl FnOnce(),
+) -> Cut {
+    let current = db.epoch;
+    let reach = |older| {
+        if plan.after_retirement {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while older_files(fixture, current) >= older && Instant::now() < deadline {
+                thread::yield_now();
+            }
+        }
+        target.cut.store(plan.step, Ordering::SeqCst);
+        // Fewer target steps than planned cut by time instead.
+        target.parked.recv_timeout(Duration::from_secs(5)).is_ok()
+    };
+    let release = || {
+        target.cut.store(0, Ordering::SeqCst);
+        let _ = target.resume.try_send(());
+    };
+    run_to_cut(fixture, db, model, seed, reach, at_cut, release)
+}
+
+/// The owner's background teardown, parked after its first removal with no
+/// gate held.
+struct HeldTeardown {
+    parked: mpsc::Receiver<()>,
+    resume: mpsc::SyncSender<()>,
+}
+
+/// Before the open that supersedes the exports: the teardown it starts takes
+/// the hook.
+fn hold_teardown(fixture: &Fixture) -> HeldTeardown {
+    // None in flight, so the next one is spawned at once, not deferred.
+    fixture.node().join_archive_revoker_for_test().unwrap();
+    let (entered, parked) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel(1);
+    fixture
+        .node()
+        .set_after_first_teardown_step_hook(Box::new(move || {
+            let _ = entered.send(());
+            let _ = resumed.recv_timeout(2 * PROGRESS_CAP);
+        }));
+    HeldTeardown { parked, resume }
+}
+
+/// With the teardown parked: pins on every file a key lives in, then a cut
+/// while the first older-stream retirement is parked after its unlink.
+fn held_cut(
+    fixture: &Fixture,
+    db: &ConcurrentRemoteDatabase,
+    model: &Model,
+    teardown: &HeldTeardown,
+    seed: u64,
+    at_cut: impl FnOnce(),
+) -> Cut {
+    teardown
+        .parked
+        .recv_timeout(PROGRESS_CAP)
+        .unwrap_or_else(|error| panic!("seed {seed}: no teardown removed a namespace: {error}"));
+    for index in 0..KEYS {
+        model.read(db, index, None).unwrap();
+    }
+    let current = db.epoch;
+    let retirements: Vec<_> = (1..current)
+        .filter(|&epoch| fixture.generation_directory(epoch).exists())
+        .map(|epoch| {
+            fixture
+                .node()
+                .source_log_for_test(current, epoch)
+                .pause_live(LivePausePoint::RetirementAfterUnlink)
+        })
+        .collect();
+    let reach = |_| {
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while !retirements
+            .iter()
+            .any(|(entered, _)| entered.try_recv().is_ok())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "seed {seed}: no older-stream retirement unlinked a file"
+            );
+            thread::yield_now();
+        }
+        true
+    };
+    let release = || {
+        for (_, resume) in &retirements {
+            let _ = resume.try_send(());
+        }
+        let _ = teardown.resume.try_send(());
+    };
+    let cut = run_to_cut(fixture, db, model, seed, reach, at_cut, release);
+    assert!(
+        cut.overlaps(),
+        "seed {seed}: the held cut has {} waiting namespaces, {} pins, {} retired files",
+        cut.waiting,
+        cut.pins,
+        cut.retired
+    );
+    cut
 }
 
 /// The coordinator dies without a checkpoint or a seal; the owner runs on.
@@ -395,9 +501,17 @@ fn kill_coordinator(db: ConcurrentRemoteDatabase) {
     drop(db);
 }
 
+/// Where a round cuts each of its two phases.
+#[derive(Clone, Copy)]
+enum Mode {
+    Held,
+    /// The round's number, which spreads the cut kinds over the rounds.
+    Seeded(u64),
+}
+
 /// One round: two reopens pile up superseded exports, then the two cuts.
 /// Returns whether the coordinator's and the owner's cut overlapped.
-fn round(index: u64, seed: u64) -> [bool; 2] {
+fn round(mode: Mode, seed: u64) -> [bool; 2] {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut fixture = Fixture::new();
     let link = Link::before_owner_of(&mut fixture);
@@ -421,6 +535,10 @@ fn round(index: u64, seed: u64) -> [bool; 2] {
     let mut delay = || Duration::from_millis(rng.gen_range(40..=80));
     let (first_delay, second_delay) = (delay(), delay());
     let mut plan = |death: u64| {
+        let index = match mode {
+            Mode::Seeded(index) => index,
+            Mode::Held => 0,
+        };
         let after_retirement = (index + death) % 3 != 2;
         Plan {
             // After a retirement only a few steps: the teardown ends.
@@ -431,11 +549,24 @@ fn round(index: u64, seed: u64) -> [bool; 2] {
     let (first_plan, second_plan) = (plan(0), plan(1));
 
     // The coordinator dies; the owner's teardown goes on into the next open.
-    let target = slow_target(&fixture, first_delay);
-    let db = fixture.open();
-    let first = run_to_cut(&fixture, &db, &model, &target, first_plan, seed, || {});
-    link.sever();
-    kill_coordinator(db);
+    // Severed before the owner is released: no reply reaches the dead one.
+    let first = match mode {
+        Mode::Held => {
+            let teardown = hold_teardown(&fixture);
+            let db = fixture.open();
+            let cut = held_cut(&fixture, &db, &model, &teardown, seed, || link.sever());
+            kill_coordinator(db);
+            cut
+        }
+        Mode::Seeded(_) => {
+            let target = slow_target(&fixture, first_delay);
+            let db = fixture.open();
+            let cut = seeded_cut(&fixture, &db, &model, &target, first_plan, seed, || {});
+            link.sever();
+            kill_coordinator(db);
+            cut
+        }
+    };
     // Its sessions are closed: none of its pins stays.
     wait_for_no_pins(&fixture, seed);
     link.mend();
@@ -444,27 +575,38 @@ fn round(index: u64, seed: u64) -> [bool; 2] {
     // A clean reopen gives the second cut a whole teardown of its own.
     fill(&db);
     db.shutdown().unwrap();
-    let target = slow_target(&fixture, second_delay);
-    let db = fixture.open();
 
-    // The owner dies: its state is frozen while the step is parked.
+    // The owner dies: its state is frozen while it is parked.
     let image = fixture.root.path().join("crash-image");
     fs::create_dir(&image).unwrap();
-    let second = {
-        let root = fixture.root.path();
-        run_to_cut(
-            &fixture,
-            &db,
-            &model,
-            &target,
-            second_plan,
-            seed.rotate_left(17),
-            || {
-                for name in CRASH_STATE {
-                    freeze(&root.join(name), &image.join(name));
-                }
-            },
-        )
+    let root = fixture.root.path().to_path_buf();
+    let freeze_owner = || {
+        for name in CRASH_STATE {
+            freeze(&root.join(name), &image.join(name));
+        }
+    };
+    let owner_seed = seed.rotate_left(17);
+    let (db, second) = match mode {
+        Mode::Held => {
+            let teardown = hold_teardown(&fixture);
+            let db = fixture.open();
+            let cut = held_cut(&fixture, &db, &model, &teardown, owner_seed, freeze_owner);
+            (db, cut)
+        }
+        Mode::Seeded(_) => {
+            let target = slow_target(&fixture, second_delay);
+            let db = fixture.open();
+            let cut = seeded_cut(
+                &fixture,
+                &db,
+                &model,
+                &target,
+                second_plan,
+                owner_seed,
+                freeze_owner,
+            );
+            (db, cut)
+        }
     };
     let mut owner = fixture.owner.take().unwrap();
     owner.stop_serving();
@@ -529,15 +671,28 @@ fn wait_for_no_pins(fixture: &Fixture, seed: u64) {
 }
 
 #[test]
+fn reads_during_a_held_teardown_and_retirement_survive_coordinator_and_owner_crashes() {
+    // One round: the cuts are held in place, so further seeds would only pick
+    // other keys.
+    assert_eq!(round(Mode::Held, DEFAULT_SEED), [true, true]);
+}
+
+#[test]
 fn reads_during_teardown_and_retirement_survive_coordinator_and_owner_crashes() {
-    let rounds = env_number("TH_TEARDOWN_CRASH_ROUNDS", DEFAULT_ROUNDS);
-    let base = env_number("TH_TEARDOWN_CRASH_SEED", DEFAULT_SEED);
+    let Some(rounds) = env_number("TH_TEARDOWN_CRASH_ROUNDS") else {
+        eprintln!("teardown-crash: seeded rounds need TH_TEARDOWN_CRASH_ROUNDS");
+        return;
+    };
+    let base = env_number("TH_TEARDOWN_CRASH_SEED").unwrap_or(DEFAULT_SEED);
     let mut overlaps = [0; 2];
     let mut run = 0;
     // Whether a cut overlaps depends on the machine's speed, so a kind that
     // never did gets further seeds, up to four times the rounds asked for.
     while run < rounds || (overlaps.contains(&0) && run < 4 * rounds) {
-        for (count, overlapped) in overlaps.iter_mut().zip(round(run, base + run)) {
+        for (count, overlapped) in overlaps
+            .iter_mut()
+            .zip(round(Mode::Seeded(run), base + run))
+        {
             *count += usize::from(overlapped);
         }
         run += 1;

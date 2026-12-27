@@ -981,6 +981,10 @@ impl WalMaps {
                 options.populate();
             }
             let mmap = options.map_mut(file).expect("Failed to mmap on wal file");
+            if layout.random_maps {
+                mmap.advise(memmap2::Advice::Random)
+                    .expect("Failed to advise a wal mapping");
+            }
             TrackingMMapMut::new(mmap, wal_mmap_bytes).into()
         };
         Map {

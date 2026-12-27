@@ -437,6 +437,7 @@ impl Config {
             wal_file_size: self.wal_file_size,
             kind,
             label: kind.name().to_string(),
+            random_maps: false,
         }
     }
 
