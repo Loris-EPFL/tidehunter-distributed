@@ -2780,7 +2780,7 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     if os.environ.get("TH_REHEARSAL_CGROUP_PARENT"):
         limits += ["--cgroup-parent", os.environ["TH_REHEARSAL_CGROUP_PARENT"]]
     forwarded = []
-    for key in ("TH_REHEARSAL_CGROUP_PARENT",
+    for key in ("TH_REHEARSAL_CGROUP_PARENT", "TH_REHEARSAL_SPREAD_HOSTS",
                 "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
         if os.environ.get(key):
             forwarded += ["-e", f"{key}={os.environ[key]}"]
