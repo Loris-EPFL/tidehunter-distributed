@@ -1504,6 +1504,22 @@ pub(super) struct LeasedWriter {
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
     resume_failed: bool,
+    /// A data-path operation of this writer failed, or it refused one of its
+    /// own frames. A write of an older page image may still be outstanding,
+    /// so a fail-stop writes nothing more through this writer.
+    data_failed: bool,
+    /// The group a control step refused to frame, kept for the fail-stop's
+    /// last writes.
+    refused: Option<crate::distributed::group::FrameBatches>,
+    /// Set for a fail-stop's last writes: no control reply is waited for past
+    /// it.
+    stop_by: Option<Instant>,
+    /// Test-only: the coordinator crashed, so its fail-stop writes nothing.
+    #[cfg(test)]
+    crashed: bool,
+    /// Test-only: the next extent lease fails before it is requested.
+    #[cfg(test)]
+    fail_next_lease: bool,
     /// Test-only count of packed frames the seal gate withheld. Lets a worker
     /// test observe the decision without waiting on elapsed time.
     #[cfg(test)]
@@ -2551,6 +2567,9 @@ impl super::Client {
 
     fn wait_leased_adoption(&mut self) -> Result<(), super::TcpError> {
         // The existing control slot has a deadline; progress enforces it.
+        if let Some(by) = self.live_leased.stop_by {
+            self.bound_control_reply(by);
+        }
         while self.live_leased.pending.is_some() {
             self.progress_session()?;
             self.harvest_leased_adoption()?;
@@ -2579,6 +2598,9 @@ impl super::Client {
                 ));
             }
             self.submit_leased_adoption(true)?;
+            if let Some(by) = self.live_leased.stop_by {
+                self.bound_control_reply(by);
+            }
             self.progress_session()?;
             self.harvest_leased_adoption()?;
             if self.live_leased.closing.is_some()
@@ -3619,6 +3641,7 @@ impl super::Client {
         let result = self.progress_leased_flights_inner(released, timeline);
         if result.is_err() {
             self.live_write_failed = true;
+            self.live_leased.data_failed = true;
         }
         result
     }
@@ -4157,6 +4180,7 @@ impl super::Client {
         })();
         if result.is_err() {
             self.live_write_failed = true;
+            self.live_leased.data_failed = true;
         }
         result
     }
@@ -4285,6 +4309,7 @@ impl super::Client {
                 // the caller can resume instead of failing the database.
                 let errno = writer.io.last_write_errno();
                 let lost = writer.pinned_controller_lost(&error);
+                self.live_leased.data_failed = true;
                 return Err(resume::classify_io_error(error, errno, lost));
             }
         };
@@ -4570,8 +4595,65 @@ impl super::Client {
             self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty, sampled);
         if result.is_err() {
             self.live_write_failed = true;
+            // A control step hands its group back; any other refusal is about
+            // this writer's own frames or queue.
+            self.live_leased.data_failed |= self.live_leased.refused.is_none();
         }
         result
+    }
+
+    /// Prepares this writer for the last writes of a fail-stop. `false`: its
+    /// data path is not known to be sound, so it writes nothing more. No
+    /// control exchange of those writes outlives `by`.
+    pub(crate) fn begin_stop_writes(&mut self, by: Instant) -> bool {
+        #[cfg(test)]
+        if self.live_leased.crashed {
+            return false;
+        }
+        if self.live_leased.data_failed
+            || self.live_leased.queue_detached
+            || self.live_leased.undrained.is_some()
+            || self.live_writer_closing
+            || !self.live_nvme_configured()
+        {
+            return false;
+        }
+        self.live_write_failed = false;
+        // A resume reconnects a control session and can take as long as the
+        // restart of the owner it waits for.
+        self.resume_writes = false;
+        self.live_leased.stop_by = Some(by);
+        self.reactor.control_cap = Some(by.saturating_duration_since(Instant::now()));
+        true
+    }
+
+    /// Poisons the writer again after its last writes.
+    pub(crate) fn end_stop_writes(&mut self) {
+        self.live_write_failed = true;
+        self.live_leased.stop_by = None;
+        self.reactor.control_cap = None;
+    }
+
+    pub(crate) fn take_refused_group(&mut self) -> Option<crate::distributed::group::FrameBatches> {
+        self.live_leased.refused.take()
+    }
+
+    /// Test-only: a fail-stop from now on stands for a crash of the coordinator.
+    #[cfg(test)]
+    pub(crate) fn leased_test_crash(&mut self) {
+        self.live_leased.crashed = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leased_test_fail_next_lease(&mut self) {
+        self.live_leased.fail_next_lease = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leased_test_lapse_lease(&self) {
+        if let Some(validity) = &self.lease_validity {
+            validity.lapse_for_test();
+        }
     }
 
     fn submit_leased_group_inner(
@@ -4659,7 +4741,10 @@ impl super::Client {
             .as_ref()
             .is_some_and(|current| current.prefixes.len() == 1024)
         {
-            self.settle_leased_extent(&mut Vec::new(), Some(timeline))?;
+            if let Err(error) = self.settle_leased_extent(&mut Vec::new(), Some(timeline)) {
+                self.live_leased.refused = Some(group.into_batches());
+                return Err(error);
+            }
             if let Some(counters) = &self.live_counters {
                 counters.record_adoption_history_full_settle();
             }
@@ -4677,21 +4762,35 @@ impl super::Client {
             // One identity for the call: the retry after a lost reply gets the
             // extent the owner already granted.
             let request: [u8; 16] = rand::random();
-            let leased = self.leased_step(BreakKind::Session, "lease_extent", |client| {
-                let leased = client.lease_live_extent_as(epoch, request)?;
-                #[cfg(test)]
-                if std::mem::take(&mut client.live_leased.drop_lease_reply) {
-                    client.live_leased.lost_lease = Some(leased);
-                    return Err(super::TcpError::with_kind(
-                        std::io::ErrorKind::ConnectionAborted,
-                        "injected lost lease reply",
-                    ));
-                }
-                Ok(leased)
-            })?;
-            self.leased_step(BreakKind::Session, "install_extent", |client| {
-                client.install_leased_extent(leased.clone())
-            })?;
+            let installed = self
+                .leased_step(BreakKind::Session, "lease_extent", |client| {
+                    #[cfg(test)]
+                    if std::mem::take(&mut client.live_leased.fail_next_lease) {
+                        return Err(super::TcpError::with_kind(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "injected lease failure",
+                        ));
+                    }
+                    let leased = client.lease_live_extent_as(epoch, request)?;
+                    #[cfg(test)]
+                    if std::mem::take(&mut client.live_leased.drop_lease_reply) {
+                        client.live_leased.lost_lease = Some(leased);
+                        return Err(super::TcpError::with_kind(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "injected lost lease reply",
+                        ));
+                    }
+                    Ok(leased)
+                })
+                .and_then(|leased| {
+                    self.leased_step(BreakKind::Session, "install_extent", |client| {
+                        client.install_leased_extent(leased.clone())
+                    })
+                });
+            if let Err(error) = installed {
+                self.live_leased.refused = Some(group.into_batches());
+                return Err(error);
+            }
             if let Some(counters) = &self.live_counters {
                 counters.record_extent_lease();
             }
@@ -4740,9 +4839,12 @@ impl super::Client {
                 if !self.live_leased.slots.is_empty() {
                     return Ok(LeasedSubmit::Deferred(group.into_batches()));
                 }
-                self.leased_step(BreakKind::Session, "wait_closing", |client| {
+                if let Err(error) = self.leased_step(BreakKind::Session, "wait_closing", |client| {
                     client.wait_closing_extent(true)
-                })?;
+                }) {
+                    self.live_leased.refused = Some(group.into_batches());
+                    return Err(error);
+                }
                 if self.live_leased.closing.is_some() || self.live_leased.next.is_none() {
                     return Ok(LeasedSubmit::Deferred(group.into_batches()));
                 }

@@ -1214,6 +1214,9 @@ pub struct RecoveryStats {
     pub tls_worker_ns: u64,
     /// Batches above the recovered end that replay rejected.
     pub cut_discarded_batches: u64,
+    /// Versions from the recovered end through the highest one confirmed
+    /// before the last fail-stop: non-zero when confirmed writes are lost.
+    pub cut_below_confirmed: u64,
     /// One report per recovered epoch, including newer epochs stopped at their
     /// start because an older retained epoch ended below its recorded end.
     pub recovered_epochs: Vec<RecoveredCut>,
@@ -2205,6 +2208,19 @@ impl RemoteDatabase {
         }
         recovery_stats.cut_discarded_batches = cut_plan.discarded;
         let recovery_result = cut_plan.finish(epoch, &served_retained);
+        if let Some(confirmed) = durable_cut::confirmed_mark(&path)
+            && let Some(cut) = recovery_result
+                .recovered
+                .iter()
+                .find(|cut| cut.epoch == confirmed.epoch)
+            && cut.recovered_end <= confirmed.sequence
+        {
+            recovery_stats.cut_below_confirmed = confirmed.sequence - cut.recovered_end + 1;
+            eprintln!(
+                "DURABLE CUT BELOW CONFIRMED WRITES: epoch={} recovered_end={} confirmed_through={}",
+                confirmed.epoch, cut.recovered_end, confirmed.sequence
+            );
+        }
         for recovered in &recovery_result.recovered {
             eprintln!(
                 "DURABLE CUT RECOVERED: epoch={} recovered_end={} last_persisted_cut={} missing={} reason={}",
@@ -2368,6 +2384,7 @@ impl RemoteDatabase {
         if cut_record_changed && let Some(record) = &cut_record {
             durable_cut::persist_open_record(&path, record)?;
         }
+        durable_cut::clear_confirmed_mark(&path);
         #[cfg(test)]
         if matches!(interruption, Some(OpenInterruption::AfterCutRecord)) {
             return Err(LocalDbError::new("injected interruption after cut record"));

@@ -153,6 +153,7 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
 fn a_crash_before_the_older_write_lands_drops_the_confirmed_newer_one() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
+    super::tests::crash_on_fail_stop(&db.core);
     on_owner(1, || db.write_batch(vec![put_key(1, 9)])).unwrap();
     let connection = Arc::clone(&db.core.clients[0].client);
     let held = connection.lock();
@@ -200,6 +201,7 @@ fn a_crash_before_the_older_write_lands_drops_the_confirmed_newer_one() {
 fn missing_batch_drops_later_disjoint_acknowledged_batches() {
     let fixture = Fixture::new();
     let db = fixture.open();
+    super::tests::crash_on_fail_stop(&db.core);
     // Queueing is immediate now. Hold the actual owner before enqueue so the
     // missing batch still has no WAL effect at the simulated coordinator crash.
     let connection = Arc::clone(&db.core.clients[0].client);

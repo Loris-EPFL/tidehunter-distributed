@@ -373,6 +373,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub concurrent_failure: Arc<AtomicBool>,
     pub first_failure: Arc<OnceLock<super::super::FirstFailure>>,
     pub stopped: AtomicBool,
+    /// The confirmed versions of this failed core are on file.
+    confirmed_marked: AtomicBool,
     pub closing: AtomicBool,
     pub clients: Vec<super::super::ClientWorker>,
     /// Set when this epoch is tracked under durable-prefix recovery. Open
@@ -470,6 +472,7 @@ impl WriteCore {
             concurrent_failure: open.concurrent_failure,
             first_failure: open.first_failure,
             stopped: AtomicBool::new(false),
+            confirmed_marked: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             owner_controls,
             clients: open.clients,
@@ -745,6 +748,18 @@ impl WriteCore {
         self.reads.begin_poison();
     }
 
+    /// Records the highest confirmed version for the next open to compare
+    /// with what it recovers.
+    fn mark_confirmed(&self, sequence: u64) {
+        let version = crate::distributed::types::BatchVersion {
+            epoch: self.epoch,
+            sequence,
+        };
+        if let Err(error) = super::super::durable_cut::mark_confirmed(&self.path, version) {
+            eprintln!("cannot record the confirmed versions at the fail-stop: {error}");
+        }
+    }
+
     /// Idempotent completion. It may run from the publication actor, an inline
     /// worker pass, or, under parallel publication, several harvesters at
     /// once. That is safe: this path takes only slot, admission and floor leaf
@@ -756,12 +771,22 @@ impl WriteCore {
         self.admission.close();
         self.reads.poison();
         let next = self.sequencer.next();
-        for sequence in (self.sequencer.reuse_next()..next).take(self.sequencer.capacity()) {
+        // The first sweep records the highest confirmed version. Below the
+        // floor, read before any slot turns unknown, every version was
+        // published. Relaxed: the flag only keeps the file from being written
+        // again.
+        let record = !self.confirmed_marked.swap(true, Ordering::Relaxed);
+        let floor = self.sequencer.reuse_next();
+        let mut confirmed = floor.checked_sub(1);
+        for sequence in (floor..next).take(self.sequencer.capacity()) {
             let slot = self.sequencer.slot(sequence);
             let mut data = slot.data.lock();
             let Some(resolution) = self.sequencer.resolution(sequence) else {
                 continue;
             };
+            if resolution == Resolution::Published {
+                confirmed = Some(sequence);
+            }
             if matches!(
                 resolution,
                 Resolution::Allocated
@@ -803,6 +828,9 @@ impl WriteCore {
             if let Some(charge) = charge {
                 ChargeToken::new(self).add(charge);
             }
+        }
+        if record && let Some(sequence) = confirmed {
+            self.mark_confirmed(sequence);
         }
         // Every floor shard is gated and notified, so a caller that registered
         // in the failure window cannot park: it re-checks its health under the

@@ -2,6 +2,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::super::*;
 use super::allocation::ExtentQueue;
+use super::stop_writes;
 use crate::distributed::hybrid::loader::AllocationView;
 use tidehunter_sync_core::wake::WaitAt;
 
@@ -232,6 +233,9 @@ impl ClientWorker {
                         }
                         true
                     };
+                // Append groups a failing exit answered without sending: the
+                // stop writes them with what the queue holds.
+                let mut unsent = Vec::new();
                 // Long-lived owner: bounded work each turn, ending on drained
                 // disconnection or the first fail-stop condition.
                 'worker: loop {
@@ -966,6 +970,7 @@ impl ClientWorker {
                                 WorkerItem::Append(batches, reply) => {
                                     let first = batches[0].version();
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
+                                    unsent.push(batches);
                                 }
                                 WorkerItem::Control(Command::ArmProfile(_, reply))
                                 | WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
@@ -1141,10 +1146,36 @@ impl ClientWorker {
                             let _ = reply.send(Err(LocalDbError::unknown(version, &message)));
                         }
                     }
-                    if let Some((_, _, members)) = deferred.take() {
+                    let deferred_batches = deferred.take().map(|(_, batches, members)| {
                         for (version, _, reply) in members {
                             let _ = reply.send(Err(LocalDbError::unknown(version, &message)));
                         }
+                        batches
+                    });
+                    if failure.load(std::sync::atomic::Ordering::Acquire) {
+                        let message = failure_context(
+                            &first_failure,
+                            "owner worker stopped with unresolved writes",
+                        );
+                        // Before the last writes, so that no caller waits for them.
+                        completion.failed(partition, &[], LocalDbError::new(message));
+                        let refused = worker_client.lock().take_refused_group();
+                        // Oldest first: taken from the queue in this order.
+                        let held = refused
+                            .into_iter()
+                            .chain(deferred_batches.filter(|batches| !batches.is_empty()))
+                            .chain(unsent)
+                            .chain(queued.into_iter().filter_map(|item| match item {
+                                WorkerItem::Append(batches, _) => Some(batches),
+                                WorkerItem::Control(_) => None,
+                            }));
+                        stop_writes::write_held(
+                            &worker_client,
+                            held,
+                            &worker_queue,
+                            &write_timeline,
+                            partition,
+                        );
                     }
                     // Take only ownership under the lock. Terminal DMA drain
                     // stays on this worker, outside the mutex needed by shutdown.
@@ -1161,14 +1192,8 @@ impl ClientWorker {
                         );
                         // Release publishes drain failure without returning DMA.
                         failure.store(true, std::sync::atomic::Ordering::Release);
+                        completion.failed(partition, &[], LocalDbError::new(error.to_string()));
                     }
-                }
-                if failure.load(std::sync::atomic::Ordering::Acquire) {
-                    let message = failure_context(
-                        &first_failure,
-                        "owner worker stopped with unresolved writes",
-                    );
-                    completion.failed(partition, &[], LocalDbError::new(message));
                 }
                 // Acquire keeps profile control off a failed authority.
                 if profile_enabled && !failure.load(std::sync::atomic::Ordering::Acquire) {

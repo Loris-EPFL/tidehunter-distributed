@@ -33,6 +33,7 @@ mod resume_tests;
 #[cfg(test)]
 mod scenario_tests;
 mod sequencer;
+mod stop_writes;
 pub(super) mod stream_room;
 #[cfg(test)]
 pub(super) mod test_completion;
