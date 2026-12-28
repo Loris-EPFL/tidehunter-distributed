@@ -1048,10 +1048,11 @@ def _tcp_arm_sessions(job):
 
 CUSTOM_CASES["tidehunter-tcp-arms"] = (4096, _tidehunter_tcp_arms)
 CUSTOM_FLEET_FIELDS["tidehunter-tcp-arms"] = dict(NET_FIELDS)
-# Its second machine is idle: the small one (`fleet_roles`).
+# Its second machine is idle, but of the same type: image qualification pairs
+# the two, and it compares two hosts of one machine type (`msingle-max-0845`).
 CUSTOM_FLEET_FIELDS["single-max"] = {
     "hosts": FLEET_VMS["single"], "owners": 1, "backend": "native",
-    "machine": NET_CLIENT_MACHINE, "storage_machine": "z4m-highmem-16",
+    "machine": NET_CLIENT_MACHINE,
     # Expected 3.5 h, a quarter more and the export.
     "reservation_hours": 5}
 
