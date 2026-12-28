@@ -70,6 +70,29 @@ fn fixture_index_alone_is_admissible() {
     );
 }
 
+/// Three storage servers with `k` owner processes each name `3k` owners.
+#[test]
+fn owner_counts_of_several_streams_per_server_are_admitted() {
+    for owners in [3, 6, 12, 16] {
+        let value = fixture_options(serde_json::json!({"owners": owners}));
+        #[cfg(all(feature = "test-utils", target_os = "linux"))]
+        validate_options(&value).unwrap_or_else(|error| panic!("{owners} owners: {error}"));
+        #[cfg(not(all(feature = "test-utils", target_os = "linux")))]
+        assert!(
+            !validate_options(&value)
+                .unwrap_err()
+                .to_string()
+                .contains("owners must be"),
+            "{owners} owners"
+        );
+    }
+    for owners in [0, 17] {
+        let value = fixture_options(serde_json::json!({"owners": owners}));
+        let error = validate_options(&value).unwrap_err().to_string();
+        assert!(error.contains("owners must be"), "{owners} owners: {error}");
+    }
+}
+
 /// A leased external document that deserializes, so admission reaches the
 /// fixture-only row checks instead of failing on the nested document.
 fn external_document() -> serde_json::Value {

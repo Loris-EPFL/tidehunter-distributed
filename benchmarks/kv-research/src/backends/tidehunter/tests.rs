@@ -380,6 +380,78 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
     assert_eq!(remote["storage"]["fragment_bytes"], 134217728);
 }
 
+/// Several streams per storage server: three servers with `k` owner processes
+/// each. The owners of one server share its address, so their control sockets,
+/// nvmet port IDs and services, initiator names and state roots must differ.
+#[test]
+fn several_owners_of_one_server_get_their_own_sockets_ports_names_and_roots() {
+    let guard = tempfile::TempDir::with_prefix("kv-external-streams-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let input = root.join("input.json");
+    let server = |owner: usize| format!("10.1.0.{}", 1 + owner % 3);
+    for owners in [6_usize, 12] {
+        let mut live = test_live_nvmeof(owners);
+        live["addresses"] = serde_json::json!((0..owners).map(server).collect::<Vec<_>>());
+        let config = serde_json::json!({
+            "guest_root": root.join("guest"),
+            "addresses": (0..owners)
+                .map(|owner| format!("{}:{}", server(owner), 9400 + owner))
+                .collect::<Vec<_>>(),
+            "transport": {"kind": "tcp"},
+            "owner_wal_geometry": "research",
+            "max_batches_per_partition": 16384,
+            "coordinator_cache_bytes": 0,
+            "owner_wal_member_read": "async",
+            "polling": "adaptive",
+            "live_nvmeof": live
+        });
+        fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+        let output = root.join(format!("streams-{owners}"));
+        prepare_external_case_file(&input, &output).unwrap();
+        let remote: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
+        assert_eq!(
+            remote["storage"]["partitions"],
+            serde_json::json!((0..owners).collect::<Vec<_>>())
+        );
+        // What one server has once: port IDs, services, sockets and roots.
+        let (mut ports, mut services, mut sockets) =
+            (HashSet::new(), HashSet::new(), HashSet::new());
+        let (mut nqns, mut roots) = (HashSet::new(), HashSet::new());
+        for owner in 0..owners {
+            let launch: serde_yaml::Value = serde_yaml::from_slice(
+                &fs::read(output.join(format!("node-{owner}/launch.yaml"))).unwrap(),
+            )
+            .unwrap();
+            let host: tidehunter::distributed::tcp::OwnerHostConfig =
+                serde_yaml::from_value(launch["host"].clone()).unwrap();
+            host.validate().unwrap();
+            let pool = &host.live_target_pool;
+            assert_eq!(pool.address, server(owner));
+            let slots = u16::try_from(host.max_databases).unwrap();
+            for base in [pool.public_port_base, pool.commissioning_port_base] {
+                for port in base..base + slots {
+                    assert!(ports.insert((server(owner), port)), "port ID {port}");
+                }
+            }
+            for base in [pool.public_service_base, pool.commissioning_service_base] {
+                for service in base..base + slots {
+                    assert!(
+                        services.insert((server(owner), service)),
+                        "service {service}"
+                    );
+                }
+            }
+            let listen = launch["listen"].as_str().unwrap().to_owned();
+            assert_eq!(remote["endpoints"][owner]["address"], listen.as_str());
+            assert!(sockets.insert(listen), "control socket");
+            assert!(roots.insert(host.root.clone()), "owner root");
+            let identity = &remote["live_nvme"]["owner_identities"][owner.to_string()];
+            assert!(nqns.insert(identity["host_nqn"].as_str().unwrap().to_owned()));
+        }
+    }
+}
+
 #[test]
 fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_value() {
     let guard = tempfile::TempDir::with_prefix("kv-external-cache-budget-").expect("test tree");
