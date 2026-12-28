@@ -1282,10 +1282,10 @@ for _fleet in ("valkey-large", "valkey-tcp"):
 
 
 CUSTOM_CASES["kvrocks-blob-f-4k"] = (4096, _kvrocks_blob_4k)
-# A quarter more than the 3.1 h expected, and the export. With `kvrocks-blob-f`
-# the ceiling is USD 145.
+# 3.1 h expected from boot to export: a quarter more of the work and the export
+# are 3.8 h. With `kvrocks-blob-f` the ceiling is USD 137.
 CUSTOM_FLEET_FIELDS["kvrocks-blob-f-4k"] = {"job_hours": {"kvrocks-blob": 3.0},
-                                            "reservation_hours": 4.5}
+                                            "reservation_hours": 4}
 
 
 def custom_jobs(selection, name):
