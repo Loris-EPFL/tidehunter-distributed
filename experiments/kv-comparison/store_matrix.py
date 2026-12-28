@@ -1037,6 +1037,14 @@ def _arm_sessions(job):
          "cells": [{**found, "name": f"{found['name']}-q{count}-s{number}-r{repeat}"}
                    for repeat in (1, 2) for found in reads]}
         for number, count in enumerate(job["queue_arms"], 1)]
+    # Beside the last 16-queue arm: the client pinned as the partners' big
+    # client is, which reaches only part of the queues.
+    job["rereads"].append(
+        {"archive_io_queues": 16, "queues": "q16pinned", "client_cpus": NET_CLIENT_CPUS,
+         "relocation": None,
+         "remote_overrides": {"live_nvme": {"archive_queue_size": QUEUES48_DEPTH}},
+         "cells": [{**found, "name": f"{found['name']}-q16-pinned-r{repeat}"}
+                   for repeat in (1, 2) for found in reads[:2]]})
     job["case_limit_seconds"] += job["hold_seconds"] + sum(
         store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], arm["cells"])
         for arm in job["rereads"])
