@@ -147,12 +147,14 @@ fn round(seed: u64, owners: usize, stop: Stop, lost: Option<usize>, certify: boo
     }
     let db = open(&fixture);
     let mut model = Model::new();
+    // Each owner gets the writes of one of two: a pass reclaims whole files of
+    // an owner's stream, so a stream below one file gives it nothing to do.
     mutate(
         &db,
         &mut model,
         &mut random,
         owners,
-        CELLS * KEYS_PER_CELL * 3,
+        CELLS * KEYS_PER_CELL * 3 * owners as u64 / 2,
         true,
     );
     stop_marker(&db);
