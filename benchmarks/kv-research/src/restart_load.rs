@@ -683,6 +683,12 @@ async fn open(plan: Plan, directory: PathBuf, mode: Mode) -> BackendResult<()> {
             let backend = backends::tidehunter::open(&options, &registry).await?;
             serve(backend, plan, directory, mode).await
         }
+        // The single-node engine, in this process: its restart is this
+        // client's.
+        "native" => {
+            let backend = backends::native::open(&options, &registry).await?;
+            serve(backend, plan, directory, mode).await
+        }
         #[cfg(feature = "tikv")]
         "tikv" => {
             let backend = backends::tikv::open(&options, &registry).await?;
