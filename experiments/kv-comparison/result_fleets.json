@@ -13,6 +13,15 @@
         "C4096-tidehunter-tcp-main": {"store": "TideHunter", "transport": "NVMe-oF/TCP", "series": "th-tcp", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["engine 503257901d96", "4 read queues", "nvme_tcp wq_unbound=1 on the client", "server 3 about 21% slower"]}
       }
     },
+    "out-mtidehunter-large-net-0758": {
+      "why": "Distributed TideHunter at 16 and 64 KiB over TCP on the partners' large client (engine 503257901d96), and an RDMA job per size whose read-c64-recent replaces large-tuned's void cell; 0 errors; cleared (FAIRNESS-AUDIT, large-net)",
+      "cases": {
+        "C16384-tidehunter-tcp-net": {"store": "TideHunter", "use": ["sizes"], "client": "z4m-highmem-48", "transport": "NVMe-oF/TCP", "series": "th-tcp", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "4 read queues chosen at 4 KiB", "nvme_tcp wq_unbound=1 on the client", "server 3 15 to 22% slower"]},
+        "C65536-tidehunter-tcp-net": {"store": "TideHunter", "use": ["sizes"], "client": "z4m-highmem-48", "transport": "NVMe-oF/TCP", "series": "th-tcp", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "4 read queues chosen at 4 KiB", "nvme_tcp wq_unbound=1 on the client", "server 3 15 to 22% slower"]},
+        "C16384-tidehunter-recent": {"store": "TideHunter", "use": ["sizes"], "client": "z4m-highmem-48", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "own fill, writes before the read"], "only": ["read-c64-recent"]},
+        "C65536-tidehunter-recent": {"store": "TideHunter", "use": ["sizes"], "client": "z4m-highmem-48", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "own fill, writes before the read"], "only": ["read-c64-recent"]}
+      }
+    },
     "out-mtidehunter-4k-0229": {
       "why": "Distributed TideHunter over RDMA, the full 4 KiB matrix on the partners' client (z4m-highmem-16), engine 503257901d96, 16 read queues, 64 client shards, 3 rounds, two 30 min overwrites; 0 errors; replaces mtidehunter-main-1512",
       "cases": {
