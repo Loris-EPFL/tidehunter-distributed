@@ -1,16 +1,10 @@
 {
   "note": "Every fleet of the comparison of 25 and 26 December 2026. Sources: NIGHT-LOG-2026-12-25.md and FAIRNESS-AUDIT-2026-12-25.md (section 8) in checkpoint-work/research. result_table.py takes only the cases of fleets in state valid and reports every fleet with data that is missing here. To drop in a finished fleet, set its state to valid and name its cases.",
   "valid": {
-    "out-mtidehunter-main-1512": {
-      "why": "TideHunter RDMA 4 KiB full matrix on the current engine (0c5934ed), 3 rounds, 30 min overwrite at 5 % and 100 % relocation; replaces m01-1329 and mreloc-tcp-0537",
+    "out-mtidehunter-4k-0229": {
+      "why": "Distributed TideHunter over RDMA, the full 4 KiB matrix on the partners' client (z4m-highmem-16), engine 503257901d96, 16 read queues, 64 client shards, 3 rounds, two 30 min overwrites; 0 errors; replaces mtidehunter-main-1512",
       "cases": {
-        "C4096-tidehunter-main": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["relocation requested every 10 s from the first write on"], "freed": "1.03 TB of 2.09 TB written in the 30 min overwrite at 5 %, 2.19 of 2.32 TB at 100 %"}
-      }
-    },
-    "out-mtidehunter-memory-1702": {
-      "why": "TideHunter reads from the owners' page cache on Valkey's machines (d197f506), 205 GiB per owner, 3 rounds; every cell read 0 bytes from SSD (the residency sample showed 96.8 % resident, below the harness line, so its own mark is set)",
-      "cases": {
-        "C4096-tidehunter-memory": {"store": "TideHunter", "variant": "page cache", "transport": "NVMe-oF/RDMA", "series": "th-pagecache", "use": ["callers", "batches", "grouped"], "marks": ["page cache on Valkey machines, 205 GiB per owner", "0 bytes read from SSD"]}
+        "C4096-tidehunter-4k": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["engine 503257901d96", "16 read queues, 64 client shards", "server 3 about 20% slower"]}
       }
     },
     "out-mtidehunter-large-1902": {
@@ -18,12 +12,6 @@
       "cases": {
         "C16384-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["default settings", "relocation requested every 10 s from the first write on"]},
         "C65536-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["default settings", "relocation requested every 10 s from the first write on"]}
-      }
-    },
-    "out-mtidehunter-tcp-1825": {
-      "why": "TideHunter over NVMe/TCP (d197f506), nvme_tcp wq_unbound=1 on the client, 3 rounds; the reads once more with a single root fq on the owners; 30 min overwrite; replaces the failed mreloc-tcp-1011",
-      "cases": {
-        "C4096-tidehunter-tcp-main": {"store": "TideHunter", "transport": "NVMe-oF/TCP", "series": "th-tcp", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["wq_unbound=1 on the client"]}
       }
     },
     "out-mrelocation-2045": {
@@ -252,6 +240,9 @@
   "pending": {
   },
   "excluded": {
+    "out-mtidehunter-main-1512": "older engine; replaced by mtidehunter-4k-0229",
+    "out-mtidehunter-tcp-1825": "older engine; TideHunter's TCP row comes from the current engine (tcp-0439)",
+    "out-mtidehunter-memory-1702": "older engine; reads from page cache not repeated on the current engine",
     "out-mtikv-two-1803": "failed: keys without a value in the full read-back (tikv-client 0.4.0 batch_put)",
     "out-mreloc-tcp-1011": "failed fleet, superseded by mtidehunter-tcp-1825",
     "out-m01-1329": "superseded by mtidehunter-main-1512",
