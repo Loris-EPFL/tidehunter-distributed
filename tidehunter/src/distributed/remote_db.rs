@@ -1175,9 +1175,10 @@ pub struct RecoveryStats {
     pub table_open_ns: u64,
     /// Critical-path wait for the archive open worker after the table open.
     pub archive_join_ns: u64,
-    /// The archive controllers' queues and depth this open planned, after the
-    /// budget gate. An explicit `archive_io_queues` is granted in full or the
-    /// open fails; a default count can be granted fewer queues (logged).
+    /// The archive controllers' queues and depth this open planned. The budget
+    /// gate can lower configured ones (logged), so compare them with what was
+    /// asked. An explicit count is connected as planned or the open fails; a
+    /// default count can be granted fewer queues (logged).
     pub archive_geometry: Option<super::nvmeof::LiveQueueGeometry>,
     /// Blocking NVMe-oF controller connect time during recovery, including
     /// archive controller connects.
