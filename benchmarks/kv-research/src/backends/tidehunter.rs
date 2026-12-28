@@ -402,15 +402,16 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
 
     let live = &input.live_nvmeof;
     live.queue_geometry.validate()?;
+    let queues_of = 1..=tidehunter::distributed::nvmeof::MAX_ARCHIVE_IO_QUEUES;
     if live
         .archive_io_queues
-        .is_some_and(|queues| !(1..=16).contains(&queues))
+        .is_some_and(|queues| !queues_of.contains(&queues))
         || live
             .archive_queue_size
             .is_some_and(|size| !(2..=128).contains(&size))
         || live
             .archive_read_io_cap
-            .is_some_and(|cap| !(1..=16).contains(&cap))
+            .is_some_and(|cap| !queues_of.contains(&cap))
     {
         return Err("invalid archive queue geometry".into());
     }

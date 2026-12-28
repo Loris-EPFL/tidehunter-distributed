@@ -89,6 +89,8 @@ fn recovery_json(stats: &RecoveryStats) -> Value {
         "archive_open_ns": stats.archive_open_ns,
         "table_open_ns": stats.table_open_ns,
         "archive_join_ns": stats.archive_join_ns,
+        // The read queues and depth each owner's controller was planned with.
+        "archive_geometry": stats.archive_geometry,
         "controller_connect_ns": stats.controller_connect_ns,
         "checkpoint_load_ns": stats.checkpoint_load_ns,
         "old_generation_replayed_from_zero": stats.old_generation_replayed_from_zero,
