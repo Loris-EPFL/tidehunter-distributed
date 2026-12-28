@@ -227,6 +227,7 @@
         "C65536-kvrocks-sub8": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB", "8 subcompactions", "smaller data set (240 GB)"], "only": ["write-c16", "write-c16-b16"]}
       }
     },
+    "out-mvalkey-tcp-1742": {"why": "Valkey over TCP at 4 KiB on the small client, beside TideHunter over TCP; 75 cells, 0 errors; every row client-limited", "cases": {"C4096-valkey-tcp": {"store": "Valkey", "transport": "TCP", "series": "valkey-tcp", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["all data in memory, z4m-highmem-32 servers"]}}},
     "out-mvalkey-1449": {
       "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
       "cases": {
@@ -287,6 +288,7 @@
   "pending": {
   },
   "excluded": {
+    "out-mtidehunter-1k-rest-1820": "repeat of 1 KiB cells of mtidehunter-1k-0520 on a 2.9 GHz client; its values are recorded in the paper data, not as rows",
     "out-mtidehunter-main-1512": "older engine; replaced by mtidehunter-4k-0229",
     "out-mtidehunter-tcp-1825": "older engine; TideHunter's TCP row comes from the current engine (tcp-0439)",
     "out-mtidehunter-memory-1702": "older engine; reads from page cache not repeated on the current engine",
