@@ -277,10 +277,11 @@ def _tidehunter_memory():
               "put_stages": True}, more),)
 
 
-# The callers of the put-stage sessions, and the client's write timeline in
-# each: every 128th put of the window, at most 4096 of them.
-PUT_STAGE_CALLERS = (1, 16, 64)
-PUT_STAGE_DIAGNOSTICS = {"write_timeline_limit": 4096, "write_timeline_sample_every": 128}
+# The callers of the put-stage sessions, each with the stride of the client's
+# write timeline: it keeps the first 4096 puts it samples, and each stride
+# spreads them over the whole window at the rate z4m machines reach (about
+# 16k, 182k and 384k puts a second).
+PUT_STAGE_STRIDES = {1: 128, 16: 1536, 64: 3072}
 
 
 # Writes the client may have under way to one owner, each arm a reopened
@@ -367,12 +368,13 @@ def _put_stage_sessions(job):
     client's write timeline armed: where a single put loses its time. No
     read-back: its cells are a diagnostic, not rows."""
     cell = store_trial._cell
-    for callers in PUT_STAGE_CALLERS:
+    for callers, stride in PUT_STAGE_STRIDES.items():
         found = cell("write", callers, 30)
         cells = [{**found, "name": f"{found['name']}-timeline"}]
         job["rereads"].append({
             "archive_io_queues": None, "queues": f"timeline{callers}", "relocation": None,
-            "unverified": True, "diagnostics": PUT_STAGE_DIAGNOSTICS,
+            "unverified": True,
+            "diagnostics": {"write_timeline_limit": 4096, "write_timeline_sample_every": stride},
             "cells": cells})
         job["case_limit_seconds"] += store_trial.case_seconds(
             job["keys"], job["fill_floor_keys_per_second"], cells)
