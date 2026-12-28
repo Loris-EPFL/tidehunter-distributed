@@ -258,7 +258,7 @@ class MatrixFleets(unittest.TestCase):
             self.assertTrue(note.startswith(("Approved by ", "NOT approved.")), selection)
             approved = note.startswith("Approved by ")
             self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
-                             (3000.0, 3000.0 if approved else 0.0), selection)
+                             (3100.0, 3100.0 if approved else 0.0), selection)
 
 
 class Observer(unittest.TestCase):

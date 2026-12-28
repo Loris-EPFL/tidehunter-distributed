@@ -345,7 +345,7 @@ def reread(controller, job, again, options, floors, directory, environment, each
     def tick():
         if not observed and remote:
             # A named step keeps its queue count in `archive_io_queues`.
-            count = again["archive_io_queues"]
+            count = again["archive_io_queues"] or job.get("archive_io_queues")
             controllers, wrong = queue_geometry_problems(
                 job, count or (queues if isinstance(queues, int)
                                else store_trial.DEFAULT_ARCHIVE_IO_QUEUES),
@@ -1259,6 +1259,9 @@ def run_case(controller, job, api_module):
         if job.get("default_rewrite"):
             import store_trial_rewrite
             store_trial_rewrite.admit(job, hosts, options, api_module, receipt)
+        if queues := job.get("archive_io_queues"):
+            # Every session without a count of its own reads with this one.
+            options = final_options(options, {"archive_io_queues": queues})
         geometry = []
 
         def observe_queues():
@@ -1371,7 +1374,9 @@ def run_case(controller, job, api_module):
 
         def raise_client_memory(result):
             """Before the first write cell of a session: the client's scope may
-            take the machine."""
+            take the machine, unless the case keeps its normal limit."""
+            if job.get("normal_memory"):
+                return
             found = hosts.call(-1, "writes_memory")
             if job.get("reopen_scheme") and "off" not in found:
                 # A cell that passes it ends, and is marked, before it thrashes.

@@ -1295,7 +1295,10 @@ def _single_256_rest():
 
 CUSTOM_CASES["single-256-rest"] = (256, _single_256_rest)
 CUSTOM_FLEET_FIELDS["single-256-rest"] = CUSTOM_FLEET_FIELDS["single"]
-REOPENED_BATCHES = ("tidehunter-1k", "tidehunter-256", "single-256-rest")
+REOPENED_BATCHES = ("tidehunter-256", "single-256-rest")
+# The read queues per server that `tidehunter-tcp`'s sweep picked, for the
+# other fleets that read over TCP; None until it has run.
+PICKED_TCP_ARCHIVE_IO_QUEUES = None
 
 
 # Sealed index files the client may keep mapped: the engine's 3, then 1024
@@ -1431,6 +1434,16 @@ def custom_jobs(selection, name):
             label = f"{label}-sub8"
         job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
                                         cells or [store_trial.RECENT_READ])
+        if name == "tidehunter-1k":
+            # Equal memory (Main, 28 Dec): the client keeps its normal limit, and
+            # 256 dirty keys a cell bound the index's unflushed versions.
+            job.pop("write_memory", None)
+            job["engine_override"] = {"max_dirty_keys": 256}
+        if name == "max-tidehunter-tcp":
+            job["normal_memory"] = True
+        if (PICKED_TCP_ARCHIVE_IO_QUEUES and store == "tidehunter-tcp"
+                and name in ("max-tidehunter-tcp", "tidehunter-large-net")):
+            job["archive_io_queues"] = PICKED_TCP_ARCHIVE_IO_QUEUES
         if name.removesuffix("-tuned").removesuffix("-net") in SIZE_CASES:
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
