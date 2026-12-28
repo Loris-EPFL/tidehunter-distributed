@@ -7,6 +7,12 @@
         "C1024-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["engine 503257901d96", "max_dirty_keys 256", "no TCP twin at 1 KiB"]}
       }
     },
+    "out-mtidehunter-tcp-0439": {
+      "why": "Distributed TideHunter over NVMe/TCP (the partners' network), the 4 KiB matrix on their client, engine 503257901d96, 4 read queues picked by the 4/8/16 sweep, nvme_tcp wq_unbound=1 on the client, 3 rounds, 0 errors; the -fq session is a diagnostic; cleared (FAIRNESS-AUDIT, 4 KiB matrix over TCP)",
+      "cases": {
+        "C4096-tidehunter-tcp-main": {"store": "TideHunter", "transport": "NVMe-oF/TCP", "series": "th-tcp", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["engine 503257901d96", "4 read queues", "nvme_tcp wq_unbound=1 on the client", "server 3 about 21% slower"]}
+      }
+    },
     "out-mtidehunter-4k-0229": {
       "why": "Distributed TideHunter over RDMA, the full 4 KiB matrix on the partners' client (z4m-highmem-16), engine 503257901d96, 16 read queues, 64 client shards, 3 rounds, two 30 min overwrites; 0 errors; replaces mtidehunter-main-1512",
       "cases": {
