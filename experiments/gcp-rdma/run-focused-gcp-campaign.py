@@ -24,6 +24,7 @@ if go.get('execution_status') != 'AUTHORIZED':
 repo = Path(go['repo']).resolve(strict=True)
 sys.path[:0] = [str(repo / 'experiments/gcp-rdma'), str(repo / 'experiments/kv-comparison')]
 sys.dont_write_bytecode = True
+import gcp_api
 import manual_campaign
 import cloud_package
 
@@ -82,11 +83,17 @@ async def execute(argv):
     data = {'argv': ['gcloud', *argv], 'started_at': started,
             'transport': 'exact-argv local gcloud; MCP tokenizer strips quotes and splits spaces, and no MCP bridge exists outside eval cells'}
     record(log, data)
-    process = await asyncio.create_subprocess_exec('gcloud', *argv,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=dict(os.environ, CLOUDSDK_METRICS_REQUEST_ATTRIBUTION='agent-skills/1.0 (skill:gcloud)'))
+    give_up = asyncio.get_running_loop().time() + gcp_api.LOGIN_WAIT_SECONDS
     try:
-        stdout, stderr = await process.communicate()
+        while True:
+            process = await asyncio.create_subprocess_exec('gcloud', *argv,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env=dict(os.environ, CLOUDSDK_METRICS_REQUEST_ATTRIBUTION='agent-skills/1.0 (skill:gcloud)'))
+            stdout, stderr = await process.communicate()
+            if (process.returncode == 0 or not gcp_api.login_lapsed(stderr.decode(errors='replace'))
+                    or asyncio.get_running_loop().time() >= give_up):
+                break
+            await asyncio.sleep(gcp_api.LOGIN_RETRY_SECONDS)
     except asyncio.CancelledError:
         if process.returncode is None:
             process.kill()
