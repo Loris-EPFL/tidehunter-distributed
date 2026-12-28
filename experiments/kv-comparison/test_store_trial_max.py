@@ -157,9 +157,11 @@ class JobsTest(unittest.TestCase):
             job = next(found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
                        if not found.get("sui_trace"))
             self.assertEqual(job["store"], store)
-            # TideHunter's one process runs its ladders last, as a part of their own.
+            # TideHunter over RDMA runs its ladders last, as a part of their own;
+            # over TCP in the other stores' order.
             self.assertTrue(job["max_throughput"])
-            self.assertEqual("ladders" in job, store.startswith("tidehunter"))
+            self.assertEqual("ladders" in job,
+                             store.startswith("tidehunter") and store != "tidehunter-tcp")
             self.assertEqual("restart_test" in job, store not in ("kvrocks-blob", "tidehunter-tcp"))
             self.assertNotIn("clients", job)
             pinned, = job["rereads"]
