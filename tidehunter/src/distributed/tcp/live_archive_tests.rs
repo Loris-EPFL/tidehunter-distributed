@@ -112,6 +112,50 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
     assert_eq!(error.used.1, 32, "the reconnect reserve is included");
 }
 
+/// Several streams per storage server are several owners to the plan: three
+/// servers with `k` streams each. With the queues of one server divided among
+/// its streams (write 4 / k, archive 16 / k) the open keeps what is configured.
+#[test]
+fn streams_that_divide_the_queues_of_a_server_fit_irdma() {
+    // (streams per server, write queues, archive queues, archive depth)
+    for (streams, write_queues, queues, depth) in [(1, 4, 16, 64), (2, 2, 8, 64), (4, 1, 4, 128)] {
+        let write = geometry(write_queues, 128);
+        let reports: Vec<_> = (0..3 * streams).map(|_| report(1024, 1)).collect();
+        let mut explicit = config(write);
+        explicit.archive_io_queues = Some(queues);
+        let plans = plan(&reports, &explicit, irdma())
+            .unwrap_or_else(|error| panic!("{streams} streams: {error}"));
+        assert_eq!(plans.len(), reports.len());
+        assert_eq!(plans[0].geometry, geometry(queues, depth), "{streams}");
+        assert_eq!(plans[0].write_geometry, write, "{streams} streams");
+        assert!(
+            plans[0].writer_subsystems >= 2,
+            "{streams} streams leave a writer {} subsystems",
+            plans[0].writer_subsystems
+        );
+    }
+}
+
+/// Without that division the budget gate takes queues away: at two streams the
+/// sixteen default archive queues become eight, and at four streams with four
+/// write queues each, every archive controller is left with one queue.
+#[test]
+fn streams_that_each_keep_all_queues_lose_them_to_the_irdma_gate() {
+    let write = geometry(4, 128);
+    let reports =
+        |streams: usize| -> Vec<_> { (0..3 * streams).map(|_| report(1024, 1)).collect() };
+    let two = plan(&reports(2), &config(write), irdma()).expect("two streams");
+    assert_eq!(two[0].geometry, geometry(8, 64));
+    assert_eq!(two[0].write_geometry, write);
+    let mut explicit = config(write);
+    explicit.archive_io_queues = Some(4);
+    for four in [config(write), explicit] {
+        let plans = plan(&reports(4), &four, irdma()).expect("four streams");
+        assert_eq!(plans[0].geometry, geometry(1, 16));
+        assert_eq!(plans[0].write_geometry, geometry(3, 128));
+    }
+}
+
 /// Whatever an open lets the writers write opens again, with every file of
 /// every earlier open still archived.
 #[test]
