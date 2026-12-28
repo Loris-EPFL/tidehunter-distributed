@@ -939,9 +939,10 @@ TIDEHUNTER_PARTS = {
     "max_throughput": {"loads": [], "fixed": [found.name for found in FIXED if found.zipf]},
     "ladders": {"fixed": [found.name for found in FIXED if not found.zipf]}}
 # The ladders' `max_pending_batches`: the check at the head of the RDMA case's
-# last part picks the faster of these; the TCP case takes its pick once known.
+# last part picks the faster of these; the TCP case takes that pick.
 PENDING_CHECK = (128, 512)
-TCP_LADDER_PENDING = None
+# `mmax-tidehunter-0133`: 604k against 406k puts/s.
+TCP_LADDER_PENDING = 512
 CHECK_CALLERS = (512, 256, 128, 64)
 
 
@@ -1045,9 +1046,14 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
             if store_trial.STORES[store]["kind"] in ("tidehunter", "single"):
                 extra["relocation"] = {"interval_seconds": relocation_interval_seconds,
                                        "after_cells": NO_RELOCATION_BY_THE_CASE}
-                extra.update(TIDEHUNTER_PARTS)
-                if store == "tidehunter-tcp" and TCP_LADDER_PENDING:
-                    extra["ladder_pending"] = TCP_LADDER_PENDING
+                if store == "tidehunter-tcp":
+                    # As the other stores: the read ladders on the filled store,
+                    # before any write (Main, 28 Dec). The pending batches are
+                    # those the RDMA case's check picked.
+                    extra["max_throughput"] = {"remote_overrides": {
+                        "max_pending_batches": TCP_LADDER_PENDING}}
+                else:
+                    extra.update(TIDEHUNTER_PARTS)
             return ((name, store, keys_of(store, 4096), [], extra, ()),)
 
         cases[name] = (4096, build)

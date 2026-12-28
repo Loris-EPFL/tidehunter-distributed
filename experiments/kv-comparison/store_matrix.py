@@ -1297,8 +1297,8 @@ CUSTOM_CASES["single-256-rest"] = (256, _single_256_rest)
 CUSTOM_FLEET_FIELDS["single-256-rest"] = CUSTOM_FLEET_FIELDS["single"]
 REOPENED_BATCHES = ("tidehunter-256", "single-256-rest")
 # The read queues per server that `tidehunter-tcp`'s sweep picked, for the
-# other fleets that read over TCP; None until it has run.
-PICKED_TCP_ARCHIVE_IO_QUEUES = None
+# other fleets that read over TCP (`mtidehunter-tcp-0439`: 4).
+PICKED_TCP_ARCHIVE_IO_QUEUES = 4
 
 
 # Sealed index files the client may keep mapped: the engine's 3, then 1024
