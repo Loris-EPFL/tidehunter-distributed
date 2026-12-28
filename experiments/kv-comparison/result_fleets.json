@@ -22,6 +22,12 @@
         "C65536-tidehunter-recent": {"store": "TideHunter", "use": ["sizes"], "client": "z4m-highmem-48", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "own fill, writes before the read"], "only": ["read-c64-recent"]}
       }
     },
+    "out-mtidehunter-memory-1159": {
+      "why": "Distributed TideHunter reads from the owners' page cache (engine 503257901d96, RDMA); residency 98.6% below the 99% bound set before the run, counted because the SSDs read 0 bytes in all 36 cells (criterion decided after the run); cleared by Main",
+      "cases": {
+        "C4096-tidehunter-memory": {"store": "TideHunter", "variant": "page cache", "transport": "NVMe-oF/RDMA", "series": "th-pagecache", "use": ["callers", "batches", "grouped"], "marks": ["page cache, 3 x z4m-highmem-32", "98.6% resident, 0 bytes read from SSD", "engine 503257901d96"], "only": ["read-c1", "read-c16", "read-c32", "read-c64", "read-c16-b4", "read-c16-b16", "read-c16-b32", "read-c16-b64", "read-c16-g4", "read-c16-g16", "read-c16-g32", "read-c16-g64"]}
+      }
+    },
     "out-mtidehunter-4k-0229": {
       "why": "Distributed TideHunter over RDMA, the full 4 KiB matrix on the partners' client (z4m-highmem-16), engine 503257901d96, 16 read queues, 64 client shards, 3 rounds, two 30 min overwrites; 0 errors; replaces mtidehunter-main-1512",
       "cases": {
