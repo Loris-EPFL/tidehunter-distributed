@@ -210,11 +210,13 @@ def _reloc_tcp():
     return (("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation, ()),)
 
 
-def _matrix_in_one_session(label, store):
+def _matrix_in_one_session(label, store, long_last=False):
     """TideHunter's whole 4 KiB matrix in one session: the reads, the first
     round of the writes, the long overwrite (early, so that a late failure
-    loses little), the other rounds and the recent read. Relocation runs beside
-    everything that writes, at the engine's 5 percent."""
+    loses little), the other rounds and the recent read. With `long_last` the
+    order of the other stores' rows: every round, the recent read, then the long
+    overwrite. Relocation runs beside everything that writes, at the engine's 5
+    percent."""
     cells = cells_of(4096, store)
     reads = [found for found in cells if found is not store_trial.RECENT_READ
              and not (found["mix"]["put"] or found["mix"]["put_batch"])]
@@ -222,7 +224,8 @@ def _matrix_in_one_session(label, store):
     writes = [found for found in cells if found not in reads and found not in long
               and found is not store_trial.RECENT_READ]
     first = [found for found in writes if found["name"].endswith("-r1")]
-    ordered = (reads + first + long + [found for found in writes if found not in first]
+    ordered = (reads + writes + [store_trial.RECENT_READ] + long if long_last else
+               reads + first + long + [found for found in writes if found not in first]
                + [store_trial.RECENT_READ])
     relocation = {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
                                  "after_cells": len(reads)}}
@@ -240,7 +243,7 @@ def _tidehunter_tcp():
     """The same matrix over NVMe/TCP on the image's qdisc, the initiator's work
     queue unbound, and its reads again with `fq` on the owners."""
     label, store, keys, cells, extra, more = _matrix_in_one_session("tidehunter-tcp-main",
-                                                                   "tidehunter-tcp")
+                                                                   "tidehunter-tcp", long_last=True)
     reads = [found["name"] for found in cells
              if re.fullmatch(r"read-c64-r\d+|read-c16-[bg]\d+-r\d+", found["name"])]
     return ((label, store, keys, cells,
@@ -942,7 +945,8 @@ def _tidehunter_4k():
     """`tidehunter-tcp`'s case over RDMA, on the same machines, so that only the
     transport differs from it and from the other stores' 4 KiB rows; then the
     overwrite with relocation free to reclaim all it can."""
-    label, store, keys, cells, extra, more = _matrix_in_one_session("tidehunter-4k", "tidehunter")
+    label, store, keys, cells, extra, more = _matrix_in_one_session("tidehunter-4k", "tidehunter",
+                                                                   long_last=True)
     return ((label, store, keys, cells, {**extra, "reclaim_last": 100}, more),)
 
 
