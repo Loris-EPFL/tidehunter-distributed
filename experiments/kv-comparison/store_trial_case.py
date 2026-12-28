@@ -398,6 +398,49 @@ def hold_open(directory, seconds):
     return round(time.monotonic() - started)
 
 
+# A wait for idle data SSDs: a sample of every machine each interval, at most
+# this long.
+DRAIN_INTERVAL_SECONDS = 60
+DRAIN_CAP_SECONDS = 1800
+# Before the long cell no rate of its writes is known yet.
+DRAIN_BEFORE_BYTES_PER_SECOND = 10 * 10**6
+
+
+def written_bytes(state):
+    """What the namespace that has written the most has written: the data SSD,
+    the boot disk takes logs only."""
+    return max(int(line.split()[9]) for line in state["diskstats"]) * 512
+
+
+def drain_writes(controller, hosts, limits_of, intervals, interval_seconds, cap_seconds):
+    """Sample every machine each `interval_seconds` until every server wrote
+    less than its limit, in bytes a second, in `intervals` intervals in a row
+    with no unfinished work, at most `cap_seconds`. `limits_of(first sample)`
+    gives the servers' limits; the client's machine is only read. Returns every
+    sample."""
+
+    def sample():
+        servers = hosts.servers_call("disk_state", timeout=900)
+        work = hosts.servers_call("compaction")
+        return {"client": hosts.call(-1, "disk_state", timeout=900), "servers": servers,
+                "work_idle": all(state["idle"] for state in work)}
+
+    samples, still, started = [sample()], 0, time.monotonic()
+    limits = limits_of(samples[0])
+    while still < intervals and time.monotonic() - started < cap_seconds:
+        controller.guard()
+        time.sleep(interval_seconds)
+        samples.append(sample())
+        rates = [(written_bytes(new) - written_bytes(old)) / (new["epoch"] - old["epoch"])
+                 for old, new in zip(samples[-2]["servers"], samples[-1]["servers"])]
+        samples[-1]["bytes_per_second"] = rates
+        quiet = samples[-1]["work_idle"] and all(
+            rate < limit for rate, limit in zip(rates, limits))
+        still = still + 1 if quiet else 0
+    return {"idle": still >= intervals, "seconds": round(time.monotonic() - started),
+            "limits_bytes_per_second": limits, "samples": samples}
+
+
 def measuring(result):
     """Whether the client has started a cell."""
     live = result / "live.prom"
@@ -1437,6 +1480,12 @@ def run_case(controller, job, api_module):
                 receipt["reopen_scheme"] = scheme
             if kind not in ("tidehunter", "single"):
                 receipt["settle"] = settle()
+        if drain := job.get("drain_writes"):
+            interval = drain.get("interval_seconds", DRAIN_INTERVAL_SECONDS)
+            cap = drain.get("cap_seconds", DRAIN_CAP_SECONDS)
+            receipt["drain_before"] = drain_writes(
+                controller, hosts,
+                lambda _: [DRAIN_BEFORE_BYTES_PER_SECOND] * len(hosts.servers), 3, interval, cap)
         max_run = None
         if job.get("max_throughput"):
             import store_trial_max
@@ -1678,6 +1727,22 @@ def run_case(controller, job, api_module):
                 path_of.write_text(json.dumps(receipt["window"]))
         if max_run and "writes" in parts:
             max_run.writes()
+        if drain := job.get("drain_writes"):
+            long = next((cell for cell in cells
+                         if cell["name"] == drain["cell"] and cell.get("exposure_ns")), None)
+            # The servers' counters when nothing wrote: before the long cell,
+            # since the reads between the two write nothing.
+            before = receipt["drain_before"]["samples"][-1]["servers"]
+
+            def limits_of(end):
+                """1 % of each server's write rate in the long cell."""
+                if long is None:  # it failed: the case fails after the wait
+                    return [DRAIN_BEFORE_BYTES_PER_SECOND] * len(hosts.servers)
+                seconds = long["exposure_ns"] / 1e9
+                return [0.01 * (written_bytes(now) - written_bytes(then)) / seconds
+                        for then, now in zip(before, end["servers"])]
+
+            receipt["drain_after"] = drain_writes(controller, hosts, limits_of, 5, interval, cap)
         if seconds := job.get("hold_seconds"):
             receipt["held_seconds"] = hold_open(directory, seconds)
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)

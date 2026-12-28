@@ -14,6 +14,7 @@ import json
 import mmap
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -957,7 +958,41 @@ def writes_memory(request):
             "limit_mib": (info["MemTotal"] - held) // 1024 - CLIENT_KERNEL_RESERVE_MIB}
 
 
-ACTIONS = {"max_sample": store_trial_max_sample.sample,
+def disk_state(request):
+    """What write amplification is computed from (user, 28 Dec): the
+    `/proc/diskstats` line of every NVMe namespace, and where the store has its
+    data here, that directory's mount and size, the store's own write counters,
+    and the kernel settings that decide when a write reaches the device."""
+    directory = checked(request)
+    here = next(found for found in (directory, *directory.parents) if found.exists())
+    state = {"epoch": time.time(),
+             "diskstats": [line for line in Path("/proc/diskstats").read_text().splitlines()
+                           if re.fullmatch(r"nvme\d+n\d+", line.split()[2])],
+             "mount": run(["findmnt", "--noheadings", "--target", here,
+                           "--output", "SOURCE,TARGET,FSTYPE,OPTIONS"]).strip(),
+             "df_used_bytes": shutil.disk_usage(here).used, "kernel": os.uname().release,
+             "vm_dirty": {name: Path(f"/proc/sys/vm/dirty_{name}").read_text().strip()
+                          for name in ("ratio", "background_ratio", "expire_centisecs",
+                                       "writeback_centisecs")}}
+    if not directory.exists():
+        return state  # the client's machine
+    state["store_bytes"] = int(run(["du", "--summarize", "--block-size=1", directory],
+                                   timeout=600).split()[0])
+    address, kind = request["address"], store_trial.STORES[request["store"]]["kind"]
+    if kind == "aerospike":
+        namespace = f"namespace/{aerospike_store.NAMESPACE}"
+        service_port = aerospike_store.port(aerospike_store.SERVICE_PORT, request["host"],
+                                            request["port_stride"])
+        stored = aerospike_store.pairs(
+            aerospike_store.info(address, namespace, service_port=service_port)[namespace])
+        state["store_counters"] = {name: value for name, value in stored.items()
+                                   if "write" in name or "defrag" in name}
+    elif kind == "garnet":
+        state["store_info"] = industry_service.request(f"{address}:6379", "INFO", "ALL")
+    return state
+
+
+ACTIONS = {"max_sample": store_trial_max_sample.sample, "disk_state": disk_state,
            "restart_kill": store_trial_restart.restart_kill, "disk": store_trial_rewrite.disk,
            "images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,

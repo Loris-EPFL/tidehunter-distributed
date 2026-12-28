@@ -1273,6 +1273,29 @@ for _fleet in ("valkey-large", "valkey-tcp"):
     CUSTOM_FLEET_FIELDS[_fleet] = {**CUSTOM_FLEET_FIELDS[_fleet], "reservation_hours": 3}
 
 
+# The device write amplification of the two stores whose 4 KiB rows kept no
+# device counter (user, 28 Dec): one long overwrite each, on a fill of its own,
+# between two waits for idle data SSDs. Server settings as in the published
+# rows: Aerospike ran 160 service threads and the conflict policy of that time,
+# Garnet without checkpoints.
+WA_LONG = "write-c64-1800s"
+WA_SETTINGS = {"aerospike": {"service.service-threads": "160",
+                             "namespace.conflict-resolution-policy": "generation"},
+               "garnet": {}}
+
+
+def _write_amplification():
+    cell = {**store_trial._cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), "name": WA_LONG}
+    return tuple((f"{store}-wa", store, keys_of(store, 4096), [cell],
+                  {"drain_writes": {"cell": WA_LONG}, "settings_override": settings}, ())
+                 for store, settings in WA_SETTINGS.items())
+
+
+CUSTOM_CASES["wa"] = (4096, _write_amplification)
+# Expected 2 h, and 40 % more (Main).
+CUSTOM_FLEET_FIELDS["wa"] = {"reservation_hours": 3}
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     if name == "tidehunter-final":
@@ -1354,6 +1377,13 @@ def custom_jobs(selection, name):
             _index_map_arms(job)
         if name in ("tidehunter-main-tuned", "tidehunter-tcp-tuned"):
             _late_reads(job)
+        if job.get("drain_writes"):
+            job["case_limit_seconds"] += 2 * store_trial_case.DRAIN_CAP_SECONDS
+        if name == "valkey-tcp":
+            # Five more minutes before the teardown: what the last cell, a
+            # 30 min overwrite, still writes reaches the device counters (Main).
+            job["hold_seconds"] = 300
+            job["case_limit_seconds"] += 300
         jobs.append(job)
     return jobs
 
