@@ -177,6 +177,13 @@
         "C16384-kvrocks-sub8": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no value files", "level base 1 GiB, WAL limit 3 GiB", "8 subcompactions"], "only": ["write-c16", "write-c16-b16"]}
       }
     },
+    "out-mtidehunter-large-tuned-0027": {
+      "why": "Distributed TideHunter over RDMA at 16 and 64 KiB on the large machine, engine 503257901d96 (package ce47a07e), all cells, 0 errors",
+      "cases": {
+        "C16384-tidehunter-tuned": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "final settings"]},
+        "C65536-tidehunter-tuned": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "final settings", "smaller data set (240 GB)"]}
+      }
+    },
     "out-mmax-kvrocks-blob-1615": {
       "why": "Kvrocks with value files at 16 and 64 KiB on the large machine, and 64 KiB writes without value files with 8 subcompactions, which replace those of mkvrocks-large-net-0256, 0 errors; value-file writes stall and are preliminary until the file-size settings RocksDB recommends are tested (its 4 KiB maxima and the Aerospike Zipf mix are read from its table)",
       "cases": {
