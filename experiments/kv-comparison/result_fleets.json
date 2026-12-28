@@ -1,6 +1,12 @@
 {
   "note": "Every fleet of the comparison of 25 and 26 December 2026. Sources: NIGHT-LOG-2026-12-25.md and FAIRNESS-AUDIT-2026-12-25.md (section 8) in checkpoint-work/research. result_table.py takes only the cases of fleets in state valid and reports every fleet with data that is missing here. To drop in a finished fleet, set its state to valid and name its cases.",
   "valid": {
+    "out-mtidehunter-1k-0520": {
+      "why": "Distributed TideHunter over RDMA at 1 KiB, engine 503257901d96, normal client memory limit, no extra reopens, max_dirty_keys 256 (this case only); 35 of 61 cells: all reads, single writes and batched writes up to 32 (batched writes of 64 did not fit the client's memory); mixed and 30 min pending; cleared (FAIRNESS-AUDIT, 1 KiB)",
+      "cases": {
+        "C1024-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["engine 503257901d96", "max_dirty_keys 256", "no TCP twin at 1 KiB"]}
+      }
+    },
     "out-mtidehunter-4k-0229": {
       "why": "Distributed TideHunter over RDMA, the full 4 KiB matrix on the partners' client (z4m-highmem-16), engine 503257901d96, 16 read queues, 64 client shards, 3 rounds, two 30 min overwrites; 0 errors; replaces mtidehunter-main-1512",
       "cases": {
