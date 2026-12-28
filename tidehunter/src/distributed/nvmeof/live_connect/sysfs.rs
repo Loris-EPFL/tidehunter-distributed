@@ -111,7 +111,7 @@ pub(super) fn verify_queue_geometry(
     geometry: LiveQueueGeometry,
     floor: Option<u32>,
 ) -> io::Result<(u32, u32)> {
-    geometry.validate().map_err(invalid)?;
+    geometry.validate_archive().map_err(invalid)?;
     let count_path = path.join("queue_count");
     let size_path = path.join("sqsize");
     let count = attr(&count_path)

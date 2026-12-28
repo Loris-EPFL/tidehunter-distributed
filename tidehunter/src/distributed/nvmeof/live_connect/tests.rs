@@ -56,6 +56,19 @@ fn live_queue_geometry_validates_all_bounds() {
     ] {
         assert!(geometry.validate().is_err());
     }
+    // An archive controller takes up to 48 queues; a current one stays at 16.
+    for (io_queues, archive) in [(17, true), (32, true), (48, true), (49, false)] {
+        let geometry = LiveQueueGeometry {
+            io_queues,
+            queue_size: 64,
+        };
+        assert!(geometry.validate().is_err(), "{io_queues} write queues");
+        assert_eq!(
+            geometry.validate_archive().is_ok(),
+            archive,
+            "{io_queues} archive queues"
+        );
+    }
     assert!(
         serde_json::from_value::<LiveQueueGeometry>(serde_json::json!({
             "io_queues": 1, "queue_size": 32, "unknown": 0

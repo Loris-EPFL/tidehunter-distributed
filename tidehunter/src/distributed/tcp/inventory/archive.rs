@@ -120,7 +120,7 @@ impl NodeInventory {
         archive_shards: u32,
         write_geometry: LiveQueueGeometry,
     ) -> Result<LiveArchiveReady, TcpError> {
-        geometry.validate().map_err(TcpError::new)?;
+        geometry.validate_archive().map_err(TcpError::new)?;
         write_geometry.validate().map_err(TcpError::new)?;
         inventory.active(epoch)?;
         if let Some(existing) = inventory

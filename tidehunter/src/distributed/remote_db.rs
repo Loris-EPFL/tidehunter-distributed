@@ -23,6 +23,7 @@ use super::hybrid::read::{ValueReader, is_empty_value_position};
 use super::hybrid::region::{HybridRegionStore, StreamFront};
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
+use super::nvmeof::MAX_ARCHIVE_IO_QUEUES;
 #[cfg(test)]
 use super::storage::read_metadata;
 use super::storage::{
@@ -642,9 +643,10 @@ impl RemoteDatabaseConfig {
             .live_nvme
             .archive_read_io_cap
             .map_or(requested, |cap| cap.min(requested));
-        if !(1..=16).contains(&io_queues) {
+        if !(1..=MAX_ARCHIVE_IO_QUEUES).contains(&io_queues) {
             return Err(LocalDbError::new(format!(
-                "archive I/O queues {io_queues} outside 1..=16 (base io_queues={})",
+                "archive I/O queues {io_queues} outside 1..={MAX_ARCHIVE_IO_QUEUES} \
+                 (base io_queues={})",
                 base.io_queues
             )));
         }
@@ -1173,6 +1175,10 @@ pub struct RecoveryStats {
     pub table_open_ns: u64,
     /// Critical-path wait for the archive open worker after the table open.
     pub archive_join_ns: u64,
+    /// The archive controllers' queues and depth this open planned, after the
+    /// budget gate. An explicit `archive_io_queues` is granted in full or the
+    /// open fails; a default count can be granted fewer queues (logged).
+    pub archive_geometry: Option<super::nvmeof::LiveQueueGeometry>,
     /// Blocking NVMe-oF controller connect time during recovery, including
     /// archive controller connects.
     pub controller_connect_ns: u64,
@@ -1937,6 +1943,7 @@ impl RemoteDatabase {
         .map_err(|error| {
             LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())
         })?;
+        recovery_stats.archive_geometry = archive_plans.first().map(|plan| plan.geometry);
         if let Some(plan) = archive_plans.first() {
             eprintln!(
                 "live archive geometry: io_queues={} queue_size={}",

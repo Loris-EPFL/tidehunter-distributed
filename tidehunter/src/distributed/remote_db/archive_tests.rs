@@ -117,6 +117,22 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
 }
 
 #[test]
+fn an_open_takes_48_archive_queues_and_reports_them() {
+    let mut fixture = fixture();
+    fixture.config.live_nvme.archive_io_queues = Some(48);
+    let db = fixture.open();
+    assert_eq!(
+        db.recovery_stats().archive_geometry,
+        Some(crate::distributed::nvmeof::LiveQueueGeometry {
+            io_queues: 48,
+            queue_size: 128
+        }),
+        "the owner accepted the geometry and the open reports it"
+    );
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
 fn an_open_reads_each_owners_archive_map_over_one_session() {
     let fixture = fixture();
     let db = fixture.open();

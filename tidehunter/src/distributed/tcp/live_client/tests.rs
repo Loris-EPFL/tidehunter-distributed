@@ -140,8 +140,15 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     config.leased_write_window = Some(config.max_inflight_requests);
     assert!(config.validate().is_ok());
     config.leased_write_window = Some(4);
-    config.queue_geometry.io_queues = 0;
-    assert_eq!(config.validate(), Err("invalid live queue geometry"));
+    // The current controllers keep sixteen queues: only the archive takes more.
+    for io_queues in [0, 17, 48] {
+        config.queue_geometry.io_queues = io_queues;
+        assert_eq!(
+            config.validate(),
+            Err("invalid live queue geometry"),
+            "{io_queues} write queues"
+        );
+    }
     config.queue_geometry = LiveQueueGeometry::default();
     config.host_id = [0; 16];
     assert!(config.validate().is_err());
@@ -223,11 +230,11 @@ fn archive_geometry_knobs_parse_default_and_validate() {
     assert!(restored.validate().is_ok());
     for (field, value) in [
         ("archive_io_queues", 0),
-        ("archive_io_queues", 17),
+        ("archive_io_queues", 49),
         ("archive_queue_size", 1),
         ("archive_queue_size", 129),
         ("archive_read_io_cap", 0),
-        ("archive_read_io_cap", 17),
+        ("archive_read_io_cap", 49),
     ] {
         let mut bad = config.clone();
         match field {
@@ -238,8 +245,10 @@ fn archive_geometry_knobs_parse_default_and_validate() {
         }
         assert!(bad.validate().is_err(), "{field}={value} must be rejected");
     }
-    config.archive_io_queues = Some(16);
     config.archive_queue_size = Some(2);
-    config.archive_read_io_cap = Some(16);
-    assert!(config.validate().is_ok());
+    for queues in [16, 17, 32, 48] {
+        config.archive_io_queues = Some(queues);
+        config.archive_read_io_cap = Some(queues);
+        assert!(config.validate().is_ok(), "{queues} archive queues");
+    }
 }
