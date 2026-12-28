@@ -1057,7 +1057,10 @@ def _arm_sessions(job):
     short = lambda how: [{**found, "name": f"{found['name']}-q16-{how}-r{repeat}"}
                          for repeat in (1, 2) for found in pair]
     job["rereads"][-1]["cells"] += short("unpinned")
-    job["rereads"].append(arm(16, "q16pinned", short("pinned"), client_cpus=NET_CLIENT_CPUS))
+    # Its cells have at most 64 callers: the client refuses more shards than
+    # its queue holds, and a cell takes only as many shards as it has callers.
+    job["rereads"].append(arm(16, "q16pinned", short("pinned"), client_cpus=NET_CLIENT_CPUS,
+                              client_shards=store_trial.FILL_CALLERS))
     job["case_limit_seconds"] += job["hold_seconds"] + sum(
         store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], arm["cells"])
         for arm in job["rereads"])
