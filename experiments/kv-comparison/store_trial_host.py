@@ -995,7 +995,21 @@ def off_cpu(request):
     return {**long_waits(listing.stdout.splitlines()), "warnings": listing.stderr[-1000:]}
 
 
-ACTIONS = {"max_sample": store_trial_max_sample.sample,
+def disk_state(request):
+    """What write amplification is computed from (user, 28 Dec): the
+    `/proc/diskstats` line of every NVMe namespace and the kernel settings that
+    decide when a write reaches the device."""
+    checked(request)
+    return {"epoch": time.time(),
+            "diskstats": [line for line in Path("/proc/diskstats").read_text().splitlines()
+                          if re.fullmatch(r"nvme\d+n\d+", line.split()[2])],
+            "kernel": os.uname().release,
+            "vm_dirty": {name: Path(f"/proc/sys/vm/dirty_{name}").read_text().strip()
+                         for name in ("ratio", "background_ratio", "expire_centisecs",
+                                      "writeback_centisecs")}}
+
+
+ACTIONS = {"disk_state": disk_state, "max_sample": store_trial_max_sample.sample,
            "restart_kill": store_trial_restart.restart_kill, "disk": store_trial_rewrite.disk,
            "off_cpu": off_cpu,
            "images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,

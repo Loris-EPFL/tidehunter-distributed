@@ -1707,6 +1707,8 @@ def job_owner_hosts(job):
         raise ValueError("unsupported logical owner_count")
     if count not in (1, 5) or job.get("selection") in WRITE_ENGINE_SELECTIONS:
         active_owner_count(job)
+    if job.get("owner_topology") == "spread":
+        return count // job["owners_per_host"]
     return 1 if job.get("owner_topology") == "colocated" else count
 
 

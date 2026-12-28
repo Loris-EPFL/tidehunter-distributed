@@ -1497,6 +1497,35 @@ CUSTOM_CASES["tidehunter-1k-rest"] = (1024, _tidehunter_1k_rest)
 # export. Stated: the model would charge the whole matrix at both sizes.
 CUSTOM_FLEET_FIELDS["tidehunter-1k-rest"] = {"reservation_hours": 4,
                                              "job_hours": {"tidehunter": 2.7}}
+
+
+# Several owner processes per storage server (user, 28 Dec): each has one packed
+# log, so a server's writes take as many streams as it runs owners. One and two
+# per server, each case on a fill of its own, then the write cells of one owner
+# again against drift, if the fleet's time allows. Not rows of the comparison.
+# Registered last, so that no window number moves.
+OWNER_STREAMS_AGAIN_NEEDS_SECONDS = 2400
+
+
+def _owner_streams_cases():
+    cell = store_trial._cell
+    reads = [cell("read", 1), cell("read", 64), cell("read", 16, batch=64)]
+    writes = ([cell("write", callers) for callers in (1, 16, 32, 64)]
+              + [cell("write", 16, batch=16), cell("write", 16, batch=64), cell("mixed", 64)])
+    reads, writes = ([{**found, "name": f"{found['name']}-r{repeat}"}
+                      for repeat in (1, 2) for found in part] for part in (reads, writes))
+    keys = keys_of("tidehunter", 4096)
+    cases = [(f"tidehunter-k{streams}", "tidehunter", keys, reads + writes,
+              {"owner_streams": streams, "restart_test": True, "put_stages": True}, ())
+             for streams in (1, 2)]
+    return (*cases, ("tidehunter-k1-again", "tidehunter", keys, writes,
+                     {"owner_streams": 1, "needs_seconds": OWNER_STREAMS_AGAIN_NEEDS_SECONDS}, ()))
+
+
+CUSTOM_CASES["owner-streams"] = (4096, _owner_streams_cases)
+# Expected 20 minutes around 50 for each of the first two cases and 30 for the
+# third.
+CUSTOM_FLEET_FIELDS["owner-streams"] = {"reservation_hours": 3, "job_hours": {"tidehunter": 2.5}}
 # The TideHunter block's fleets: each holds before its first fill until Main has
 # looked into its machines (`touch /run/th-release-fill` on the client), at most
 # this long.
@@ -1505,6 +1534,31 @@ HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
                "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
                "max-tidehunter-tcp", "single-max", "tidehunter-4k", "tidehunter-tcp-arms",
                "tidehunter-1k-rest", "single-max-rest")
+
+
+def _owner_streams(job):
+    """`job` with `job["owner_streams"]` owner processes on each storage
+    server, each with its share of the server's memory and NVMe-oF queues. Its
+    write cells run in a session of their own, without a read-back, between two
+    waits for idle data SSDs; the restart test proves acknowledged writes."""
+    streams = job["owner_streams"]
+    reread, = job["rereads"]
+    if streams > 1:
+        job.update(owner_count=streams * store_trial.STORAGE_HOSTS, owner_topology="spread",
+                   owners_per_host=streams, live_io_queues=job["live_io_queues"] // streams,
+                   archive_io_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES // streams)
+    reads = [found for found in reread["cells"] if not writes_of(found)]
+    written = [found for found in reread["cells"] if writes_of(found)]
+    writes = {"archive_io_queues": None, "queues": "writes", "cells": written,
+              "unverified": True, "drain": True,
+              "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0}}
+    job["rereads"] = ([{**reread, "queues": job.get("archive_io_queues", reread["queues"]),
+                        "cells": reads}] if reads else []) + [writes]
+    # A second reopen, and the two waits for idle SSDs.
+    import store_trial_case
+    job["case_limit_seconds"] += (
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], [])
+        + 2 * store_trial_case.DRAIN_CAP_SECONDS)
 
 
 def held(name, jobs):
@@ -1561,6 +1615,8 @@ def custom_jobs(selection, name):
             job["client_cpus"] = NET_CLIENT_CPUS
             job["clients"] = 1
         job = store_trial_case.reopened({**job, **extra})
+        if job.get("owner_streams"):
+            _owner_streams(job)
         if job.get("max_throughput"):
             store_trial_max.finish_job(job)
         if name == "max-tidehunter" and TUNED:

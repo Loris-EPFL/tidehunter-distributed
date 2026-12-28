@@ -23,7 +23,8 @@ import binascii
 
 BACKENDS = ("tikv", "cassandra", "foundationdb", "valkey_tcp", "valkey_rdma", "garnet", "kvrocks")
 OWNER_HOST_COUNTS = (1, 2, 3, 4, 5)
-LOGICAL_OWNER_COUNTS = (*OWNER_HOST_COUNTS, 16)
+# 6: two owner processes on each of three storage hosts.
+LOGICAL_OWNER_COUNTS = (*OWNER_HOST_COUNTS, 6, 16)
 RUN_LABEL = "io.tidehunter.kv-comparison.run"
 NODE_LABEL = "io.tidehunter.kv-comparison.node"
 BACKEND_LABEL = "io.tidehunter.kv-comparison.backend"

@@ -341,9 +341,20 @@ def logical_owner_hosts(config, job):
     hosts = config["fleet"]["nodes"]
     if job.get("owner_topology") == "colocated":
         return [hosts[0]] * count
+    if job.get("owner_topology") == "spread":
+        # Several owner processes per storage host: owner p on host p modulo
+        # the storage hosts.
+        used = count // job["owners_per_host"]
+        if used > len(hosts) or used * job["owners_per_host"] != count:
+            raise SafetyError("logical owners do not spread over the owner hosts")
+        return [hosts[owner % used] for owner in range(count)]
     if count > len(hosts):
         raise SafetyError("logical owners exceed separate owner hosts")
     return hosts[:count]
+
+
+# The store fleet with several owner processes per storage host.
+OWNER_STREAMS_SELECTION = "fair_store_matrix_owner-streams"
 
 
 def resolve_case_binary(config, job):
@@ -374,6 +385,12 @@ def resolve_case_binary(config, job):
 
 
 def case_owner_job(config, case):
+    """The case's job where its logical owners are not the fleet's hosts, one
+    each, and `{}` otherwise."""
+    if (selection := config.get("spec", {}).get("selection")) == OWNER_STREAMS_SELECTION:
+        import next_fleet_campaign
+        return next((job for job in next_fleet_campaign.fleet_cells(selection)
+                     if job["case_id"] == case and job.get("owner_topology")), {})
     if config.get("spec", {}).get("selection") in cloud_campaign.M3_SELECTIONS:
         job = cloud_campaign._m3_cases().get(case, {})
         if job and cloud_campaign.job_owner_hosts(job) == len(config["fleet"]["nodes"]):

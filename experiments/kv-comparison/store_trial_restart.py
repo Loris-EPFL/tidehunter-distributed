@@ -535,8 +535,10 @@ def restart_owner(controller, job, hosts, index):
     if controller.local_mode is not None:
         return restart_local_owner(controller.local_mode, job["case_id"], index)
     import cloud_controller
+    # Owner `index` runs on host `index` modulo the hosts: a case may run
+    # several owner processes on each.
     return hosts.call(
-        index, "restart_kill", timeout=600,
+        index % len(hosts.servers), "restart_kill", timeout=600,
         unit=cloud_controller.unit_name(controller.config, job["case_id"], f"storage-{index}"),
         node=str(Path(controller.config["fleet"]["data_root"]) / "cells" / job["case_id"]
                  / f"node-{index}"))
@@ -693,7 +695,7 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
             try:
                 report["owners_restarted_after_error"] = [
                     restart_owner(controller, job, hosts, index)["t_ready"]
-                    for index in range(len(hosts.servers))]
+                    for index in range(job["owner_count"])]
             except Exception as error:  # noqa: BLE001 - the case's stop then fails visibly
                 report["owner_restart_error"] = f"{type(error).__name__}: {error}"[:4000]
                 print(f"store-trial {job['case_id']}: restart: the owners were not restarted: "

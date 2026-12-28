@@ -356,7 +356,7 @@ def reread(controller, job, again, options, floors, directory, environment, each
                 tcp_archive_queues=count)
             if wrong:
                 arm_check("NVMe queues differ from the plan: " + "; ".join(wrong))
-            if controllers["archive"] >= SERVER_HOSTS:
+            if controllers["archive"] >= job.get("owner_count", SERVER_HOSTS):
                 observed.append(controllers)
         # The archive queues are opened before any read.
         if remote and not observed and measuring(directory / "result"):
@@ -442,6 +442,49 @@ def hold_open(release, seconds, what="the filled database"):
     while not release.exists() and time.monotonic() - started < seconds:
         time.sleep(10)
     return round(time.monotonic() - started)
+
+
+# A wait for idle data SSDs: a sample of every machine each interval, at most
+# this long.
+DRAIN_INTERVAL_SECONDS = 20
+DRAIN_CAP_SECONDS = 600
+# A server writing less than this, in bytes a second, is idle.
+DRAIN_BEFORE_BYTES_PER_SECOND = 10 * 10**6
+
+
+def written_bytes(state):
+    """What the namespace that has written the most has written: the data SSD,
+    the boot disk takes logs only."""
+    return max(int(line.split()[9]) for line in state["diskstats"]) * 512
+
+
+def drain_writes(controller, hosts, limits_of, intervals, interval_seconds, cap_seconds):
+    """Sample every machine each `interval_seconds` until every server wrote
+    less than its limit, in bytes a second, in `intervals` intervals in a row
+    with no unfinished work, at most `cap_seconds`. `limits_of(first sample)`
+    gives the servers' limits; the client's machine is only read. Returns every
+    sample."""
+
+    def sample():
+        servers = hosts.servers_call("disk_state", timeout=900)
+        work = hosts.servers_call("compaction")
+        return {"client": hosts.call(-1, "disk_state", timeout=900), "servers": servers,
+                "work_idle": all(state["idle"] for state in work)}
+
+    samples, still, started = [sample()], 0, time.monotonic()
+    limits = limits_of(samples[0])
+    while still < intervals and time.monotonic() - started < cap_seconds:
+        controller.guard()
+        time.sleep(interval_seconds)
+        samples.append(sample())
+        rates = [(written_bytes(new) - written_bytes(old)) / (new["epoch"] - old["epoch"])
+                 for old, new in zip(samples[-2]["servers"], samples[-1]["servers"])]
+        samples[-1]["bytes_per_second"] = rates
+        quiet = samples[-1]["work_idle"] and all(
+            rate < limit for rate, limit in zip(rates, limits))
+        still = still + 1 if quiet else 0
+    return {"idle": still >= intervals, "seconds": round(time.monotonic() - started),
+            "limits_bytes_per_second": limits, "samples": samples}
 
 
 def measuring(result):
@@ -1272,10 +1315,11 @@ def run_case(controller, job, api_module):
         def observe_queues():
             # Local rehearsals have no NVMe-oF controller to read.
             if kind == "tidehunter" and controller.local_mode is None:
-                controllers, wrong = queue_geometry_problems(job)
+                controllers, wrong = queue_geometry_problems(
+                    job, job.get("archive_io_queues") or store_trial.DEFAULT_ARCHIVE_IO_QUEUES)
                 if wrong:
                     raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
-                if controllers["write"] >= SERVER_HOSTS:
+                if controllers["write"] >= job.get("owner_count", SERVER_HOSTS):
                     geometry.append(controllers)
                     receipt["nvme_controllers"] = controllers
 
@@ -1685,6 +1729,15 @@ def run_case(controller, job, api_module):
                     return reread(controller, job_here, plan, options, floors, path, environment,
                                   each_row, raise_client_memory)
 
+            def idle_disks():
+                return drain_writes(
+                    controller, hosts,
+                    lambda _: [DRAIN_BEFORE_BYTES_PER_SECOND] * len(hosts.servers), 3,
+                    DRAIN_INTERVAL_SECONDS, DRAIN_CAP_SECONDS)
+
+            # What the SSDs wrote for this session's cells: from idle to idle.
+            drained = idle_disks() if again.get("drain") else None
+
             def run():
                 return read_past_timeouts(session, again, path, failed_cells, done_before)
 
@@ -1694,6 +1747,13 @@ def run_case(controller, job, api_module):
             if error:
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
+            if drained:
+                after = idle_disks()
+                receipt.setdefault("drained", {})[path.name] = {
+                    "before": drained, "after": after,
+                    "server_written_bytes": [
+                        written_bytes(new) - written_bytes(old) for old, new in
+                        zip(drained["samples"][-1]["servers"], after["samples"][-1]["servers"])]}
             if again.get("settle"):
                 # What the step left behind: compaction state and write stalls.
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
@@ -1911,7 +1971,7 @@ def run_case(controller, job, api_module):
                 raise_client_memory, pending_check)
         if restart:
             import store_trial_restart
-            settings = job["max_throughput"]
+            settings = job.get("max_throughput")
             store_trial_restart.run(
                 controller, job, hosts,
                 final_options(options, settings) if isinstance(settings, dict) else options,
