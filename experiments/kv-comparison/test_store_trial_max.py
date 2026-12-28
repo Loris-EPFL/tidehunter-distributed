@@ -427,14 +427,15 @@ class CaseTest(unittest.TestCase):
                          [name for name in self.names(partner) if name.startswith("write-c16")])
 
     def test_blob_file_sizes_rerun_keeps_the_cells_of_the_published_value_file_rows(self):
-        small, *large = store_matrix.custom_jobs("s", "kvrocks-blob-f")
-        matrix = small["rereads"][0]
-        self.assertEqual([cell["name"] for cell in matrix["cells"]],
+        small, *large, maximum = store_matrix.custom_jobs("s", "kvrocks-blob-f")
+        self.assertEqual([cell["name"] for cell in small["rereads"][0]["cells"]],
                          [cell["name"] for cell in store_matrix.cells_of(4096, "kvrocks-blob")])
-        self.assertEqual(matrix["client_cpus"], store_matrix.NET_CLIENT_CPUS)
-        # The loads after the matrix run on the whole client.
-        self.assertNotIn("client_cpus", small)
-        self.assertEqual(small["max_parts"], ["writes"])
+        self.assertEqual(small["client_cpus"], store_matrix.NET_CLIENT_CPUS)
+        # The write maximum is last, on a fill of its own and the whole client.
+        self.assertNotIn("max_throughput", small)
+        self.assertNotIn("client_cpus", maximum)
+        self.assertEqual(maximum["max_parts"], ["writes"])
+        self.assertEqual(maximum["settings_override"], small["settings_override"])
         for job, partner in zip(large, store_matrix.custom_jobs("s", "max-kvrocks-blob")[1:3]):
             self.assertEqual(self.names(job), self.names(partner))
         found = {job["value_size"]: (job["settings_override"]["rocksdb.target_file_size_base"],

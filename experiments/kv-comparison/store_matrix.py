@@ -1237,28 +1237,30 @@ def _kvrocks_blob_files():
     """The value-file rows of Kvrocks again with `KVROCKS_BLOB_FILES` and eight
     subcompactions, which the published 4 KiB row did not have (it ran 2, with a
     level base of 256 MiB), so a change there is not the file sizes' alone: at 4 KiB
-    every cell of its matrix, client pinned as in the big client's rows, then
-    the write maximum; at 16 and 64 KiB the cells of `_big_value_files`."""
+    every cell of its matrix, client pinned as in the big client's rows; at 16
+    and 64 KiB the cells of `_big_value_files`; last, on a fill of its own, the
+    4 KiB write maximum, so that the fleet's deadline cuts it first."""
     def settings(size):
         target, base = KVROCKS_BLOB_FILES[size]
         return {**KVROCKS_SUBCOMPACTIONS, "rocksdb.target_file_size_base": target,
                 "rocksdb.max_bytes_for_level_base": str(base)}
 
-    cells = cells_of(4096, "kvrocks-blob")
-    matrix = {"archive_io_queues": None, "queues": "matrix", "client_cpus": NET_CLIENT_CPUS,
-              "cells": cells}
     # 128 workers: what the sweep of the 4 KiB row chose.
-    small = {"net_samples": True, "settings_override": {"workers": "128", **settings(4096)},
-             "pinned_session": matrix, "no_planned_cells": True,
-             "max_throughput": {"loads": ["put1"], "fixed": []}, "max_parts": ["writes"]}
+    small = {"client_cpus": NET_CLIENT_CPUS, "net_samples": True,
+             "settings_override": {"workers": "128", **settings(4096)}}
+    maximum = {"net_samples": True, "settings_override": small["settings_override"],
+               "no_planned_cells": True,
+               "max_throughput": {"loads": ["put1"], "fixed": []}, "max_parts": ["writes"]}
     large = tuple(
         (f"{label}-sub8-files", store, keys, planned,
          {**extra, "settings_override": {**_big_settings(store, extra["value_size"]),
                                          **KVROCKS_COMPANIONS,
                                          **settings(extra["value_size"])}}, more)
         for label, store, keys, planned, extra, more in _large_net(("kvrocks-blob",))[1]())
-    return (("kvrocks-blob-sub8-files", "kvrocks-blob", keys_of("kvrocks-blob", 4096), [], small, ()),
-            *large)
+    return (("kvrocks-blob-sub8-files", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
+             cells_of(4096, "kvrocks-blob"), small, ()),
+            *large,
+            ("kvrocks-blob-sub8-max", "kvrocks-blob", keys_of("kvrocks-blob", 4096), [], maximum, ()))
 
 
 CUSTOM_CASES["kvrocks-blob-f"] = (4096, _kvrocks_blob_files)
