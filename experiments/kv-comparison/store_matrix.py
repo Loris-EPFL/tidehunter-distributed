@@ -858,10 +858,11 @@ def _large_net(stores):
         for store in stores:
             for size in LARGE_SIZES:
                 cells = _net_cells(size)
-                if store.startswith("kvrocks"):
-                    # Every cell of the size: its settings changed, so its
-                    # earlier small-machine rows do not stand beside these.
-                    own = cells_of(size, store)
+                if store.startswith(("kvrocks", "tidehunter")):
+                    # Every cell of the size. Kvrocks: its settings changed, so
+                    # its earlier small-machine rows do not stand beside these.
+                    # TideHunter: the TCP twin of `tidehunter-large-tuned`.
+                    own = cells_of(size, "tidehunter" if store == "tidehunter-tcp" else store)
                     names = {found["name"] for found in own}
                     extras = [found for found in cells if found["name"] not in names]
                     # The single calls go before the first write and before the
@@ -875,12 +876,22 @@ def _large_net(stores):
                 if store.startswith("tidehunter"):
                     extra["relocation"] = {
                         "interval_seconds": RELOCATION_INTERVAL_SECONDS,
-                        "after_cells": sum(1 for cell in cells if not writes_of(cell))}
+                        "after_cells": next(i for i, cell in enumerate(cells) if writes_of(cell))}
                 if store == "tidehunter-tcp":
                     extra["client_link"] = {"nvme_tcp_wq_unbound": True}
                 found.append((f"{store}-net", store,
                               keys_of("tidehunter" if store == "tidehunter-tcp" else store, size),
                               cells, extra, ()))
+        if stores == ("tidehunter-tcp",):
+            # `read-c64-recent` over RDMA again: `tidehunter-large-tuned` had 16
+            # client shards for its 64 callers. Its writes come first, as there.
+            for size in LARGE_SIZES:
+                cells = [cell for cell in cells_of(size, "tidehunter")
+                         if writes_of(cell) or cell["name"] == store_trial.RECENT_READ["name"]]
+                found.append(("tidehunter-recent", "tidehunter", keys_of("tidehunter", size), cells,
+                              {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "clients": 1,
+                               "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                              "after_cells": 0}}, ()))
         return tuple(found)
     return LARGE_SIZES[0], cases
 
