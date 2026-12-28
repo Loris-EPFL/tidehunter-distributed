@@ -1267,6 +1267,9 @@ CUSTOM_CASES["kvrocks-blob-f"] = (4096, _kvrocks_blob_files)
 # Six hours at most: USD 145 with the ceiling factor.
 CUSTOM_FLEET_FIELDS["kvrocks-blob-f"] = {**NET_FIELDS, "job_hours": {"kvrocks-blob": 4.0},
                                          "reservation_hours": 6}
+# Expected 2 h at most, a quarter more and the export.
+for _fleet in ("valkey-large", "valkey-tcp"):
+    CUSTOM_FLEET_FIELDS[_fleet] = {**CUSTOM_FLEET_FIELDS[_fleet], "reservation_hours": 3}
 
 
 def custom_jobs(selection, name):

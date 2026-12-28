@@ -193,8 +193,8 @@
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_valkey-tcp": {
-    "cap_usd": 3000.0,
-    "watch_stop_usd": 3000.0
+    "cap_usd": 3100.0,
+    "watch_stop_usd": 3100.0
    },
    "fair_store_matrix_aerospike": {
     "cap_usd": 3000.0,
@@ -345,16 +345,16 @@
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_kvrocks-blob-f": {
-    "cap_usd": 3000.0,
-    "watch_stop_usd": 3000.0
+    "cap_usd": 3100.0,
+    "watch_stop_usd": 3100.0
    },
    "fair_store_matrix_max-valkey": {
     "cap_usd": 3000.0,
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_max-valkey-p4": {
-    "cap_usd": 3000.0,
-    "watch_stop_usd": 3000.0
+    "cap_usd": 3100.0,
+    "watch_stop_usd": 3100.0
    },
    "fair_store_matrix_max-tikv": {
     "cap_usd": 3000.0,
@@ -409,8 +409,8 @@
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_valkey-large": {
-    "cap_usd": 3000.0,
-    "watch_stop_usd": 3000.0
+    "cap_usd": 3100.0,
+    "watch_stop_usd": 3100.0
    },
    "fair_store_matrix_tidehunter-1k": {
     "cap_usd": 3000.0,
