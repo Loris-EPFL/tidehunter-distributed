@@ -1060,6 +1060,15 @@ class GainCaseTest(unittest.TestCase):
 
 
 class ManyCallers(unittest.TestCase):
+    def test_a_tidehunter_case_gives_each_of_64_callers_a_client_shard(self):
+        cells = [store_trial._cell("read", 64)]
+        job = store_trial_case.make_job("fair_store_trial", "c", "tidehunter", 4096, 1000, cells)
+        execution = store_trial_case.client_config(
+            {**job, "key_namespace_hex": "0" * 32}, {}, "0" * 40, 600, cells)["execution"]
+        # One shard per caller: the calls go straight to the engine, as every
+        # other store's do.
+        self.assertEqual(execution["client_shards"], 64)
+
     def test_the_pending_check_gives_every_caller_a_client_shard(self):
         job = {"case_id": "c", "key_namespace_hex": "0" * 32, "keys": 1000, "value_size": 4096,
                "backend": "tidehunter", "store": "tidehunter"}

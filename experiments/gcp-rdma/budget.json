@@ -34,6 +34,7 @@
    "fair_store_matrix_tidehunter-tcp-tuned": "Approved by Main for the user (2026-12-26): repeat with the write window and archive queues the window fleet found, at most USD 50. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_single-256-rest": "Approved by Main for the user (2026-12-26): the writes single-node TideHunter at 256 B has not measured, at most USD 60. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_single-max": "Approved by Main (2026-12-28): the single-node engine's maximum fleet, ceiling at most USD 110. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
+   "fair_store_matrix_tidehunter-4k": "Approved by Main (2026-12-28): TideHunter's 4 KiB matrix over RDMA on the machines of the other stores' 4 KiB rows. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_tidehunter-tcp": "Approved by Main for the user (2026-12-26): TideHunter's 4 KiB matrix over NVMe/TCP. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_index-ab-single": "Approved by Main for the user (2026-12-26): index format comparison on one machine, 4 KiB only. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_garnet-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
@@ -155,6 +156,10 @@
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_single-max": {
+    "cap_usd": 3000.0,
+    "watch_stop_usd": 3000.0
+   },
+   "fair_store_matrix_tidehunter-4k": {
     "cap_usd": 3000.0,
     "watch_stop_usd": 3000.0
    },

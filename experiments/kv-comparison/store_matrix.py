@@ -922,7 +922,7 @@ def _single_max():
     overwrite with relocation free to reclaim all it can, a 30 min write at
     4 KiB with the cleanup of the distributed main row, and last the maximum
     case on every processor (Zipfian loads, ladders, latency, restart)."""
-    large = tuple((label, store, keys, cells,
+    large = tuple((f"{label}-max", store, keys, cells,
                    {**extra, "client_cpus": NET_CLIENT_CPUS, "reclaim_last": 100}, more)
                   for label, store, keys, cells, extra, more in CUSTOM_CASES["single-large"][1]())
     long_write = {**store_trial._cell("write", 64, SINGLE_LONG_SECONDS),
@@ -932,12 +932,21 @@ def _single_max():
                   {"value_size": 4096, "client_cpus": NET_CLIENT_CPUS,
                    "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
                                   "after_cells": 0}}, ()),)
-    maximum = tuple((label, store, keys, cells, {**extra, "value_size": 4096}, more)
-                    for label, store, keys, cells, extra, more
+    maximum = tuple(("single-max-loads", store, keys, cells, {**extra, "value_size": 4096}, more)
+                    for _, store, keys, cells, extra, more
                     in CUSTOM_CASES["max-tidehunter-single"][1]())
     return large + sustained + maximum
 
 
+def _tidehunter_4k():
+    """`tidehunter-tcp`'s case over RDMA, on the same machines, so that only the
+    transport differs from it and from the other stores' 4 KiB rows; then the
+    overwrite with relocation free to reclaim all it can."""
+    label, store, keys, cells, extra, more = _matrix_in_one_session("tidehunter-4k", "tidehunter")
+    return ((label, store, keys, cells, {**extra, "reclaim_last": 100}, more),)
+
+
+CUSTOM_CASES["tidehunter-4k"] = (4096, _tidehunter_4k)
 CUSTOM_CASES["single-max"] = (LARGE_SIZES[0], _single_max)
 # Its second machine is idle: the small one (`fleet_roles`).
 CUSTOM_FLEET_FIELDS["single-max"] = {
@@ -1336,7 +1345,7 @@ CUSTOM_CASES["tidehunter-large-tuned"] = CUSTOM_CASES["tidehunter-large"]
 HOLD_BEFORE_FILL_SECONDS = 600
 HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
                "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
-               "max-tidehunter-tcp", "single-max")
+               "max-tidehunter-tcp", "single-max", "tidehunter-4k")
 
 
 def held(name, jobs):
@@ -1403,7 +1412,7 @@ def custom_jobs(selection, name):
             _sweep(job)
         if job.get("thread_sweep"):
             _thread_sweep(job)
-        if label == "tidehunter-single":
+        if label in ("tidehunter-single", "tidehunter-single-max"):
             _split_single(job)
         if job.get("writes_from"):
             _rest_of_single(job)

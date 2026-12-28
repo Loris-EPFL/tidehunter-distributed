@@ -33,6 +33,7 @@ def client_configs(job):
     found = [("fill", store_trial_case.client_config(job, {}, revision, 3600))]
     for number, again in enumerate(job.get("rereads", ())):
         session = {**job, "relocation": again.get("relocation", job.get("relocation")),
+                   "client_shards": again.get("client_shards", job.get("client_shards")),
                    "unverified": again.get("unverified")}
         found.append((f"reread {number} {again.get('queues')}", store_trial_case.client_config(
             session, {}, revision, 3600, again["cells"])))
@@ -51,6 +52,14 @@ def client_configs(job):
         else:
             # A tree without `one_client` hands its cells to one client as they are.
             yield label, getattr(two_clients, "one_client", lambda same: same)(config)
+
+
+def handed_over(config):
+    """A session whose calls go through worker threads instead of straight to
+    the engine: fewer client shards than its largest caller count."""
+    shards = config["execution"]["client_shards"]
+    most = max((cell["concurrency"] for cell in config["phases"].get("cells", ())), default=0)
+    return f"{shards} client shards for {most} callers" if shards < most else None
 
 
 def refused(binary, config, directory):
@@ -72,7 +81,7 @@ def check(binary, fleet):
             try:
                 for label, config in client_configs(job):
                     read += 1
-                    if wrong := refused(binary, config, Path(temporary)):
+                    if wrong := handed_over(config) or refused(binary, config, Path(temporary)):
                         problems.append(f"{job['case_id']} {label}: {wrong[:600]}")
                         break
             except (KeyError, TypeError, ValueError) as error:

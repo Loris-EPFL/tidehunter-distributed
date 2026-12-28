@@ -88,6 +88,9 @@ def make_job(selection, case_id, store, value_size, keys, cells):
         if found["backend"] == "tidehunter_nvme_rdma" and found["value_size"] == 1024
         and found["profile"] == "write-concurrent"))
     template.pop("repeat_estimate_seconds", None)
+    # The template's 1 KiB row had 16 client shards: above 16 callers its calls
+    # went through worker threads, which no other store's did.
+    template.pop("client_shards", None)
     template.update({**job, **plan["job"]}, backend=backend_of(store),
                     concurrency=store_trial.FILL_CALLERS,
                     # Sizes the owners' batch history for the overwrite cells.
