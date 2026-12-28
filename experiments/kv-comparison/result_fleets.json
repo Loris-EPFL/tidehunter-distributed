@@ -28,6 +28,12 @@
         "C4096-tidehunter-memory": {"store": "TideHunter", "variant": "page cache", "transport": "NVMe-oF/RDMA", "series": "th-pagecache", "use": ["callers", "batches", "grouped"], "marks": ["page cache, 3 x z4m-highmem-32", "98.6% resident, 0 bytes read from SSD", "engine 503257901d96"], "only": ["read-c1", "read-c16", "read-c32", "read-c64", "read-c16-b4", "read-c16-b16", "read-c16-b32", "read-c16-b64", "read-c16-g4", "read-c16-g16", "read-c16-g32", "read-c16-g64"]}
       }
     },
+    "out-mkvrocks-blob-f-4k-1331": {
+      "why": "Kvrocks value files at 4 KiB with 8 subcompactions and RocksDB's recommended file sizes, full 4 KiB matrix, 0 errors; replaces the value-file rows of mkvrocks-4k-0405; cleared by Main",
+      "cases": {
+        "C4096-kvrocks-blob-sub8-files": {"store": "Kvrocks", "variant": "blob on, recommended file sizes", "transport": "TCP", "series": "kvrocks-blob", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["128 workers", "8 subcompactions, target file 4 MiB, level base 32 MiB", "server 3 slow"]}
+      }
+    },
     "out-mtidehunter-4k-0229": {
       "why": "Distributed TideHunter over RDMA, the full 4 KiB matrix on the partners' client (z4m-highmem-16), engine 503257901d96, 16 read queues, 64 client shards, 3 rounds, two 30 min overwrites; 0 errors; replaces mtidehunter-main-1512",
       "cases": {
@@ -57,7 +63,7 @@
     "out-mkvrocks-4k-0405": {
       "why": "Kvrocks blob on full matrix (128 workers) and blob off batch and grouped cells (96 workers, own fill)",
       "cases": {
-        "C4096-kvrocks-blob": {"store": "Kvrocks", "variant": "blob on", "transport": "TCP", "series": "kvrocks-blob", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["128 workers", "writes stall in blob cleaning"]},
+        "C4096-kvrocks-blob": {"store": "Kvrocks", "variant": "blob on", "transport": "TCP", "series": "kvrocks-blob-default-sizes", "use": [], "marks": ["128 workers", "writes stall in blob cleaning"]},
         "C4096-kvrocks-batches": {"store": "Kvrocks", "variant": "blob off", "transport": "TCP", "series": "kvrocks", "use": ["grouped"], "marks": ["96 workers, own fill"]}
       }
     },
