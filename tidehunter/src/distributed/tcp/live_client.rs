@@ -1,6 +1,7 @@
 //! Initiator configuration for the live owner-WAL NVMe-oF data plane.
 
 use super::LiveQueueGeometry;
+use crate::distributed::nvmeof::MAX_ARCHIVE_IO_QUEUES;
 use serde::{Deserialize, Serialize};
 
 mod resume;
@@ -91,9 +92,9 @@ pub struct LiveClientConfig {
     /// least `min(8, CPUs)` when 16 do not fit a device or leave a writer too
     /// little room. A host or target that grants fewer queues than this default
     /// asks still opens, down to `max(queue_geometry.io_queues, min(8, CPUs))`.
-    /// An explicit value must be granted in full and be in `1..=16`; the open
-    /// rejects an invalid value. The RDMA MR/QP budget gate can lower the
-    /// queues.
+    /// An explicit value must be granted in full and be in `1..=48`; the open
+    /// rejects an invalid value. A host grants at most one queue per online CPU.
+    /// The RDMA MR/QP budget gate can lower the queues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_io_queues: Option<u32>,
     /// Optional explicit archive queue size. Absent uses
@@ -105,7 +106,7 @@ pub struct LiveClientConfig {
     pub archive_queue_size: Option<u32>,
     /// Optional cap on the archive read I/O queue count. The archive geometry
     /// otherwise uses `archive_io_queues`; this cap can only lower it. The
-    /// value must be in `1..=16`.
+    /// value must be in `1..=48`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_read_io_cap: Option<u32>,
 }
@@ -350,7 +351,7 @@ impl LiveClientConfig {
         }
         if self
             .archive_io_queues
-            .is_some_and(|queues| !(1..=16).contains(&queues))
+            .is_some_and(|queues| !(1..=MAX_ARCHIVE_IO_QUEUES).contains(&queues))
         {
             return Err("invalid archive I/O queue count");
         }
@@ -362,7 +363,7 @@ impl LiveClientConfig {
         }
         if self
             .archive_read_io_cap
-            .is_some_and(|cap| !(1..=16).contains(&cap))
+            .is_some_and(|cap| !(1..=MAX_ARCHIVE_IO_QUEUES).contains(&cap))
         {
             return Err("invalid archive read I/O cap");
         }
