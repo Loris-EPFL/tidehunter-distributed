@@ -1043,7 +1043,7 @@ fn write_model_crash_soak() {
         );
         case.gate_waves = env_number("TH_MODEL_GATE_WAVES", case.gate_waves as u64) as usize;
         assert!([2, 3].contains(&case.gate_waves));
-        assert!([1, 2, 4].contains(&case.owners));
+        assert!([1, 2, 4, 6].contains(&case.owners));
         let boundaries = leased::boundaries(&case);
         if let Ok(boundary) = std::env::var("TH_MODEL_BOUNDARY") {
             assert!(boundaries.contains(&boundary.as_str()));

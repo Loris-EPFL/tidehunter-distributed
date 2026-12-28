@@ -73,11 +73,18 @@ type Model = HashMap<u64, Vec<Option<u8>>>;
 
 /// `writes` puts and, one in eight, deletes; `certify` syncs them on their
 /// owners.
-fn mutate(db: &Db, model: &mut Model, random: &mut Random, writes: u64, certify: bool) {
+fn mutate(
+    db: &Db,
+    model: &mut Model,
+    random: &mut Random,
+    owners: usize,
+    writes: u64,
+    certify: bool,
+) {
     let mut written = Vec::new();
     for _ in 0..writes {
         let sequence = sweep_key(random);
-        let owner = random.below(2) as u32;
+        let owner = random.below(owners as u64) as u32;
         if random.below(8) == 0 {
             on_owner(owner, || {
                 db.remote_for_test().write_batch(vec![
@@ -127,12 +134,13 @@ fn verify(db: &Db, model: &mut Model, context: &str) {
 
 /// One pass stopped at `stop` with writes there, synced if `certify`, then a
 /// crash of the coordinator and, with `lost`, a power cut of that owner.
-fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
-    let context = format!("seed {seed}, {stop:?}, lost {lost:?}, certified {certify}");
+fn round(seed: u64, owners: usize, stop: Stop, lost: Option<usize>, certify: bool) {
+    let context =
+        format!("seed {seed}, {owners} owners, {stop:?}, lost {lost:?}, certified {certify}");
     let mut random = Random(seed);
     let every = Arc::new(AtomicBool::new(true));
     let shape = many_cell_shape_stopping(Arc::clone(&every));
-    let mut fixture = fixture_with_owners(2, shape, 128 * KIB as usize, 256 * KIB as usize);
+    let mut fixture = fixture_with_owners(owners, shape, 128 * KIB as usize, 256 * KIB as usize);
     // One stripe for `Written`: a later stripe would write the young cells.
     if !matches!(stop, Stop::Written) {
         fixture.config.index.relocation_stripe_bytes = FILE;
@@ -143,6 +151,7 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
         &db,
         &mut model,
         &mut random,
+        owners,
         CELLS * KEYS_PER_CELL * 3,
         true,
     );
@@ -216,7 +225,7 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
     // A round whose pass does not reach its stop tests nothing.
     if let Some((parked, resume)) = storing {
         parked.recv_timeout(WAIT).expect("the covering store parks");
-        mutate(&db, &mut model, &mut random, CELLS * 2, certify);
+        mutate(&db, &mut model, &mut random, owners, CELLS * 2, certify);
         resume.send(()).expect("resume the store");
         assert_eq!(
             outcome.recv_timeout(WAIT),
@@ -257,7 +266,7 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
             let next = core.snapshot_table();
             assert!(next.is_err(), "{context}: a further store: {next:?}");
         } else {
-            mutate(&db, &mut model, &mut random, CELLS * 2, certify);
+            mutate(&db, &mut model, &mut random, owners, CELLS * 2, certify);
         }
     }
     // Read at the open after the crash: the further pass reclaims every stream.
@@ -273,12 +282,19 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
     // The next cleanup, with the Stop moved above everything: every value the
     // images hold leaves the stream the crash ended, and its files go. Work
     // that a view, a start or a cut wrong after recovery would hide stays.
-    mutate(&db, &mut model, &mut random, CELLS * KEYS_PER_CELL, true);
+    mutate(
+        &db,
+        &mut model,
+        &mut random,
+        owners,
+        CELLS * KEYS_PER_CELL,
+        true,
+    );
     // A pass reclaims whole files of an owner's two streams, the crashed one
     // first. With more than a file in each new stream, all of the crashed one
     // is within reach. Keys outside the model, so that no old value dies.
     for write in 0..FILE / VALUE as u64 + 8 {
-        for owner in 0..2 {
+        for owner in 0..owners as u32 {
             put_on(&db, owner, PAD_BASE + write % 4, 1);
         }
     }
@@ -330,7 +346,7 @@ fn addresses_in(db: &Db, model: &Model, epoch: u64) -> Vec<PhysicalValueAddress>
 
 /// `TH_CLEANUP_SEEDS` rounds from `TH_CLEANUP_SEED` over every stop, each with
 /// a process crash, a power cut of one owner after its writes are synced and
-/// one with writes still unsynced.
+/// one with writes still unsynced. `TH_CLEANUP_OWNERS` owners, 2 by default.
 #[test]
 #[ignore = "long crash sweep with cleanup on; TH_CLEANUP_SEED=1 TH_CLEANUP_SEEDS=20"]
 fn cleanup_crash_sweep() {
@@ -339,12 +355,14 @@ fn cleanup_crash_sweep() {
     };
     let first = number("TH_CLEANUP_SEED", 1);
     let seeds = number("TH_CLEANUP_SEEDS", 1);
+    let owners = number("TH_CLEANUP_OWNERS", 2) as usize;
+    assert!((1..=16).contains(&owners), "TH_CLEANUP_OWNERS");
     for seed in first..first + seeds {
         for (at, stop) in STOPS.into_iter().enumerate() {
-            let owner = (seed as usize + at) % 2;
+            let owner = (seed as usize + at) % owners;
             for (lost, certify) in [(None, true), (Some(owner), true), (Some(owner), false)] {
                 let started = std::time::Instant::now();
-                round(seed, stop, lost, certify);
+                round(seed, owners, stop, lost, certify);
                 eprintln!(
                     "{stop:?} lost {lost:?} certified {certify}: {:?}",
                     started.elapsed()
