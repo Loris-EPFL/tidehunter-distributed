@@ -85,6 +85,7 @@ HYBRID_INDEX_FIELDS = (
     "index_auto_shard_threshold", "batch_codec", "compressed_batch_cache_bytes",
     "index_blob_cache_bytes", "index_blob_cache_min_bytes", "wal_generations",
 )
+
 # RemoteDatabaseConfig top-level fields.  The shared index rows live in its
 # nested `index` field and are checked by the HybridIndexConfig table.
 REMOTE_CONFIG_FIELDS = (

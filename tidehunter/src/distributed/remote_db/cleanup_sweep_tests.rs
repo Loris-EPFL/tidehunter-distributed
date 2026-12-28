@@ -251,7 +251,14 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
             eprintln!("{context}: {unmet} unmet survivor blocked its stream");
             assert_eq!(unmet, 1, "{context}: premise: the stream is blocked");
         }
-        mutate(&db, &mut model, &mut random, CELLS * 2, certify);
+        // A store that fails after it drained the owner queues stops the
+        // database, so no write follows it.
+        if matches!(stop, Stop::Store(SnapshotBoundary::AfterDrain)) {
+            let next = core.snapshot_table();
+            assert!(next.is_err(), "{context}: a further store: {next:?}");
+        } else {
+            mutate(&db, &mut model, &mut random, CELLS * 2, certify);
+        }
     }
     // Read at the open after the crash: the further pass reclaims every stream.
     fixture.config.index.relocation_max_reclaim_pct = 100;
