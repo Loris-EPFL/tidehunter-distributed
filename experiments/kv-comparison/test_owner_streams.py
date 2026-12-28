@@ -75,8 +75,10 @@ class OwnerStreamsTest(unittest.TestCase):
             fair_campaign.admit_reviewed_case(job)
             written = [again for again in job["rereads"] if again.get("drain")]
             self.assertEqual(len(written), 1)
-            self.assertTrue(all(store_trial_case.writes(cell) for cell in written[0]["cells"]))
-            self.assertEqual(len(written[0]["cells"]), 14)
+            # A session without a read-back admits no cell that reads.
+            self.assertTrue(all(store_trial_case.writes(cell) and not cell["mix"]["read"]
+                                for cell in written[0]["cells"]))
+            self.assertEqual(len(written[0]["cells"]), 12)
 
     def test_both_cases_reach_their_end_and_record_the_ssd_writes(self):
         for job in self.jobs:

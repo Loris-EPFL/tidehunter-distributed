@@ -2539,7 +2539,7 @@ def build_config(*, scope, spec, cells, binary, libs, engine, revision, deadline
                   "coordinator": {"instance_id": "rehearsal-client",
                                   "address": COORDINATOR_ADDRESS,
                                   "rdma_address": COORDINATOR_ADDRESS},
-                  "nodes": [{"instance_id": f"rehearsal-{index}",
+                  "nodes": [{"index": index, "instance_id": f"rehearsal-{index}",
                              "address": address, "rdma_address": address}
                             for index, address in enumerate(OWNER_ADDRESSES)],
                   "client_cpus": 2, "client_memory_mib": coordinator_memory_mib(cells),

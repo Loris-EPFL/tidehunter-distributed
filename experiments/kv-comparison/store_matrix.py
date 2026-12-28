@@ -1532,16 +1532,20 @@ HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
 def _owner_streams(job):
     """`job` with `job["owner_streams"]` owner processes on each storage
     server, each with its share of the server's memory and NVMe-oF queues. Its
-    write cells run in a session of their own, without a read-back, between two
-    waits for idle data SSDs; the restart test proves acknowledged writes."""
+    cells that only write run in a session of their own, without a read-back,
+    between two waits for idle data SSDs; a mixed cell reads, so it runs in the
+    verified session before. The restart test proves acknowledged writes."""
     streams = job["owner_streams"]
     reread, = job["rereads"]
     if streams > 1:
         job.update(owner_count=streams * store_trial.STORAGE_HOSTS, owner_topology="spread",
                    owners_per_host=streams, live_io_queues=job["live_io_queues"] // streams,
                    archive_io_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES // streams)
-    reads = [found for found in reread["cells"] if not writes_of(found)]
-    written = [found for found in reread["cells"] if writes_of(found)]
+    # The client opens without a read-back only for cells that read nothing.
+    reading = [any(found["mix"][kind] for kind in ("read", "get_many", "missing_read"))
+               for found in reread["cells"]]
+    reads = [found for found, reads_values in zip(reread["cells"], reading) if reads_values]
+    written = [found for found, reads_values in zip(reread["cells"], reading) if not reads_values]
     writes = {"archive_io_queues": None, "queues": "writes", "cells": written,
               "unverified": True, "drain": True,
               "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0}}
