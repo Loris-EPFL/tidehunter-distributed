@@ -29,6 +29,10 @@ import valkey_group
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
 # The largest value size whose overwrites need the client limit raised.
 SMALL_WRITE_VALUE_SIZE = 1024
+# Normal memory the client's machine keeps beyond the client's limit, so that a
+# client at its limit is killed there instead of the machine running out and
+# hanging (`mtidehunter-1k-0520`). The client's limit itself is unchanged.
+CLIENT_HEADROOM_MIB = 8 * 1024
 # The most the client may take in a case that reopens per batched-write cell.
 REOPENED_CLIENT_LIMIT_MIB = 100_000_000_000 // 2**20
 CALL_CEILING = 10_000_000_000  # above what a 30 minute cell offers
@@ -1217,7 +1221,8 @@ def run_case(controller, job, api_module):
         # store's limit is its container's, so nothing may stay reserved.
         if kind in ("tidehunter", "single"):
             receipt["reservation"] = [
-                hosts.call(index, "reserve", timeout=900, share_mib=share,
+                hosts.call(index, "reserve", timeout=900,
+                           share_mib=share + (CLIENT_HEADROOM_MIB if index < 0 else 0),
                            min_free_mib=1024 if index >= 0 else 0)
                 for index, share in memory_shares(job, kind)]
         else:
