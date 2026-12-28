@@ -489,6 +489,16 @@ impl WriteCore {
                 break;
             }
         }
+        // A fail-stopped worker still writes what it holds before it exits
+        // (`stop_writes`): join them before the closes below take their
+        // writers.
+        if self.concurrent_failure.load(Ordering::Acquire) {
+            for worker in &self.clients {
+                if let Err(error) = worker.stop() {
+                    combine_error(&mut result, error);
+                }
+            }
+        }
         #[cfg(test)]
         let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
         #[cfg(not(test))]

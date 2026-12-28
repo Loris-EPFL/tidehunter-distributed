@@ -30,9 +30,18 @@ pub(super) fn recovery_metrics() -> Arc<Metrics> {
     Metrics::new_in_enabled(&prometheus::Registry::new(), false)
 }
 
+/// From here on a fail-stop of `core` stands for a crash of the coordinator:
+/// its owner writers write nothing more.
+pub(super) fn crash_on_fail_stop(core: &super::write_core::core::WriteCore) {
+    for worker in &core.clients {
+        worker.client.lock().leased_test_crash();
+    }
+}
+
 pub(super) fn fail_stop_without_checkpoint(db: RemoteDatabase) {
     // A worker may durably adopt its captured root during drop. No explicit
     // checkpoint is requested here; recovery must accept either valid root.
+    crash_on_fail_stop(&db.core);
     db.core
         .begin_failure(&LocalDbError::new("injected fail-stop before reopen"));
     drop(db);

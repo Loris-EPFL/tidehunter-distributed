@@ -3,6 +3,7 @@
 //! helpers are the parent's.
 
 use super::*;
+use crate::distributed::remote_db::tests::crash_on_fail_stop;
 
 /// The allocated-but-unpublished crash cut, end to end through the real caller,
 /// owner worker and leased writer.
@@ -179,6 +180,7 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
     let fixture = hold_owner_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    crash_on_fail_stop(&core);
     let _hold = core.clients[0]
         .client
         .lock()
@@ -222,6 +224,7 @@ fn a_crash_that_loses_the_held_frame_recovers_the_prefix_below_it() {
     let fixture = hold_owner_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    crash_on_fail_stop(&core);
     for index in 0..3u32 {
         on_owner(1 + index, || core.write(vec![put(index, 1)], None)).unwrap();
     }

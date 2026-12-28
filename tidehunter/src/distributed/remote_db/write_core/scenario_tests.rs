@@ -8,6 +8,7 @@
 mod actor;
 mod crash_cut;
 mod fast_path;
+mod owner_death;
 mod visibility;
 
 use super::core::WriteCore;

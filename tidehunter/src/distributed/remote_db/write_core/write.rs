@@ -834,9 +834,9 @@ impl WriteCore {
                 }
             };
             let block_started = self.write_timeline.block_started();
-            let enqueue = (|| {
+            let batch = Arc::clone(&publication.batch);
+            let admitted = (|| {
                 self.ensure_healthy()?;
-                let batch = Arc::clone(&publication.batch);
                 if batch.is_relocated() {
                     queued.relocated = Some(Arc::clone(&batch));
                 }
@@ -872,21 +872,32 @@ impl WriteCore {
                 // Enter before READY: the worker's dequeue leave cannot precede it.
                 self.write_timeline
                     .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
-                // One wake per READY handoff to a parked worker. A worker that
-                // was not parked rechecks its queue before it parks.
-                let woke = self.clients[plan.owner].queue.ready(
-                    allocation.owner_sequence,
-                    allocation.sequence,
-                    batch,
-                    sampled,
-                );
-                if let Some(at) = woke {
-                    self.wake_owner(plan.owner, at)?;
-                }
+                Ok::<(), LocalDbError>(())
+            })();
+            // Before the handoff: a worker that takes a refused batch then
+            // sees the failure and publishes nothing for it.
+            if let Err(error) = &admitted {
+                self.fail(copy_error(error));
+            }
+            // The version is drawn, so its batch reaches the owner's queue
+            // also on a failing database: a stopping worker writes what the
+            // queue holds, and a version missing there would drop every
+            // confirmed write above it (`stop_writes`).
+            // One wake per READY handoff to a parked worker. A worker that
+            // was not parked rechecks its queue before it parks.
+            let woke = self.clients[plan.owner].queue.ready(
+                allocation.owner_sequence,
+                allocation.sequence,
+                batch,
+                sampled,
+            );
+            let woken = woke.map_or(Ok(()), |at| self.wake_owner(plan.owner, at));
+            let enqueue = admitted.and_then(|()| {
+                woken?;
                 self.write_timeline
                     .wait_wake(WriteWait::OwnerEnqueueToDequeue, woke.is_none());
                 Ok::<(), LocalDbError>(())
-            })();
+            });
             self.write_timeline
                 .wait_leave(WriteWait::AdmittedToAppendEnqueue, 1);
             if let Err(error) = enqueue {

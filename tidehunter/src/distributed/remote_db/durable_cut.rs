@@ -31,10 +31,8 @@
 //! The cut advances only from owner-reported synced ends; no caller certifies a
 //! prefix.
 
-#[cfg(test)]
-use super::super::storage::read_metadata;
 use super::super::storage::{
-    LocalDbError, StorageError, decode_metadata, encode_metadata, install_metadata,
+    LocalDbError, StorageError, decode_metadata, encode_metadata, install_metadata, read_metadata,
     read_metadata_payload,
 };
 use super::super::tcp::{
@@ -530,6 +528,36 @@ impl RecoveryPlan {
             recovered,
             recovered_state_cut,
         }
+    }
+}
+
+/// The highest version a fail-stopped database had confirmed, written on the
+/// failure path so that an open that recovers less says so. It decides nothing.
+const CONFIRMED: &str = "confirmed-at-fail-stop.v1";
+
+pub(super) fn mark_confirmed(path: &Path, version: BatchVersion) -> Result<(), LocalDbError> {
+    let bytes = encode_metadata(&version).map_err(LocalDbError::component)?;
+    install_metadata(path, CONFIRMED, &bytes).map_err(LocalDbError::component)
+}
+
+/// `None` when no fail-stop left a mark, or it cannot be read.
+pub(super) fn confirmed_mark(path: &Path) -> Option<BatchVersion> {
+    let file = path.join(CONFIRMED);
+    if !file.exists() {
+        return None;
+    }
+    read_metadata(&file)
+        .inspect_err(|error| eprintln!("unreadable {}: {error}", file.display()))
+        .ok()
+}
+
+/// The next open need not report the same loss again.
+pub(super) fn clear_confirmed_mark(path: &Path) {
+    let file = path.join(CONFIRMED);
+    if let Err(error) = std::fs::remove_file(&file)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cannot remove {}: {error}", file.display());
     }
 }
 

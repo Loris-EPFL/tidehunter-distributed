@@ -1,0 +1,248 @@
+//! Confirmed writes across a failure of the database while the application
+//! lives: a batch that had its version but had not reached its owner must not
+//! cost the confirmed writes above it. Helpers are the parent's.
+
+use super::*;
+use crate::distributed::remote_db::LeasedSealMode;
+use crate::distributed::test_bounds::PROGRESS_CAP;
+
+fn fixture() -> Fixture {
+    Fixture::new_with_config(128, shape(), 2, |config| {
+        // Bounds how long dead owners are retried.
+        config.live_nvme.io_timeout_ms = 5_000;
+    })
+}
+
+/// Confirmed writes on the owners other than 0.
+fn confirm_elsewhere(core: &Arc<WriteCore>) -> Vec<u32> {
+    (2000..2020)
+        .inspect(|&key| {
+            on_owner(1 + key % 4, || core.write(vec![put(key, 1)], None)).unwrap();
+        })
+        .collect()
+}
+
+/// Reopens twice: every key of `present` has its value, both times.
+fn assert_recovered(fixture: &Fixture, present: &[u32]) {
+    for reopen in 0..2 {
+        let mut reopened = fixture.open();
+        let missing: Vec<u32> = present
+            .iter()
+            .copied()
+            .filter(|&key| value(&mut reopened, key) != Some(vec![1; 32]))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "reopen {reopen}: {} of {} writes are gone: {missing:?}",
+            missing.len(),
+            present.len()
+        );
+        assert_eq!(reopened.recovery_stats().cut_below_confirmed, 0);
+        reopened.shutdown().unwrap();
+    }
+}
+
+/// Every owner process dies while one write waits for its owner's worker, and
+/// comes back. The application never crashed: after it reopens, every write it
+/// was told had succeeded is there.
+#[test]
+fn owners_killed_with_a_write_queued_lose_no_confirmed_write() {
+    let mut fixture = fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    // Owner 0 has an extent: what follows needs no control exchange with it.
+    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    // Owner 0's worker cannot take its queue while its client is locked.
+    let stalled = core.clients[0].client.lock();
+    let queued = spawn_write(&core, 0, vec![put(1000, 1)]);
+    wait_for("the queued version is allocated", || {
+        core.next_sequence() == 2
+    });
+    let mut confirmed = confirm_elsewhere(&core);
+    fixture.stop_owners();
+    // Writes go on until the database notices; those that return `Ok` are
+    // confirmed like the ones before.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let mut key = 3000;
+    while on_owner(1, || core.write(vec![put(key, 1)], None)).is_ok() {
+        confirmed.push(key);
+        key += 1;
+        assert!(
+            Instant::now() < deadline,
+            "the database never noticed the dead owners"
+        );
+    }
+    assert!(queued.recv_timeout(WAIT).unwrap().is_err());
+    drop(stalled);
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    fixture.restart_owners().unwrap();
+    confirmed.push(999);
+    // The queued write got no reply, and was written out all the same.
+    confirmed.push(1000);
+    assert_recovered(&fixture, &confirmed);
+}
+
+/// A caller that drew its version before the failure and hands its batch over
+/// after every outcome was installed: the batch is still written.
+#[test]
+fn a_batch_handed_over_after_the_failure_is_written() {
+    let fixture = fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    let (hook, drawn, encode) = gate();
+    core.test_hooks.lock().before_preparation = Some(hook);
+    let late = spawn_write(&core, 0, vec![put(1000, 1)]);
+    drawn.recv_timeout(WAIT).unwrap();
+    let mut present = confirm_elsewhere(&core);
+    core.begin_failure(&LocalDbError::new("test: failure"));
+    core.finish_failure();
+    encode.send(()).unwrap();
+    assert!(late.recv_timeout(WAIT).unwrap().is_err());
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    present.extend([999, 1000]);
+    assert_recovered(&fixture, &present);
+}
+
+/// The failure comes from the writer's own control step, with the batch in its
+/// hand: the batch is written, not dropped.
+#[test]
+fn a_group_refused_by_a_control_step_is_written() {
+    let fixture = fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let mut stalled = core.clients[0].client.lock();
+    let refused = spawn_write(&core, 0, vec![put(1000, 1)]);
+    wait_for("the refused version is allocated", || {
+        core.next_sequence() == 1
+    });
+    let mut present = confirm_elsewhere(&core);
+    stalled.leased_test_resume(false);
+    stalled.leased_test_fail_next_lease();
+    drop(stalled);
+    assert!(refused.recv_timeout(WAIT).unwrap().is_err());
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    present.push(1000);
+    assert_recovered(&fixture, &present);
+}
+
+fn sized_put(key: u32, len: usize) -> Mutation {
+    Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![1; len].into(),
+    }
+}
+
+/// A frame that starts in a page still in flight is written from the next
+/// page on, so a later confirmed frame can sit above bytes that were never
+/// sent. The stop sends them.
+#[test]
+fn an_unsent_page_image_below_a_confirmed_frame_is_written() {
+    const WIDE: usize = 6000;
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.storage.batch_limits.max_encoded_bytes = 8 * 1024;
+        config.storage.group_limits.max_encoded_bytes = 16 * 1024;
+        config.storage.fragment_bytes = 64 * 1024;
+        config.storage.wal_file_bytes = 1024 * 1024;
+        // Each frame goes out at once, also with others in flight.
+        config.leased_seal_mode = LeasedSealMode::WorkConserving;
+    });
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    let hold = core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold(HeldWrite::Frame(0));
+    let held = spawn_write(&core, 0, vec![put(1000, 1)]);
+    wait_for("the held frame is in flight", || {
+        core.clients[0].client.lock().leased_test_slots_len() == 1
+    });
+    let straddling = spawn_write(&core, 0, vec![sized_put(1001, WIDE)]);
+    wait_for("the straddling frame is framed", || {
+        core.clients[0].client.lock().leased_test_slots_len() == 2
+    });
+    on_owner(0, || core.write(vec![put(1002, 1)], None)).unwrap();
+    assert!(
+        straddling.try_recv().is_err(),
+        "its first page was not sent"
+    );
+    let mut client = core.clients[0].client.lock();
+    client.leased_test_release(hold);
+    core.begin_failure(&LocalDbError::new("test: failure"));
+    core.finish_failure();
+    drop(client);
+    assert!(held.recv_timeout(WAIT).unwrap().is_err());
+    assert!(straddling.recv_timeout(WAIT).unwrap().is_err());
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    for key in [999, 1000, 1002] {
+        assert_eq!(value(&mut reopened, key), Some(vec![1; 32]), "key {key}");
+    }
+    assert_eq!(value(&mut reopened, 1001), Some(vec![1; WIDE]));
+    reopened.shutdown().unwrap();
+}
+
+/// A writer whose own data write failed may still owe an older page image to
+/// the device, so it writes nothing more.
+#[test]
+fn a_writer_with_a_data_failure_writes_nothing_at_the_stop() {
+    let fixture = hold_owner_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let mut client = core.clients[0].client.lock();
+    client.leased_test_single_batch_groups();
+    client.leased_test_fail_write(-libc::EIO);
+    let failed = spawn_write(&core, 0, vec![put(1000, 1)]);
+    wait_for("the failing version is allocated", || {
+        core.next_sequence() == 1
+    });
+    let queued = spawn_write(&core, 0, vec![put(1001, 1)]);
+    wait_for("the queued version is allocated", || {
+        core.next_sequence() == 2
+    });
+    drop(client);
+    assert!(failed.recv_timeout(WAIT).unwrap().is_err());
+    assert!(queued.recv_timeout(WAIT).unwrap().is_err());
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 1001), None);
+    reopened.shutdown().unwrap();
+}
+
+/// Without the right to write, a fail-stop writes nothing.
+#[test]
+fn a_lapsed_lease_writes_nothing_at_the_stop() {
+    let fixture = fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    let stalled = core.clients[0].client.lock();
+    let queued = spawn_write(&core, 0, vec![put(1000, 1)]);
+    wait_for("the queued version is allocated", || {
+        core.next_sequence() == 2
+    });
+    stalled.leased_test_lapse_lease();
+    core.begin_failure(&LocalDbError::new("test: failure"));
+    core.finish_failure();
+    assert!(queued.recv_timeout(WAIT).unwrap().is_err());
+    drop(stalled);
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 999), Some(vec![1; 32]));
+    assert_eq!(value(&mut reopened, 1000), None);
+    reopened.shutdown().unwrap();
+}
