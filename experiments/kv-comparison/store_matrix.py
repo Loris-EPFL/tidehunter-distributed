@@ -1292,8 +1292,10 @@ def _write_amplification():
 
 
 CUSTOM_CASES["wa"] = (4096, _write_amplification)
-# Expected 2 h, and 40 % more (Main).
-CUSTOM_FLEET_FIELDS["wa"] = {"reservation_hours": 3}
+# Expected 2 h, and 40 % more (Main). Stated: the model would charge each
+# store's whole matrix.
+CUSTOM_FLEET_FIELDS["wa"] = {"job_hours": {"aerospike": 1.1, "garnet": 1.1},
+                             "reservation_hours": 3}
 
 
 def custom_jobs(selection, name):
