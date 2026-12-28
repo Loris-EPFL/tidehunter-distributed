@@ -46,6 +46,9 @@ DEFAULTS = {
     # Garnet loads its files only with `--recover`, which the matrix's command
     # does not have.
     "garnet_recover": False,
+    # K1 this often instead of K1 and K2 once, to count what a kill loses; only
+    # a rehearsal sets it. 0: the two tests.
+    "kills": 0,
 }
 # Of the rate before the kill.
 RECOVERED = 0.9
@@ -266,12 +269,15 @@ class Application:
 
 
 class Test:
-    def __init__(self, controller, job, hosts, options, directory, api_module, number):
+    def __init__(self, controller, job, hosts, options, directory, api_module, number, turn=None):
         self.controller, self.job, self.hosts = controller, job, hosts
         self.settings = settings(job)
         self.kind = store_trial.STORES[job["store"]]["kind"]
         self.number, self.name = number, TESTS[number]
-        self.directory = directory / self.name
+        # A repeated test has its own directory and versions above the turn
+        # before, or a lost write would read as the same version.
+        self.turn = number if turn is None else turn
+        self.directory = directory / (self.name if turn is None else f"{self.name}-{turn:02d}")
         self.directory.mkdir(parents=True)
         self.binary = str(controller.config["binary"])
         self.environment = api_module.environment(controller.config)
@@ -293,7 +299,7 @@ class Test:
                 "seed": 1775, "value_size": self.job["value_size"], "keys": self.job["keys"],
                 "write_ids": list(self.ranges[run % INCARNATIONS]),
                 "probe_ids": list(self.probes),
-                "epoch": 16 * self.number + run + 1, "write_rate": self.settings["write_rate"],
+                "epoch": 16 * self.turn + run + 1, "write_rate": self.settings["write_rate"],
                 "read_rate": self.settings["read_rate"], "probe_rate": self.settings["probe_rate"],
                 "drop_every": self.settings["drop_every"] if self.number == 1 else 0}
 
@@ -552,11 +558,12 @@ def restart_local_owner(mode, case, index):
     launch, guest = entry["launch"], entry["guest"]
     old = entry["process"]
     ready = Path(launch["ready_file"])
-    t_kill = time.time()
     mode.kill_in_container(index, old.pid, "KILL")
     if not mode.wait_owner(entry, 30):
         raise RuntimeError("the owner did not end")
-    t_down = time.time()
+    # The kill counts from the process being gone: `docker exec` alone takes
+    # hundreds of milliseconds, in which the owner still confirms writes.
+    t_down = t_kill = time.time()
     old.close()
     os.close(entry["pidfd"])
     for marker in (ready, Path(str(ready) + ".durability.json"), guest / "owner.pid",
@@ -659,12 +666,13 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
         # The single-node engine has no server beside the application: only the
         # application is killed.
         numbers = ((1,) if store_trial.STORES[job["store"]]["kind"] == "single"
-                   else tuple(range(len(TESTS))))
-        for number in numbers:
+                   else (0,) * chosen["kills"] or tuple(range(len(TESTS))))
+        for turn, number in enumerate(numbers):
             if controller.local_mode is None and controller.remaining() < TEST_SECONDS:
                 report["skipped"] = f"{TESTS[number]}: {controller.remaining():.0f} s are left"
                 break
-            test = Test(controller, job, hosts, options, directory / "restart", api_module, number)
+            test = Test(controller, job, hosts, options, directory / "restart", api_module, number,
+                        turn if chosen["kills"] else None)
             report["tests"].append(test.record)
             try:
                 test.run()
@@ -683,7 +691,7 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
                     except Exception as error:  # noqa: BLE001 - evidence only
                         test.note(f"no diagnosis of the server: {error}"[:300])
                 try:
-                    controller.export_cell(job["case_id"], "restart", number,
+                    controller.export_cell(job["case_id"], "restart", turn if chosen["kills"] else number,
                                            {"restart_test": test.record, "settings": chosen})
                 except Exception as error:  # noqa: BLE001 - the receipt holds it too
                     test.note(f"not exported: {error!r}"[:300])
