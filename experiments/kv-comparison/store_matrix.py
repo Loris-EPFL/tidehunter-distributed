@@ -1017,11 +1017,14 @@ QUEUES48_ARMS = (16, 32, 48, 48, 32, 16)
 # device's memory-region budget by one beside the default write geometry.
 QUEUES48_DEPTH = 64
 QUEUES48_HOLD_SECONDS = 1800
+# The maximum's read loads at the callers where `max-tidehunter`'s ladders
+# level off, three repeats as there: the 16-queue arms double as the read
+# maximum over RDMA on a freshly filled store.
+QUEUES48_LOADS = (("get1", 512), ("get16", 128), ("group16", 128))
 
 
 def _tidehunter_queues48():
-    reads = [store_trial._cell("read", 64, 30), store_trial._cell("read", 16, 30, batch=16),
-             _grouped(16)]
+    reads = [store_trial._cell("read", 64, 30), store_trial._cell("read", 16, 30, batch=16)]
     return (("tidehunter-queues48", "tidehunter", keys_of("tidehunter", 4096), reads,
              {"queue_arms": list(QUEUES48_ARMS), "live_io_queue_size": QUEUES48_DEPTH,
               "hold_seconds": QUEUES48_HOLD_SECONDS}, ()),)
@@ -1030,21 +1033,31 @@ def _tidehunter_queues48():
 def _arm_sessions(job):
     """One reopened session per entry of `job["queue_arms"]`, each with the
     job's cells at that many archive queues."""
-    reads = job["rereads"][0]["cells"]
+    import store_trial_max
+    pair = job["rereads"][0]["cells"]
+    loads = [(store_trial_max.load_named(name), callers) for name, callers in QUEUES48_LOADS]
+    most = max(callers for _, callers in loads)
+
+    def arm(count, queues, cells, **fields):
+        return {"archive_io_queues": count, "queues": queues, "relocation": None,
+                # A client shard per caller, as the maximum's loads have.
+                "client_shards": most,
+                "remote_overrides": {"live_nvme": {"archive_queue_size": QUEUES48_DEPTH}},
+                "cells": cells, **fields}
+
     job["rereads"] = [
-        {"archive_io_queues": count, "queues": f"q{count}s{number}", "relocation": None,
-         "remote_overrides": {"live_nvme": {"archive_queue_size": QUEUES48_DEPTH}},
-         "cells": [{**found, "name": f"{found['name']}-q{count}-s{number}-r{repeat}"}
-                   for repeat in (1, 2) for found in reads]}
+        arm(count, f"q{count}s{number}",
+            [store_trial_max.cell_of(
+                load, callers, store_trial_max.SECONDS,
+                f"{store_trial_max.cell_name(load, callers, 'r', repeat)}-q{count}-s{number}")
+             for repeat in range(1, store_trial_max.REPEATS + 1) for load, callers in loads])
         for number, count in enumerate(job["queue_arms"], 1)]
-    # Beside the last 16-queue arm: the client pinned as the partners' big
-    # client is, which reaches only part of the queues.
-    job["rereads"].append(
-        {"archive_io_queues": 16, "queues": "q16pinned", "client_cpus": NET_CLIENT_CPUS,
-         "relocation": None,
-         "remote_overrides": {"live_nvme": {"archive_queue_size": QUEUES48_DEPTH}},
-         "cells": [{**found, "name": f"{found['name']}-q16-pinned-r{repeat}"}
-                   for repeat in (1, 2) for found in reads[:2]]})
+    # The client pinned as the partners' big client is, which reaches only part
+    # of the queues, against the last arm's unpinned client.
+    short = lambda how: [{**found, "name": f"{found['name']}-q16-{how}-r{repeat}"}
+                         for repeat in (1, 2) for found in pair]
+    job["rereads"][-1]["cells"] += short("unpinned")
+    job["rereads"].append(arm(16, "q16pinned", short("pinned"), client_cpus=NET_CLIENT_CPUS))
     job["case_limit_seconds"] += job["hold_seconds"] + sum(
         store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], arm["cells"])
         for arm in job["rereads"])
