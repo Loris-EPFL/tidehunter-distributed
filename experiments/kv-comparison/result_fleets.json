@@ -34,6 +34,13 @@
         "C4096-kvrocks-blob-sub8-files": {"store": "Kvrocks", "variant": "blob on, recommended file sizes", "transport": "TCP", "series": "kvrocks-blob", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["128 workers", "8 subcompactions, target file 4 MiB, level base 32 MiB", "server 3 slow"]}
       }
     },
+    "out-msingle-max-1107": {
+      "why": "single-node maximum fleet, 16 and 64 KiB pinned cells, cleared by MaxThroughput (FAIRNESS-AUDIT, last subsection)",
+      "cases": {
+        "C16384-tidehunter-single-max": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "16 CPUs for engine and callers", "1 SSD vs 3; one process ~117-119k MiB", "one machine, reference"]},
+        "C65536-tidehunter-single-max": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "16 CPUs for engine and callers", "1 SSD vs 3; one process ~117-119k MiB", "one machine, reference", "writes and 16-helper cells ~5% over memory"]}
+      }
+    },
     "out-mtidehunter-4k-0229": {
       "why": "Distributed TideHunter over RDMA, the full 4 KiB matrix on the partners' client (z4m-highmem-16), engine 503257901d96, 16 read queues, 64 client shards, 3 rounds, two 30 min overwrites; 0 errors; replaces mtidehunter-main-1512",
       "cases": {
