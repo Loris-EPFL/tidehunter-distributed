@@ -1009,8 +1009,24 @@ def _tidehunter_4k():
     return ((label, store, keys, cells, {**extra, "reclaim_last": 100}, more),)
 
 
+def _single_max_rest():
+    """What the maximum case of `single-max` did not reach before its deadline:
+    the latency of reads at offered rates, the put ladder, the latency of puts
+    and the restart test, on a fresh fill, reads before writes as the other
+    stores had them. The get1 ladder runs again: the offered read rates are
+    shares of its maximum. No Zipfian loads and no pinned cells: those are
+    done."""
+    (_, store, keys, cells, extra, more), = CUSTOM_CASES["max-tidehunter-single"][1]()
+    extra = {**{key: value for key, value in extra.items() if key != "pinned_session"},
+             "value_size": 4096, "max_parts": [],
+             "max_throughput": {"loads": [], "fixed": []},
+             "ladders": {**extra["ladders"], "loads": ["get1", "put1"]}}
+    return (("single-max-rest", store, keys, cells, extra, more),)
+
+
 CUSTOM_CASES["tidehunter-4k"] = (4096, _tidehunter_4k)
 CUSTOM_CASES["single-max"] = (LARGE_SIZES[0], _single_max)
+CUSTOM_CASES["single-max-rest"] = (4096, _single_max_rest)
 
 
 # The maximum's read loads with 4 read queues a server (the sweep's pick, made
@@ -1059,6 +1075,10 @@ CUSTOM_FLEET_FIELDS["single-max"] = {
     "machine": NET_CLIENT_MACHINE, "storage_machine": "z4m-highmem-16",
     # Expected 3.5 h, a quarter more and the export.
     "reservation_hours": 5}
+# The same machines. Expected 1.85 h with the export, and 60% more (Main: a
+# real 40% reserve).
+CUSTOM_FLEET_FIELDS["single-max-rest"] = {**CUSTOM_FLEET_FIELDS["single-max"],
+                                          "reservation_hours": 3}
 
 
 # The big client is the baseline of 16 and 64 KiB (Main). What no other fleet
@@ -1484,7 +1504,7 @@ HOLD_BEFORE_FILL_SECONDS = 600
 HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
                "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
                "max-tidehunter-tcp", "single-max", "tidehunter-4k", "tidehunter-tcp-arms",
-               "tidehunter-1k-rest")
+               "tidehunter-1k-rest", "single-max-rest")
 
 
 def held(name, jobs):

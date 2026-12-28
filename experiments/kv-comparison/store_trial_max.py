@@ -610,6 +610,19 @@ class Samples:
                 record["servers"].append(row)
 
 
+def oom_events(pid):
+    """`oom` and `oom_kill` of the cgroup of process `pid`, or None where there
+    is none to read: under its memory limit a client may fail one call's
+    allocation without a kill."""
+    try:
+        group = Path(f"/proc/{pid}/cgroup").read_text().split("::", 1)[1].strip()
+        fields = Path(f"/sys/fs/cgroup{group}/memory.events").read_text().split()
+    except (OSError, IndexError):
+        return None
+    events = dict(zip(fields[::2], map(int, fields[1::2])))
+    return {name: events.get(name) for name in ("oom", "oom_kill")}
+
+
 class MaxRun:
     """The max-throughput loads of one case: `reads()` before the case's own
     cells, `writes()` after them, which ends with a read of every key."""
@@ -884,11 +897,17 @@ class MaxRun:
         record["full"] = full_resources(record, self.server_nic_gbit)
         if over:
             record["memory_over_plan"] = over
+        # TideHunter's one client runs in a scope with a memory limit: its
+        # counters since the session's start, after every cell.
+        if self.kind in ("tidehunter", "single"):
+            record["client_oom"] = oom_events(session.processes[0].child.pid)
         self.records[load.name].append(record)
         self.report["cells"].append(record)
         print(f"store-trial {self.job['case_id']}: {name}: {record['status']}"
               + (f", {record['rate']:.0f} calls/s, full: {', '.join(record['full']) or 'nothing'}"
-                 if "rate" in record else f", {record.get('error', '')[:300]}"), flush=True)
+                 if "rate" in record else f", {record.get('error', '')[:300]}")
+              + (f", client cgroup {record['client_oom']}" if record.get("client_oom") else ""),
+              flush=True)
         try:
             self.controller.export_cell(self.job["case_id"], directory.name, self.exported,
                                         {"cell": merged, "record": record})
