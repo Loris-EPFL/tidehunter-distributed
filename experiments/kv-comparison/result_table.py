@@ -76,6 +76,13 @@ RESOURCE_COLUMNS = (
 GIB_PER_MIB = 1 / 1024
 
 
+
+def case_archive(fleet: Path, case: str) -> Path:
+    """A case's export. A fleet whose controller died was exported from its
+    bucket, which puts the archives under results/case-checkpoints."""
+    archive = fleet / "checkpoints" / f"{case}.tar.gz"
+    return archive if archive.is_file() else fleet / "results" / "case-checkpoints" / f"{case}.tar.gz"
+
 def load_cells(fleet: Path, case: str) -> list:
     """Every cell of one case: the receipt and each export, or partial cells."""
     cells: dict = {}
@@ -85,7 +92,7 @@ def load_cells(fleet: Path, case: str) -> list:
         if seen.get("succeeded") != cell.get("succeeded"):
             raise SystemExit(f"{where}: two different cells named {cell['name']}")
 
-    archive = fleet / "checkpoints" / f"{case}.tar.gz"
+    archive = case_archive(fleet, case)
     if archive.is_file():
         with tarfile.open(archive) as tf:
             for member in tf.getmembers():
@@ -276,7 +283,7 @@ def written_bytes(cells: list, value_bytes: int) -> float:
 
 def resource_row(fleet: str, case: str, spec: dict, fleet_dir: Path, cells: list) -> dict | None:
     """Memory limits and disk use of a case from its receipt; None without one."""
-    archive = fleet_dir / "checkpoints" / f"{case}.tar.gz"
+    archive = case_archive(fleet_dir, case)
     if not archive.is_file():
         return None
     with tarfile.open(archive) as tf:
