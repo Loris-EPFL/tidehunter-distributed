@@ -165,8 +165,8 @@
     "watch_stop_usd": 3100.0
    },
    "fair_store_matrix_tidehunter-queues48": {
-    "cap_usd": 3000.0,
-    "watch_stop_usd": 3000.0
+    "cap_usd": 3100.0,
+    "watch_stop_usd": 3100.0
    },
    "fair_store_matrix_tidehunter-tcp": {
     "cap_usd": 3100.0,
