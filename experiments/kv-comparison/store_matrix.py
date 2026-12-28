@@ -277,9 +277,10 @@ def _tidehunter_memory():
               "put_stages": True}, more),)
 
 
-# The callers of the put-stage sessions; the samples are the first puts of each.
+# The callers of the put-stage sessions, and the client's write timeline in
+# each: every 128th put of the window, at most 4096 of them.
 PUT_STAGE_CALLERS = (1, 16, 64)
-PUT_STAGE_SAMPLES = 65_536
+PUT_STAGE_DIAGNOSTICS = {"write_timeline_limit": 4096, "write_timeline_sample_every": 128}
 
 
 # Writes the client may have under way to one owner, each arm a reopened
@@ -363,15 +364,15 @@ def _queue_sweep(job):
 
 def _put_stage_sessions(job):
     """After every session, one per caller count that only writes, with the
-    client's put-stage profile armed: where a single put loses its time. No
+    client's write timeline armed: where a single put loses its time. No
     read-back: its cells are a diagnostic, not rows."""
     cell = store_trial._cell
     for callers in PUT_STAGE_CALLERS:
         found = cell("write", callers, 30)
-        cells = [{**found, "name": f"{found['name']}-stages"}]
+        cells = [{**found, "name": f"{found['name']}-timeline"}]
         job["rereads"].append({
-            "archive_io_queues": None, "queues": f"stages{callers}", "relocation": None,
-            "unverified": True, "diagnostics": {"write_profile_limit": PUT_STAGE_SAMPLES},
+            "archive_io_queues": None, "queues": f"timeline{callers}", "relocation": None,
+            "unverified": True, "diagnostics": PUT_STAGE_DIAGNOSTICS,
             "cells": cells})
         job["case_limit_seconds"] += store_trial.case_seconds(
             job["keys"], job["fill_floor_keys_per_second"], cells)
@@ -1462,12 +1463,18 @@ def _tidehunter_1k_rest():
              [cells[name] for name in names],
              {"value_size": 1024,
               "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
-                             "after_cells": 0}}, ()),)
+                             "after_cells": 0}}, ()),
+            # Test C's put timeline (Main, 28 Dec), after the rows: 4 KiB single
+            # puts on a fill of its own, at `tidehunter-memory`'s settings.
+            ("tidehunter-timeline", "tidehunter", keys_of("tidehunter", 4096), [],
+             {"value_size": 4096, "diagnostics_only": True, "put_stages": True}, ()),)
 
 
 CUSTOM_CASES["tidehunter-1k-rest"] = (1024, _tidehunter_1k_rest)
-# Expected 2.5 h, a quarter more and the export.
-CUSTOM_FLEET_FIELDS["tidehunter-1k-rest"] = {"reservation_hours": 4}
+# Expected 2.5 h of rows and 0.2 h of the timeline case, a quarter more and the
+# export. Stated: the model would charge the whole matrix at both sizes.
+CUSTOM_FLEET_FIELDS["tidehunter-1k-rest"] = {"reservation_hours": 4,
+                                             "job_hours": {"tidehunter": 2.7}}
 # The TideHunter block's fleets: each holds before its first fill until Main has
 # looked into its machines (`touch /run/th-release-fill` on the client), at most
 # this long.
@@ -1505,10 +1512,10 @@ def custom_jobs(selection, name):
         # its normal limit in the write cells, the maxima and the restart test.
         if store.startswith("tidehunter"):
             job["normal_memory"] = True
-        if name in ("tidehunter-1k", "tidehunter-1k-rest"):
+        if name in ("tidehunter-1k", "tidehunter-1k-rest") and size == 1024:
             # 256 dirty keys a cell bound the index's unflushed versions.
             job["engine_override"] = {"max_dirty_keys": 256}
-        if name == "tidehunter-1k-rest":
+        if name == "tidehunter-1k-rest" and size == 1024:
             # An index flush of every cell at the client's limit stalls its lease
             # renewal for seconds: a 30 s lease rides it out (Main, 28 Dec). No
             # effect on a put; only a takeover may wait that long.
@@ -1588,6 +1595,9 @@ def custom_jobs(selection, name):
             _tcp_arm_sessions(job)
         if job.get("queue_sweep"):
             _queue_sweep(job)
+        if job.get("diagnostics_only"):
+            # Its own fill, then only the diagnostic sessions: no rows.
+            job["rereads"] = []
         if job.get("put_stages"):
             _put_stage_sessions(job)
         jobs.append(job)
