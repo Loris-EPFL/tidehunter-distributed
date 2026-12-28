@@ -640,7 +640,7 @@ fn validate_connect_target(
     host_nqn: &str,
     host_id: [u8; 16],
 ) -> io::Result<()> {
-    target.geometry.validate().map_err(invalid)?;
+    target.geometry.validate_archive().map_err(invalid)?;
     if !valid_nqn(&target.nqn)
         || !valid_nqn(host_nqn)
         || host_id == [0; 16]

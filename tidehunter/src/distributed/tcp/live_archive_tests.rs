@@ -677,3 +677,92 @@ fn w1a_budget_usage_is_5056_mr_and_104_qp() {
         .expect("one MR below the total shallows the archive queues");
     assert_eq!(reduced[0].geometry, geometry(8, 32));
 }
+
+/// Three owners with one archive shard each on irdma: the count an operator
+/// configures is kept, and the gate takes depth where the MRs do not reach.
+#[test]
+fn configured_archive_queues_above_sixteen_on_irdma() {
+    let reports: Vec<_> = (0..3).map(|_| report(1024, 1)).collect();
+    // (write depth, explicit queues, planned archive depth, MRs of the plan)
+    for (write_depth, queues, depth, mrs) in [
+        (128, 17, 64, 8_448),
+        (128, 32, 64, 12_288),
+        // 48 x 64 is one MR above the device's 16,383.
+        (128, 48, 32, 10_112),
+        (127, 48, 64, 16_354),
+    ] {
+        let write = geometry(4, write_depth);
+        let mut explicit = config(write);
+        explicit.archive_io_queues = Some(queues);
+        let plans = plan(&reports, &explicit, irdma())
+            .unwrap_or_else(|error| panic!("{queues} queues: {error}"));
+        let case = format!("write depth {write_depth}, {queues} queues");
+        assert_eq!(plans[0].geometry, geometry(queues, depth), "{case}");
+        assert_eq!(plans[0].write_geometry, write, "{case}");
+        let exact = plan(&reports, &explicit, Some(budget(mrs, 2044))).expect(&case);
+        assert_eq!(
+            exact[0].geometry,
+            geometry(queues, depth),
+            "{case} at {mrs}"
+        );
+        let below = plan(&reports, &explicit, Some(budget(mrs - 1, 2044))).expect(&case);
+        assert_ne!(
+            below[0].geometry,
+            geometry(queues, depth),
+            "{case} below {mrs}"
+        );
+    }
+}
+
+/// The read arms that compare 16, 32 and 48 queues at one depth: with 64-entry
+/// write queues all three get 64-entry archive queues on irdma.
+#[test]
+fn sixteen_thirty_two_and_forty_eight_queues_of_64_fit_beside_write_queues_of_64() {
+    let write = geometry(4, 64);
+    let reports: Vec<_> = (0..3).map(|_| report(1024, 1)).collect();
+    // (queues, MRs of the plan, WAL subsystems left to each writer)
+    for (queues, mrs, subsystems) in [(16, 6_272, 12), (32, 10_368, 8), (48, 14_464, 3)] {
+        let mut explicit = config(write);
+        explicit.archive_io_queues = Some(queues);
+        let plans = plan(&reports, &explicit, irdma())
+            .unwrap_or_else(|error| panic!("{queues} queues: {error}"));
+        assert_eq!(plans[0].geometry, geometry(queues, 64), "{queues} queues");
+        assert_eq!(plans[0].write_geometry, write, "{queues} queues");
+        assert_eq!(plans[0].writer_subsystems, subsystems, "{queues} queues");
+        let below = plan(&reports, &explicit, Some(budget(mrs - 1, 2044))).expect("plan");
+        assert_eq!(
+            below[0].geometry,
+            geometry(queues, 32),
+            "{queues} queues need {mrs} MRs at depth 64"
+        );
+    }
+}
+
+/// Without `archive_io_queues` a large host takes sixteen at most on RDMA, and
+/// TCP keeps the write count.
+#[test]
+fn more_cpus_do_not_raise_the_default_archive_queues() {
+    for cpus in [32, 48, 192] {
+        let write = geometry(4, 128);
+        assert_eq!(
+            archive_geometry(write, None, None, None, Some(cpus)),
+            geometry(16, 64),
+            "RDMA, {cpus} CPUs"
+        );
+        assert_eq!(
+            archive_geometry(write, None, None, None, None),
+            write,
+            "TCP"
+        );
+        assert_eq!(
+            archive_geometry(write, Some(48), None, None, Some(cpus)),
+            geometry(48, 64),
+            "explicit, {cpus} CPUs"
+        );
+        assert_eq!(
+            archive_queue_floor(&config(write), cpus),
+            Some(8),
+            "{cpus} CPUs"
+        );
+    }
+}

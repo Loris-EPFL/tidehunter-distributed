@@ -15,7 +15,7 @@ no read threads. Paths are under `tidehunter/src/distributed/`.
 | `read_cache_bytes` | 8 MiB | Coordinator value cache |
 | `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
 | `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
-| `live_nvme.archive_io_queues` | `io_queues`; RDMA: at least `min(16, CPUs)`, or `min(8, CPUs)` when 16 cost too much (section 5) | I/O queues of the archive controller, 1 to 16; they read the sealed data |
+| `live_nvme.archive_io_queues` | `io_queues`; RDMA: at least `min(16, CPUs)`, or `min(8, CPUs)` when 16 cost too much (section 5) | I/O queues of the archive controller, 1 to 48; they read the sealed data |
 | `live_nvme.archive_queue_size` | 128; RDMA: 64 above 4 archive queues | Archive queue size, 2 to 128 |
 | `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |
 
@@ -54,6 +54,15 @@ reads for that long, but not the other owners' own rings.
   `archive_read_io_cap`; a low `queue_geometry.io_queues` alone does not.
 - Each archive controller of 16 queues of 64 takes 16 queue pairs and 1,024
   queue entries on its owner, twice as many as 8 queues of 64.
+- More than 16 archive queues come only with `archive_io_queues`. A host grants
+  at most one queue per online CPU, and an explicit count must be granted in
+  full: 48 needs a coordinator with 48 CPUs.
+- With 3 owners, one archive shard each and the default write queues, irdma
+  takes 32 queues of 64 (12,288 of 16,383 MRs). 48 of 64 is 1 MR too many: the
+  open then plans 48 of 32 and logs the reduction. With
+  `queue_geometry.queue_size` 64, 48 of 64 fits and leaves each writer 3 WAL
+  subsystems. A queue holds in-capsule data of 16 KiB per entry on its owner,
+  so 48 of 64 pins 48 MiB per owner and shard, 16 of 64 pins 16 MiB.
 - A host or a target can grant fewer queues than asked. Without
   `archive_io_queues`, the coordinator takes the granted count if it is at
   least `max(queue_geometry.io_queues, min(8, CPUs))`, and logs it. With an

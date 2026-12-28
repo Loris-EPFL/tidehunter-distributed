@@ -63,6 +63,12 @@ pub enum NvmeofTransport {
     Rdma,
 }
 
+/// Most I/O queues of a current (write) controller.
+pub const MAX_IO_QUEUES: u32 = 16;
+
+/// Most I/O queues of an archive (read) controller.
+pub const MAX_ARCHIVE_IO_QUEUES: u32 = 48;
+
 /// Bounded live controller queues; defaults use four 128-entry I/O queues.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,8 +87,19 @@ impl Default for LiveQueueGeometry {
 }
 
 impl LiveQueueGeometry {
+    /// The bounds of a current controller.
     pub fn validate(self) -> Result<(), &'static str> {
-        if !(1..=16).contains(&self.io_queues) || !(2..=128).contains(&self.queue_size) {
+        self.validate_up_to(MAX_IO_QUEUES)
+    }
+
+    /// The bounds of an archive controller. They are the widest, so a connect,
+    /// which serves either kind, checks these.
+    pub fn validate_archive(self) -> Result<(), &'static str> {
+        self.validate_up_to(MAX_ARCHIVE_IO_QUEUES)
+    }
+
+    fn validate_up_to(self, io_queues: u32) -> Result<(), &'static str> {
+        if !(1..=io_queues).contains(&self.io_queues) || !(2..=128).contains(&self.queue_size) {
             return Err("invalid live queue geometry");
         }
         Ok(())
