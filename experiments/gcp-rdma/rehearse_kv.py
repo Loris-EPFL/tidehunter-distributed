@@ -118,6 +118,10 @@ CASE_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
 # logical owners inside it. The reviewed fleet path still admits only exact
 # reviewed cases; see TH_LOCAL_UNREVIEWED_CELLS.
 LOCAL_OWNER_COUNTS = (1, 2, 3, OWNER_COUNT)
+# Several owner processes per storage host (`owner_topology` "spread"), as the
+# owner-streams fleet runs them: this many hosts, two owners each, owner p on
+# address p modulo them. 0: one owner per address.
+SPREAD_HOSTS = int(os.environ.get("TH_REHEARSAL_SPREAD_HOSTS", "0"))
 TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,11}")
 
 
@@ -208,9 +212,10 @@ class Scope:
 
     def ports(self):
         values = []
-        for index in range(OWNER_COUNT):
+        for index in range(2 * SPREAD_HOSTS or OWNER_COUNT):
             values.append((LIVE_PORT_ID_BASE + 2 * index,
-                           self.addresses[index], LIVE_SERVICE_BASE + 2 * index))
+                           self.addresses[index % (SPREAD_HOSTS or OWNER_COUNT)],
+                           LIVE_SERVICE_BASE + 2 * index))
             values.append((LIVE_PORT_ID_BASE + 2 * index + 1,
                            "127.0.0.1", LIVE_SERVICE_BASE + 2 * index + 1))
         return tuple(values)
@@ -1545,7 +1550,8 @@ class ContainerFleet:
             self.started.append(self.name(role))
 
     def container(self, index):
-        return self.name(COORDINATOR if index == -1 else f"o{index}")
+        # A sixth logical owner shares the first owner's container.
+        return self.name(COORDINATOR if index == -1 else f"o{index % OWNER_COUNT}")
 
     def exec_argv(self, index, argv, pidfile=None, environment=None):
         command = ["docker", "exec", "-i", "--workdir", str(self.fixture)]
@@ -1657,9 +1663,11 @@ class ContainerMode:
         self.qualification = None
         self.original_unit_status = cloud_controller.unit_status
         self.original_command = cloud_controller.command
+        self.original_case_owner_job = cloud_controller.case_owner_job
         self.original_admit = campaign.admit_config
         cloud_controller.unit_status = self.unit_status
         cloud_controller.command = self.command
+        cloud_controller.case_owner_job = self.case_owner_job
         campaign.admit_config = self.admit_config
         self.layout_fleet = {
             "schema_version": 1, "run_id": config["prefix"],
@@ -1695,6 +1703,7 @@ class ContainerMode:
         self.owner_processes = []
         self.cloud.unit_status = self.original_unit_status
         self.cloud.command = self.original_command
+        self.cloud.case_owner_job = self.original_case_owner_job
         import campaign
         campaign.admit_config = self.original_admit
 
@@ -1739,6 +1748,12 @@ class ContainerMode:
         return next((job for job in self.config.get("jobs", [])
                      if job.get("case_id") == case), None)
 
+    def case_owner_job(self, config, case):
+        job = self.planning_job(case)
+        if job and job.get("owner_topology") == "spread":
+            return job
+        return self.original_case_owner_job(config, case)
+
     def monitor_spec(self, results):
         return {"schema_version": 1, "run_id": self.config["prefix"],
                 "state_dir": str(self.fixture / "monitor-state"),
@@ -1749,10 +1764,12 @@ class ContainerMode:
     def request(self, index, request, *, case, timeout, export):
         del export
         action = request["action"]
+        # A spread owner is addressed by its host; its logical index travels
+        # beside it.
         if action == "tide_start":
-            return self.start_owner(index, request, case, timeout)
+            return self.start_owner(request.get("owner_index", index), request, case, timeout)
         if action == "tide_stop":
-            return self.stop_owner(index, request, case)
+            return self.stop_owner(request.get("owner_index", index), request, case)
         if action == "owner_nvmet_ports":
             return {"nvmet_ports": campaign.nvmet_rdma_ports()}
         if action == "store_trial":
@@ -1867,7 +1884,7 @@ class ContainerMode:
         import nvme_campaign_owner
         import yaml
         job = self.planning_job(case) or self.cloud.case_owner_job(self.config, case)
-        if index not in range(OWNER_COUNT) or case != request["case_id"]:
+        if index not in range(job.get("owner_count", OWNER_COUNT)) or case != request["case_id"]:
             raise RehearsalError("invalid rehearsal owner identity")
         expected_key = f"{self.config['prefix']}/deploy/cells/{case}/storage-{index}.tar.gz"
         if request["key"] != expected_key:
