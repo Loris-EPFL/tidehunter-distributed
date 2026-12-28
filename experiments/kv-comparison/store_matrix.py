@@ -996,6 +996,43 @@ def _tidehunter_4k():
 
 
 CUSTOM_CASES["tidehunter-4k"] = (4096, _tidehunter_4k)
+
+
+# Test B (user, 28 Dec): the engine that takes up to 48 archive read queues, on
+# a z4m-highmem-48 client. The same reads at each count, the counts once up and
+# once down; then the machines are held for reads with fio by hand.
+QUEUES48_ARMS = (16, 32, 48, 48, 32, 16)
+# Every arm with the same write queues: 48 archive queues of 64 entries miss the
+# device's memory-region budget by one beside the default write geometry.
+QUEUES48_DEPTH = 64
+QUEUES48_HOLD_SECONDS = 1800
+
+
+def _tidehunter_queues48():
+    reads = [store_trial._cell("read", 64, 30), store_trial._cell("read", 16, 30, batch=16),
+             _grouped(16)]
+    return (("tidehunter-queues48", "tidehunter", keys_of("tidehunter", 4096), reads,
+             {"queue_arms": list(QUEUES48_ARMS), "live_io_queue_size": QUEUES48_DEPTH,
+              "hold_seconds": QUEUES48_HOLD_SECONDS}, ()),)
+
+
+def _arm_sessions(job):
+    """One reopened session per entry of `job["queue_arms"]`, each with the
+    job's cells at that many archive queues."""
+    reads = job["rereads"][0]["cells"]
+    job["rereads"] = [
+        {"archive_io_queues": count, "queues": f"q{count}s{number}", "relocation": None,
+         "remote_overrides": {"live_nvme": {"archive_queue_size": QUEUES48_DEPTH}},
+         "cells": [{**found, "name": f"{found['name']}-q{count}-s{number}-r{repeat}"}
+                   for repeat in (1, 2) for found in reads]}
+        for number, count in enumerate(job["queue_arms"], 1)]
+    job["case_limit_seconds"] += job["hold_seconds"] + sum(
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], arm["cells"])
+        for arm in job["rereads"])
+
+
+CUSTOM_CASES["tidehunter-queues48"] = (4096, _tidehunter_queues48)
+CUSTOM_FLEET_FIELDS["tidehunter-queues48"] = dict(NET_FIELDS)
 CUSTOM_CASES["single-max"] = (LARGE_SIZES[0], _single_max)
 # Its second machine is idle: the small one (`fleet_roles`).
 CUSTOM_FLEET_FIELDS["single-max"] = {
@@ -1394,7 +1431,7 @@ CUSTOM_CASES["tidehunter-large-tuned"] = CUSTOM_CASES["tidehunter-large"]
 HOLD_BEFORE_FILL_SECONDS = 600
 HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
                "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
-               "max-tidehunter-tcp", "single-max", "tidehunter-4k")
+               "max-tidehunter-tcp", "single-max", "tidehunter-4k", "tidehunter-queues48")
 
 
 def held(name, jobs):
@@ -1490,6 +1527,8 @@ def custom_jobs(selection, name):
             _late_reads(job)
         if job.get("queue_sweep"):
             _queue_sweep(job)
+        if job.get("queue_arms"):
+            _arm_sessions(job)
         if job.get("put_stages"):
             _put_stage_sessions(job)
         jobs.append(job)
