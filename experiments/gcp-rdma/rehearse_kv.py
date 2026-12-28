@@ -1516,8 +1516,11 @@ class ContainerFleet:
             # The coordinator container hosts the campaign client and the
             # campaign-B read charge: 4 lanes x 5 owners x 8 grants x 16 MiB +
             # 64 MiB pending window = 2624 MiB, or the replay client's ~4.2 GiB.
+            # A series of repeated owner kills writes more than one cell's
+            # worth; its page cache does not fit the usual limit.
             memory = (f"{self.coordinator_memory_mib}m"
-                      if role == COORDINATOR else "900m")
+                      if role == COORDINATOR
+                      else os.environ.get("TH_REHEARSAL_OWNER_MEMORY", "900m"))
             # The coordinator quota can be lifted to measure the engine
             # instead of the cgroup
             # (TH_REHEARSAL_COORDINATOR_CPUS: a number, or "none").
@@ -2780,7 +2783,7 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     if os.environ.get("TH_REHEARSAL_CGROUP_PARENT"):
         limits += ["--cgroup-parent", os.environ["TH_REHEARSAL_CGROUP_PARENT"]]
     forwarded = []
-    for key in ("TH_REHEARSAL_CGROUP_PARENT", "TH_REHEARSAL_SPREAD_HOSTS",
+    for key in ("TH_REHEARSAL_CGROUP_PARENT", "TH_REHEARSAL_SPREAD_HOSTS", "TH_REHEARSAL_OWNER_MEMORY",
                 "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
         if os.environ.get(key):
             forwarded += ["-e", f"{key}={os.environ[key]}"]
