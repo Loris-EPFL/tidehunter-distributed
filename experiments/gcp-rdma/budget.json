@@ -78,6 +78,7 @@
    "fair_store_matrix_max-kvrocks": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_max-kvrocks-blob": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_kvrocks-blob-f": "Approved by the user 2026-12-27: Kvrocks value files with 8 subcompactions and the recommended RocksDB file sizes, at most USD 145.",
+   "fair_store_matrix_kvrocks-blob-f-4k": "Approved by the user 2026-12-27: Kvrocks value files with 8 subcompactions and the recommended RocksDB file sizes, at most USD 145 together with kvrocks-blob-f.",
    "fair_store_matrix_max-valkey": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_max-valkey-p4": "Approved by the user (2026-12-27): Valkey's maximum with four processes per server, about USD 35, at most USD 50. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_max-tikv": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
@@ -345,6 +346,10 @@
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_kvrocks-blob-f": {
+    "cap_usd": 3100.0,
+    "watch_stop_usd": 3100.0
+   },
+   "fair_store_matrix_kvrocks-blob-f-4k": {
     "cap_usd": 3100.0,
     "watch_stop_usd": 3100.0
    },

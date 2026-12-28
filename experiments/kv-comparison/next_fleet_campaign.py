@@ -776,7 +776,7 @@ def cloud_spec(selection, drops=()):
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
         "case_deadline_seconds": _case_deadline_seconds(selection, cells),
-        "hard_deadline_seconds": hours * 3600,
+        "hard_deadline_seconds": int(hours * 3600),
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         # The store and scaling windows have fixed money limits: never extended.
         "max_extension_seconds": (0 if fleet["key"] in ALONE

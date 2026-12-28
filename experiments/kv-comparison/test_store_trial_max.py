@@ -427,13 +427,13 @@ class CaseTest(unittest.TestCase):
                          [name for name in self.names(partner) if name.startswith("write-c16")])
 
     def test_blob_file_sizes_rerun_keeps_the_cells_of_the_published_value_file_rows(self):
-        small, *large, maximum = store_matrix.custom_jobs("s", "kvrocks-blob-f")
+        small, = store_matrix.custom_jobs("s", "kvrocks-blob-f-4k")
         self.assertEqual([cell["name"] for cell in small["rereads"][0]["cells"]],
                          [cell["name"] for cell in store_matrix.cells_of(4096, "kvrocks-blob")])
-        self.assertEqual(small["client_cpus"], store_matrix.NET_CLIENT_CPUS)
-        # The write maximum is last, on a fill of its own and the whole client.
+        # The client of the other stores' 4 KiB rows: unpinned.
+        self.assertNotIn("client_cpus", small)
         self.assertNotIn("max_throughput", small)
-        self.assertNotIn("client_cpus", maximum)
+        *large, maximum = store_matrix.custom_jobs("s", "kvrocks-blob-f")
         self.assertEqual(maximum["max_parts"], ["writes"])
         self.assertEqual(maximum["settings_override"], small["settings_override"])
         for job, partner in zip(large, store_matrix.custom_jobs("s", "max-kvrocks-blob")[1:3]):

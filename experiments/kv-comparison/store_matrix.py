@@ -1233,44 +1233,59 @@ KVROCKS_BLOB_FILES = {4096: ("4", 32 * 1024**2), 16384: ("1", 8 * 1024**2),
                       65536: ("1", 8 * 1024**2)}
 
 
-def _kvrocks_blob_files():
-    """The value-file rows of Kvrocks again with `KVROCKS_BLOB_FILES` and eight
-    subcompactions, which the published 4 KiB row did not have (it ran 2, with a
-    level base of 256 MiB), so a change there is not the file sizes' alone: at 4 KiB
-    every cell of its matrix, client pinned as in the big client's rows; at 16
-    and 64 KiB the cells of `_big_value_files`; last, on a fill of its own, the
-    4 KiB write maximum, so that the fleet's deadline cuts it first."""
-    def settings(size):
-        target, base = KVROCKS_BLOB_FILES[size]
-        return {**KVROCKS_SUBCOMPACTIONS, "rocksdb.target_file_size_base": target,
-                "rocksdb.max_bytes_for_level_base": str(base)}
+def _kvrocks_blob_settings(size):
+    target, base = KVROCKS_BLOB_FILES[size]
+    return {**KVROCKS_SUBCOMPACTIONS, "rocksdb.target_file_size_base": target,
+            "rocksdb.max_bytes_for_level_base": str(base)}
 
-    # 128 workers: what the sweep of the 4 KiB row chose.
-    small = {"client_cpus": NET_CLIENT_CPUS, "net_samples": True,
-             "settings_override": {"workers": "128", **settings(4096)}}
-    maximum = {"net_samples": True, "settings_override": small["settings_override"],
+
+# 128 workers: what the sweep of the published 4 KiB row chose.
+def _kvrocks_blob_4k_settings():
+    return {"workers": "128", **_kvrocks_blob_settings(4096)}
+
+
+def _kvrocks_blob_4k():
+    """The 4 KiB value-file row of Kvrocks again with `KVROCKS_BLOB_FILES` and
+    eight subcompactions, which the published row did not have (it ran 2, with a
+    level base of 256 MiB), so a change there is not the file sizes' alone. On
+    the small client of the other stores' 4 KiB rows, unpinned."""
+    extra = {"net_samples": True, "settings_override": _kvrocks_blob_4k_settings()}
+    return (("kvrocks-blob-sub8-files", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
+             cells_of(4096, "kvrocks-blob"), extra, ()),)
+
+
+def _kvrocks_blob_files():
+    """The published 16 and 64 KiB value-file rows of Kvrocks (the cells of
+    `_big_value_files`, on the big client) again with `KVROCKS_BLOB_FILES`; last,
+    on a fill of its own, the 4 KiB write maximum, so that the fleet's deadline
+    cuts it first."""
+    maximum = {"net_samples": True, "settings_override": _kvrocks_blob_4k_settings(),
                "no_planned_cells": True,
                "max_throughput": {"loads": ["put1"], "fixed": []}, "max_parts": ["writes"]}
     large = tuple(
         (f"{label}-sub8-files", store, keys, planned,
          {**extra, "settings_override": {**_big_settings(store, extra["value_size"]),
                                          **KVROCKS_COMPANIONS,
-                                         **settings(extra["value_size"])}}, more)
+                                         **_kvrocks_blob_settings(extra["value_size"])}}, more)
         for label, store, keys, planned, extra, more in _large_net(("kvrocks-blob",))[1]())
-    return (("kvrocks-blob-sub8-files", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
-             cells_of(4096, "kvrocks-blob"), small, ()),
-            *large,
+    return (*large,
             ("kvrocks-blob-sub8-max", "kvrocks-blob", keys_of("kvrocks-blob", 4096), [], maximum, ()))
 
 
 CUSTOM_CASES["kvrocks-blob-f"] = (4096, _kvrocks_blob_files)
-# Six hours at most: USD 145 with the ceiling factor.
-CUSTOM_FLEET_FIELDS["kvrocks-blob-f"] = {**NET_FIELDS, "job_hours": {"kvrocks-blob": 4.0},
-                                         "reservation_hours": 6}
+CUSTOM_FLEET_FIELDS["kvrocks-blob-f"] = {**NET_FIELDS, "job_hours": {"kvrocks-blob": 2.0},
+                                         "reservation_hours": 3}
 # Expected 2 h at most, a quarter more and the export. `valkey-tcp` runs on the
 # small client of the 4 KiB rows over TCP that it stands beside.
 for _fleet in ("valkey-large", "valkey-tcp"):
     CUSTOM_FLEET_FIELDS[_fleet] = {**CUSTOM_FLEET_FIELDS[_fleet], "reservation_hours": 3}
+
+
+CUSTOM_CASES["kvrocks-blob-f-4k"] = (4096, _kvrocks_blob_4k)
+# A quarter more than the 3.1 h expected, and the export. With `kvrocks-blob-f`
+# the ceiling is USD 145.
+CUSTOM_FLEET_FIELDS["kvrocks-blob-f-4k"] = {"job_hours": {"kvrocks-blob": 3.0},
+                                            "reservation_hours": 4.5}
 
 
 def custom_jobs(selection, name):
