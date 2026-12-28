@@ -1008,6 +1008,46 @@ def _tidehunter_4k():
 
 CUSTOM_CASES["tidehunter-4k"] = (4096, _tidehunter_4k)
 CUSTOM_CASES["single-max"] = (LARGE_SIZES[0], _single_max)
+
+
+# The maximum's read loads with 4 read queues a server (the sweep's pick, made
+# at 16 to 64 callers) against 16, over TCP on the big client: whether the pick
+# holds under the maximum's callers (Main, 28 Dec). Every session reads the
+# freshly filled store; two cells of 20 s each.
+TCP_ARM_QUEUES = (4, 16)
+TCP_ARM_LOADS = (("get1", 128), ("get1", 256), ("get1", 512), ("get16", 64), ("get16", 128),
+                 ("group16", 64), ("group16", 128))
+TCP_ARM_SECONDS = 20
+
+
+def _tidehunter_tcp_arms():
+    return (("tidehunter-tcp-arms", "tidehunter-tcp", keys_of("tidehunter", 4096),
+             [store_trial.RECENT_READ],
+             {"client_link": {"nvme_tcp_wq_unbound": True}, "tcp_arms": list(TCP_ARM_QUEUES)},
+             ()),)
+
+
+def _tcp_arm_sessions(job):
+    """One reopened session per count in `job["tcp_arms"]` with the maximum's
+    read cells at `TCP_ARM_LOADS`."""
+    import store_trial_max
+    most = max(callers for _, callers in TCP_ARM_LOADS)
+    job["rereads"] = []
+    for count in job["tcp_arms"]:
+        cells = []
+        for repeat in (1, 2):
+            for name, callers in TCP_ARM_LOADS:
+                load = store_trial_max.load_named(name)
+                label = f"{store_trial_max.cell_name(load, callers, 'r', repeat)}-q{count}"
+                cells.append(store_trial_max.cell_of(load, callers, TCP_ARM_SECONDS, label))
+        job["rereads"].append({"archive_io_queues": count, "queues": f"q{count}",
+                               "relocation": None, "client_shards": most, "cells": cells})
+        job["case_limit_seconds"] += store_trial.case_seconds(
+            job["keys"], job["fill_floor_keys_per_second"], cells)
+
+
+CUSTOM_CASES["tidehunter-tcp-arms"] = (4096, _tidehunter_tcp_arms)
+CUSTOM_FLEET_FIELDS["tidehunter-tcp-arms"] = dict(NET_FIELDS)
 # Its second machine is idle: the small one (`fleet_roles`).
 CUSTOM_FLEET_FIELDS["single-max"] = {
     "hosts": FLEET_VMS["single"], "owners": 1, "backend": "native",
@@ -1408,7 +1448,7 @@ CUSTOM_CASES["tidehunter-large-tuned"] = CUSTOM_CASES["tidehunter-large"]
 HOLD_BEFORE_FILL_SECONDS = 600
 HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
                "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
-               "max-tidehunter-tcp", "single-max", "tidehunter-4k")
+               "max-tidehunter-tcp", "single-max", "tidehunter-4k", "tidehunter-tcp-arms")
 
 
 def held(name, jobs):
@@ -1512,6 +1552,8 @@ def custom_jobs(selection, name):
             _index_map_arms(job)
         if name in ("tidehunter-main-tuned", "tidehunter-tcp-tuned"):
             _late_reads(job)
+        if job.get("tcp_arms"):
+            _tcp_arm_sessions(job)
         if job.get("queue_sweep"):
             _queue_sweep(job)
         if job.get("put_stages"):
