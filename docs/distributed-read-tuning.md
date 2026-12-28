@@ -59,10 +59,10 @@ reads for that long, but not the other owners' own rings.
   full: 48 needs a coordinator with 48 CPUs.
 - With 3 owners, one archive shard each and the default write queues, irdma
   takes 32 queues of 64 (12,288 of 16,383 MRs). 48 of 64 is 1 MR too many: the
-  open then plans 48 of 32 and logs the reduction, unless
-  `queue_geometry.queue_size` is 127 or less. A queue holds in-capsule data of
-  16 KiB per entry on its owner, so 48 of 64 pins 48 MiB per owner and shard,
-  16 of 64 pins 16 MiB.
+  open then plans 48 of 32 and logs the reduction. With
+  `queue_geometry.queue_size` 64, 48 of 64 fits and leaves each writer 3 WAL
+  subsystems. A queue holds in-capsule data of 16 KiB per entry on its owner,
+  so 48 of 64 pins 48 MiB per owner and shard, 16 of 64 pins 16 MiB.
 - A host or a target can grant fewer queues than asked. Without
   `archive_io_queues`, the coordinator takes the granted count if it is at
   least `max(queue_geometry.io_queues, min(8, CPUs))`, and logs it. With an
