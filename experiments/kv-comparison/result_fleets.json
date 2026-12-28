@@ -178,10 +178,10 @@
       }
     },
     "out-mtidehunter-large-tuned-0027": {
-      "why": "Distributed TideHunter over RDMA at 16 and 64 KiB on the large machine, engine 503257901d96 (package ce47a07e), all cells, 0 errors",
+      "why": "Distributed TideHunter over RDMA at 16 and 64 KiB on the large machine, engine 503257901d96 (package ce47a07e), all cells, 0 errors; read-c64-recent is void (more than 16 callers ran through worker threads)",
       "cases": {
-        "C16384-tidehunter-tuned": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "final settings"]},
-        "C65536-tidehunter-tuned": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "final settings", "smaller data set (240 GB)"]}
+        "C16384-tidehunter-tuned": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "final settings"], "only": ["read-c16", "read-c16-b16", "write-c16", "write-c16-b16"]},
+        "C65536-tidehunter-tuned": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "engine 503257901d96", "final settings", "smaller data set (240 GB)"], "only": ["read-c16", "read-c16-b16", "write-c16", "write-c16-b16"]}
       }
     },
     "out-mmax-kvrocks-blob-1615": {
