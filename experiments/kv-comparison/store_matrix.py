@@ -1501,12 +1501,8 @@ CUSTOM_FLEET_FIELDS["tidehunter-1k-rest"] = {"reservation_hours": 4,
 
 # Several owner processes per storage server (user, 28 Dec): each has one packed
 # log, so a server's writes take as many streams as it runs owners. One and two
-# per server, each case on a fill of its own, then the write cells of one owner
-# again against drift, if the fleet's time allows. Not rows of the comparison.
+# per server, each case on a fill of its own. Not rows of the comparison.
 # Registered last, so that no window number moves.
-OWNER_STREAMS_AGAIN_NEEDS_SECONDS = 2400
-
-
 def _owner_streams_cases():
     cell = store_trial._cell
     reads = [cell("read", 1), cell("read", 64), cell("read", 16, batch=64)]
@@ -1515,17 +1511,14 @@ def _owner_streams_cases():
     reads, writes = ([{**found, "name": f"{found['name']}-r{repeat}"}
                       for repeat in (1, 2) for found in part] for part in (reads, writes))
     keys = keys_of("tidehunter", 4096)
-    cases = [(f"tidehunter-k{streams}", "tidehunter", keys, reads + writes,
-              {"owner_streams": streams, "restart_test": True, "put_stages": True}, ())
-             for streams in (1, 2)]
-    return (*cases, ("tidehunter-k1-again", "tidehunter", keys, writes,
-                     {"owner_streams": 1, "needs_seconds": OWNER_STREAMS_AGAIN_NEEDS_SECONDS}, ()))
+    return tuple((f"tidehunter-k{streams}", "tidehunter", keys, reads + writes,
+                  {"owner_streams": streams, "restart_test": True, "put_stages": True}, ())
+                 for streams in (1, 2))
 
 
 CUSTOM_CASES["owner-streams"] = (4096, _owner_streams_cases)
-# Expected 20 minutes around 50 for each of the first two cases and 30 for the
-# third.
-CUSTOM_FLEET_FIELDS["owner-streams"] = {"reservation_hours": 3, "job_hours": {"tidehunter": 2.5}}
+# Expected 20 minutes around 50 for each case.
+CUSTOM_FLEET_FIELDS["owner-streams"] = {"reservation_hours": 3, "job_hours": {"tidehunter": 2.0}}
 # The TideHunter block's fleets: each holds before its first fill until Main has
 # looked into its machines (`touch /run/th-release-fill` on the client), at most
 # this long.

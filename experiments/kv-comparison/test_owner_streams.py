@@ -49,7 +49,7 @@ class OwnerStreamsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.jobs = next_fleet_campaign.fleet_cells(SELECTION)
-        cls.one, cls.two, cls.again = cls.jobs
+        cls.one, cls.two = cls.jobs
 
     def test_two_owners_share_each_server(self):
         found = config(self.jobs)
@@ -66,10 +66,9 @@ class OwnerStreamsTest(unittest.TestCase):
 
     def test_one_owner_is_the_present_design(self):
         found = config(self.jobs)
-        for job in (self.one, self.again):
-            self.assertEqual(cloud_controller.case_owner_job(found, job["case_id"]), {})
-            self.assertEqual(job["owner_count"], 3)
-            self.assertNotIn("owner_topology", job)
+        self.assertEqual(cloud_controller.case_owner_job(found, self.one["case_id"]), {})
+        self.assertEqual(self.one["owner_count"], 3)
+        self.assertNotIn("owner_topology", self.one)
 
     def test_every_case_is_admitted_and_measures_the_writes_between_idle_disks(self):
         for job in self.jobs:
@@ -80,7 +79,7 @@ class OwnerStreamsTest(unittest.TestCase):
             self.assertEqual(len(written[0]["cells"]), 14)
 
     def test_both_cases_reach_their_end_and_record_the_ssd_writes(self):
-        for job in (self.one, self.two):
+        for job in self.jobs:
             with (self.subTest(job["case_id"]), tempfile.TemporaryDirectory() as temporary,
                   mock.patch.object(cloud_controller, "command", host_with_idle_disk(itertools.count())),
                   mock.patch.object(cloud_controller, "guarded", lambda path, *_, **__: Path(path)),
