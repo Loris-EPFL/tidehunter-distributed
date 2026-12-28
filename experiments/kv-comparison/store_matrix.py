@@ -837,7 +837,7 @@ def _large_net(stores):
 
 # The size and repeat fleets on the big client with their cells as they are:
 # one application machine, the load pinned.
-NET_PINNED_FLEETS = ("tikv-large", "valkey-large", "valkey-tcp", "tidehunter-large-tuned",
+NET_PINNED_FLEETS = ("tikv-large", "valkey-large", "tidehunter-large-tuned",
                      "tidehunter-tcp-tuned", "tidehunter-groups")
 for _name in NET_PINNED_FLEETS:
     _fields = {**CUSTOM_FLEET_FIELDS.get(_name, {})}
@@ -1267,7 +1267,8 @@ CUSTOM_CASES["kvrocks-blob-f"] = (4096, _kvrocks_blob_files)
 # Six hours at most: USD 145 with the ceiling factor.
 CUSTOM_FLEET_FIELDS["kvrocks-blob-f"] = {**NET_FIELDS, "job_hours": {"kvrocks-blob": 4.0},
                                          "reservation_hours": 6}
-# Expected 2 h at most, a quarter more and the export.
+# Expected 2 h at most, a quarter more and the export. `valkey-tcp` runs on the
+# small client of the 4 KiB rows over TCP that it stands beside.
 for _fleet in ("valkey-large", "valkey-tcp"):
     CUSTOM_FLEET_FIELDS[_fleet] = {**CUSTOM_FLEET_FIELDS[_fleet], "reservation_hours": 3}
 
