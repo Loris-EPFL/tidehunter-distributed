@@ -302,13 +302,17 @@ class Test:
         and runs in the client's memory limit."""
         if self.kind not in ("tidehunter", "single") or self.controller.local_mode is not None:
             return []
-        found = self.hosts.call(-1, "writes_memory")
-        if "limit_mib" not in found:
-            raise RuntimeError("the client's memory limit is not known")
+        if self.job.get("normal_memory"):
+            limit_mib = self.job["coordinator_memory_mib"]
+        else:
+            found = self.hosts.call(-1, "writes_memory")
+            if "limit_mib" not in found:
+                raise RuntimeError("the client's memory limit is not known")
+            limit_mib = found["limit_mib"]
         self.unit_number += 1
         return ["systemd-run", "--scope", "--quiet", "--collect",
                 f"--unit=th-restart-{self.job['case_id']}-{self.name}-{run}-{self.unit_number}",
-                "--property", f"MemoryMax={found['limit_mib']}M", "--property", "MemorySwapMax=0"]
+                "--property", f"MemoryMax={limit_mib}M", "--property", "MemorySwapMax=0"]
 
     def tick(self):
         if (self.controller.root / "campaign-stop").is_file():

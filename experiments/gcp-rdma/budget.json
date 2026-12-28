@@ -36,6 +36,7 @@
    "fair_store_matrix_single-max": "Approved by Main (2026-12-28): the single-node engine's maximum fleet, ceiling at most USD 110. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_tidehunter-4k": "Approved by Main (2026-12-28): TideHunter's 4 KiB matrix over RDMA on the machines of the other stores' 4 KiB rows. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_tidehunter-tcp-arms": "Approved by Main (2026-12-28): the TCP read maximum's loads with 4 against 16 read queues, about USD 25. Real spending of the whole store comparison stays at most USD 3500 (user, 2026-12-27).",
+   "fair_store_matrix_tidehunter-1k-rest": "Approved by Main (2026-12-28): the 1 KiB cells tidehunter-1k did not reach, about USD 40. Real spending of the whole store comparison stays at most USD 3500 (user, 2026-12-27).",
    "fair_store_matrix_tidehunter-tcp": "Approved by Main for the user (2026-12-26): TideHunter's 4 KiB matrix over NVMe/TCP. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_index-ab-single": "Approved by Main for the user (2026-12-26): index format comparison on one machine, 4 KiB only. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_garnet-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27) (raised by the user 2026-12-26).",
@@ -161,6 +162,10 @@
     "watch_stop_usd": 3100.0
    },
    "fair_store_matrix_tidehunter-4k": {
+    "cap_usd": 3100.0,
+    "watch_stop_usd": 3100.0
+   },
+   "fair_store_matrix_tidehunter-1k-rest": {
     "cap_usd": 3100.0,
     "watch_stop_usd": 3100.0
    },
@@ -509,20 +514,20 @@
         "watch_stop_usd": 2900.0
       },
       "fair_scaling_o1": {
-        "cap_usd": 2900.0,
-        "watch_stop_usd": 2900.0
+        "cap_usd": 3100.0,
+        "watch_stop_usd": 3100.0
       },
       "fair_scaling_o3": {
-        "cap_usd": 2900.0,
-        "watch_stop_usd": 2900.0
+        "cap_usd": 3100.0,
+        "watch_stop_usd": 3100.0
       },
       "fair_scaling_o5": {
-        "cap_usd": 2900.0,
-        "watch_stop_usd": 2900.0
+        "cap_usd": 3100.0,
+        "watch_stop_usd": 3100.0
       },
       "fair_scaling_queues": {
-        "cap_usd": 2900.0,
-        "watch_stop_usd": 2900.0
+        "cap_usd": 3100.0,
+        "watch_stop_usd": 3100.0
       }
     },
     "note": "Fair benchmark campaign: cap and stop raised to USD 480 on 2026-12-15 for the parallel-pack-wide windows, then to USD 520 for the device-tier windows, to USD 565 for the device-tier 1 KiB fills, to USD 595 for the batched device-tier rows, to USD 640 for the device-tier readahead follow-up window, to USD 660 for the value-fit cells, and to USD 700 for the default-readahead device-tier follow-up on the cluster and native arms (planned against the measured device-tier spend after the current distributed window; the cluster window ceiling is USD 120.84). Tear down with the window deadline. Same price and the same 14500/11834 compute-to-ceiling ratio as campaign B, so a plan row and the admission cannot describe different money. Raised cap and stop to USD 900 for the approved next disk-bound fleet (W1/W3/W2), with admission per window at measured spend. The W2 cluster and W2N native restore selections carried their own USD 1000 caps and stops for the follow-up windows; W1 and W3 stayed gated at USD 900. On 2026-12-17 the owner approved one USD 1450 cap and stop for the five same-revision next-fleet windows (W2, W1-a 4 KiB+16 KiB, W1-b 1 KiB, W3-a 4 KiB+16 KiB, W3-b 1 KiB), against measured spend USD 805.42 plus the USD 410.88 sum of their ceilings rounded up to the next USD 50. On 2026-12-20 the owner raised the cap and stop to USD 2000. On 2026-12-21 the owner raised the cap and stop to USD 2200. On 2026-12-22 the owner raised the cap and stop to USD 2400 (ledger about USD 1975; one full set of six windows estimated USD 225 to 275, with room for one failed try). On 2026-12-22 the owner set the cap and stop to USD 2500, spent so far USD 1975.31. On 2026-12-24 the owner allowed up to USD 50 for the store-comparison rerun (and 145 for owner scaling): its cap and stop are USD 2900."

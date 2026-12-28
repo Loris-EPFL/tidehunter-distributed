@@ -1052,7 +1052,8 @@ CUSTOM_FLEET_FIELDS["tidehunter-tcp-arms"] = dict(NET_FIELDS)
 CUSTOM_FLEET_FIELDS["single-max"] = {
     "hosts": FLEET_VMS["single"], "owners": 1, "backend": "native",
     "machine": NET_CLIENT_MACHINE, "storage_machine": "z4m-highmem-16",
-    "reservation_hours": MAX_FLEET_HOURS}
+    # Expected 3.5 h, a quarter more and the export.
+    "reservation_hours": 5}
 
 
 # The big client is the baseline of 16 and 64 KiB (Main). What no other fleet
@@ -1442,13 +1443,37 @@ CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation
 # The size rows of the big client with its cells as they are (`tidehunter-large`
 # on the z4m-48, pinned); registered last, so that no window number moves.
 CUSTOM_CASES["tidehunter-large-tuned"] = CUSTOM_CASES["tidehunter-large"]
+
+
+def _tidehunter_1k_rest():
+    """What `tidehunter-1k` did not reach (its client ran out of memory in
+    `write-c16-b64-r1`), on a fill of its own: rounds 2 and 3 of the mixed
+    cells and the recent read first, then those of the writes without batches
+    of 64. The rows run without the earlier batched writes before them."""
+    names = [f"mixed-c{callers}-r{repeat}" for repeat in (2, 3) for callers in (1, 16, 32, 64)]
+    names.append(store_trial.RECENT_READ["name"])
+    for repeat in (2, 3):
+        names += [f"write-c{callers}-r{repeat}" for callers in (1, 16, 32, 64)]
+        names += [f"write-c16-b{batch}-r{repeat}" for batch in (4, 16, 32)]
+    cells = {found["name"]: found for found in cells_of(1024, "tidehunter")}
+    return (("tidehunter-1k-rest", "tidehunter", keys_of("tidehunter", 1024),
+             [cells[name] for name in names],
+             {"value_size": 1024,
+              "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                             "after_cells": 0}}, ()),)
+
+
+CUSTOM_CASES["tidehunter-1k-rest"] = (1024, _tidehunter_1k_rest)
+# Expected 2.5 h, a quarter more and the export.
+CUSTOM_FLEET_FIELDS["tidehunter-1k-rest"] = {"reservation_hours": 4}
 # The TideHunter block's fleets: each holds before its first fill until Main has
 # looked into its machines (`touch /run/th-release-fill` on the client), at most
 # this long.
 HOLD_BEFORE_FILL_SECONDS = 600
 HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
                "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
-               "max-tidehunter-tcp", "single-max", "tidehunter-4k", "tidehunter-tcp-arms")
+               "max-tidehunter-tcp", "single-max", "tidehunter-4k", "tidehunter-tcp-arms",
+               "tidehunter-1k-rest")
 
 
 def held(name, jobs):
@@ -1474,13 +1499,13 @@ def custom_jobs(selection, name):
             label = f"{label}-sub8"
         job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
                                         cells or [store_trial.RECENT_READ])
-        if name == "tidehunter-1k":
-            # Equal memory (Main, 28 Dec): the client keeps its normal limit, and
-            # 256 dirty keys a cell bound the index's unflushed versions.
-            job.pop("write_memory", None)
-            job["engine_override"] = {"max_dirty_keys": 256}
-        if name == "max-tidehunter-tcp":
+        # Equal memory (Main, 28 Dec): the client of every TideHunter job keeps
+        # its normal limit in the write cells, the maxima and the restart test.
+        if store.startswith("tidehunter"):
             job["normal_memory"] = True
+        if name in ("tidehunter-1k", "tidehunter-1k-rest"):
+            # 256 dirty keys a cell bound the index's unflushed versions.
+            job["engine_override"] = {"max_dirty_keys": 256}
         if (PICKED_TCP_ARCHIVE_IO_QUEUES and store == "tidehunter-tcp"
                 and name in ("max-tidehunter-tcp", "tidehunter-large-net")):
             job["archive_io_queues"] = PICKED_TCP_ARCHIVE_IO_QUEUES
