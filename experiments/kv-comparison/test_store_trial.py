@@ -302,6 +302,16 @@ class Memory(unittest.TestCase):
                  "A2": {"read": 500.0}, "A3": {"read": 130.0, "write": 130.0}}
         self.assertEqual(store_trial_case.link_choice(rates), "A3")
 
+    def test_the_fewest_read_queues_within_three_percent_of_the_best_are_picked(self):
+        rates = {4: {"c64": 90.0, "b16": 90.0}, 8: {"c64": 98.0, "b16": 98.0},
+                 16: {"c64": 100.0, "b16": 100.0}, 32: {"b16": 900.0}}
+        # 8 is within 3% of 16; an arm with a cell missing is not compared.
+        self.assertEqual(store_trial_case.queue_choice(rates)["chosen"], 8)
+        rates[8] = {"c64": 96.0, "b16": 96.0}
+        self.assertEqual(store_trial_case.queue_choice(rates)["chosen"], 16)
+        with self.assertRaises(RuntimeError):
+            store_trial_case.queue_choice({})
+
     def test_the_window_is_the_smallest_with_most_of_the_gain_and_no_longer_tail(self):
         def arm(window, rate, p999):
             return [{"name": f"write-c16-60s-win{window}-r{repeat}", "succeeded": rate * repeat // 2,

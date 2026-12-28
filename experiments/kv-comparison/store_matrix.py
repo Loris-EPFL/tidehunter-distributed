@@ -247,7 +247,8 @@ def _tidehunter_tcp():
     reads = [found["name"] for found in cells
              if re.fullmatch(r"read-c64-r\d+|read-c16-[bg]\d+-r\d+", found["name"])]
     return ((label, store, keys, cells,
-             {**extra, "client_link": {"nvme_tcp_wq_unbound": True}, "fq_reads": reads}, more),)
+             {**extra, "client_link": {"nvme_tcp_wq_unbound": True}, "fq_reads": reads,
+              "queue_sweep": list(QUEUE_SWEEP)}, more),)
 
 
 # The memory of a Valkey server's container: owner processes and page cache.
@@ -272,7 +273,13 @@ def _tidehunter_memory():
                                                found["name"])
             and MEMORY_QUEUES != store_trial.DEFAULT_ARCHIVE_IO_QUEUES]
     return (("tidehunter-memory", "tidehunter", keys_of("tidehunter", 4096), cells,
-             {"server_memory_mib": PAGE_CACHE_OWNER_MIB, "prove_resident": True}, more),)
+             {"server_memory_mib": PAGE_CACHE_OWNER_MIB, "prove_resident": True,
+              "put_stages": True}, more),)
+
+
+# The callers of the put-stage sessions; the samples are the first puts of each.
+PUT_STAGE_CALLERS = (1, 16, 64)
+PUT_STAGE_SAMPLES = 65_536
 
 
 # Writes the client may have under way to one owner, each arm a reopened
@@ -330,6 +337,44 @@ def window_pick_sessions():
                 "cells": [{**found, "name": f"{found['name']}-win{window}-r{repeat}"}
                           for found in own]})
     return sessions
+
+
+# Over TCP the engine takes 4 read queues per server, and the other stores have a
+# connection per caller: `tidehunter-tcp` tries these before its matrix.
+QUEUE_SWEEP = (4, 8, 16)
+
+
+def _queue_sweep(job):
+    """Before the sessions so far, one reopened session per count in
+    `job["queue_sweep"]` with reads of the settled fill; every session after
+    them runs with the picked count (`store_trial_case.queue_choice`)."""
+    cell = store_trial._cell
+    reads = [cell("read", 64, 30), cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64)]
+    arms = [{"archive_io_queues": count, "queues": f"sweep{count}", "queue_arm": count,
+             "relocation": None,
+             "cells": [{**found, "name": f"{found['name']}-q{count}-r{repeat}"}
+                       for repeat in (1, 2) for found in reads]}
+            for count in job["queue_sweep"]]
+    job["rereads"] = arms + [{**again, "queue_pick": True} for again in job["rereads"]]
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], arm["cells"])
+        for arm in arms)
+
+
+def _put_stage_sessions(job):
+    """After every session, one per caller count that only writes, with the
+    client's put-stage profile armed: where a single put loses its time. No
+    read-back: its cells are a diagnostic, not rows."""
+    cell = store_trial._cell
+    for callers in PUT_STAGE_CALLERS:
+        found = cell("write", callers, 30)
+        cells = [{**found, "name": f"{found['name']}-stages"}]
+        job["rereads"].append({
+            "archive_io_queues": None, "queues": f"stages{callers}", "relocation": None,
+            "unverified": True, "diagnostics": {"write_profile_limit": PUT_STAGE_SAMPLES},
+            "cells": cells})
+        job["case_limit_seconds"] += store_trial.case_seconds(
+            job["keys"], job["fill_floor_keys_per_second"], cells)
 
 
 def _window_steps(job):
@@ -1443,6 +1488,10 @@ def custom_jobs(selection, name):
             _index_map_arms(job)
         if name in ("tidehunter-main-tuned", "tidehunter-tcp-tuned"):
             _late_reads(job)
+        if job.get("queue_sweep"):
+            _queue_sweep(job)
+        if job.get("put_stages"):
+            _put_stage_sessions(job)
         jobs.append(job)
     return held(name, jobs)
 

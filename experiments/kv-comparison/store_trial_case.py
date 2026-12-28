@@ -327,6 +327,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
                             "unverified": again.get("unverified")},
                            session_options, controller.config["source_revision"],
                            deadline_seconds, cells)
+    if diagnostics := again.get("diagnostics"):
+        # The client's own profiles, for a session beside the rows.
+        config["diagnostics"] = diagnostics
     judged = Judge(directory / "result", floors)
     observed = []
     raised = []
@@ -929,6 +932,26 @@ def rates_by_cell(found, arm):
     return {name: sum(values) / len(values) for name, values in rates.items()}
 
 
+# A smaller read queue count within this of the best one is picked.
+QUEUE_PICK_SLACK = 0.03
+
+
+def queue_choice(rates):
+    """The read queue count the rest of the case runs with, from
+    `{count: {cell: rate}}`: the highest geometric mean of the sweep's cells,
+    the smallest count within 3% of it. An arm that lacks a cell of the others
+    is not compared."""
+    full = max(map(len, rates.values()), default=0)
+    scores = {count: geometric_mean(found.values()) for count, found in rates.items()
+              if len(found) == full}
+    if not scores:
+        raise RuntimeError("no read queue count could be picked: no arm of the sweep gave a rate")
+    best = max(scores.values())
+    return {"chosen": min(count for count, score in scores.items()
+                          if score >= (1 - QUEUE_PICK_SLACK) * best),
+            "scores": scores}
+
+
 # A call this slow at the 99th percentile is the stall of the NVMe/TCP reads:
 # stalls last about 205 ms, clean cells 1 to 5 ms.
 STALL_P99_NS = 50_000_000
@@ -1408,10 +1431,9 @@ def run_case(controller, job, api_module):
                 # Once per session, in the middle of its first cell.
                 receipt.setdefault("off_cpu", {})[result.parent.name] = hosts.call(
                     -1, "off_cpu", delay=5, seconds=1, timeout=300)
-            if measuring(result) and (job.get("prove_resident")
-                                      or session_of(result).get("device_reads")):
-                sample_resident(result, len(cells_so_far(result)),
-                                device_only=not job.get("prove_resident"))
+            resident = job.get("prove_resident") and not session_of(result).get("diagnostics")
+            if measuring(result) and (resident or session_of(result).get("device_reads")):
+                sample_resident(result, len(cells_so_far(result)), device_only=not resident)
             judge_activity(result)
             if result not in rows_started and measuring(result):
                 rows_started.add(result)
@@ -1498,6 +1520,7 @@ def run_case(controller, job, api_module):
         worker_scores = {}
         variant_scores = {}
         link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
+        queue_rates = {}
         link_rings = {}
 
         def data_files():
@@ -1535,6 +1558,15 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: no queueing arm is 10% above the "
                           f"image's: {again['queues']} is not run", flush=True)
                     continue
+            if again.get("queue_pick"):
+                if "queue_choice" not in receipt:
+                    receipt["queue_choice"] = queue_choice(queue_rates)
+                    print(f"store-trial {job['case_id']}: read queues {receipt['queue_choice']}",
+                          flush=True)
+                chosen = receipt["queue_choice"]["chosen"]
+                again = {**again, "archive_io_queues": chosen,
+                         # A session named by its queue count is named by this one.
+                         "queues": chosen if isinstance(again["queues"], int) else again["queues"]}
             if again.get("window_pick"):
                 receipt["window"] = job["window"]
                 again = {**again, "remote_overrides": {
@@ -1688,7 +1720,7 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = (
                     "the store held more than its plan: " + "; ".join(over))
                 found = [{**cell, "memory_over_plan": True} for cell in found]
-            if job.get("prove_resident") and found:
+            if job.get("prove_resident") and found and "diagnostics" not in again:
                 # The session whose cells these are: a retry has its own directory.
                 result = list(samples)[-1] if samples else None
                 if result is not None:
@@ -1742,6 +1774,10 @@ def run_case(controller, job, api_module):
                     if line.startswith(("lookup_mcs_count", "wal_mmap_bytes"))]
             if wanted := again.get("client_link_after"):
                 hosts.call(-1, "link", role="link", **wanted)
+            if "queue_arm" in again and found and sound:
+                count = again["queue_arm"]
+                queue_rates[count] = rates_by_cell(found, f"q{count}")
+                receipt.setdefault("queue_rates", {})[count] = queue_rates[count]
             if "link_arm" in again and found and sound:
                 arm = again["link_arm"]
                 link_rates[arm], link_settings[arm] = rates_by_cell(found, arm), again["server_link"]
