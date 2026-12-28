@@ -912,6 +912,40 @@ store_trial_max.add_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of, RELOCATION
                           NET_FIELDS, pinned_cells, NET_CLIENT_CPUS)
 
 
+# The single-node maximum fleet's long write, as long as the distributed one.
+SINGLE_LONG_SECONDS = 1800
+
+
+def _single_max():
+    """The single-node engine's maximum fleet on one z4m-highmem-48 (Main): the
+    16 and 64 KiB rows with the client on the small machine's processors and the
+    overwrite with relocation free to reclaim all it can, a 30 min write at
+    4 KiB with the cleanup of the distributed main row, and last the maximum
+    case on every processor (Zipfian loads, ladders, latency, restart)."""
+    large = tuple((label, store, keys, cells,
+                   {**extra, "client_cpus": NET_CLIENT_CPUS, "reclaim_last": 100}, more)
+                  for label, store, keys, cells, extra, more in CUSTOM_CASES["single-large"][1]())
+    long_write = {**store_trial._cell("write", 64, SINGLE_LONG_SECONDS),
+                  "name": f"write-c64-{SINGLE_LONG_SECONDS}s"}
+    sustained = (("tidehunter-single-long", "tidehunter-single",
+                  keys_of("tidehunter-single", 4096), [long_write],
+                  {"value_size": 4096, "client_cpus": NET_CLIENT_CPUS,
+                   "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                  "after_cells": 0}}, ()),)
+    maximum = tuple((label, store, keys, cells, {**extra, "value_size": 4096}, more)
+                    for label, store, keys, cells, extra, more
+                    in CUSTOM_CASES["max-tidehunter-single"][1]())
+    return large + sustained + maximum
+
+
+CUSTOM_CASES["single-max"] = (LARGE_SIZES[0], _single_max)
+# Its second machine is idle: the small one (`fleet_roles`).
+CUSTOM_FLEET_FIELDS["single-max"] = {
+    "hosts": FLEET_VMS["single"], "owners": 1, "backend": "native",
+    "machine": NET_CLIENT_MACHINE, "storage_machine": "z4m-highmem-16",
+    "reservation_hours": MAX_FLEET_HOURS}
+
+
 # The big client is the baseline of 16 and 64 KiB (Main). What no other fleet
 # measures on it are further cases of maximum fleets, on fills of their own,
 # with no loads.
@@ -1302,7 +1336,7 @@ CUSTOM_CASES["tidehunter-large-tuned"] = CUSTOM_CASES["tidehunter-large"]
 HOLD_BEFORE_FILL_SECONDS = 600
 HELD_FLEETS = ("tidehunter-final", "tidehunter-tcp", "tidehunter-large-tuned",
                "tidehunter-large-net", "tidehunter-1k", "tidehunter-memory", "max-tidehunter",
-               "max-tidehunter-tcp")
+               "max-tidehunter-tcp", "single-max")
 
 
 def held(name, jobs):

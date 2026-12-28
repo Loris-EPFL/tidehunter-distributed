@@ -104,7 +104,7 @@ def backend(job, options, revision, directory, call_timeout_ms):
     reopened = store_trial_case.requeued_options(options, directory, None)
     found = store_trial_case.client_config(job, reopened, revision, 3600)["backend"]
     kind = store_trial.STORES[job["store"]]["kind"]
-    if kind != "tidehunter":
+    if kind not in ("tidehunter", "single"):
         found["options"] = {**found["options"], "request_timeout_ms": call_timeout_ms}
     if kind in ("kvrocks", "garnet"):
         # The asynchronous client: a call on a dead server holds no connection
@@ -300,7 +300,7 @@ class Test:
     def launch(self, run):
         """The prefix of the application's command: TideHunter's holds the index
         and runs in the client's memory limit."""
-        if self.kind != "tidehunter" or self.controller.local_mode is not None:
+        if self.kind not in ("tidehunter", "single") or self.controller.local_mode is not None:
             return []
         found = self.hosts.call(-1, "writes_memory")
         if "limit_mib" not in found:
@@ -634,11 +634,12 @@ def restart_kill(request):
             **({"command": command} if command else {})}
 
 
-def status(tests):
-    """`complete` only if both tests ran and each checked the acknowledged keys."""
+def status(tests, names=TESTS):
+    """`complete` only if every test of `names` ran and each checked the
+    acknowledged keys."""
     missing = [f"{name}: {test.get('error', 'no check of the keys')}"
-               for name, test in zip(TESTS, tests) if "error" in test or "verify" not in test]
-    missing += [f"{name}: not run" for name in TESTS[len(tests):]]
+               for name, test in zip(names, tests) if "error" in test or "verify" not in test]
+    missing += [f"{name}: not run" for name in names[len(tests):]]
     return f"INCOMPLETE: {'; '.join(missing)}"[:1000] if missing else "complete"
 
 
@@ -649,9 +650,11 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
     receipt["restart_test"] = report
     try:
         report["settings"] = chosen = settings(job)
-        if store_trial.STORES[job["store"]]["kind"] == "single":
-            raise ValueError("the single-node engine has no server to restart")
-        for number in range(len(TESTS)):
+        # The single-node engine has no server beside the application: only the
+        # application is killed.
+        numbers = ((1,) if store_trial.STORES[job["store"]]["kind"] == "single"
+                   else tuple(range(len(TESTS))))
+        for number in numbers:
             if controller.local_mode is None and controller.remaining() < TEST_SECONDS:
                 report["skipped"] = f"{TESTS[number]}: {controller.remaining():.0f} s are left"
                 break
@@ -694,6 +697,6 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
     except Exception as error:  # noqa: BLE001 - kept with the case
         report["error"] = f"{type(error).__name__}: {error}"[:4000]
         print(f"store-trial {job['case_id']}: restart test failed: {report['error']}", flush=True)
-    report["status"] = status(report["tests"])
+    report["status"] = status(report["tests"], [TESTS[number] for number in numbers])
     if report["status"] != "complete":
         print(f"store-trial {job['case_id']}: restart test {report['status']}", flush=True)

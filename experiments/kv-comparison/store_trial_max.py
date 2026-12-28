@@ -620,11 +620,10 @@ class MaxRun:
         if settings.keys() & {"seconds", "fixed_seconds", "common_rates"} and "test_limits" not in job:
             raise ValueError("only a rehearsal changes the cells")
         kind = store_trial.STORES[job["store"]]["kind"]
-        if kind == "single":
-            raise ValueError("the single-node engine has no client to add")
         if job.get("clients", 1) != 1:
             raise ValueError("the loads run on one application machine")
-        self.processes = 1 if kind == "tidehunter" else PROCESSES
+        # TideHunter's client is one process; the single-node engine is in it.
+        self.processes = 1 if kind in ("tidehunter", "single") else PROCESSES
         self.controller, self.job, self.hosts, self.options = controller, job, hosts, options
         self.directory, self.api, self.receipt = directory, api_module, receipt
         self.judge_memory, self.before_writes, self.kind = judge_memory, before_writes, kind
@@ -751,11 +750,12 @@ class MaxRun:
         if self.kind == "tidehunter":
             # Queue pairs need contiguous memory on the owners.
             self.hosts.servers_call("compact")
-            if self.controller.local_mode is None:
-                launch = ["systemd-run", "--scope", "--quiet", "--collect",
-                          f"--unit={store_trial_case.client_scope(self.job, directory)}",
-                          "--property", f"MemoryMax={self.job['coordinator_memory_mib']}M",
-                          "--property", "MemorySwapMax=0"]
+        if self.kind in ("tidehunter", "single") and self.controller.local_mode is None:
+            # No CPU limit: the maximum is measured on every processor.
+            launch = ["systemd-run", "--scope", "--quiet", "--collect",
+                      f"--unit={store_trial_case.client_scope(self.job, directory)}",
+                      "--property", f"MemoryMax={self.job['coordinator_memory_mib']}M",
+                      "--property", "MemorySwapMax=0"]
         session = Session(machines,
                           [split(config, index, self.processes) for index in range(self.processes)],
                           directory, self.api.environment(self.controller.config), launch,
@@ -857,7 +857,7 @@ class MaxRun:
     def _start_writes(self, directory):
         """TideHunter's writes take the machine's memory, and relocation runs
         beside them where the case plans it."""
-        if self.kind != "tidehunter":
+        if self.kind not in ("tidehunter", "single"):
             return
         self.before_writes(directory / "result")
         if self.job.get("relocation"):
@@ -930,6 +930,7 @@ CASES = {
     "tikv": ("tikv", {"preload_batch": None, "settings_override": {"server.grpc-concurrency": 12}}),
     "tidehunter": ("tidehunter", {}),
     "tidehunter-tcp": ("tidehunter-tcp", {"client_link": {"nvme_tcp_wq_unbound": True}}),
+    "tidehunter-single": ("tidehunter-single", {}),
 }
 # TideHunter's client is one process. Its cases run the Zipfian loads with the
 # other parts, and the ladders and the latency at an offered rate (512 callers)
@@ -961,7 +962,9 @@ def ladder_run(controller, job, hosts, options, directory, api_module, receipt, 
     Returns the run and the `CaseError` that ended it, if any: the recovery
     test runs on restarted owners all the same."""
     pending, failed = job.get("ladder_pending"), None
-    if not pending:
+    # The single-node engine has no owners and no batches to them.
+    remote = store_trial.STORES[job["store"]]["kind"] != "single"
+    if remote and not pending:
         try:
             pending = check()
         except (CaseError, api_module.SafetyError, api_module.InfrastructureError):
@@ -974,11 +977,13 @@ def ladder_run(controller, job, hosts, options, directory, api_module, receipt, 
     settings.update(job["ladders"])
     settings.pop("loads", None)
     settings["loads"] = job["ladders"].get("loads")
-    settings["remote_overrides"] = {**settings.get("remote_overrides", {}),
-                                    "max_pending_batches": pending}
+    if remote:
+        settings["remote_overrides"] = {**settings.get("remote_overrides", {}),
+                                        "max_pending_batches": pending}
     run = MaxRun(controller, {**job, "max_throughput": settings}, hosts, options, directory,
                  api_module, receipt, judge_memory, before_writes, name="ladders")
-    run.report["max_pending_batches"] = pending
+    if remote:
+        run.report["max_pending_batches"] = pending
     if failed:
         run.report["errors"].append(f"the check of 128 against 512 failed, {pending} taken: {failed}")
     try:
@@ -1006,7 +1011,7 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
         pinned = pinned_cells(store)
         session = {"archive_io_queues": None, "queues": "pinned", "client_cpus": pinned_cpus,
                    "cells": pinned}
-        if store_trial.STORES[store]["kind"] == "tidehunter":
+        if store_trial.STORES[store]["kind"] in ("tidehunter", "single"):
             # Relocation runs beside the writes, as in the 4 KiB matrix.
             session["relocation"] = {
                 "interval_seconds": relocation_interval_seconds,
@@ -1037,7 +1042,7 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
 
         def build(name=name, store=store, fields=fields):
             extra = {**added(store), "no_planned_cells": True, **fields}
-            if store_trial.STORES[store]["kind"] == "tidehunter":
+            if store_trial.STORES[store]["kind"] in ("tidehunter", "single"):
                 extra["relocation"] = {"interval_seconds": relocation_interval_seconds,
                                        "after_cells": NO_RELOCATION_BY_THE_CASE}
                 extra.update(TIDEHUNTER_PARTS)

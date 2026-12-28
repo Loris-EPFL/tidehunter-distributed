@@ -35,7 +35,10 @@ def machine_types(spec, application_type=None):
     hosts = spec.get('owner_hosts', 5) + 1
     extra = application_hosts(spec) - 1
     storage = hosts - 1 - extra
-    if (extra or storage_type != application) and storage < 2:
+    # The single-node engine's fleet has no storage role: its second machine
+    # only proves the fabric and may be a smaller one.
+    single = spec.get('owner_hosts') == 1 and 'native' in spec.get('backends', ())
+    if (extra or storage_type != application) and storage < 2 and (extra or not single):
         raise ValueError('a role-typed or two-client fleet needs two storage hosts or more')
     for machine in (application, storage_type):
         if machine not in LOCAL_SSD_COUNTS:
