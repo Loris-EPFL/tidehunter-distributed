@@ -1508,6 +1508,11 @@ def custom_jobs(selection, name):
         if name in ("tidehunter-1k", "tidehunter-1k-rest"):
             # 256 dirty keys a cell bound the index's unflushed versions.
             job["engine_override"] = {"max_dirty_keys": 256}
+        if name == "tidehunter-1k-rest":
+            # An index flush of every cell at the client's limit stalls its lease
+            # renewal for seconds: a 30 s lease rides it out (Main, 28 Dec). No
+            # effect on a put; only a takeover may wait that long.
+            job["remote_overrides"] = {"coordinator_lease_ms": 30_000}
         if (PICKED_TCP_ARCHIVE_IO_QUEUES and store == "tidehunter-tcp"
                 and name in ("max-tidehunter-tcp", "tidehunter-large-net")):
             job["archive_io_queues"] = PICKED_TCP_ARCHIVE_IO_QUEUES

@@ -1264,9 +1264,9 @@ def run_case(controller, job, api_module):
         if job.get("default_rewrite"):
             import store_trial_rewrite
             store_trial_rewrite.admit(job, hosts, options, api_module, receipt)
-        if queues := job.get("archive_io_queues"):
-            # Every session without a count of its own reads with this one.
-            options = final_options(options, {"archive_io_queues": queues})
+        # A case's own remote settings, and the archive queues of every session
+        # without a count of its own, from the fill on.
+        options = final_options(options, job)
         geometry = []
 
         def observe_queues():
