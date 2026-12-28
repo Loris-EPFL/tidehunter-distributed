@@ -16,6 +16,7 @@ case: its cells were checked before.
 import json
 import math
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -587,6 +588,15 @@ def restart_local_owner(mode, case, index):
             "target": f"owner {index}"}
 
 
+def keep_owner_state(mode, case, turn):
+    """The owners' directories as a kill that lost writes left them (rehearsal
+    only), beside the fixture, which the next case removes: they show whether
+    the missing version reached an owner."""
+    shutil.copytree(mode.fixture / "cells" / case,
+                    mode.fixture.parent / "losses" / f"{case}-{turn:02d}",
+                    ignore=shutil.ignore_patterns("tls"))
+
+
 def unit_state(unit):
     shown = subprocess.run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "MainPID"],
                            check=True, capture_output=True, text=True, timeout=30).stdout
@@ -685,6 +695,12 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
                 if log.is_file():
                     test.record["acknowledged_writes"] = log.stat().st_size // 24
                     log.unlink()
+                found = test.record.get("verify") or {}
+                if chosen["kills"] and any(found.get(kind) for kind in ("old", "missing", "wrong")):
+                    try:
+                        keep_owner_state(controller.local_mode, job["case_id"], turn)
+                    except OSError as error:
+                        test.note(f"the owners' directories were not kept: {error}"[:300])
                 if number == 0 and test.kind != "tidehunter":
                     try:
                         hosts.call(SERVER, "diagnose", timeout=300)
