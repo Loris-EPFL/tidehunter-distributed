@@ -379,7 +379,6 @@ impl LiveConnectionRegistry {
                 controller_root: self.inner.controller_root.clone(),
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: self.inner.udev_queue.clone(),
-                keep_alive_tmo: self.inner.keep_alive_tmo,
                 disks: Mutex::default(),
                 inline: InlineGate::new(self.inner.write_capped.clone()),
                 hooks: Default::default(),

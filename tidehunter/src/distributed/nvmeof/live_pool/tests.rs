@@ -78,7 +78,6 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
             access: LiveNamespaceAccess::ReadWrite,
         },
         pin: Arc::new(()),
-        instance: 0,
         resolver: local_resolver(dir),
         namespaces: Mutex::new(HashMap::new()),
         fixture: Default::default(),

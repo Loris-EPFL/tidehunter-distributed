@@ -393,10 +393,7 @@ impl LiveControllerPool {
                 // Idle controllers make room, one at a time, if together they
                 // hold enough: otherwise none is disconnected for nothing.
                 let idle = idle_resource_usage(state);
-                let busy = (
-                    used.0.saturating_sub(idle.0),
-                    used.1.saturating_sub(idle.1),
-                );
+                let busy = (used.0.saturating_sub(idle.0), used.1.saturating_sub(idle.1));
                 if budget.fits(add_resources(busy, requested))
                     && let Some(victim) = idle_lru(state)
                 {
@@ -434,7 +431,6 @@ impl LiveControllerPool {
                 let lease = Arc::new(LiveControllerLease {
                     binding,
                     pin: Arc::new(()),
-                    instance: controller.instance(),
                     resolver: controller.resolver(),
                     namespaces: Mutex::new(HashMap::new()),
                     fixture: self.fixture.lease(target)?,

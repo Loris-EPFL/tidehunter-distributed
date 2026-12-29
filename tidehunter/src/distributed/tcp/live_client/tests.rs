@@ -27,7 +27,7 @@ fn io_timings_use_retired_cq_and_submission_counts() {
         ..LiveIoStats::default()
     };
     record_write_io(&counters, &stats, &second);
-    let counts = metrics.snapshot().counts;
+    let counts = metrics.counts();
     assert_eq!(
         (counts.completed_write_ops, counts.completed_write_bytes),
         (2, 8192)
@@ -75,7 +75,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
         }
         record_write_io(&counters, &before, &io.stats());
     }
-    let counts = metrics.snapshot().counts;
+    let counts = metrics.counts();
     assert_eq!(
         (counts.completed_write_ops, counts.completed_write_bytes),
         (2, 8192)

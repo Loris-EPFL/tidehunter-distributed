@@ -363,7 +363,7 @@ fn write_counters(
     syncer_before: Option<u64>,
 ) -> Value {
     let now = f.owner_stats();
-    let mut counts = delta(f.live.snapshot().counts, before);
+    let mut counts = delta(f.live.counts(), before);
     counts["frames"] = counts["leased_frames"].clone();
     counts["owner_explicit_persistence_barriers"] =
         json!(now.persistence_barriers - owner.persistence_barriers);
@@ -447,7 +447,7 @@ fn run_write(
     let db = ConcurrentRemoteDatabase::new(fixture.open(arm)).unwrap();
     let value: Bytes = vec![0x5a; size].into();
     let (_, _warm_elapsed) = write_phase(&db, writers, 0, 512, &value);
-    let before = fixture.live.snapshot().counts;
+    let before = fixture.live.counts();
     let owner = fixture.owner_stats();
     let syncer_before = fixture.owner_syncer_calls();
     let full_count = if size == 1024 { 4096 } else { 1024 };
@@ -908,7 +908,7 @@ fn small_put_multiowner_workstation() {
             "mean_api_inflight": samples.iter().map(|n| *n as u128).sum::<u128>() as f64 / elapsed.as_nanos() as f64,
             "p50_ns": quantile(50, 100), "p99_ns": quantile(99, 100),
             "p999_ns": quantile(999, 1000), "api_ns": samples,
-            "live": live.snapshot().counts, "counters": counters,
+            "live": live.counts(), "counters": counters,
             "scope": "one workstation; four owners; mTLS control; local-file io_uring; FUA; not remote hardware decision data"
         });
         fs::write(
@@ -1155,7 +1155,7 @@ fn overhead_case(
     let idle_before = probe.sample();
     thread::sleep(idle);
     let idle_after = probe.sample();
-    let live_before = live.snapshot().counts;
+    let live_before = live.counts();
     let owners_before = owner_sample(&fixture.nodes);
     let threads_before = thread_writes();
     let prewrite_bytes = || -> u64 {
@@ -1173,7 +1173,7 @@ fn overhead_case(
     let disk_before = probe.sample();
     let (samples, elapsed) = write_phase(&db, writers, warmup, calls, &value);
     let disk_end = probe.sample();
-    let live_end = live.snapshot().counts;
+    let live_end = live.counts();
     let owners_end = owner_sample(&fixture.nodes);
     // Deferred background persistence and journal work after the API window.
     thread::sleep(idle);
@@ -1351,7 +1351,7 @@ fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     let value: Bytes = vec![0x5a; 512].into();
     db.write_batch(vec![put(0, &value)]).unwrap();
-    let counts = live.snapshot().counts;
+    let counts = live.counts();
     assert_eq!(counts.leased_frames, 1);
     assert_eq!(counts.leased_frame_batches, 1);
     assert_eq!(counts.leased_deferred_submits, 0);

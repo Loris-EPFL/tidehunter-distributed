@@ -303,7 +303,6 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
             access: LiveNamespaceAccess::ReadWrite,
         },
         pin: Arc::new(()),
-        instance: 0,
         resolver: local_resolver(dir.path()),
         namespaces: Mutex::new(HashMap::new()),
         fixture: Default::default(),

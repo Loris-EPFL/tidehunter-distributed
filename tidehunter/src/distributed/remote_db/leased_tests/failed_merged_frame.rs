@@ -21,8 +21,8 @@ fn leased_worker_failed_merged_frame_marks_every_command_unknown() {
             assert_eq!(error.uncertain_version, Some(batch.version()));
         }
         drop(worker);
-        assert_eq!(fixture.metrics.snapshot().counts.unknown_writes, 1);
-        assert_eq!(fixture.metrics.snapshot().counts.leased_write_samples, 0);
+        assert_eq!(fixture.metrics.counts().unknown_writes, 1);
+        assert_eq!(fixture.metrics.counts().leased_write_samples, 0);
         // Acquire observes the failure of the one merged frame.
         assert!(failure.load(Ordering::Acquire));
     }

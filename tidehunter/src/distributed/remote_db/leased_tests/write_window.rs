@@ -79,7 +79,7 @@ fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
     for reply in [first, second, third] {
         assert_eq!(receive(reply).len(), 1, "every batch gets its receipt");
     }
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_frames, 2,
         "the two withheld batches release in one merged frame"
@@ -126,7 +126,7 @@ fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
     worker.client.lock().leased_test_release_held();
     assert_eq!(receive(first).len(), 1);
     assert_eq!(receive(second).len(), 1);
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(counts.leased_frames, 2, "both big frames release");
     assert_eq!(
         counts.leased_pages, 3,
@@ -236,7 +236,7 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
         initial_start.is_some() && final_start != initial_start,
         "the extent rolled over: initial={initial_start:?} final={final_start:?}"
     );
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert!(
         counts.leased_frames >= 1 && counts.leased_frames <= 6,
         "all six batches released in one or more frames"
@@ -284,7 +284,7 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
         assert_eq!(receive(withheld).len(), 1);
         drop(worker);
         assert!(!failure.load(Ordering::Acquire));
-        let counts = fixture.metrics.snapshot().counts;
+        let counts = fixture.metrics.counts();
         assert_eq!(counts.leased_frames, 2, "both batches released");
         assert_eq!(
             counts.leased_skip_markers, 1,

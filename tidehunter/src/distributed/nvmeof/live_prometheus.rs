@@ -1,12 +1,13 @@
 //! Pull-only aggregate live NVMe metrics. Namespace identities are evidence,
 //! never metric labels. CQ time includes the kernel, fabric, target and storage.
+use super::LiveTargetStats;
 use super::live_metrics::{
-    FRAME_BATCH_BUCKETS, FRAME_LAST_BLOCK_BUCKETS, FRAME_MEMBER_BUCKETS, LiveNvmeMetrics,
-    LiveNvmeStats,
+    FRAME_BATCH_BUCKETS, FRAME_LAST_BLOCK_BUCKETS, FRAME_MEMBER_BUCKETS, LiveNvmeCounts,
+    LiveNvmeMetrics,
 };
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Counter, Gauge, Metric, MetricFamily, MetricType};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -78,8 +79,10 @@ fn inline_fields() -> [(&'static str, u64, bool, &'static str); 3] {
     ]
 }
 
-fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
-    let c = s.counts;
+fn fields(
+    c: LiveNvmeCounts,
+    targets: &BTreeMap<u32, LiveTargetStats>,
+) -> Vec<(&'static str, u64, bool, &'static str)> {
     let mut values = vec![
         (
             "lease_exchanges_total",
@@ -743,12 +746,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Released block-layout leased frames by last-block fill bucket",
         ));
     }
-    // Each evidence entry contains cumulative per-owner counters. Use only the
-    // latest snapshot per partition, not the sum of overlapping snapshots.
-    let mut latest = HashMap::new();
-    for fence in &s.fences {
-        latest.insert(fence.partition, &fence.target);
-    }
     let mut namespace = 0u64;
     let mut drains = 0u64;
     let mut fences = 0u64;
@@ -758,7 +755,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     let mut write_protect_seconds = 0u64;
     let mut errors = 0u64;
     let mut fixtures = 0u64;
-    for target in latest.values() {
+    for target in targets.values() {
         if target.fixture_only {
             fixtures += 1;
             continue;
@@ -775,7 +772,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     values.extend([
         (
             "target_observed_partitions",
-            latest.len() as u64,
+            targets.len() as u64,
             true,
             "Partitions represented by recorded fence evidence",
         ),
@@ -834,18 +831,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Errors at latest recorded kernel target snapshots",
         ),
         (
-            "route_evidence_dropped_total",
-            s.route_evidence_dropped,
-            false,
-            "Route evidence entries dropped due to bounded capacity",
-        ),
-        (
-            "fence_evidence_dropped_total",
-            s.fence_evidence_dropped,
-            false,
-            "Fence evidence entries dropped due to bounded capacity",
-        ),
-        (
             "namespace_watch_degraded_total",
             crate::distributed::nvmeof::live_connect::namespace_watch_degraded_total(),
             false,
@@ -873,7 +858,7 @@ impl Collector for LiveCollector {
         self.descs
             .iter()
             .zip(
-                fields(&self.metrics.snapshot())
+                fields(self.metrics.counts(), &self.metrics.targets())
                     .into_iter()
                     .chain(inline_fields()),
             )
@@ -909,7 +894,7 @@ pub(crate) fn register(
     registry: &prometheus::Registry,
     metrics: Arc<LiveNvmeMetrics>,
 ) -> Result<(), prometheus::Error> {
-    let descs = fields(&LiveNvmeStats::default())
+    let descs = fields(LiveNvmeCounts::default(), &BTreeMap::new())
         .into_iter()
         .chain(inline_fields())
         .map(|(name, _, _, help)| {

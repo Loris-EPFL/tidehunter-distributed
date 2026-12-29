@@ -231,7 +231,6 @@ fn namespace_resolver_fixture(
             watch: namespace_watch,
             binding_file: None,
         },
-        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
     };

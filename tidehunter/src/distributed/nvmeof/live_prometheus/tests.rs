@@ -1,6 +1,6 @@
 use super::*;
 use crate::distributed::nvmeof::LiveTargetStats;
-use crate::distributed::nvmeof::live_metrics::{LiveFenceEvidence, LiveTimingStage};
+use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 
 /// Dashboards and alerts name these series: a name, type or help text changes
 /// only together with this list.
@@ -76,16 +76,15 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         producer.record_leased_write_failure(outcome);
     }
     for (partition, drains, fixture) in [(2, 1, false), (2, 3, false), (3, 9, true)] {
-        metrics.record_fence(LiveFenceEvidence {
+        metrics.record_fence(
             partition,
-            authority_epoch: 1,
-            target: LiveTargetStats {
+            LiveTargetStats {
                 fixture_only: fixture,
                 disable_drain_successes: drains,
                 write_protect_successes: drains,
                 ..Default::default()
             },
-        });
+        );
     }
     let registry = prometheus::Registry::new();
     register(&registry, metrics).unwrap();

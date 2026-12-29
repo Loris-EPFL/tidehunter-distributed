@@ -61,8 +61,7 @@ fn parallel_writes_publish_settle_and_drain() {
         .live_metrics
         .as_ref()
         .expect("the open registers the live metrics")
-        .snapshot()
-        .counts;
+        .counts();
     assert!(
         counts.parallel_publish_one_samples >= 1,
         "sequence 0 of {writes} writes samples its publish time: {}",
@@ -424,13 +423,11 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let before = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
         .parallel_tracker_lag_samples;
     thread::sleep(Duration::from_millis(50));
     let after = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
         .parallel_tracker_lag_samples;
     assert_eq!(
         after, before,
@@ -444,7 +441,6 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let woken = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
         .parallel_tracker_lag_samples;
     assert_eq!(woken, before, "a write above the hole woke the tracker");
     // Release the hole and clean up.

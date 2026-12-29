@@ -88,7 +88,7 @@ fn a_recorded_frame_moves_every_counter_and_bucket() {
         let producer = metrics.register().unwrap();
         producer.record_leased_frame(4096, 3);
         producer.record_leased_frame_evidence(1000, 800, 5, 3, last_block_fill);
-        metrics.snapshot().counts
+        metrics.counts()
     };
     let block = record(Some(1000));
     assert_eq!(block.leased_frames, 1, "one frame is recorded");
@@ -150,7 +150,7 @@ fn leased_worker_waits_sum_across_producers() {
     first.record_leased_worker_wait(false);
     first.record_leased_worker_wait(true);
     second.record_leased_worker_wait(true);
-    let counts = metrics.snapshot().counts;
+    let counts = metrics.counts();
     assert_eq!(counts.leased_worker_waits, 3);
     assert_eq!(counts.leased_worker_wait_timeouts, 2);
 }

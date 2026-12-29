@@ -94,7 +94,7 @@ fn extent_bytes(path: &std::path::Path, start: u64, end: u64, segment_bytes: u64
 }
 
 fn counters(fixture: &Fixture) -> crate::distributed::nvmeof::live_metrics::LiveNvmeCounts {
-    fixture.metrics.snapshot().counts
+    fixture.metrics.counts()
 }
 
 /// Frames release on their own completion, so pair each released receipt with

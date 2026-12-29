@@ -27,7 +27,7 @@ struct Scenario {
 
 impl Scenario {
     fn counters(&self) -> crate::distributed::nvmeof::live_metrics::LiveNvmeCounts {
-        self.fixture.metrics.snapshot().counts
+        self.fixture.metrics.counts()
     }
 
     fn marker_bytes(&self) -> Vec<u8> {

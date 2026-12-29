@@ -11,9 +11,7 @@ use super::live_control::local_fixture;
 use super::{Client, TcpError, controller_teardown_deadline, namespace_open_error};
 use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
 use crate::distributed::nvmeof::live_io::ReadIoDelta;
-use crate::distributed::nvmeof::live_metrics::{
-    LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
-};
+use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveTimingStage};
 use crate::distributed::nvmeof::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LivePoolAcquisition};
 use crate::distributed::nvmeof::live_storage::{

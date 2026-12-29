@@ -4,7 +4,6 @@ use super::live_connect::{
     DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget, LiveConnectionRegistry,
     LiveController, LiveNamespaceResolver, run_side_by_side,
 };
-use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
 use super::{LiveQueueGeometry, NvmeofTransport};
 use std::collections::HashMap;
@@ -84,7 +83,6 @@ type LeaseNamespaces = HashMap<(u32, bool), (Arc<LiveNamespace>, LiveNamespaceBi
 pub struct LiveControllerLease {
     binding: LiveNamespaceBinding,
     pin: Arc<()>,
-    instance: u32,
     resolver: Arc<LiveNamespaceResolver>,
     // Cold-path lock only, never held while a member is resolved or opened.
     // In-flight reads hold an Arc and never take this lock.

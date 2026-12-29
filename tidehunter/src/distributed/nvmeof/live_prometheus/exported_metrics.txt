@@ -37,7 +37,6 @@ tidehunter_nvmeof_live_extent_switch_seconds_total	counter	Leased extent switch 
 tidehunter_nvmeof_live_extent_switch_waits_total	counter	Extent switches waiting for lease-ahead
 tidehunter_nvmeof_live_extents_leased_total	counter	Leased WAL extents
 tidehunter_nvmeof_live_failed_write_ops_total	counter	Negative terminal write CQEs including retirement after a timeout
-tidehunter_nvmeof_live_fence_evidence_dropped_total	counter	Fence evidence entries dropped due to bounded capacity
 tidehunter_nvmeof_live_grant_evictions_total	counter	Steady-state cached subsystem grants evicted by the per-lane grant capacity
 tidehunter_nvmeof_live_grant_misses_total	counter	Live reads that had to resolve and open a file grant
 tidehunter_nvmeof_live_inline_16k_proven_controllers_total	counter	Writable RDMA controllers that proved in-capsule writes of 16 KiB
@@ -136,7 +135,6 @@ tidehunter_nvmeof_live_resume_failed_step_probe_total	counter	Write-resume attem
 tidehunter_nvmeof_live_resume_failed_step_reopen_total	counter	Write-resume attempts that failed in the detached-queue reopen
 tidehunter_nvmeof_live_resume_failed_step_session_total	counter	Write-resume attempts that failed in the session rebuild
 tidehunter_nvmeof_live_resume_refused_total	counter	Write resumes refused by a decision check or by the budget
-tidehunter_nvmeof_live_route_evidence_dropped_total	counter	Route evidence entries dropped due to bounded capacity
 tidehunter_nvmeof_live_short_write_bytes_total	counter	Bytes reported by short write CQEs; not acknowledged bytes
 tidehunter_nvmeof_live_short_write_ops_total	counter	Short terminal write CQEs including retirement after a timeout
 tidehunter_nvmeof_live_submit_samples_total	counter	Timing samples; zero means unavailable

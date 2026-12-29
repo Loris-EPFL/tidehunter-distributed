@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::distributed::hybrid::region::HybridControlRegion;
-use crate::distributed::nvmeof::live_metrics::{LiveFenceEvidence, LiveNvmeMetrics};
+use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::tcp::FencePrepareReport;
 
 /// What the owners answered to the fence of a new generation.
@@ -119,13 +119,12 @@ pub(super) fn reserve_and_fence(
                 ),
             })
             .collect();
-        metrics.record_fence(LiveFenceEvidence {
+        metrics.record_fence(
             partition,
-            authority_epoch: epoch,
-            target: client
+            client
                 .live_target_stats()
                 .map_err(LocalDbError::component)?,
-        });
+        );
         let report = status.fence_prepare.clone();
         Ok(Ok((history, unused, tails, (report, status))))
     })?;

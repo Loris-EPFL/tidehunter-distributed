@@ -1,19 +1,6 @@
 use super::*;
 
 impl LiveNamespaceResolver {
-    /// What the connect-time geometry check observed on this controller. `None`
-    /// before that check, so a fixture controller never reports a geometry.
-    pub(crate) fn evidence(&self) -> Option<LiveControllerEvidence> {
-        let (queue_count, sqsize) = *self.queue.get()?;
-        Some(LiveControllerEvidence {
-            queue_count,
-            sqsize,
-            keep_alive_tmo: self.keep_alive_tmo,
-            sysfs_device: self.device,
-            sysfs_inode: self.inode,
-        })
-    }
-
     /// Whether the pinned controller is verifiably not live: its state file is
     /// not `live`, its sysfs entry vanished or was reused, or its pinned
     /// directory is gone. A controller the kernel is still deleting counts as

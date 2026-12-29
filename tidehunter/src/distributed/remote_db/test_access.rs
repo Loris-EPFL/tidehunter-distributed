@@ -69,11 +69,11 @@ impl RemoteDatabase {
 
     pub(crate) fn live_nvmeof_stats(
         &self,
-    ) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
+    ) -> Option<super::super::nvmeof::live_metrics::LiveNvmeCounts> {
         self.core
             .live_metrics
             .as_ref()
-            .map(|metrics| metrics.snapshot())
+            .map(|metrics| metrics.counts())
     }
 
     /// Write one batch and wait for its publication. Each call is a new write:

@@ -2,17 +2,13 @@
 //! while operations run; benchmark phase deltas must be taken after quiescence.
 //! Only connection setup and evidence collection take registry locks.
 use super::LiveTargetStats;
-use super::NvmeofTransport;
 use crate::distributed::group::LIVE_BLOCK_SIZE;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_PRODUCERS: usize = 1 << 20;
-const MAX_ROUTES: usize = 1024;
-const MAX_FENCES: usize = 1024;
 
 /// Buckets of `LiveNvmeCounts::leased_frame_member_buckets`: 1, 2, 3-4, 5-8,
 /// 9-16, 17-32, 33-64, 65-128, 129-256, 257-512, >512 members.
@@ -24,70 +20,12 @@ pub(super) const FRAME_BATCH_BUCKETS: usize = 6;
 /// multiple, then 1..=512, 513..=1024, ..., 3585..=4095 bytes.
 pub(super) const FRAME_LAST_BLOCK_BUCKETS: usize = 9;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LiveNamespaceIdentity {
-    pub namespace_path: PathBuf,
-    pub controller_instance: u32,
-    pub nqn: String,
-    pub uuid: [u8; 16],
-    pub nsid: u32,
-    pub bytes: u64,
-    pub block_size: u32,
-    /// What the connect-time geometry check read from the controller. `None`
-    /// for a local-file fixture that has no kernel controller.
-    #[serde(default)]
-    pub(crate) controller: Option<LiveControllerEvidence>,
-}
-
-/// Sysfs facts of one connected controller, recorded after its queue geometry
-/// was verified. The sysfs device is shared by every sysfs entry: only the
-/// pair of device and inode names one controller directory.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct LiveControllerEvidence {
-    pub(crate) queue_count: u32,
-    pub(crate) sqsize: u32,
-    /// The keep-alive timeout the connect requested, in seconds.
-    #[serde(default)]
-    pub(crate) keep_alive_tmo: u32,
-    pub(crate) sysfs_device: u64,
-    pub(crate) sysfs_inode: u64,
-}
-
-/// Native member identity from an authenticated writable reservation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LiveWriterRoute {
-    pub epoch: u64,
-    pub file_index: u64,
-    #[serde(default)]
-    pub file_identity: Option<super::live_target::LiveFileIdentity>,
-}
-
-/// Record only after opening and verifying the actual kernel namespace.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LiveRouteEvidence {
-    pub transport: NvmeofTransport,
-    pub address: String,
-    pub service: u16,
-    pub host_nqn: String,
-    pub host_id: [u8; 16],
-    pub namespace_identity: LiveNamespaceIdentity,
-    #[serde(default)]
-    pub writer: Option<LiveWriterRoute>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LiveFenceEvidence {
-    pub partition: u32,
-    pub authority_epoch: u64,
-    pub target: LiveTargetStats,
-}
-
 // `sum` fields add across producers; `max` fields keep the largest value (a
 // gauge peak, not an additive count).
 macro_rules! counter_fields {
     (sum: $($(#[$attr:meta])* $name:ident),+ $(,)?; max: $($peak:ident),+ $(,)?; hist: $($(#[$hattr:meta])* $hist:ident [$buckets:expr]),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-        #[serde(default)]
+        #[derive(Clone, Copy, Debug, Default)]
+        #[cfg_attr(test, derive(serde::Serialize))]
         pub struct LiveNvmeCounts {
             $($(#[$attr])* pub $name: u64,)+
             $(pub $peak: u64,)+
@@ -347,18 +285,6 @@ counter_fields!(
     /// such fill, so they do not increment this histogram.
     leased_frame_last_block_buckets [FRAME_LAST_BLOCK_BUCKETS],
 );
-
-/// A zero event count is a real count. A timing with zero samples is unavailable,
-/// not a zero-latency observation. These sums are not percentile populations.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct LiveNvmeStats {
-    #[serde(flatten)]
-    pub counts: LiveNvmeCounts,
-    pub routes: Vec<LiveRouteEvidence>,
-    pub fences: Vec<LiveFenceEvidence>,
-    pub route_evidence_dropped: u64,
-    pub fence_evidence_dropped: u64,
-}
 
 #[derive(Clone, Copy)]
 pub enum LiveTimingStage {
@@ -863,10 +789,9 @@ impl LiveNvmeCounters {
 #[derive(Default)]
 struct Registry {
     producers: Vec<Arc<LiveNvmeCounters>>,
-    routes: Vec<LiveRouteEvidence>,
-    fences: Vec<LiveFenceEvidence>,
-    route_evidence_dropped: u64,
-    fence_evidence_dropped: u64,
+    /// The latest target report of each partition: its counters are
+    /// cumulative, so older ones are not added to it.
+    fences: BTreeMap<u32, LiveTargetStats>,
 }
 
 /// Retains closed-client counters for this database lifetime, so reconnect or
@@ -893,40 +818,23 @@ impl LiveNvmeMetrics {
         Ok(counters)
     }
 
-    pub fn record_route(&self, route: LiveRouteEvidence) {
-        let mut registry = self.registry.lock();
-        if registry.routes.contains(&route) {
-            return;
-        }
-        if registry.routes.len() == MAX_ROUTES {
-            registry.route_evidence_dropped = registry.route_evidence_dropped.saturating_add(1);
-        } else {
-            registry.routes.push(route);
-        }
+    /// The report `partition`'s target gave at its last fence.
+    pub fn record_fence(&self, partition: u32, target: LiveTargetStats) {
+        self.registry.lock().fences.insert(partition, target);
     }
 
-    pub fn record_fence(&self, evidence: LiveFenceEvidence) {
-        let mut registry = self.registry.lock();
-        if registry.fences.len() == MAX_FENCES {
-            registry.fence_evidence_dropped = registry.fence_evidence_dropped.saturating_add(1);
-        } else {
-            registry.fences.push(evidence);
-        }
-    }
-
-    pub fn snapshot(&self) -> LiveNvmeStats {
+    /// The counters of every producer, added up.
+    pub fn counts(&self) -> LiveNvmeCounts {
         let registry = self.registry.lock();
         let mut counts = LiveNvmeCounts::default();
         for producer in &registry.producers {
             counts.add(producer.snapshot());
         }
-        LiveNvmeStats {
-            counts,
-            routes: registry.routes.clone(),
-            fences: registry.fences.clone(),
-            route_evidence_dropped: registry.route_evidence_dropped,
-            fence_evidence_dropped: registry.fence_evidence_dropped,
-        }
+        counts
+    }
+
+    pub(super) fn targets(&self) -> BTreeMap<u32, LiveTargetStats> {
+        self.registry.lock().fences.clone()
     }
 
     /// Sum of blocking controller connect time across all producers.

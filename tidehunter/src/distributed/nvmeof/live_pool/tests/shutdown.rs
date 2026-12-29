@@ -161,7 +161,6 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
                 access: LiveNamespaceAccess::ReadWrite,
             },
             pin: Arc::new(()),
-            instance: 0,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             fixture: Default::default(),

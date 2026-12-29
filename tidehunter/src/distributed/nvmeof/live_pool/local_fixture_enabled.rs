@@ -189,7 +189,6 @@ impl LiveControllerPool {
         let lease = Arc::new(LiveControllerLease {
             binding: binding(path, target, LiveNamespaceAccess::ReadShared),
             pin: Arc::new(()),
-            instance: 0,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             fixture: LeaseFixture {

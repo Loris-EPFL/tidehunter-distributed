@@ -23,17 +23,6 @@ impl LiveControllerLease {
         &self.binding
     }
 
-    /// Instance returned by the successful kernel fabrics creation.
-    pub fn controller_instance(&self) -> u32 {
-        self.instance
-    }
-
-    /// Queue geometry and sysfs identity the connect-time check recorded;
-    /// `None` for a local-file fixture.
-    pub(crate) fn evidence(&self) -> Option<LiveControllerEvidence> {
-        self.resolver.evidence()
-    }
-
     /// Whether this lease's pinned controller is verifiably not live. Reads
     /// sysfs, so it is an error-path check only: a caller runs it after an
     /// `EIO`/`EBADF` to tell a media verdict from a controller the kernel has
@@ -62,8 +51,8 @@ impl LiveControllerLease {
     }
 
     /// Opens one member of a shared subsystem. Returns the handle and the
-    /// binding of that member, which route evidence must name. The map is not
-    /// locked while the kernel shows the member, so a slow one delays no other.
+    /// binding of that member. The map is not locked while the kernel shows the
+    /// member, so a slow one delays no other.
     pub fn namespace(
         &self,
         nsid: u32,

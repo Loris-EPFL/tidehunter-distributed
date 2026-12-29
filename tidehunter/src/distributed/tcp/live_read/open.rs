@@ -513,7 +513,7 @@ impl LiveReadCache {
             }
         })?;
         let for_read = matches!(purpose, ConnectFor::Read);
-        let (namespace, opened) = lease
+        let (namespace, _) = lease
             .namespace(target.nsid, target.uuid, access, connect_deadline)
             .map_err(|error| {
                 if for_read && crate::distributed::nvmeof::live_namespace::controller_lost(&error) {
@@ -538,28 +538,6 @@ impl LiveReadCache {
             if matches!(acquisition, LivePoolAcquisition::Connected) {
                 counters.record_namespace_connect();
             }
-        }
-        if let Some(metrics) = &client.live_metrics {
-            // A shared controller serves every member of its subsystem: name
-            // the member this grant opened, not the one used to connect.
-            metrics.record_route(LiveRouteEvidence {
-                transport: opened.transport,
-                address: target.address.clone(),
-                service: target.service,
-                host_nqn: config.host_nqn.clone(),
-                host_id: config.host_id,
-                writer: None,
-                namespace_identity: LiveNamespaceIdentity {
-                    namespace_path: opened.namespace_path.clone(),
-                    controller_instance: lease.controller_instance(),
-                    nqn: opened.nqn.clone(),
-                    uuid: opened.uuid,
-                    nsid: opened.nsid,
-                    bytes: opened.bytes,
-                    block_size: opened.block_size,
-                    controller: lease.evidence(),
-                },
-            });
         }
         let id = self.next_grant;
         if for_read {

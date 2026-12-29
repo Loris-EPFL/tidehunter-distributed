@@ -3,7 +3,6 @@
 //! not a durability or authorization receipt.
 pub use super::LiveQueueGeometry;
 use super::NvmeofTransport;
-use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::passthru;
 use super::live_namespace::{
     BLKROSET, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, attr,
@@ -163,8 +162,6 @@ pub(crate) struct LiveNamespaceResolver {
     block_root: PathBuf,
     /// systemd-udevd queue path; `/run/udev/queue` in production.
     udev_queue: PathBuf,
-    /// The keep-alive the connect requested for this controller.
-    keep_alive_tmo: u32,
     /// Disks of this controller found by earlier scans.
     disks: Mutex<DiskIndex>,
     /// No writable namespace is handed out before its proof of in-capsule writes.
