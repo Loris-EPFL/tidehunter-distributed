@@ -85,11 +85,9 @@ impl std::error::Error for ReplaySourceError {
     }
 }
 
-/// What one replay pass produced. `applied` is the highest batch the index
-/// consumed whole; the caller serves at that cut.
+/// What one replay pass counted.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReplayOutcome {
-    pub(crate) applied: Option<BatchVersion>,
     /// Batches merged from owner pages.
     pub(crate) merged: u64,
     /// Merged batches the acknowledgement filter rejected; they stay in their
