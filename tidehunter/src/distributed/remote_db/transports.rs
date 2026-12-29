@@ -49,8 +49,8 @@ pub(super) fn connect(
     shape: &KeyShape,
     tls_config: &super::super::tcp::ClientTlsConfig,
     lanes: usize,
-    pool: Option<Arc<super::super::nvmeof::live_pool::LiveControllerPool>>,
-    metrics: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>>,
+    pool: &Arc<super::super::nvmeof::live_pool::LiveControllerPool>,
+    metrics: &Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>,
     fixture: LiveFixture,
 ) -> Result<Connections, LocalDbError> {
     let started = Instant::now();
@@ -83,16 +83,12 @@ pub(super) fn connect(
         }
         let client = {
             let mut client = client;
-            let pool = pool
-                .as_ref()
-                .ok_or_else(|| LocalDbError::new("missing live controller pool"))?;
-            client.set_live_pool(pool.clone());
-            let metrics = metrics
-                .as_ref()
-                .ok_or_else(|| LocalDbError::new("missing live metrics"))?;
-            client.set_live_metrics(metrics.clone()).map_err(|error| {
-                LocalDbError::with_kind(error.kind(), format!("live metrics: {error}"))
-            })?;
+            client.set_live_pool(Arc::clone(pool));
+            client
+                .set_live_metrics(Arc::clone(metrics))
+                .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("live metrics: {error}"))
+                })?;
             // Select the ordinary-file fixture before any live I/O, including
             // WAL replay during open.
             fixture.select(&mut client);
@@ -142,8 +138,8 @@ impl ReadSetup {
         config: RemoteDatabaseConfig,
         shape: KeyShape,
         tls_config: super::super::tcp::ClientTlsConfig,
-        pool: Option<Arc<super::super::nvmeof::live_pool::LiveControllerPool>>,
-        metrics: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>>,
+        pool: Arc<super::super::nvmeof::live_pool::LiveControllerPool>,
+        metrics: Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>,
         fixture: LiveFixture,
     ) -> Result<Self, LocalDbError> {
         let thread = thread::Builder::new()
@@ -154,8 +150,8 @@ impl ReadSetup {
                     &shape,
                     &tls_config,
                     super::RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER,
-                    pool,
-                    metrics,
+                    &pool,
+                    &metrics,
                     fixture,
                 )
             })

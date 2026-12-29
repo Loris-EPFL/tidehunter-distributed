@@ -38,6 +38,15 @@ pub struct RecoveryStats {
     pub controller_connect_ns: u64,
     pub tail_batches: u64,
     pub tail_bytes: u64,
+    /// Index entries the replay applied.
+    pub tail_entries: u64,
+    /// Bytes the replay may buffer before it spills.
+    pub replay_buffer_budget: usize,
+    /// Times the replay spilled that buffer into the index, and how long the
+    /// spills took in total and at most.
+    pub replay_spills: u64,
+    pub spill_total_ns: u64,
+    pub spill_max_ns: u64,
     /// Controllers the recovery replay's fresh acquisitions retired whose
     /// durable intent predates this process. An intent this process created and
     /// then failed does not count.

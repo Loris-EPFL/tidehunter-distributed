@@ -6,10 +6,9 @@ use crate::distributed::tcp::TcpError;
 /// What the test modules of `remote_db` take from it with `use super::*`.
 pub(super) mod prelude {
     pub(in crate::distributed::remote_db) use super::super::fencing_generations::GenerationState;
+    pub(in crate::distributed::remote_db) use super::super::open::archive::expected_controller_nqns;
+    pub(in crate::distributed::remote_db) use super::super::open::bound_nvme_tcp_warning;
     pub(in crate::distributed::remote_db) use super::super::open::settings::EFFECTIVE_SETTINGS_FILE;
-    pub(in crate::distributed::remote_db) use super::super::open::{
-        bound_nvme_tcp_warning, expected_controller_nqns,
-    };
     pub(in crate::distributed::remote_db) use crate::distributed::hybrid::loader::CutLatch;
     pub(in crate::distributed::remote_db) use crate::distributed::storage::read_metadata;
     pub(in crate::distributed::remote_db) use std::path::PathBuf;
