@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 
 mod flushes;
 mod model;
-mod relocation;
 mod promotion;
+mod relocation;
 mod superseded;
 
 /// Offset of the batch a fixture member belongs to; unique per member.

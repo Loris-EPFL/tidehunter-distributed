@@ -79,10 +79,11 @@ impl Hooks {
             && wanted.iter().any(|(owner, ..)| owner == node)
         {
             *batches += 1;
-            return Err(
-                LocalDbError::with_kind(io::ErrorKind::TimedOut, "test-injected dead owner")
-                    .with_late_owners([*node]),
-            );
+            return Err(LocalDbError::with_kind(
+                io::ErrorKind::TimedOut,
+                "test-injected dead owner",
+            )
+            .with_late_owners([*node]));
         }
         Ok(())
     }

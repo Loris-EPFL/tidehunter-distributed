@@ -32,12 +32,12 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg_attr(test, path = "read/tests/hooks.rs")]
-mod hooks;
 mod batch;
 mod decode;
-pub(crate) use decode::{SourceRecord, index_key_sum};
+#[cfg_attr(test, path = "read/tests/hooks.rs")]
+mod hooks;
 pub(super) use decode::{MemberKey, decode_entry_at};
+pub(crate) use decode::{SourceRecord, index_key_sum};
 
 use decode::{MEMBER_HEADER_LEN, decode_member, record_crc};
 use hooks::Hooks;
