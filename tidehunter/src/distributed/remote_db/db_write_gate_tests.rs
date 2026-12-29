@@ -1,12 +1,9 @@
-//! The adapter's commit gate: a flush stops no commit, the commit stage is
-//! timed only while a write sample is armed, and a disarm never overlaps a
-//! commit in flight.
+//! The adapter's commit gate: a flush stops no commit.
 
 use super::pipeline_tests::Fixture;
 use crate::distributed::db::Db;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeyType};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
@@ -30,14 +27,6 @@ fn open(fixture: &Fixture) -> Arc<Db> {
         fixture.config.clone(),
     )
     .expect("open the fixture database")
-}
-
-fn counters(db: &Db) -> BTreeMap<&'static str, u64> {
-    let mut counters = BTreeMap::new();
-    db.visit_timing_metrics(|name, value| {
-        counters.insert(name, value);
-    });
-    counters
 }
 
 #[test]
@@ -84,20 +73,6 @@ fn commits_go_on_while_a_flush_waits_for_the_durable_cut() {
         remote.durable_cut_stats().persisted_next >= covered.sequence,
         "the write that returned before the flush is durable after it",
     );
-    db.wait_for_background_threads_to_finish()
-        .expect("shutdown");
-}
-
-#[test]
-fn every_remote_commit_is_counted() {
-    let fixture = one_owner("db-commit-count");
-    let db = open(&fixture);
-    let ks = db.ks("root");
-    for key in 0..3u32 {
-        db.insert(ks, key.to_be_bytes().to_vec(), vec![1])
-            .expect("commit");
-    }
-    assert_eq!(counters(&db)["write_commit_calls"], 3);
     db.wait_for_background_threads_to_finish()
         .expect("shutdown");
 }

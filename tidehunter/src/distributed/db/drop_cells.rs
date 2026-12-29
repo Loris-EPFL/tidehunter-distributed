@@ -75,7 +75,6 @@ impl Db {
         if first_cell > last_cell {
             return Err(error("drop_cells_in_range: reversed cell range"));
         }
-        self.operations.fetch_add(1, Ordering::Relaxed);
         remote.committed(remote.db.drop_cells(ks, first_cell, last_cell))
     }
 }

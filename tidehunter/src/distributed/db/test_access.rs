@@ -42,7 +42,7 @@ impl Db {
             Backend::Remote(remote) => iter::live_iterator_with_prefetch(
                 &remote.db,
                 Arc::clone(&self.scan_records),
-                Arc::clone(&remote.iterator_metrics),
+                Arc::clone(&remote.iterator_counters),
                 ks,
                 prefetch,
             ),

@@ -31,6 +31,11 @@ pub(super) struct Hooks {
     /// Members asked from owners by single and page fetches, the two reads of
     /// an iterator.
     pub(super) fetched_members: AtomicU64,
+    /// Page fetches.
+    pub(super) fetched_pages: AtomicU64,
+    /// Value cache lookups that found the value, and those that did not.
+    pub(super) cache_hits: AtomicU64,
+    pub(super) cache_misses: AtomicU64,
 }
 
 impl Hooks {
@@ -66,7 +71,17 @@ impl Hooks {
         ))
     }
 
+    pub(super) fn looked_up(&self, hit: bool) {
+        let count = if hit {
+            &self.cache_hits
+        } else {
+            &self.cache_misses
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn page_fetch(&self, members: usize) {
+        self.fetched_pages.fetch_add(1, Ordering::Relaxed);
         self.fetched_members
             .fetch_add(members as u64, Ordering::Relaxed);
     }

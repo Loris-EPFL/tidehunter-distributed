@@ -21,7 +21,6 @@ use super::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::ReadService;
 use crate::distributed::remote_db::read_cache::ReadCache;
-use crate::distributed::sharded_counter::ShardedCounter;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
@@ -163,8 +162,6 @@ pub(crate) struct ValueReader {
     /// Created on the first such page, so a point-read workload starts no
     /// threads.
     decode_pool: LazyLock<DecodePool>,
-    hits: ShardedCounter,
-    misses: ShardedCounter,
     decode_failures: AtomicU64,
     hooks: Hooks,
 }
@@ -184,8 +181,6 @@ impl ValueReader {
             locations,
             read_timeout,
             decode_pool: LazyLock::new(DecodePool::new),
-            hits: ShardedCounter::new(),
-            misses: ShardedCounter::new(),
             decode_failures: AtomicU64::new(0),
             hooks: Default::default(),
         }
@@ -342,11 +337,11 @@ impl ValueReader {
     ) -> Result<Option<Bytes>, LocalDbError> {
         Self::check_position(position)?;
         let identity = position.identity();
-        if let Some(value) = self.cache.get(identity, ks.0) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+        let cached = self.cache.get(identity, ks.0);
+        self.hooks.looked_up(cached.is_some());
+        if let Some(value) = cached {
             return Ok(Some(value));
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
         let frame = self.fetch(position)?;
         let value = self.decode(ks, key, position, &frame)?;
         if let Some(value) = &value {
@@ -460,14 +455,6 @@ impl ValueReader {
         position: VersionPosition,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
         position.resolve(&self.locations)
-    }
-
-    pub(crate) fn cache_hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn cache_misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
     }
 
     pub(crate) fn decode_failure_count(&self) -> u64 {
