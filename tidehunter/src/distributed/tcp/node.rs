@@ -66,10 +66,6 @@ impl StorageNode {
             archive_stager: Mutex::new(Vec::new()),
             failed_archive_stage: Mutex::new(None),
             holder: Arc::new(holder::HolderCell::default()),
-            flush_barrier_expired: AtomicU64::new(0),
-            control_slow_requests: AtomicU64::new(0),
-            control_queue_wait_max_ns: AtomicU64::new(0),
-            deadline_closes: std::array::from_fn(|_| AtomicU64::new(0)),
             hooks: Default::default(),
         });
         let control = control::ControlOwner::start(control_context.clone())?;

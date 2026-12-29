@@ -179,13 +179,15 @@ struct State {
     prepared_file: Option<crate::wal::position::WalFileId>,
     poison: Option<WriterPoison>,
     sealed: bool,
+    #[cfg(test)]
     stats: PartitionStats,
     live_file_preparation: LiveFilePreparationStats,
     hooks: StateHooks,
 }
 
-/// Counters for this open handle, not recovered durability or publication proof.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// What this open handle appended and synced, which tests observe.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PartitionStats {
     pub appended_groups: u64,
     /// Completed explicit per-group file persistence calls. Creation and sealing
@@ -198,16 +200,6 @@ pub struct PartitionStats {
     /// failed barrier does not add to it. Cold-read scoped proofs, creation and
     /// recovery are excluded.
     pub wal_file_syncs: u64,
-    /// Stays 0: an owner read requests no persistence. Leaves the wire with the
-    /// next format change.
-    pub read_persist_requests: u64,
-    /// Retirement finish passes deferred because the allocator had not passed
-    /// a victim. Exported from the owner's file maintenance counters.
-    pub deferred_retirements: u64,
-    /// Both stay 0: the owner retains no record descriptors. They leave the
-    /// wire with the next format change.
-    pub registered_records: usize,
-    pub reference_metadata_bytes: usize,
 }
 
 /// Owner-local preparation counters; not carried by the statistics protocol.
@@ -279,7 +271,8 @@ impl PartitionLog {
         self
     }
 
-    pub fn stats(&self) -> PartitionStats {
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PartitionStats {
         self.state.lock().stats
     }
 

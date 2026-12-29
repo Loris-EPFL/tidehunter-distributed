@@ -296,7 +296,11 @@ fn active_commands_retain_both_queue_bounds() {
         );
         let accepted = if bytes_full { 1 } else { MAX_COMMANDS };
         for id in 2..=accepted {
-            assert!(command(&node, id as u64, Request::PartitionStats, 1, &completed).is_ok());
+            let status = Request::Status {
+                protocol: PROTOCOL,
+                database: Some(config.partition.inventory.database),
+            };
+            assert!(command(&node, id as u64, status, 1, &completed).is_ok());
         }
         let rejected = command(&node, 99, Request::Seal { epoch: 1 }, 1, &completed);
         assert!(rejected.is_err());

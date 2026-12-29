@@ -25,10 +25,7 @@ use hooks::LongPoll;
 pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;
 pub(super) use reply::Envelope;
-use reply::{
-    flush_responses, queue_response, request_charge, request_kind_code, request_kind_name,
-    retire_responses,
-};
+use reply::{flush_responses, queue_response, request_charge, request_kind_name, retire_responses};
 use serve::{ServerPending, revalidate_client_peer};
 pub(super) use serve::{WorkCompletion, serve_session};
 pub(super) use session::Session;

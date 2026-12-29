@@ -547,7 +547,7 @@ fn leased_worker_control_closes_extent_but_a_drain_does_not() {
     drain_nothing(&worker);
     assert!(worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
-    worker.control(|client| client.stats()).unwrap();
+    worker.control(|client| client.status()).unwrap();
     assert!(!worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
     let receipt = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];

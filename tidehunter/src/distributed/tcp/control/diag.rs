@@ -49,8 +49,8 @@ impl ControlDiag {
         }
     }
 
-    /// Report this request once, when it completes: one timestamped line and
-    /// one count if its queue wait plus handling passed the slow threshold.
+    /// Report this request once, when it completes: one timestamped line if its
+    /// queue wait plus handling passed the slow threshold.
     /// A parked durable-progress poll is excluded: it leaves the FIFO at park
     /// time and its wait is the sync it asks for.
     pub(super) fn report(self, shared: &Shared, handling: Duration) {
@@ -60,10 +60,6 @@ impl ControlDiag {
         if total <= threshold {
             return;
         }
-        shared
-            .context
-            .control_slow_requests
-            .fetch_add(1, Ordering::Relaxed);
         let line = format!(
             "control slow: t={} partition={} request={}{} id={} queue_wait_ms={} handle_ms={} total_ms={} fifo_depth={} blocker={}",
             super::wall_clock_ms(),

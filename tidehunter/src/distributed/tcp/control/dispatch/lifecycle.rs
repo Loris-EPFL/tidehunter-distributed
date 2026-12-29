@@ -137,16 +137,6 @@ impl ControlContext {
         }
         Ok(Response::Sealed)
     }
-    pub(super) fn partition_stats(&self) -> Result<Response, TcpError> {
-        let partition = {
-            let inventory = self.inventory.lock();
-            inventory.stats()?
-        };
-        Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
-            partition,
-            control: self.control_stats(),
-        })))
-    }
     pub(super) fn check_trim_generation(
         &self,
         check: super::generation_control::CheckTrimRequest,

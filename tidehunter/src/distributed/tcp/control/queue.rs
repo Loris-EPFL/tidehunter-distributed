@@ -349,14 +349,6 @@ pub(super) fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, Contr
         if matches!(class, WorkClass::Control) {
             queue.active_control = Some(request_kind_name(&work.request));
         }
-        // Relaxed: evidence only, never publication of owner state.
-        if let Some(queued) = work.queued {
-            let wait_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-            shared
-                .context
-                .control_queue_wait_max_ns
-                .fetch_max(wait_ns, Ordering::Relaxed);
-        }
         let diag = ControlDiag::capture(&work, depth, blocker);
         class.enter(&mut queue);
         queue.wake_for_front(&shared.ready);

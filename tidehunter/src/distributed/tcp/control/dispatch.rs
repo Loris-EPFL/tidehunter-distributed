@@ -159,7 +159,6 @@ impl ControlContext {
                 ..
             } => self.fence(epoch, holder, starts, limits, drain_log),
             Request::Seal { epoch } => self.seal(epoch, drain_log),
-            Request::PartitionStats => self.partition_stats(),
             Request::InventoryPage(page) => self
                 .inventory
                 .lock()

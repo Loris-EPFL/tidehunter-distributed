@@ -680,7 +680,7 @@ fn leased_refused_async_submission_records_no_timing() {
     let deadline = Instant::now() + Duration::from_secs(2);
     assert!(
         client
-            .submit_control(&tcp::Request::PartitionStats, deadline)
+            .submit_control(&tcp::Request::LiveTargetStats, deadline)
             .unwrap()
     );
     client.submit_leased_adoption(true).unwrap();

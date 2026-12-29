@@ -3,9 +3,6 @@
 
 use super::*;
 
-/// Highest request kind code plus one, so every recorded close has a slot.
-pub(in crate::distributed::tcp) const DEADLINE_CLOSE_KINDS: usize = 64;
-
 pub(in crate::distributed::tcp) struct ControlContext {
     pub(in crate::distributed::tcp) partition: PartitionConfig,
     pub(in crate::distributed::tcp) inventory: Arc<Mutex<NodeInventory>>,
@@ -50,22 +47,6 @@ pub(in crate::distributed::tcp) struct ControlContext {
     /// The holder of the serving generation. A leaf lock: the fence binds it
     /// and the reactor reads it, never with I/O.
     pub(in crate::distributed::tcp) holder: Arc<holder::HolderCell>,
-    /// Owner control liveness counters, reported by `PartitionStats` and read
-    /// by the reactor and the control workers. Relaxed: evidence only, never
-    /// publication of owner state.
-    pub(in crate::distributed::tcp) flush_barrier_expired: std::sync::atomic::AtomicU64,
-    /// Control requests whose queue wait plus handling passed the slow-log
-    /// threshold; each one logs a line. Relaxed: evidence only, never
-    /// publication of owner state.
-    pub(in crate::distributed::tcp) control_slow_requests: std::sync::atomic::AtomicU64,
-    /// Largest control queue wait (enqueue to dequeue), in nanoseconds, over
-    /// every request this owner admitted. Relaxed: evidence only.
-    pub(in crate::distributed::tcp) control_queue_wait_max_ns: std::sync::atomic::AtomicU64,
-    /// Sessions closed on a request deadline, indexed by the stable request
-    /// kind code. Index 0 is an undecoded frame or a session that sent no
-    /// `Status`.
-    pub(in crate::distributed::tcp) deadline_closes:
-        [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
     pub(in crate::distributed::tcp) hooks: ContextHooks,
 }
 
@@ -80,29 +61,6 @@ impl ControlContext {
             return Ok(Arc::clone(&active.1));
         }
         self.inventory.lock().active(epoch)
-    }
-    /// Record one session the owner closed on `kind`'s request deadline.
-    pub(in crate::distributed::tcp) fn record_deadline_close(&self, kind: u64) {
-        if let Some(counter) = usize::try_from(kind)
-            .ok()
-            .and_then(|kind| self.deadline_closes.get(kind))
-        {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    /// The owner control counters a `PartitionStats` reply reports.
-    pub(super) fn control_stats(&self) -> super::ControlStats {
-        super::ControlStats {
-            flush_barrier_expired: self.flush_barrier_expired.load(Ordering::Relaxed),
-            deadline_closes: self
-                .deadline_closes
-                .iter()
-                .map(|counter| counter.load(Ordering::Relaxed))
-                .collect(),
-            // Relaxed: evidence only, never publication of owner state.
-            control_slow_requests: self.control_slow_requests.load(Ordering::Relaxed),
-            control_queue_wait_max_ns: self.control_queue_wait_max_ns.load(Ordering::Relaxed),
-        }
     }
     fn status(&self) -> Result<NodeStatus, TcpError> {
         if self.poison_pending.load(Ordering::Acquire)

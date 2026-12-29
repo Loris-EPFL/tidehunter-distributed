@@ -802,7 +802,10 @@ impl PartitionLog {
             let start = position.offset() - position.offset() % size;
             state.file_last_sequences.insert(start, last);
         }
-        state.stats.appended_groups += 1;
+        #[cfg(test)]
+        {
+            state.stats.appended_groups += 1;
+        }
         adoption.receipt_digest = receipt_digest;
         adoption.receipt_count = receipt_count;
         Ok(())

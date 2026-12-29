@@ -57,5 +57,4 @@ impl NodeInventory {
                 || matches!(self.live_segment_writable(epoch, segment), Ok(false)));
         usable.then(|| binding.clone())
     }
-
 }

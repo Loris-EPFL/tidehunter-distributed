@@ -246,15 +246,15 @@ fn absent_registered_stream_and_missing_inventory_fail_closed() {
 fn wire_frame_rejects_oversize_truncation_and_trailing_bytes() {
     assert!(read_frame::<Request>(&mut &u32::MAX.to_be_bytes()[..], 1024).is_err());
     let mut bytes = Vec::new();
-    write_frame(&mut bytes, &Request::PartitionStats, 1024).unwrap();
+    write_frame(&mut bytes, &Request::LiveTargetStats, 1024).unwrap();
     assert!(matches!(
         read_frame::<Request>(&mut bytes.as_slice(), 1024).unwrap(),
-        Request::PartitionStats
+        Request::LiveTargetStats
     ));
     bytes.pop();
     assert!(read_frame::<Request>(&mut bytes.as_slice(), 1024).is_err());
     let mut encoded = wire_codec(1024)
-        .serialize(&Request::PartitionStats)
+        .serialize(&Request::LiveTargetStats)
         .unwrap();
     encoded.push(0);
     assert!(wire_codec(1024).deserialize::<Request>(&encoded).is_err());
@@ -266,12 +266,12 @@ fn correlated_envelopes_roundtrip_and_reject_the_uncorrelated_v1_schema() {
     let request = Envelope {
         protocol: PROTOCOL,
         id: 19,
-        body: Request::PartitionStats,
+        body: Request::LiveTargetStats,
     };
     let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
     let decoded: Envelope<Request> = wire_codec(HARD_FRAME_LIMIT).deserialize(&encoded).unwrap();
     assert_eq!((decoded.protocol, decoded.id), (PROTOCOL, 19));
-    assert!(matches!(decoded.body, Request::PartitionStats));
+    assert!(matches!(decoded.body, Request::LiveTargetStats));
     // V1's uncorrelated schema is not a supported compatibility path.
     let old = wire_codec(1024)
         .serialize(&(2u32, 7u64, 1u64, 1_000_000u64))
@@ -301,11 +301,11 @@ fn frame_header_and_payload_use_one_application_write() {
         }
     }
     let mut output = Output::default();
-    write_frame(&mut output, &Request::PartitionStats, 1024).unwrap();
+    write_frame(&mut output, &Request::LiveTargetStats, 1024).unwrap();
     assert_eq!(output.writes, 1);
     assert!(matches!(
         read_frame::<Request>(&mut output.bytes.as_slice(), 1024).unwrap(),
-        Request::PartitionStats
+        Request::LiveTargetStats
     ));
 }
 

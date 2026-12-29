@@ -76,7 +76,7 @@ pub use live_wire::{
 };
 pub use node::StorageNode;
 pub use transport::Transport;
-pub use wire::{ControlStats, NodeStatus, PartitionStatsReply, RecoveryPage};
+pub use wire::{NodeStatus, RecoveryPage};
 
 pub(crate) use client_profile::ClientTlsConfig;
 pub(crate) use config::{CONTROLLER_LOSS_REPROBE, STALE_AUTHORITY, controller_teardown_deadline};
@@ -109,7 +109,7 @@ pub(crate) use tests::client::OwnerFault;
 use super::codec::Mutation;
 use super::codec::{CompleteBatch, ReplayBatch};
 use super::storage::StorageError;
-use super::storage::{DurableBatch, PartitionConfig, PartitionStats, ScanStart};
+use super::storage::{DurableBatch, PartitionConfig, ScanStart};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
 use crate::key_shape::KeyShape;
 use crate::metrics::Metrics;
@@ -128,7 +128,9 @@ use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(test)]

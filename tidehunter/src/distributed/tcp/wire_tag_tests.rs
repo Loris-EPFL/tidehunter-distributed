@@ -66,32 +66,31 @@ fn request_tags_are_frozen() {
             "Seal",                            // 3
             "RetireWalFiles",                  // 4
             "DurableProgress",                 // 5
-            "PartitionStats",                  // 6
-            "ReleaseLiveEpochPin",             // 7
-            "ResolveLiveRecords",              // 8
-            "LiveTargetStats",                 // 9
-            "ShutdownLiveTarget",              // 10
-            "LeaseLiveExtent",                 // 11
-            "AdoptLiveExtent",                 // 12
-            "OpenLiveExports",                 // 13
-            "PreleaseLiveExtent",              // 14
-            "ReplayLiveWal",                   // 15
-            "InventoryPage",                   // 16
-            "CheckTrimGeneration",             // 17
-            "TrimGeneration",                  // 18
-            "FileInventoryPage",               // 19
-            "RelocationPage",                  // 20
-            "ProvisionDatabase",               // 21
-            "DropDatabase",                    // 22
-            "CheckHolder",                     // 23
-            "SessionProbe",                    // 24
-            "OpenLiveArchive",                 // 25
-            "LiveArchiveMapPage",              // 26
-            "RetireArchiveFiles",              // 27
-            "LiveArchiveRetirementStatus",     // 28
-            "AckArchiveRetirement",            // 29
-            "DeleteArchiveShard",              // 30
-            "WaitLiveArchiveRetirementStatus", // 31
+            "ReleaseLiveEpochPin",             // 6
+            "ResolveLiveRecords",              // 7
+            "LiveTargetStats",                 // 8
+            "ShutdownLiveTarget",              // 9
+            "LeaseLiveExtent",                 // 10
+            "AdoptLiveExtent",                 // 11
+            "OpenLiveExports",                 // 12
+            "PreleaseLiveExtent",              // 13
+            "ReplayLiveWal",                   // 14
+            "InventoryPage",                   // 15
+            "CheckTrimGeneration",             // 16
+            "TrimGeneration",                  // 17
+            "FileInventoryPage",               // 18
+            "RelocationPage",                  // 19
+            "ProvisionDatabase",               // 20
+            "DropDatabase",                    // 21
+            "CheckHolder",                     // 22
+            "SessionProbe",                    // 23
+            "OpenLiveArchive",                 // 24
+            "LiveArchiveMapPage",              // 25
+            "RetireArchiveFiles",              // 26
+            "LiveArchiveRetirementStatus",     // 27
+            "AckArchiveRetirement",            // 28
+            "DeleteArchiveShard",              // 29
+            "WaitLiveArchiveRetirementStatus", // 30
         ]
     );
 }
@@ -107,28 +106,27 @@ fn response_tags_are_frozen() {
             "Sealed",                      // 3
             "Error",                       // 4
             "DurableProgress",             // 5
-            "PartitionStats",              // 6
-            "NvmeofEpochReleased",         // 7
-            "LiveRecords",                 // 8
-            "LiveRecovery",                // 9
-            "LiveTargetStats",             // 10
-            "LiveLeased",                  // 11
-            "LiveAdopted",                 // 12
-            "LiveExports",                 // 13
-            "InventoryPage",               // 14
-            "CheckTrimGeneration",         // 15
-            "TrimGeneration",              // 16
-            "FileInventoryPage",           // 17
-            "RelocationPage",              // 18
-            "ProvisionDatabase",           // 19
-            "DropDatabase",                // 20
-            "Holder",                      // 21
-            "LiveArchiveReady",            // 22
-            "LiveArchiveMap",              // 23
-            "RetireArchiveFilesAccepted",  // 24
-            "LiveArchiveRetirementStatus", // 25
-            "ArchiveRetirementAcked",      // 26
-            "ArchiveShardDeleted",         // 27
+            "NvmeofEpochReleased",         // 6
+            "LiveRecords",                 // 7
+            "LiveRecovery",                // 8
+            "LiveTargetStats",             // 9
+            "LiveLeased",                  // 10
+            "LiveAdopted",                 // 11
+            "LiveExports",                 // 12
+            "InventoryPage",               // 13
+            "CheckTrimGeneration",         // 14
+            "TrimGeneration",              // 15
+            "FileInventoryPage",           // 16
+            "RelocationPage",              // 17
+            "ProvisionDatabase",           // 18
+            "DropDatabase",                // 19
+            "Holder",                      // 20
+            "LiveArchiveReady",            // 21
+            "LiveArchiveMap",              // 22
+            "RetireArchiveFilesAccepted",  // 23
+            "LiveArchiveRetirementStatus", // 24
+            "ArchiveRetirementAcked",      // 25
+            "ArchiveShardDeleted",         // 26
         ]
     );
 }
@@ -150,21 +148,20 @@ fn bincode_tag_is_the_declaration_index() {
             },
             1u32,
         ),
-        (Request::PartitionStats, 6),
-        (Request::LiveTargetStats, 9),
+        (Request::LiveTargetStats, 8),
         (
             Request::CheckHolder {
                 authority_epoch: 4,
                 holder: [7; 16],
             },
-            23,
+            22,
         ),
         (
             Request::SessionProbe {
                 protocol: PROTOCOL,
                 database: Some([9; 16]),
             },
-            24,
+            23,
         ),
     ] {
         assert_eq!(encode(&request)[..4], tag.to_le_bytes());
@@ -180,7 +177,7 @@ fn bincode_tag_is_the_declaration_index() {
             state: HolderState::Held,
         })
         .expect("encode response");
-    assert_eq!(reply[..4], 21u32.to_le_bytes());
+    assert_eq!(reply[..4], 20u32.to_le_bytes());
 }
 
 /// `ResolveLiveRecords` is keyed by member address alone: the tag, the authority
@@ -211,7 +208,7 @@ fn resolve_live_records_carries_member_addresses() {
     let bytes = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&request)
         .expect("encode request");
-    assert_eq!(bytes[..4], 8u32.to_le_bytes());
+    assert_eq!(bytes[..4], 7u32.to_le_bytes());
     assert_eq!(bytes[4..12], 5u64.to_le_bytes());
     assert_eq!(bytes[12..20], 2u64.to_le_bytes());
     assert_eq!(bytes.len(), 4 + 8 + 8 + 24 * members.len());
@@ -352,7 +349,7 @@ fn live_adopted_bytes_are_frozen() {
     let bytes = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&reply)
         .expect("encode adoption reply");
-    let mut golden = vec![12, 0, 0, 0];
+    let mut golden = vec![11, 0, 0, 0];
     golden.extend_from_slice(&[7; 16]);
     golden.extend_from_slice(&[2, 1, 0, 0, 0, 0, 0, 0]);
     golden.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
@@ -375,7 +372,7 @@ fn session_probe_tag_round_trips() {
     let bytes = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&probe)
         .expect("encode session probe");
-    assert_eq!(bytes[..4], 24u32.to_le_bytes());
+    assert_eq!(bytes[..4], 23u32.to_le_bytes());
     let decoded: Request = wire_codec(HARD_FRAME_LIMIT)
         .deserialize(&bytes)
         .expect("decode session probe");

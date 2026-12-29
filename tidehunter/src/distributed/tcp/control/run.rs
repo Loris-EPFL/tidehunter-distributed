@@ -265,7 +265,6 @@ fn takes_flush_barrier(request: &Request) -> bool {
         | Request::LiveArchiveRetirementStatus { .. }
         | Request::ReleaseLiveEpochPin { .. }
         | Request::Status { .. }
-        | Request::PartitionStats
         | Request::LiveTargetStats => false,
         request => !is_maintenance_request(request) || is_sealed_retirement(request),
     }
@@ -307,10 +306,6 @@ fn flush_barrier(shared: &Shared, request: &Request) -> Result<(), TcpError> {
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // The flusher may still be running. Nothing was touched, so only
             // this control fails and the authority stays live.
-            shared
-                .context
-                .flush_barrier_expired
-                .fetch_add(1, Ordering::Relaxed);
             Err(TcpError::with_kind(
                 io::ErrorKind::TimedOut,
                 "flush barrier: the owner flusher did not answer a flush barrier in time",

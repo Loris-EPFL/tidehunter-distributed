@@ -61,13 +61,6 @@ pub struct ConcurrentRemoteDatabase {
 }
 
 impl ConcurrentRemoteDatabase {
-    /// Owner persistence counters summed over owners.
-    pub fn storage_stats(
-        &self,
-    ) -> Result<crate::distributed::storage::PartitionStats, LocalDbError> {
-        self.database.storage_stats()
-    }
-
     /// The provisioned database identity of the wrapped authority.
     pub fn database_id(&self) -> [u8; 16] {
         self.database.database_id()

@@ -116,6 +116,7 @@ impl PartitionLog {
                 prepared_file: None,
                 poison: None,
                 sealed: true,
+                #[cfg(test)]
                 stats: PartitionStats::default(),
                 live_file_preparation: LiveFilePreparationStats::default(),
                 hooks: Default::default(),

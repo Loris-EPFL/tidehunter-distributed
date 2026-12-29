@@ -59,8 +59,8 @@ pub(in crate::distributed::tcp) struct ContextHooks {
 
 impl ContextHooks {
     pub(in crate::distributed::tcp) fn before_live_extent(&self, request: &Request) {
-        // The request kind codes of `request_kind_code`: 33 lease, 34
-        // adoption, 36 prelease.
+        // The pause hook names requests by number: 33 lease, 34 adoption, 36
+        // prelease.
         let kind = match request {
             Request::LeaseLiveExtent { .. } => 33,
             Request::AdoptLiveExtent { .. } => 34,

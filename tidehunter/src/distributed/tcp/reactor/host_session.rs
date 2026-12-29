@@ -514,7 +514,7 @@ impl HostClient {
                     format!(
                         "owner {} {} timed out; outcome unknown",
                         self.endpoint,
-                        request_kind_code(request)
+                        request_kind_name(request)
                     ),
                 ));
             }

@@ -550,16 +550,6 @@ impl NodeInventory {
             EpochState::Preparing => Err(TcpError::new("durable progress epoch incomplete")),
         }
     }
-
-    pub(super) fn stats(&self) -> Result<PartitionStats, TcpError> {
-        self.ensure_healthy()?;
-        Ok(self
-            .manifest
-            .epochs
-            .last()
-            .and_then(|e| self.logs.get(&e.epoch))
-            .map_or_else(PartitionStats::default, |log| log.stats()))
-    }
 }
 /// The sealed log of `epoch`: its SEAL is loaded, or the unsealed stream is
 /// scanned from `start` and sealed. A live stream's writable targets are

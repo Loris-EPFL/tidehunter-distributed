@@ -426,15 +426,4 @@ impl Client {
             response => self.wrong_variant("Seal", &response, "Sealed"),
         }
     }
-    /// Complete owner persistence counters.
-    pub fn stats(&mut self) -> Result<PartitionStats, TcpError> {
-        self.partition_stats().map(|reply| reply.partition)
-    }
-    /// Owner persistence counters with the owner's control counters.
-    pub fn partition_stats(&mut self) -> Result<PartitionStatsReply, TcpError> {
-        match self.request(Request::PartitionStats)? {
-            Response::PartitionStats(reply) => Ok(*reply),
-            response => self.wrong_variant("PartitionStats", &response, "PartitionStats"),
-        }
-    }
 }

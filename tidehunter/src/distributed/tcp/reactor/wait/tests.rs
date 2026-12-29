@@ -16,7 +16,9 @@ fn plain_session() -> (Session, TcpStream) {
 fn unretired_output_keeps_the_lane_out_of_a_wait() {
     let (mut session, _peer) = plain_session();
     assert!(session.wait_quiet());
-    session.queue(1, &Request::PartitionStats, 1 << 20).unwrap();
+    session
+        .queue(1, &Request::LiveTargetStats, 1 << 20)
+        .unwrap();
     assert!(!session.wait_quiet());
     session.output_budget.reset();
     assert!(session.progress_output().unwrap());

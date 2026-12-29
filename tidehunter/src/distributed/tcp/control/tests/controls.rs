@@ -249,7 +249,7 @@ fn diagnostics_reply_while_the_owner_flush_barrier_is_blocked() {
         .set_flush_barrier_cap_for_test(Duration::from_millis(200));
     let (completed, completions) = mpsc::sync_channel(8);
     let barriers = node.flush_barriers_sent();
-    assert!(command(&node, 1, Request::PartitionStats, 1, &completed).is_ok());
+    assert!(command(&node, 1, Request::LiveTargetStats, 1, &completed).is_ok());
     let response = receive(&completions, 1).response;
     assert!(
         response.is_ok(),
@@ -587,8 +587,8 @@ fn concurrent_prelease_sessions_share_one_reservation() {
     let (first_reply, second_reply) = std::thread::scope(|scope| {
         let context = &node.control_context;
         let token = first.extent.token;
-        let worker =
-            scope.spawn(move || context.lease_live_published(1, LiveGrant::Prelease { after: token }));
+        let worker = scope
+            .spawn(move || context.lease_live_published(1, LiveGrant::Prelease { after: token }));
         entered
             .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease waits in the cold persistence path");
