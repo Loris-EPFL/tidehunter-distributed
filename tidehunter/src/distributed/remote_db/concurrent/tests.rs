@@ -372,8 +372,7 @@ fn sui_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
         .unwrap();
     let retained = db
         .remote_for_test()
-        .database
-        .get_many_at_cut(ks, &keys, cut, None, false)
+        .database.get_many_at_cut(ks, &keys, cut, false)
         .unwrap();
     assert_eq!(
         retained[0].as_ref().unwrap().as_deref(),
@@ -427,8 +426,7 @@ fn bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cu
         .collect();
     for (cut, first, second) in [(old_cut, Some(1), Some(2)), (latest, Some(9), None)] {
         let values = db
-            .database
-            .get_many_at_cut(KeySpace(0), &keys, cut, None, false)
+            .database.get_many_at_cut(KeySpace(0), &keys, cut, false)
             .unwrap();
         assert_eq!(values.len(), keys.len());
         for (slot, value) in values.iter().enumerate() {
@@ -473,8 +471,7 @@ fn competing_grouped_readers_share_one_credit_without_losing_members() {
                 ready.wait();
                 for _ in 0..8 {
                     let values = db
-                        .database
-                        .get_many_at_cut(KeySpace(0), keys, cut, None, false)
+                        .database.get_many_at_cut(KeySpace(0), keys, cut, false)
                         .unwrap();
                     assert_eq!(values.len(), keys.len());
                     for (slot, expected) in [1u8, 4, 2, 3, 1].into_iter().enumerate() {
@@ -513,7 +510,7 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
     let rpc_count = db.live_read_submission_count();
     assert_eq!(
         db.database
-            .get_many_at_cut(KeySpace(0), &keys, old_cut, None, false)
+            .get_many_at_cut(KeySpace(0), &keys, old_cut, false)
             .unwrap()[0]
             .as_ref()
             .unwrap()
@@ -549,16 +546,13 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
     let deleted_cut = db.published_cut().unwrap();
     let before_reads = db.live_read_submission_count();
     let old = db
-        .database
-        .get_many_at_cut(KeySpace(0), &keys, old_cut, None, false)
+        .database.get_many_at_cut(KeySpace(0), &keys, old_cut, false)
         .unwrap();
     let updated = db
-        .database
-        .get_many_at_cut(KeySpace(0), &keys, updated_cut, None, false)
+        .database.get_many_at_cut(KeySpace(0), &keys, updated_cut, false)
         .unwrap();
     let deleted = db
-        .database
-        .get_many_at_cut(KeySpace(0), &keys, deleted_cut, None, false)
+        .database.get_many_at_cut(KeySpace(0), &keys, deleted_cut, false)
         .unwrap();
     assert_eq!(
         old[0].as_ref().unwrap().as_deref(),
@@ -585,15 +579,10 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
 }
 
 #[test]
-fn write_profile_is_sampled_only_on_owning_append_connections() {
-    let mut fixture = Fixture::new();
-    fixture.config.write_profile_limit = 0;
+fn one_put_is_one_coordinator_written_leased_frame() {
+    let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     on_owner(1, || db.write_batch(vec![put(8, 3)])).unwrap();
-    db.arm_write_profile(1).unwrap();
-    on_owner(1, || db.write_batch(vec![put(9, 4)])).unwrap();
-    db.finish_write_profile().unwrap();
-    db.arm_write_profile(1).unwrap();
     let mut before = None;
     db.visit_write_metrics(|metrics| before = Some(metrics));
     let before = before.unwrap();
@@ -618,18 +607,7 @@ fn write_profile_is_sampled_only_on_owning_append_connections() {
         after.pipeline.concurrent_admitted - before.pipeline.concurrent_admitted,
         1
     );
-    // The sampled write is one coordinator-written leased frame.
     assert_eq!(leased_frames() - frames_before, 1);
-    db.finish_write_profile().unwrap();
-    let mut snapshot = None;
-    db.visit_write_metrics(|metrics| snapshot = Some(metrics));
-    let profile = snapshot.unwrap().write_profile;
-    assert_eq!(profile.limit_per_connection, 1);
-    assert_eq!(profile.expected_connections, 5);
-    assert_eq!(profile.sampled_requests, 1);
-    assert_eq!(profile.captured_connections, profile.expected_connections);
-    assert_eq!(profile.profile_activation_errors, 0);
-    assert_eq!(profile.profile_capture_errors, 0);
     db.shutdown().unwrap();
 }
 
@@ -1049,9 +1027,8 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
 }
 
 #[test]
-fn sui_timing_visitors_export_authority_split_counters() {
+fn sui_timing_visitors_export_authority_counters() {
     use crate::distributed::sui::Db;
-    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
@@ -1070,8 +1047,6 @@ fn sui_timing_visitors_export_authority_split_counters() {
     });
     assert_eq!(counters["write_authority_windows"], 2);
     assert_eq!(counters["write_authority_batches"], 2);
-    assert!(counters["write_authority_prepare_ns"] > 0);
-    assert!(counters["write_authority_admit_ns"] > 0);
     let deadline = Instant::now() + HANG_GUARD;
     loop {
         counters.clear();
@@ -1088,14 +1063,11 @@ fn sui_timing_visitors_export_authority_split_counters() {
     }
     assert_eq!(counters["write_authority_windows"], 2);
     assert_eq!(counters["write_authority_batches"], 2);
-    assert!(counters["write_authority_prepare_ns"] > 0);
-    assert!(counters["write_authority_admit_ns"] > 0);
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
 #[test]
-fn authority_split_counters_count_each_write() {
-    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
+fn authority_counters_count_each_write() {
     let fixture = scalar_window_fixture();
     let original = fixture.open();
     for index in 0..4 {
@@ -1106,8 +1078,6 @@ fn authority_split_counters_count_each_write() {
     db.visit_write_metrics(|snapshot| {
         assert_eq!(snapshot.authority.authority_windows, 4);
         assert_eq!(snapshot.authority.authority_batches, 4);
-        assert!(snapshot.authority.authority_prepare_ns > 0);
-        assert!(snapshot.authority.authority_admit_ns > 0);
     });
     let deadline = Instant::now() + HANG_GUARD;
     loop {
@@ -1115,8 +1085,6 @@ fn authority_split_counters_count_each_write() {
             .try_visit_write_metrics(|snapshot| {
                 assert_eq!(snapshot.authority.authority_windows, 4);
                 assert_eq!(snapshot.authority.authority_batches, 4);
-                assert!(snapshot.authority.authority_prepare_ns > 0);
-                assert!(snapshot.authority.authority_admit_ns > 0);
             })
             .is_some()
         {
@@ -1582,7 +1550,7 @@ fn fifo_admission_failed_claim_returns_grant_and_wakes_successor() {
     let first_admission = admission.clone();
     let first_finished = finished.clone();
     let first = thread::spawn(move || {
-        let checks = AtomicU64::new(0);
+        let checks = std::sync::atomic::AtomicU64::new(0);
         let result = first_admission.reserve(7, || {
             if checks.fetch_add(1, Ordering::Relaxed) == 0 {
                 Ok(())

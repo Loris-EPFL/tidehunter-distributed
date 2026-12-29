@@ -1,6 +1,5 @@
 use super::super::{
     CompleteBatch, LocalDbError, Mutation, WriteTimelineSample, WriteTimelineStage, WriteWait,
-    elapsed,
 };
 use super::core::WriteCore;
 use super::owner_queue::OwnerQueue;
@@ -9,11 +8,9 @@ use super::range::DropScope;
 use super::sequencer::{Resolution, SlotPublication};
 use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
-use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
-use crate::lock_metrics;
 use crate::wal::position::IndexCut;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -152,26 +149,7 @@ impl WriteCore {
             self.ensure_writable()?;
             return Ok(BatchVersion::NONE);
         }
-        let started = statistic_clock();
-        // Sampled leased put stages: the caller's admission (entry to the
-        // window READY) and its wait for the owner append and publication. The
-        // token is taken here, once, so exactly `limit` puts are timed and each
-        // holds its own decision for the whole call; a spent budget costs one
-        // relaxed load and records nothing.
-        let staged = self
-            .publication_counters
-            .as_deref()
-            .filter(|counters| counters.select_write_stage());
-        let admission_started = staged.map(|_| Instant::now());
-        let mut queued = self.enqueue_window(
-            &mutations,
-            true,
-            true,
-            sample,
-            WindowKind::Point,
-            staged.is_some(),
-            started,
-        )?;
+        let mut queued = self.enqueue_window(&mutations, true, true, sample, WindowKind::Point)?;
         // The outcome deadline starts when the frame is submitted (the READY
         // handoff inside enqueue_window), not at call start: admission time
         // cannot eat the outcome budget. It is the effective outcome timeout,
@@ -188,9 +166,6 @@ impl WriteCore {
         } else {
             deadline
         };
-        if let (Some(started), Some(counters)) = (admission_started, staged) {
-            counters.record_timing(LiveTimingStage::LeasedPutAdmission, elapsed(started), 1);
-        }
         let version = queued.version()?;
         #[cfg(test)]
         {
@@ -221,24 +196,12 @@ impl WriteCore {
             }
         }
         // The slot and credit are released. A native acknowledgement means the
-        // batch's own outcome is installed after its index insert; the sampled
-        // put's acknowledgement stage is this caller's return. The encode,
-        // submit and completion stages come from the frame that carries this
-        // put's batch, so all of them describe the same put.
+        // batch's own outcome is installed after its index insert.
         drop(queued);
-        let ack_started = staged.map(|_| Instant::now());
-        if let (Some(started), Some(counters)) = (ack_started, staged) {
-            counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
-        }
         // Publication keeps no large caller buffer: the index and the value
         // cache keep a key or value `Bytes` of the caller only when its buffer
         // is at most 128 bytes larger (`into_owned`). Release the inputs.
         drop(mutations);
-        if let Some(started) = started {
-            self.stats
-                .storage_wait_ns
-                .fetch_add(elapsed(started), Ordering::Relaxed);
-        }
         // The installed slot outcome wins: a fail-stop after Published must
         // not turn this caller's own Ok version into a second error.
         result
@@ -257,15 +220,8 @@ impl WriteCore {
                 "write_drop_cells requires a DropCells member",
             ));
         }
-        let queued = self.enqueue_window(
-            &[mutation],
-            true,
-            false,
-            None,
-            WindowKind::DropCells,
-            false,
-            statistic_clock(),
-        )?;
+        let queued =
+            self.enqueue_window(&[mutation], true, false, None, WindowKind::DropCells)?;
         let version = queued.version()?;
         let deadline = queued.submitted + self.outcome_timeout;
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
@@ -288,15 +244,7 @@ impl WriteCore {
         mutations: Vec<Mutation>,
         block: bool,
     ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
-        match self.enqueue_window(
-            &mutations,
-            block,
-            false,
-            None,
-            WindowKind::Relocated,
-            false,
-            statistic_clock(),
-        ) {
+        match self.enqueue_window(&mutations, block, false, None, WindowKind::Relocated) {
             Ok(queued) => Ok(Some(queued)),
             Err(error) if !block && error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
@@ -345,16 +293,8 @@ impl WriteCore {
             self.ensure_writable()?;
             return Ok(BatchVersion::NONE);
         }
-        self.enqueue_window(
-            &mutations,
-            false,
-            false,
-            None,
-            WindowKind::Point,
-            false,
-            statistic_clock(),
-        )?
-        .version()
+        self.enqueue_window(&mutations, false, false, None, WindowKind::Point)?
+            .version()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -365,8 +305,6 @@ impl WriteCore {
         caller_applies: bool,
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
-        sampled: bool,
-        entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let allocated_version = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -377,8 +315,6 @@ impl WriteCore {
                 sample,
                 kind,
                 &allocated_version,
-                sampled,
-                entered,
             )
         })) {
             Ok(result) => result,
@@ -404,8 +340,6 @@ impl WriteCore {
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         allocated_version: &Cell<Option<BatchVersion>>,
-        sampled: bool,
-        entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
@@ -462,20 +396,16 @@ impl WriteCore {
             owner,
             bytes: credit,
         };
-        // One read ends the preparation and starts the admission budget.
-        let prepared_at = Instant::now();
-        let preparation_ns = entered.map_or(0, |entered| nanos_between(entered, prepared_at));
         let queued = self.enqueue_planned(
             &mut plan,
             block,
             sample,
             allocated_version,
-            preparation_ns,
             drop_cells,
             kind != WindowKind::Point,
             caller_applies,
-            sampled,
-            prepared_at,
+            // Preparation ended: the admission budget starts here.
+            Instant::now(),
         )?;
         #[cfg(test)]
         self.report_progress();
@@ -539,11 +469,9 @@ impl WriteCore {
         block: bool,
         sample: Option<WriteTimelineSample>,
         allocated_version: &Cell<Option<BatchVersion>>,
-        preparation_ns: u64,
         drop_cells: bool,
         cold: bool,
         caller_applies: bool,
-        sampled: bool,
         since: Instant,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         // The absolute deadline bounds repeated contention with another fresh
@@ -616,7 +544,6 @@ impl WriteCore {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::OwnerEnqueueStarted);
             }
-            let allocate_started = statistic_clock();
             let block_started = self.write_timeline.block_started();
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
@@ -712,14 +639,6 @@ impl WriteCore {
             );
             self.write_timeline
                 .block_finished(WriteBlockStage::Allocate, block_started, 1);
-            // One read ends the allocation and starts the encoding.
-            let allocated_at = allocate_started.map(|started| {
-                let now = Instant::now();
-                self.stats
-                    .authority_admit_ns
-                    .fetch_add(nanos_between(started, now), Ordering::Relaxed);
-                now
-            });
             match allocated {
                 Ok(AllocationResult::RangeBusy) => {
                     drop(queued);
@@ -817,13 +736,6 @@ impl WriteCore {
                 .block_finished(WriteBlockStage::Encode, block_started, 1);
             // The encoded batch is queued for its owner from here.
             queued.submitted = Instant::now();
-            if let Some(at) = allocated_at {
-                // Relaxed: a diagnostic counter, no decision reads it.
-                self.stats.prepare_ns.fetch_add(
-                    preparation_ns + nanos_between(at, queued.submitted),
-                    Ordering::Relaxed,
-                );
-            }
             let publication = match encoding {
                 Ok(publication) => publication,
                 Err(error) => {
@@ -889,7 +801,6 @@ impl WriteCore {
                 allocation.owner_sequence,
                 allocation.sequence,
                 batch,
-                sampled,
             );
             let woken = woke.map_or(Ok(()), |at| self.wake_owner(plan.owner, at));
             let enqueue = admitted.and_then(|()| {
@@ -911,14 +822,6 @@ impl WriteCore {
     }
 }
 
-/// A clock read that only feeds statistics, taken while a profile is armed.
-fn statistic_clock() -> Option<Instant> {
-    lock_metrics::armed().then(Instant::now)
-}
-
-fn nanos_between(from: Instant, to: Instant) -> u64 {
-    u64::try_from(to.duration_since(from).as_nanos()).unwrap_or(u64::MAX)
-}
 
 /// Preserve the exact message and uncertain version of a fail-stop cause.
 pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> LocalDbError {

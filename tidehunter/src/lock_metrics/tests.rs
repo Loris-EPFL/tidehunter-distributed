@@ -61,12 +61,10 @@ fn lock_evidence_counts_only_while_a_profile_is_armed() {
     take_each();
     assert_eq!(taken(), [0, 0, 0], "disarmed locks record nothing");
     arm(EvidenceSource::WriteProfile, true);
-    arm(EvidenceSource::ReadProfile, true);
-    arm(EvidenceSource::WriteProfile, false);
     take_each();
     let armed = taken();
-    assert_eq!(armed[..2], [4, 1], "one armed source is enough to count");
-    arm(EvidenceSource::ReadProfile, false);
+    assert_eq!(armed[..2], [4, 1], "an armed source counts");
+    arm(EvidenceSource::WriteProfile, false);
     take_each();
     assert_eq!(taken(), armed, "the last disarm stops the counting");
 }

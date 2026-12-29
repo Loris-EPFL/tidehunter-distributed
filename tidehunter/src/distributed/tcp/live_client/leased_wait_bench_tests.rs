@@ -93,7 +93,6 @@ fn leased_wait_no_wake_reaction() {
                         &timeline,
                         2,
                         true,
-                        false
                     )
                     .expect("the fixture submits one frame"),
                 LeasedSubmit::Submitted(_)
@@ -166,7 +165,6 @@ fn leased_wait_no_wake_reaction() {
                         &timeline,
                         2,
                         true,
-                        false
                     )
                     .expect("the fixture submits one frame"),
                 LeasedSubmit::Submitted(_)

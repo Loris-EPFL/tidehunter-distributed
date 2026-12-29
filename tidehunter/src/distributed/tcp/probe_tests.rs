@@ -104,7 +104,7 @@ fn profile_tcp_primitives() {
                     let request: reactor::Envelope<Request> =
                         read_frame(&mut stream, HARD_FRAME_LIMIT).unwrap();
                     assert_eq!(request.protocol, PROTOCOL);
-                    assert!(matches!(request.body, Request::Stats));
+                    assert!(matches!(request.body, Request::PartitionStats));
                     response.id = request.id;
                     write_frame(&mut stream, &response, HARD_FRAME_LIMIT).unwrap();
                 }
@@ -131,7 +131,7 @@ fn profile_tcp_primitives() {
                     &reactor::Envelope {
                         protocol: PROTOCOL,
                         id,
-                        body: Request::Stats,
+                        body: Request::PartitionStats,
                     },
                     HARD_FRAME_LIMIT,
                 )
@@ -152,7 +152,7 @@ fn profile_tcp_primitives() {
                     &reactor::Envelope {
                         protocol: PROTOCOL,
                         id,
-                        body: Request::Stats,
+                        body: Request::PartitionStats,
                     },
                     HARD_FRAME_LIMIT,
                 )

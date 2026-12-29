@@ -50,8 +50,7 @@ fn owner_queue_wake_never_lost() {
                     let (owner_sequence, sequence) =
                         queue.reserve(|| next.fetch_add(1, Ordering::AcqRel));
                     assert_eq!(owner_sequence, sequence);
-                    if queue
-                        .ready(owner_sequence, sequence, template.clone(), false)
+                    if queue.ready(owner_sequence, sequence, template.clone())
                         .is_some()
                     {
                         match wake.try_send(()) {
@@ -67,7 +66,7 @@ fn owner_queue_wake_never_lost() {
         start.wait();
         for expected in 1..=ENTRIES as u64 {
             for attempt in 0..ENTRIES * 2 {
-                if let Some((sequence, _, _)) = queue.take_ready(|_| true) {
+                if let Some((sequence, _)) = queue.take_ready(|_| true) {
                     assert_eq!(sequence, expected);
                     break;
                 }
@@ -87,12 +86,12 @@ fn allocated_head_and_group_budget_block_later_entries() {
     let queue = OwnerQueue::new(2);
     let (_first, _) = queue.reserve(|| 1);
     let (second, _) = queue.reserve(|| 2);
-    queue.ready(second, 2, batch(), false);
+    queue.ready(second, 2, batch());
     assert!(queue.take_ready(|_| true).is_none());
     assert!(queue.park(WaitAt::Io));
     // The head entry wakes the place the worker published, once.
-    assert_eq!(queue.ready(1, 1, batch(), false), Some(WaitAt::Io));
-    assert_eq!(queue.ready(1, 1, batch(), false), None);
+    assert_eq!(queue.ready(1, 1, batch()), Some(WaitAt::Io));
+    assert_eq!(queue.ready(1, 1, batch()), None);
     assert!(!queue.park(WaitAt::Thread));
 }
 
@@ -103,9 +102,9 @@ fn ordered_control_fence_stops_ready_entries() {
     let fence = queue.capture_order(|next| next);
     let (second, _) = queue.reserve(|| 2);
     let (third, _) = queue.reserve(|| 3);
-    queue.ready(first, 1, batch(), false);
-    queue.ready(second, 2, batch(), false);
-    queue.ready(third, 3, batch(), false);
+    queue.ready(first, 1, batch());
+    queue.ready(second, 2, batch());
+    queue.ready(third, 3, batch());
     assert_eq!(queue.take_ready_before(fence, |_| true).unwrap().0, 1);
     assert!(queue.take_ready_before(fence, |_| true).is_none());
     assert_eq!(queue.head(), fence);
@@ -115,30 +114,6 @@ fn ordered_control_fence_stops_ready_entries() {
     assert_eq!(queue.take_ready(|_| true).unwrap().0, 3);
     assert!(queue.take_ready(|_| true).is_none());
     assert_eq!(queue.head(), third + 1);
-}
-
-/// The stage token of a sampled put rides its batch through the handoff: each
-/// READY entry returns its own flag in owner order, so the owner worker can OR
-/// it over a merged group without guessing by arrival order.
-#[test]
-fn the_stage_token_rides_each_ready_batch() {
-    let queue = OwnerQueue::new(8);
-    let template = batch();
-    let flags = [false, true, false, true];
-    // Owner order starts at one: reserve() hands out 1, 2, 3, ...
-    for (index, sampled) in flags.into_iter().enumerate() {
-        let sequence = index as u64 + 1;
-        queue.ready(sequence, sequence, template.clone(), sampled);
-    }
-    let mut taken = Vec::new();
-    while let Some((sequence, _batch, sampled)) = queue.take_ready(|_| true) {
-        taken.push((sequence, sampled));
-    }
-    assert_eq!(
-        taken,
-        vec![(1, false), (2, true), (3, false), (4, true)],
-        "each batch carries the token of the put that queued it"
-    );
 }
 
 /// The opt-in inbox spin replaces a park and the producer's unpark with a
@@ -152,7 +127,7 @@ fn spin_ready_observes_a_batch_published_while_it_spins() {
         let queue = &queue;
         scope.spawn(move || {
             let (owner_sequence, sequence) = queue.reserve(|| 1);
-            queue.ready(owner_sequence, sequence, template, false);
+            queue.ready(owner_sequence, sequence, template);
         });
         // One call stops at its iteration cap, which a loaded host can use up
         // before the producer runs, so spin again until it published.

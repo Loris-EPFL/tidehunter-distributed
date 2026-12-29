@@ -198,7 +198,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// lease whose reply was lost grants nothing (payload change in place).
 /// 61 removes the poll queue count from the live queue geometry (payloads
 /// change in place).
-const PROTOCOL: u32 = 61;
+/// 62 removes the benchmark requests ReadEvidence, ProcessResources, Stats and
+/// StatsDetailed and the retired CheckpointPosition tags; later tags shift.
+const PROTOCOL: u32 = 62;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -895,24 +897,23 @@ impl<'de> Deserialize<'de> for StatusReply {
 // Wire tags are the bincode variant indices, i.e. declaration order. Every
 // variant is compiled in every feature set (no `#[cfg]`), so a tag never
 // depends on features; builds without a route reject its request with a named
-// error. Each variant documents its tag, and `wire_tag_tests` freezes the
+// error. A variant's tag is its position, and `wire_tag_tests` freezes the
 // order: append new variants at the end, never reorder or remove without a
 // protocol bump.
 #[derive(Serialize, Deserialize)]
 enum Request {
-    /// Tag 0.
     RetirementFiles {
         authority_epoch: u64,
         epoch: u64,
         after: Option<u64>,
         limit: usize,
     },
-    /// Tag 1. The first Status binds a session to the host (`None`) or one database.
+    /// The first Status binds a session to the host (`None`) or one database.
     Status {
         protocol: u32,
         database: Option<[u8; 16]>,
     },
-    /// Tag 2. `starts` says, per generation, where the scan of an unsealed
+    /// `starts` says, per generation, where the scan of an unsealed
     /// stream may start and what it must reach.
     Fence {
         epoch: u64,
@@ -921,29 +922,12 @@ enum Request {
         /// ends grows with it.
         unsynced_bytes: u64,
     },
-    /// Tag 3.
     Seal { epoch: u64 },
-    /// Tag 4.
-    Stats,
-    /// Tag 5.
-    StatsDetailed,
-    /// Tag 6. Connection-local diagnostics, explicit and disabled by default.
+    /// Connection-local diagnostics, explicit and disabled by default.
     ConnectionProfile { enabled: bool, reset: bool },
-    /// Tag 7.
     OwnerTimelineArm { limit: usize },
-    /// Tag 8.
     OwnerTimelineFetch { offset: usize },
-    /// Tag 9. Retired CheckpointPosition request shape; the tag is never reused.
-    #[allow(
-        dead_code,
-        reason = "retired request tag 9 stays reserved for wire compatibility"
-    )]
-    RetiredCheckpointPosition {
-        authority_epoch: u64,
-        epoch: u64,
-        through: u64,
-    },
-    /// Tag 10. Whole-file retirement. `epoch` older than the authority: older
+    /// Whole-file retirement. `epoch` older than the authority: older
     /// sealed stream (no seals, no witness). `epoch` equal to it: durably
     /// sealed files of the serving stream, with the adopted Exact witness.
     RetireWalFiles {
@@ -952,7 +936,7 @@ enum Request {
         files: Vec<super::storage::RetireProof>,
         witness: Option<super::storage::RetirementWitness>,
     },
-    /// Tag 11. Owner durable progress of stream `epoch` for the coordinator's
+    /// Owner durable progress of stream `epoch` for the coordinator's
     /// durable cut. A long-poll: see `DurableProgressReport` for the reply
     /// contract.
     DurableProgress {
@@ -962,11 +946,10 @@ enum Request {
         max_wait_ms: u32,
         sync: bool,
     },
-    /// Tag 12. Complete owner persistence counters and owner transport counters.
+    /// Complete owner persistence counters and owner transport counters.
     PartitionStats,
-    /// Tag 13.
     ReleaseLiveEpochPin { epoch: u64, token: [u8; 16] },
-    /// Tag 14. Resolve member frame addresses (a hybrid position's `address`)
+    /// Resolve member frame addresses (a hybrid position's `address`)
     /// to owner-pinned file ranges. Keyed by address alone: the serving
     /// generation is `segment_generation`, never a batch epoch, because a
     /// relocated position keeps its logical epoch but names the generation
@@ -975,25 +958,19 @@ enum Request {
         authority_epoch: u64,
         members: Vec<PhysicalValueAddress>,
     },
-    /// Tag 15.
     LiveTargetStats,
-    /// Tag 16.
     ShutdownLiveTarget { epoch: u64 },
-    /// Tag 17. `request` names one lease call: its repeat is answered with the
+    /// `request` names one lease call: its repeat is answered with the
     /// extent the first one granted.
     LeaseLiveExtent { epoch: u64, request: [u8; 16] },
-    /// Tag 18.
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
     },
-    /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
-    /// Tag 20.
     PreleaseLiveExtent { epoch: u64, after: [u8; 16] },
-    /// Tag 21.
     ReplayLiveWal {
         authority_epoch: u64,
         source_epoch: u64,
@@ -1001,26 +978,17 @@ enum Request {
         limit: usize,
         require_end: u64,
     },
-    /// Tag 22. Benchmark evidence; owners built without Linux `test-utils`
-    /// reply with an error.
-    ReadEvidence { epoch: u64, evict: bool },
-    /// Tag 23. Benchmark evidence; owners built without Linux `test-utils`
-    /// reply with an error.
-    ProcessResources { epoch: u64 },
-    /// Tag 24.
     InventoryPage(generation_control::InventoryPageRequest),
-    /// Tag 25.
     CheckTrimGeneration(generation_control::CheckTrimRequest),
-    /// Tag 26.
     TrimGeneration(generation_control::TrimRequest),
-    /// Tag 27. Read-only owner WAL file inventory for capacity accounting.
+    /// Read-only owner WAL file inventory for capacity accounting.
     FileInventoryPage {
         authority_generation: u64,
         source_generation: u64,
         after: Option<u64>,
         limit: u16,
     },
-    /// Tag 28. R1 relocation scan: metadata of the complete batches of one
+    /// R1 relocation scan: metadata of the complete batches of one
     /// stream in `[from, end)`, active or older sealed
     /// (`storage::RelocationPage`).
     RelocationPage {
@@ -1033,7 +1001,7 @@ enum Request {
         cut: Option<BatchVersion>,
         limit: u16,
     },
-    /// Tag 29. Host scope only; idempotent for an identical request.
+    /// Host scope only; idempotent for an identical request.
     /// The authority may retry after an unknown outcome.
     ProvisionDatabase {
         database: [u8; 16],
@@ -1041,14 +1009,14 @@ enum Request {
         shape_yaml: String,
         live_target: DatabaseLiveTarget,
     },
-    /// Tag 30. Host scope only. `authority` is the bound trust principal and
+    /// Host scope only. `authority` is the bound trust principal and
     /// `generation` the coordinator's highest fencing reservation (0 if none).
     DropDatabase {
         database: [u8; 16],
         authority: [u8; 32],
         generation: u64,
     },
-    /// Tag 31. Renew the coordinator lease of `authority_epoch` for `holder`.
+    /// Renew the coordinator lease of `authority_epoch` for `holder`.
     /// The reactor answers it inline, ahead of the control queue, so an
     /// exclusive fence, seal or trim cannot delay a renewal. `duration_ms` is
     /// clamped by the owner; the reply carries the granted value.
@@ -1057,7 +1025,7 @@ enum Request {
         holder: [u8; 16],
         duration_ms: u32,
     },
-    /// Tag 32. A storage-free session probe, the handshake of the sessions a
+    /// A storage-free session probe, the handshake of the sessions a
     /// write depends on. The reactor
     /// answers it inline from the latched inventory snapshot and the session
     /// limits, so the handshake reads no log, grants nothing and never waits
@@ -1068,7 +1036,7 @@ enum Request {
         protocol: u32,
         database: Option<[u8; 16]>,
     },
-    /// Tag 33. Build/return the single ArchiveReady barrier for older sealed
+    /// Build/return the single ArchiveReady barrier for older sealed
     /// files of `epoch`. `archive_shards` is the coordinator's
     /// `ceil(F_archive_owner / 1024)`; `write_geometry` is the current
     /// generation's write geometry used for the owner budget inequality.
@@ -1078,21 +1046,21 @@ enum Request {
         archive_shards: u32,
         write_geometry: super::nvmeof::LiveQueueGeometry,
     },
-    /// Tag 34. Bounded page of the immutable archive snapshot.
+    /// Bounded page of the immutable archive snapshot.
     LiveArchiveMapPage {
         epoch: u64,
         map_revision: u64,
         after: Option<(u64, u64)>,
         limit: u16,
     },
-    /// Tag 35. Retire archived files: durable root before any namespace revoke.
+    /// Retire archived files: durable root before any namespace revoke.
     RetireArchiveFiles {
         epoch: u64,
         request_id: u64,
         victims: Vec<live_wire::ArchiveRetirementVictim>,
         proofs: Vec<super::storage::RetireProof>,
     },
-    /// Tag 36. Incremental or carryover archive retirement status.
+    /// Incremental or carryover archive retirement status.
     LiveArchiveRetirementStatus {
         epoch: u64,
         include_carryover: bool,
@@ -1100,20 +1068,20 @@ enum Request {
         after_retired: Option<(u64, u64)>,
         limit: u16,
     },
-    /// Tag 37. Coordinator acknowledgement after every holder detached.
+    /// Coordinator acknowledgement after every holder detached.
     AckArchiveRetirement {
         epoch: u64,
         request_id: u64,
         identities: Vec<(u64, u64)>,
         map_revision: u64,
     },
-    /// Tag 38. Delete an empty archive shard after its controller disconnected.
+    /// Delete an empty archive shard after its controller disconnected.
     DeleteArchiveShard {
         epoch: u64,
         shard: u32,
         request_id: u64,
     },
-    /// Tag 39. Revision-based wait for archive retirement status.
+    /// Revision-based wait for archive retirement status.
     WaitLiveArchiveRetirementStatus {
         epoch: u64,
         include_carryover: bool,
@@ -1154,13 +1122,10 @@ impl Request {
             | Self::RelocationPage { .. }
             | Self::ProvisionDatabase { .. }
             | Self::DropDatabase { .. } => true,
-            Self::Stats
-            | Self::StatsDetailed
-            | Self::PartitionStats
+            Self::PartitionStats
             | Self::ConnectionProfile { .. }
             | Self::OwnerTimelineArm { .. }
             | Self::OwnerTimelineFetch { .. }
-            | Self::RetiredCheckpointPosition { .. }
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
@@ -1205,9 +1170,7 @@ impl Request {
             | Self::LeaseLiveExtent { .. } => true,
             Self::AdoptLiveExtent { .. }
             | Self::ReleaseLiveEpochPin { .. }
-            | Self::LiveTargetStats
-            | Self::ProcessResources { .. } => false,
-            Self::ReadEvidence { evict, .. } => *evict,
+            | Self::LiveTargetStats => false,
             // Cold control lane with normal lifecycle deadlines.
             Self::InventoryPage(_) | Self::CheckTrimGeneration(_) | Self::TrimGeneration(_) => {
                 true
@@ -1223,14 +1186,10 @@ impl Request {
     fn is_measurement_control(&self) -> bool {
         matches!(
             self,
-            Self::Stats
-                | Self::StatsDetailed
-                | Self::PartitionStats
+            Self::PartitionStats
                 | Self::ConnectionProfile { .. }
                 | Self::OwnerTimelineArm { .. }
                 | Self::OwnerTimelineFetch { .. }
-                | Self::ReadEvidence { .. }
-                | Self::ProcessResources { .. }
         )
     }
 }
@@ -1273,108 +1232,56 @@ pub struct ControlStats {
 /// See `Request` for the wire-tag rules.
 #[derive(Serialize, Deserialize, strum::AsRefStr)]
 enum Response {
-    /// Tag 0. Retired CheckpointPosition reply shape; the tag is never reused.
-    #[allow(
-        dead_code,
-        reason = "retired response tag 0 stays reserved for wire compatibility"
-    )]
-    RetiredCheckpointPosition {
-        database: [u8; 16],
-        partition: u32,
-        epoch: u64,
-        durable_end: u64,
-    },
-    /// Tag 1.
     RetirementFiles(Vec<u64>),
-    /// Tag 2.
     Retired(super::storage::RetirementOutcome),
-    /// Tag 3.
     Status(StatusReply),
-    /// Tag 4.
     Sealed,
-    /// Tag 5.
-    Stats {
-        groups: u64,
-        barriers: u64,
-        records: usize,
-        metadata: usize,
-    },
-    /// Tag 6.
     Error(WireError),
-    /// Tag 7.
-    StatsDetailed {
-        groups: u64,
-        barriers: u64,
-        namespace_syncs: u64,
-        records: usize,
-        metadata: usize,
-    },
-    /// Tag 8. Diagnostics must not enlarge every ordinary response value.
+    /// Diagnostics must not enlarge every ordinary response value.
     ConnectionProfile(Box<ConnectionProfile>),
-    /// Tag 9.
     OwnerTimelineArmed,
-    /// Tag 10.
     OwnerTimelinePage {
         records: Vec<super::write_timeline::OwnerTimelineRecord>,
         dropped: u64,
         incomplete: u64,
         more: bool,
     },
-    /// Tag 11.
     DurableProgress(DurableProgressReport),
-    /// Tag 12. Boxed so ordinary responses do not grow.
+    /// Boxed so ordinary responses do not grow.
     PartitionStats(Box<PartitionStatsReply>),
-    /// Tag 13. Live epoch pin released.
+    /// Live epoch pin released.
     NvmeofEpochReleased,
-    /// Tag 14.
     LiveRecords(LiveRecordLocations),
-    /// Tag 15. `ReplayLiveWal` page.
+    /// `ReplayLiveWal` page.
     LiveRecovery(live_wire::LiveRecoveryWire),
-    /// Tag 16.
     LiveTargetStats(super::nvmeof::LiveTargetStats),
-    /// Tag 17.
     LiveLeased(LiveLeased),
-    /// Tag 18.
     LiveAdopted(LiveAdopted),
-    /// Tag 19.
     LiveExports(LiveExportInfo),
-    /// Tag 20.
-    ReadEvidence(crate::read_probe::ReadEvidence),
-    /// Tag 21.
-    ProcessResources(crate::read_probe::ProcessResources),
-    /// Tag 22.
     InventoryPage(generation_control::InventoryPageReply),
-    /// Tag 23.
     CheckTrimGeneration(generation_control::CheckTrimReply),
-    /// Tag 24.
     TrimGeneration(generation_control::TrimReply),
-    /// Tag 25. Boxed so ordinary responses do not grow.
+    /// Boxed so ordinary responses do not grow.
     FileInventoryPage(Box<super::remote_db::file_inventory::FileInventoryReply>),
-    /// Tag 26. Boxed like FileInventoryPage.
+    /// Boxed like FileInventoryPage.
     RelocationPage(Box<super::storage::RelocationPage>),
-    /// Tag 27.
     ProvisionDatabase { database: [u8; 16], partition: u32 },
-    /// Tag 28.
     DropDatabase { database: [u8; 16], generation: u64 },
-    /// Tag 29. The clamped lease duration this owner granted.
+    /// The clamped lease duration this owner granted.
     CoordinatorLease { granted_ms: u32 },
-    /// Tag 30. Single ArchiveReady barrier after old subsystems are disabled.
+    /// Single ArchiveReady barrier after old subsystems are disabled.
     LiveArchiveReady(live_wire::LiveArchiveReady),
-    /// Tag 31. Bounded page of the archive snapshot.
+    /// Bounded page of the archive snapshot.
     LiveArchiveMap(live_wire::LiveArchiveMapPage),
-    /// Tag 32. Archive retirement accepted/pending.
+    /// Archive retirement accepted/pending.
     RetireArchiveFilesAccepted(live_wire::RetireArchiveFilesAccepted),
-    /// Tag 33. Archive retirement status.
+    /// Archive retirement status.
     LiveArchiveRetirementStatus(live_wire::LiveArchiveRetirementStatusReply),
-    /// Tag 34. Archive retirement acknowledged.
+    /// Archive retirement acknowledged.
     ArchiveRetirementAcked(live_wire::ArchiveRetirementAcked),
-    /// Tag 35. Archive shard deleted.
+    /// Archive shard deleted.
     ArchiveShardDeleted(live_wire::ArchiveShardDeleted),
 }
-
-/// Named error of a benchmark evidence request this owner build cannot serve.
-#[cfg(not(all(target_os = "linux", feature = "test-utils")))]
-const EVIDENCE_UNAVAILABLE: &str = "benchmark evidence requests require test-utils on Linux";
 
 #[cfg(test)]
 mod wire_tag_tests;
@@ -1602,47 +1509,9 @@ impl StorageNode {
         self.inventory.lock().file_maintenance
     }
 
-    /// Start this owner incarnation's ordered R1 evidence stream at
-    /// `<case_output>/capacity/r1-events/owner_O<partition>/<incarnation>.jsonl`.
-    /// Events cover live grants that roll files, durable seals, retirement
-    /// steps and record/connection pins taken from now on. Not wire-visible.
-    pub fn enable_r1_events(
-        &self,
-        config: &crate::distributed::r1_events::R1EventConfig,
-    ) -> Result<(), TcpError> {
-        NodeInventory::enable_r1_events(&self.inventory, config)
-    }
-
     #[cfg(test)]
     pub(crate) fn config_for_test(&self) -> NodeConfig {
         self.inventory.lock().config.clone()
-    }
-
-    /// Write the terminal line and close this owner's stream. A process that
-    /// never calls this leaves an incomplete (`.partial`) stream.
-    pub fn finish_r1_events(&self) -> Result<(), TcpError> {
-        let events = self
-            .inventory
-            .lock()
-            .r1_events
-            .take()
-            .ok_or_else(|| TcpError::new("r1 event stream is not enabled"))?;
-        events.log().finish().map_err(TcpError::component)
-    }
-
-    /// Test-only: make the retirement revoke step report one victim file as
-    /// not revoked, so its R1 file carries no `target_io_drained` /
-    /// `target_removed` (the victim without a binding case). The revoke itself
-    /// still runs. Returns whether the file had a live binding.
-    #[cfg(test)]
-    pub(crate) fn skip_retirement_revoke_report_for_test(
-        &self,
-        generation: u64,
-        file: u64,
-    ) -> bool {
-        self.inventory
-            .lock()
-            .skip_retirement_revoke_report_for_test(generation, file)
     }
 
     /// Test-only: stop the file preparers after their current step (see
@@ -2555,31 +2424,6 @@ impl Client {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    /// # Errors
-    /// Returns transport, epoch validation or remote Linux evidence errors.
-    pub fn read_evidence_for_benchmark(
-        &mut self,
-        epoch: u64,
-        evict: bool,
-    ) -> Result<crate::read_probe::ReadEvidence, TcpError> {
-        match self.request(Request::ReadEvidence { epoch, evict })? {
-            Response::ReadEvidence(evidence) => Ok(evidence),
-            response => self.wrong_variant("ReadEvidence", &response, "ReadEvidence"),
-        }
-    }
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    /// # Errors
-    /// Returns authenticated transport, epoch or process accounting errors.
-    pub fn process_resources_for_benchmark(
-        &mut self,
-        epoch: u64,
-    ) -> Result<crate::read_probe::ProcessResources, TcpError> {
-        match self.request(Request::ProcessResources { epoch })? {
-            Response::ProcessResources(resources) => Ok(resources),
-            response => self.wrong_variant("ProcessResources", &response, "ProcessResources"),
-        }
-    }
     fn wrong_response<T>(
         &mut self,
         request: &str,

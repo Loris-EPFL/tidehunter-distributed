@@ -10,7 +10,6 @@
 use super::pipeline_tests::Fixture;
 use super::write_core::write::owner_pin::on_owner;
 use super::*;
-use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::time::Instant;
 
 fn put(value: u8) -> Mutation {
@@ -279,116 +278,18 @@ fn missing_batch_drops_later_disjoint_acknowledged_batches() {
     reopened.shutdown().unwrap();
 }
 
-/// A diagnostic control cannot pass a control that is parked in its owner
-/// worker: the worker dispatches controls in FIFO order. The parked control
-/// signals that it is in flight and blocks on the test's gate, so "still
-/// pending" is an observed state, not a timing bound.
-#[test]
-fn public_diagnostic_controls_wait_for_pending_control() {
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    let cases = 3;
-    #[cfg(not(all(target_os = "linux", feature = "test-utils")))]
-    let cases = 1;
-    for case in 0..cases {
-        let fixture = Fixture::new();
-        // The benchmark controls take `&mut self` and exist in Linux
-        // `test-utils` builds only.
-        #[cfg_attr(
-            not(all(target_os = "linux", feature = "test-utils")),
-            allow(unused_mut)
-        )]
-        let mut db = fixture.open();
-        on_owner(0, || db.write_batch(vec![put(1)])).unwrap();
-        // Park owner 0's worker: the control runs at dispatch, signals that it
-        // is in flight, then waits for the gate.
-        let (entered, in_flight) = mpsc::sync_channel(1);
-        let (gate, release) = mpsc::sync_channel(1);
-        db.core.clients[0]
-            .send(Command::Control(Box::new(move |_client| {
-                let _ = entered.send(());
-                let _ = release.recv();
-            })))
-            .unwrap();
-        in_flight.recv_timeout(PROGRESS_CAP).unwrap();
-        let (started, starting) = mpsc::sync_channel(1);
-        let (finished, result) = mpsc::sync_channel(1);
-        let owner = thread::spawn(move || {
-            let _ = started.send(());
-            let outcome = match case {
-                0 => db.storage_stats().map(|_| ()),
-                #[cfg(all(target_os = "linux", feature = "test-utils"))]
-                1 => db.read_evidence_for_benchmark(false).map(|_| ()),
-                #[cfg(all(target_os = "linux", feature = "test-utils"))]
-                2 => db.process_resources_for_benchmark().map(|_| ()),
-                _ => unreachable!(),
-            };
-            let _ = finished.send((db, outcome));
-        });
-        starting.recv_timeout(PROGRESS_CAP).unwrap();
-        // The parked control is in flight and the gate is closed, so the
-        // worker cannot have dispatched the diagnostic control.
-        assert!(
-            result.try_recv().is_err(),
-            "a later diagnostic control passed the parked control (case {case})"
-        );
-        gate.send(()).unwrap();
-        let (db, outcome) = result
-            .recv_timeout(PROGRESS_CAP)
-            .expect("the diagnostic control completes once the parked control returns");
-        owner.join().unwrap();
-        outcome.unwrap();
-        db.shutdown().unwrap();
-    }
-}
-
-/// Mapped-WAL eviction is a control on every owner worker, so it waits behind
-/// a control already parked there; the gate makes the wait an observed state.
-#[cfg(all(target_os = "linux", feature = "test-utils"))]
-#[test]
-fn concurrent_eviction_waits_for_pending_control() {
-    let mut fixture = Fixture::new();
-    fixture.config.read_cache_bytes = 0;
-    let db = fixture.open();
-    on_owner(0, || db.write_batch(vec![put(1)])).unwrap();
-    let (entered, in_flight) = mpsc::sync_channel(1);
-    let (gate, release) = mpsc::sync_channel(1);
-    db.core.clients[0]
-        .send(Command::Control(Box::new(move |_client| {
-            let _ = entered.send(());
-            let _ = release.recv();
-        })))
-        .unwrap();
-    in_flight.recv_timeout(PROGRESS_CAP).unwrap();
-    let db = ConcurrentRemoteDatabase::new(db).unwrap();
-    let (started, starting) = mpsc::sync_channel(1);
-    let (finished, result) = mpsc::sync_channel(1);
-    let owner = thread::spawn(move || {
-        let _ = started.send(());
-        let outcome = db.evict_mapped_wal_for_benchmark();
-        let _ = finished.send((db, outcome));
-    });
-    starting.recv_timeout(PROGRESS_CAP).unwrap();
-    assert!(
-        result.try_recv().is_err(),
-        "mapped-WAL eviction passed the parked owner control"
-    );
-    gate.send(()).unwrap();
-    let (db, outcome) = result
-        .recv_timeout(PROGRESS_CAP)
-        .expect("eviction completes once the parked control returns");
-    owner.join().unwrap();
-    assert_eq!(outcome.unwrap().len(), 5);
-    db.shutdown().unwrap();
-}
-
 #[test]
 fn cancelled_control_reply_drains_before_worker_shutdown() {
     let fixture = Fixture::new();
     let db = fixture.open();
     on_owner(0, || db.write_batch(vec![put(1)])).unwrap();
     let (reply, cancelled) = mpsc::sync_channel(1);
+    let below_every_batch = BatchVersion {
+        epoch: 0,
+        sequence: 0,
+    };
     db.core.clients[0]
-        .send(Command::FinishProfile(reply))
+        .send(Command::DrainTo(below_every_batch, reply))
         .unwrap();
     drop(cancelled);
     on_owner(0, || db.write_batch(vec![put(2)])).unwrap();

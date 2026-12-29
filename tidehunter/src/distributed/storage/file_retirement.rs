@@ -20,7 +20,7 @@
 //! allocator: the owner tells the mapper the allocator file, and the mapper
 //! drops the victim's stale writeable fragment map with the file. An idle
 //! owner therefore unlinks a dead file without waiting for a new lease. If a
-//! later request presents an unpassed file, the pass returns no outcomes with
+//! later request presents an unpassed file, the pass returns no entries with
 //! `cleanup_pending` still set, counted in
 //! `FileMaintenanceStats::deferred_retirements`, and a later pass (or recovery
 //! at open) repeats it. The count is exported through `PartitionStats`.
@@ -80,32 +80,6 @@ pub struct RetirementWitness {
 pub enum RetirementOutcome {
     Completed,
     Busy,
-}
-
-/// What the retirement unlink step found for one pending entry. Both are
-/// covered by the same durable `cleanup_pending` record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UnlinkOutcome {
-    /// This call removed the exact pending inode.
-    Unlinked,
-    /// The name was already gone (a repeated step after recovery or retry).
-    AlreadyAbsent,
-}
-
-/// Result of one authorization: entries newly recorded in a durable root and
-/// that root's generation (empty/`None` when it changed nothing).
-#[derive(Debug)]
-pub(crate) struct Authorized {
-    pub(crate) outcome: RetirementOutcome,
-    pub(crate) recorded: Vec<PendingRetirement>,
-    pub(crate) root_generation: Option<u64>,
-}
-
-/// Entries one cleanup clear removed, and the root generation that did it.
-#[derive(Debug)]
-pub(crate) struct Cleared {
-    pub(crate) root_generation: u64,
-    pub(crate) removed: Vec<PendingRetirement>,
 }
 
 /// Serializes a sealed retirement while its target bindings are revoked.
@@ -266,14 +240,6 @@ impl PartitionLog {
         Ok(())
     }
 
-    /// Durable seal and pending sets, for tests and the file inventory page.
-    pub(crate) fn file_retirement_state(&self) -> (Vec<FileSeal>, Vec<PendingRetirement>) {
-        let root = self.state.lock().wal_root.clone();
-        root.map_or_else(Default::default, |root| {
-            (root.sealed_files.clone(), root.cleanup_pending.clone())
-        })
-    }
-
     /// Snapshot of the exact WAL inodes still awaiting target cleanup.
     pub(crate) fn pending_file_retirements(&self) -> Vec<PendingRetirement> {
         let root = self.state.lock().wal_root.clone();
@@ -292,12 +258,6 @@ impl PartitionLog {
         })
     }
 
-    /// Pending entries whose unlink this process's recovery repeated, with
-    /// what it found. Returned once; later calls return nothing.
-    pub(crate) fn take_recovered_cleanup(&self) -> Vec<(PendingRetirement, UnlinkOutcome)> {
-        std::mem::take(&mut *self.recovered_cleanup.lock())
-    }
-
     /// Encoded size of the installed root, for the constant-size tests.
     #[cfg(test)]
     pub(crate) fn wal_root_encoded_len(&self) -> usize {
@@ -311,8 +271,8 @@ impl PartitionLog {
     /// calls this before it revokes any namespace, so a wrong or stale proof
     /// never disables a healthy binding. Seals are only added and the root
     /// windows only grow, so a request valid here stays valid at
-    /// `authorize_file_retirement_recorded` unless another retirement or the pending
-    /// bound intervenes (that call rechecks everything).
+    /// `authorize_file_retirement` unless another retirement or the pending bound
+    /// intervenes (that call rechecks everything).
     pub(crate) fn precheck_file_retirement(
         &self,
         proofs: &[RetireProof],
@@ -337,15 +297,11 @@ impl PartitionLog {
     /// witness, then installs a root that retires the offsets, moves their
     /// identities to `cleanup_pending` and drops their seals. Repeating an
     /// already retired file with the same identity is a no-op.
-    ///
-    /// Also reports the entries this call recorded and the generation of the
-    /// root that made them durable (both empty/`None` when every proof
-    /// repeated an already retired file).
-    pub(crate) fn authorize_file_retirement_recorded(
+    pub(crate) fn authorize_file_retirement(
         &self,
         proofs: &[RetireProof],
         witness: &RetirementWitness,
-    ) -> Result<Authorized, StorageError> {
+    ) -> Result<RetirementOutcome, StorageError> {
         let size = self.config().wal_file_bytes;
         check_proof_order(proofs, size)?;
         // Path observations are I/O: take them before any lock.
@@ -365,20 +321,11 @@ impl PartitionLog {
             }
         }
         if entries.is_empty() || outcome == RetirementOutcome::Busy {
-            return Ok(Authorized {
-                outcome,
-                recorded: Vec::new(),
-                root_generation: None,
-            });
+            return Ok(outcome);
         }
         let root = retirement_root(&current, &entries, size)?;
-        let root_generation = Some(root.generation);
         self.commit_root(root, CommitStep::Retire)?;
-        Ok(Authorized {
-            outcome: RetirementOutcome::Completed,
-            recorded: entries,
-            root_generation,
-        })
+        Ok(RetirementOutcome::Completed)
     }
 
     fn observe_proofs(
@@ -405,11 +352,7 @@ impl PartitionLog {
     /// caller finishes target tombstones and then clears them. An empty
     /// result with pending entries left means a victim is still mapped
     /// writable on this live mapper; a later call repeats the work.
-    /// Also reports what the unlink of each entry found (for the ordered R1
-    /// evidence stream).
-    pub(crate) fn finish_file_retirement_outcomes(
-        &self,
-    ) -> Result<Vec<(PendingRetirement, UnlinkOutcome)>, StorageError> {
+    pub(crate) fn finish_file_retirement(&self) -> Result<Vec<PendingRetirement>, StorageError> {
         let size = self.config().wal_file_bytes;
         let (pending, writer) = {
             let state = self.state.lock();
@@ -459,17 +402,12 @@ impl PartitionLog {
         }
         // No writer or mapper: the registry has no other publisher.
         let mut present = Vec::with_capacity(pending.len());
-        let mut outcomes = Vec::with_capacity(pending.len());
-        for entry in pending {
-            let outcome = if self.check_unlink_target(&entry)? {
+        for entry in &pending {
+            if self.check_unlink_target(entry)? {
                 present.push(crate::wal::position::WalFileId::from_u64(
                     entry.start / size,
                 ));
-                UnlinkOutcome::Unlinked
-            } else {
-                UnlinkOutcome::AlreadyAbsent
-            };
-            outcomes.push((entry, outcome));
+            }
         }
         #[cfg(test)]
         self.crash_at(CrashCut::BeforeUnlink)?;
@@ -479,7 +417,7 @@ impl PartitionLog {
         }
         #[cfg(test)]
         self.crash_at(CrashCut::AfterDirectorySync)?;
-        Ok(outcomes)
+        Ok(pending)
     }
 
     /// Live mapper: detach through the mapper (its sole publisher), then
@@ -489,7 +427,7 @@ impl PartitionLog {
         pending: Vec<PendingRetirement>,
         detacher: &crate::wal::ExternalFilePreparer,
         passed_file: crate::wal::position::WalFileId,
-    ) -> Result<Vec<(PendingRetirement, UnlinkOutcome)>, StorageError> {
+    ) -> Result<Vec<PendingRetirement>, StorageError> {
         let size = self.config().wal_file_bytes;
         let ids: Vec<_> = pending
             .iter()
@@ -514,17 +452,14 @@ impl PartitionLog {
                 let _ = resume.recv_timeout(std::time::Duration::from_secs(120));
             }
         }
-        let mut outcomes = Vec::with_capacity(pending.len());
-        for (index, entry) in pending.into_iter().enumerate() {
-            let mut outcome = UnlinkOutcome::AlreadyAbsent;
-            if self.check_unlink_target(&entry)? {
+        for (index, entry) in pending.iter().enumerate() {
+            if self.check_unlink_target(entry)? {
                 match fs::remove_file(self.wal_file_path(entry.start)) {
-                    Ok(()) => outcome = UnlinkOutcome::Unlinked,
+                    Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
             }
-            outcomes.push((entry, outcome));
             #[cfg(test)]
             if index == 0 {
                 self.crash_at(CrashCut::AfterFirstUnlink)?;
@@ -535,19 +470,17 @@ impl PartitionLog {
         File::open(&self.path)?.sync_all()?;
         #[cfg(test)]
         self.crash_at(CrashCut::AfterDirectorySync)?;
-        Ok(outcomes)
+        Ok(pending)
     }
 
     /// Durably remove finished entries from `cleanup_pending`. Call only after
     /// their unlink, directory sync and target tombstone cleanup are durable.
-    /// Returns the entries this call removed and the generation of the root
-    /// that removed them, or `None` when none was still pending.
     pub(crate) fn clear_retirement_cleanup(
         &self,
         done: &[PendingRetirement],
-    ) -> Result<Option<Cleared>, StorageError> {
+    ) -> Result<(), StorageError> {
         if done.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let _persistence = self.persistence.lock();
         let current = self
@@ -559,23 +492,13 @@ impl PartitionLog {
         let mut root = WalRoot::clone(&current);
         root.cleanup_pending.retain(|entry| !done.contains(entry));
         if root.cleanup_pending.len() == current.cleanup_pending.len() {
-            return Ok(None);
+            return Ok(());
         }
         root.generation = root
             .generation
             .checked_add(1)
             .ok_or(StorageError::Capacity)?;
-        let cleared = Cleared {
-            root_generation: root.generation,
-            removed: current
-                .cleanup_pending
-                .iter()
-                .filter(|entry| done.contains(entry))
-                .copied()
-                .collect(),
-        };
-        self.commit_root(root, CommitStep::Clear)?;
-        Ok(Some(cleared))
+        self.commit_root(root, CommitStep::Clear)
     }
 
     /// Serialize a serving-stream retirement from its reservation through

@@ -11,6 +11,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod failed_merged_frame;
 mod write_window;
 
+/// A snapshot drain target below every batch: the command drains nothing, needs
+/// no exchange with the owner and leaves the open extent alone.
+const BELOW_EVERY_BATCH: BatchVersion = BatchVersion {
+    epoch: 0,
+    sequence: 0,
+};
+
+/// Runs such a command and waits for the worker to have dispatched it.
+fn drain_nothing(worker: &ClientWorker) {
+    worker
+        .control_handle()
+        .drain_to(BELOW_EVERY_BATCH)
+        .unwrap()
+        .recv_timeout(PROGRESS_CAP)
+        .unwrap()
+        .unwrap();
+}
+
 pub(super) fn worker(fixture: &Fixture, client: Client) -> (ClientWorker, Arc<AtomicBool>) {
     worker_with_capacity(fixture, client, 16)
 }
@@ -135,8 +153,6 @@ fn worker_with_completion_spin(
         failure.clone(),
         WorkerDiagnostics {
             timeout: PROGRESS_CAP,
-            write_profile_limit: 0,
-            write_profile: Arc::new(Mutex::new(WriteProfileSnapshot::default())),
             write_timeline: Arc::new(WriteTimeline::default()),
             first_failure,
             partition: fixture.config.partition.partition,
@@ -262,7 +278,7 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
         let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
         let queue = Arc::clone(&worker.queue);
         seam.arm(move || {
-            queue.ready(owner_sequence, late.version().sequence, late, false);
+            queue.ready(owner_sequence, late.version().sequence, late);
         });
         guard.leased_test_release_held();
         drop(guard);
@@ -314,12 +330,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
         })))
         .unwrap();
     let (second_owner, _) = worker.queue.reserve(|| second.version().sequence);
-    worker.queue.ready(
-        second_owner,
-        second.version().sequence,
-        second.clone(),
-        false,
-    );
+    worker.queue.ready(second_owner, second.version().sequence, second.clone());
     let (entered, parked) = mpsc::sync_channel(1);
     let sender = worker.sender.as_ref().unwrap();
     sender.observe_full_park(entered);
@@ -339,8 +350,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     // The earlier ALLOCATED entry held the local control; the later control
     // fills the bounded channel. READY must wake without a channel permit.
     worker
-        .queue
-        .ready(first_owner, first.version().sequence, first.clone(), false);
+        .queue.ready(first_owner, first.version().sequence, first.clone());
     assert!(matches!(
         sender.try_send(Command::QueueReady),
         Err(mpsc::TrySendError::Full(_))
@@ -413,12 +423,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let drained = completion
         .register(std::slice::from_ref(&drain_batch))
         .unwrap();
-    worker.queue.ready(
-        fence,
-        drain_batch.version().sequence,
-        drain_batch.clone(),
-        false,
-    );
+    worker.queue.ready(fence, drain_batch.version().sequence, drain_batch.clone());
     let _ = sender.try_send(Command::QueueReady);
     parked_full.unwrap();
     released.unwrap();
@@ -494,8 +499,10 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             let (worker, failure) = worker(&fixture, client);
             let guard = worker.client.lock();
             let first = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
-            let (reply, profile) = mpsc::sync_channel(1);
-            let profile_command = Command::FinishProfile(reply);
+            // A seal, like a control, waits for the frames in flight; a drain
+            // does not and could be dispatched before the failure is seen.
+            let (reply, seal) = mpsc::sync_channel(1);
+            let seal_command = Command::Seal(1, reply);
             let (reply, control) = mpsc::sync_channel(1);
             let control_command = Command::Control(Box::new(move |_| {
                 let _ = reply.send(());
@@ -503,9 +510,9 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             // Queued typed commands behind the failed first frame, in both
             // orders: neither order may be dispatched.
             let commands = if control_first {
-                [control_command, profile_command]
+                [control_command, seal_command]
             } else {
-                [profile_command, control_command]
+                [seal_command, control_command]
             };
             for command in commands {
                 worker.send(command).unwrap();
@@ -521,7 +528,7 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             // the queued replies.
             drop(worker);
             assert!(matches!(
-                profile.recv_timeout(PROGRESS_CAP),
+                seal.recv_timeout(PROGRESS_CAP),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             ));
             assert!(matches!(
@@ -604,8 +611,8 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
             client.wait_leased_control(&mut Vec::new(), None).unwrap();
         }
         let (worker, failure) = worker(&fixture, client);
-        // A typed observation command; generic `Control` would close the extent.
-        worker.finish_profile().unwrap();
+        // A typed command; generic `Control` would close the extent.
+        drain_nothing(&worker);
         assert!(worker.client.lock().leased_test_frontier().1);
         // The gate can arm the owner timeline before taking read observations.
         // Neither typed command should terminate the warm extents.
@@ -613,8 +620,8 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
         if timeline {
             worker.control_handle().owner_timeline_arm(64).unwrap();
         }
-        // A typed observation command; generic `Control` would close the extent.
-        worker.finish_profile().unwrap();
+        // A typed command; generic `Control` would close the extent.
+        drain_nothing(&worker);
         let gate = fixture.metrics.snapshot().counts;
         let open = worker.client.lock().leased_test_frontier().1;
         let measured = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
@@ -683,11 +690,11 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
 }
 
 #[test]
-fn leased_worker_control_closes_extent_but_a_profile_control_does_not() {
+fn leased_worker_control_closes_extent_but_a_drain_does_not() {
     let fixture = Fixture::new(16384);
     let (worker, failure) = worker(&fixture, fixture.writer());
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
-    worker.finish_profile().unwrap();
+    drain_nothing(&worker);
     assert!(worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
     worker.control(|client| client.stats()).unwrap();
@@ -701,13 +708,15 @@ fn leased_worker_control_closes_extent_but_a_profile_control_does_not() {
 }
 
 #[test]
-fn leased_worker_queued_profile_then_control_closes_at_dispatch() {
+fn leased_worker_queued_drain_then_control_closes_at_dispatch() {
     let fixture = Fixture::new(16384);
     let (worker, failure) = worker(&fixture, fixture.writer());
     let guard = worker.client.lock();
     let append = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
-    let (reply, profile) = mpsc::sync_channel(1);
-    worker.send(Command::FinishProfile(reply)).unwrap();
+    let (reply, drain) = mpsc::sync_channel(1);
+    worker
+        .send(Command::DrainTo(BELOW_EVERY_BATCH, reply))
+        .unwrap();
     let (reply, control) = mpsc::sync_channel(1);
     worker
         .send(Command::Control(Box::new(move |client| {
@@ -716,7 +725,7 @@ fn leased_worker_queued_profile_then_control_closes_at_dispatch() {
         .unwrap();
     drop(guard);
     receive(append).unwrap();
-    assert!(profile.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
+    assert!(drain.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(!control.recv_timeout(PROGRESS_CAP).unwrap());
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
     drop(worker);
@@ -725,17 +734,19 @@ fn leased_worker_queued_profile_then_control_closes_at_dispatch() {
 }
 
 #[test]
-fn leased_worker_queued_profile_then_seal_closes_at_dispatch() {
+fn leased_worker_queued_drain_then_seal_closes_at_dispatch() {
     let fixture = Fixture::new(16384);
     let (worker, failure) = worker(&fixture, fixture.writer());
     let guard = worker.client.lock();
     let append = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
-    let (reply, profile) = mpsc::sync_channel(1);
-    worker.send(Command::FinishProfile(reply)).unwrap();
+    let (reply, drain) = mpsc::sync_channel(1);
+    worker
+        .send(Command::DrainTo(BELOW_EVERY_BATCH, reply))
+        .unwrap();
     let sealed = worker.seal(1).unwrap();
     drop(guard);
     receive(append).unwrap();
-    assert!(profile.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
+    assert!(drain.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(sealed.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(!worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);

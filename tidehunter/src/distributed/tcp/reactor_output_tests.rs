@@ -427,7 +427,6 @@ fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
 /// session's `charge` accounting is the remaining reply credit.
 fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> ServerPending {
     ServerPending {
-        partition: 0,
         deadline,
         kind: 8,
         timeout: Duration::from_secs(2),
@@ -850,7 +849,7 @@ fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
     let lease = Request::lease(1);
     assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
     // A reply that can fill a frame reserves one.
-    assert_eq!(request_charge(&Request::Stats, 64, max), max + 512);
+    assert_eq!(request_charge(&Request::PartitionStats, 64, max), max + 512);
     // A request larger than its reply is charged its own frame.
     let large = 2 * SPARE_OUTPUT_BYTES;
     assert_eq!(request_charge(&lease, large, max), large + 512);
