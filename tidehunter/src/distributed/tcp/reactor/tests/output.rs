@@ -1,5 +1,6 @@
 //! Real rustls framing with a deterministic partial transport writer.
 use super::super::replay_page::ReplayStages;
+use super::super::session::OUTPUT_FRAME_BUDGET;
 use super::super::*;
 use crate::distributed::tcp::tests::certificates;
 use std::io::Cursor;

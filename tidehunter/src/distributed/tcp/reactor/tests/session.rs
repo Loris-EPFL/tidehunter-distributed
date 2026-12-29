@@ -1,3 +1,4 @@
+use super::super::serve::merge_adoption_lane;
 use super::super::*;
 use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::tests::multiplexed::Running;

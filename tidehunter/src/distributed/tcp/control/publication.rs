@@ -1,10 +1,6 @@
-//! Publication of live read leases under the lifecycle gates.
-//!
-//! Moved from `control.rs` to stay under that file's length baseline; the
-//! lease type and the inline-export kind are absolute and the published-lease
-//! alias is parent-relative because this module is one level deeper. Lock
-//! order: live-control gate, lifecycle gate, inventory; every export below
-//! releases the inventory across its configfs and controller work.
+//! Publication of live read leases under the lifecycle gates. Lock order:
+//! live-control gate, lifecycle gate, inventory; every export below releases
+//! the inventory across its configfs and controller work.
 //!
 //! A lease of exported files takes no lifecycle gate: the deferred teardown
 //! holds it for one removal after another, and a read has a deadline. What
@@ -16,6 +12,16 @@
 
 use super::*;
 
+type PublishedLiveLeases = (
+    [u8; 16],
+    Vec<(
+        crate::distributed::nvmeof::live_storage::LiveWalSegment,
+        crate::distributed::nvmeof::live_storage::LiveTargetBinding,
+        u64,
+        u64,
+    )>,
+);
+
 impl ControlContext {
     /// `kind` names the request (resolve, recovery or replay) that counts an
     /// export created inline here.
@@ -25,7 +31,7 @@ impl ControlContext {
         session: u64,
         leases: Vec<crate::distributed::nvmeof::live_storage::LiveRecordLease>,
         kind: crate::distributed::tcp::inventory::InlineExport,
-    ) -> Result<super::PublishedLiveLeases, TcpError> {
+    ) -> Result<PublishedLiveLeases, TcpError> {
         let metadata: Vec<_> = leases
             .iter()
             .map(|lease| (lease.segment.clone(), lease.offset, u64::from(lease.len)))

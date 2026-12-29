@@ -1,6 +1,7 @@
 //! Test control and observation of the reactor's sessions and client.
 
 use super::super::super::progress_wait::{Probe, WaitHook};
+use super::super::session::Output;
 use super::super::*;
 
 impl Output {
