@@ -6,7 +6,7 @@ use super::super::floor::PublishedFloor;
 use super::super::range::RangeGate;
 use super::actor::PublisherActor;
 use super::{
-    CONTROL_CAPACITY, ColdWaiterGuard, ControlMsg, FencingSnapshot, LocalDbError,
+    CONTROL_CAPACITY, ColdWaiterGuard, ColdWaiters, ControlMsg, FencingSnapshot, LocalDbError,
     PARK_STATE_LINGERING, PendingActor, PublisherHandle, PublisherShared, Running,
 };
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
@@ -55,7 +55,7 @@ impl PublisherHandle {
             park_state: CacheLine(AtomicUsize::new(PARK_STATE_LINGERING)),
             linger: Duration::from_micros(config.tracker_linger_us),
             published_seq: CacheLine(AtomicU64::new(0)),
-            cold_waiters: AtomicUsize::new(0),
+            cold_waiters: ColdWaiters::default(),
             control_wake: control.clone(),
         });
         let pending = PendingActor { inbox, state };

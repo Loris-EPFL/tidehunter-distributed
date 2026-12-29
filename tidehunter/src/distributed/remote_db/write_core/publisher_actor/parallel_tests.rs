@@ -33,6 +33,29 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<Vec<u8>> {
         .map(|v| v.to_vec())
 }
 
+/// A publication and a new cold waiter cannot both miss each other. Only Miri
+/// sees a too weak load in `ColdWaiters::any`: x86-64 hides it.
+#[test]
+fn a_publication_and_a_new_cold_waiter_see_one_of_them() {
+    for _ in 0..200 {
+        let published_seq = AtomicU64::new(0);
+        let waiters = ColdWaiters::default();
+        let start = std::sync::Barrier::new(2);
+        let (harvester_saw_waiter, pass_saw_publication) = thread::scope(|scope| {
+            let harvester = scope.spawn(|| {
+                start.wait();
+                published_seq.fetch_add(1, Ordering::SeqCst);
+                waiters.any()
+            });
+            start.wait();
+            waiters.register();
+            let seen = published_seq.load(Ordering::SeqCst) != 0;
+            (harvester.join().unwrap(), seen)
+        });
+        assert!(harvester_saw_waiter || pass_saw_publication);
+    }
+}
+
 /// Eight writes through the harvesters: every write acknowledges without the
 /// tracker, the database settles (slot credits and partition charges all
 /// returned), every value reads back, and the tracker's evidence sampled.

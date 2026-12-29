@@ -250,21 +250,41 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// SeqCst after its `Published` transition, so it never decreases when a
     /// pass crosses the batches.
     published_seq: CacheLine<AtomicU64>,
-    /// The number of cold consumers currently
-    /// waiting on publication state (published floor, settled charges,
-    /// durable cut, checkpoint capture, shutdown drain). A harvester that
-    /// publishes while this is nonzero wakes the tracker immediately instead
-    /// of waiting for the backlog threshold. [`ColdWaiterGuard`] increments
-    /// it SeqCst before the consumer's first check and decrements it on
-    /// exit; the SeqCst increment pairs with the harvester's Acquire load so
-    /// a publish that completes after the increment always observes the
-    /// waiter (Rustonomicon, happens-before), and the guard's entry wake
-    /// covers the mirror-image ordering.
-    cold_waiters: AtomicUsize,
+    /// The cold consumers currently waiting on publication state (published
+    /// floor, settled charges, durable cut, checkpoint capture, shutdown
+    /// drain). A harvester that publishes while there is one wakes the tracker
+    /// immediately instead of waiting for the backlog threshold.
+    cold_waiters: ColdWaiters,
     /// Clone of the handle's control sender, so consumers outside
     /// `PublisherHandle` (durable-cut waits) can wake the tracker. The wake
     /// is coalescing: `Full` means a request is already pending.
     control_wake: mpsc::SyncSender<ControlMsg>,
+}
+
+/// How many cold consumers wait on publication state.
+///
+/// One half of a store-then-load pair. A consumer registers and then wakes the
+/// tracker, whose pass loads `published_seq` before it scans. A harvester
+/// publishes, raises `published_seq` and then asks [`Self::any`]. All four are
+/// `SeqCst`, so the harvester sees the consumer or that pass sees the
+/// publication; an `Acquire` load in `any` would allow both to miss.
+#[derive(Default)]
+struct ColdWaiters(AtomicUsize);
+
+impl ColdWaiters {
+    fn register(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        // Release: a harvester that still reads the old count only sends one
+        // extra coalesced wake.
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
 }
 
 /// RAII registration of a cold waiter of publication state. The consumer
@@ -281,10 +301,8 @@ pub(in crate::distributed::remote_db) struct ColdWaiterGuard<'a> {
 
 impl<'a> ColdWaiterGuard<'a> {
     pub(in crate::distributed::remote_db) fn new(shared: &'a PublisherShared) -> Self {
-        // SeqCst pairs with the harvester's Acquire load of `cold_waiters`: a
-        // publish that completes after this increment always observes the
-        // waiter (Rustonomicon, happens-before).
-        shared.cold_waiters.fetch_add(1, Ordering::SeqCst);
+        // Registered before the wake: see `ColdWaiters`.
+        shared.cold_waiters.register();
         shared.wake_tracker();
         Self {
             shared: Some(shared),
@@ -303,9 +321,7 @@ impl<'a> ColdWaiterGuard<'a> {
 impl Drop for ColdWaiterGuard<'_> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared {
-            // Release pairs with the harvester's Acquire load; a stale nonzero
-            // read only costs one extra coalesced wake.
-            shared.cold_waiters.fetch_sub(1, Ordering::Release);
+            shared.cold_waiters.leave();
         }
     }
 }
