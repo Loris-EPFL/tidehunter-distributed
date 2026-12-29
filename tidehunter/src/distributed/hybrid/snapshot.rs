@@ -36,15 +36,18 @@
 //! `snapshot_written_bytes` or hour, never on a put or a get.
 
 use super::region::{
-    HybridControlRegion, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
-    older_replay_from, snapshot_due, stale_threshold,
+    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
+    max_region_cells, older_replay_from, snapshot_due, stale_threshold,
 };
 use super::table::HybridTable;
+use crate::container::LargeTableContainer;
 use crate::control::RelocateFiles;
 use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
+use crate::large_table::{LargeTableSnapshot, SnapshotEntryData};
 use crate::metrics::TimerExt;
+use crate::wal::Wal;
 use crate::wal::position::{IndexCut, WalFileId};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Weak;
@@ -388,32 +391,9 @@ fn rebuild(
             Ord::max,
         );
 
-    // Sparse GC: a file is reclaimable iff no position in the snapshot names it
-    // and it sits below both safety bounds — a file written during this pass
-    // (its fresh blob's updated levels live only in memory) and the highest
-    // live file (the writer rewinds to `next_after(max(live))`).
     let layout = index_wal.layout();
-    let pre_snapshot_file = layout.locate_file(pre_snapshot_index_position);
-    let mut live_files: HashSet<WalFileId> = HashSet::new();
-    let mut max_live_file: Option<WalFileId> = None;
-    for position in snapshot.data.iter_valid_val_positions() {
-        let file = layout.locate_file(position.offset());
-        live_files.insert(file);
-        max_live_file = Some(max_live_file.map_or(file, |current| current.max(file)));
-    }
-    let to_delete = match max_live_file {
-        Some(max_live_file) => {
-            let cutoff = pre_snapshot_file.min(max_live_file);
-            index_wal
-                .file_ids()
-                .into_iter()
-                .filter(|file| *file < cutoff && !live_files.contains(file))
-                .collect()
-        }
-        // Empty snapshot: restart rewinds the writer to offset 0, so every file
-        // it may traverse must stay.
-        None => Vec::new(),
-    };
+    let (to_delete, max_live_file) =
+        unreferenced_index_files(index_wal, &snapshot.data, pre_snapshot_index_position);
     // The region depends on the index blobs it references. The map syncer is
     // asynchronous, so persist those files before the region can become
     // durable; the processed frontier was captured before these syncs, so every
@@ -520,53 +500,16 @@ fn rebuild(
     // From the drain until the region is stored a failure stops the database
     // (see `TableInner::pass`): set first, so that a panic leaves it set too.
     *drained_unstored = true;
-    let drain_and_store = || {
-        // Freeze each owner worker's allocation view at the cut and acknowledge,
-        // so the fronts stored below cover every allocated extent from the cut
-        // on, including one whose batch has not been published yet. A front
-        // above a live extent would leave that extent out of recovery.
-        table.drain_owner_streams(cut)?;
-        hooks::after_drain()?;
-        // The rows: the serving generation's allocation fronts, plus one row per
-        // retained older generation taken from `older` (the manifest's retained
-        // set), never from the previous region, so a trimmed generation drops
-        // out at the next store. The cut is this store's own, computed above and
-        // already drained to, so the rows and the cut are one claim.
-        let serving = bounded_fronts(table.stream_fronts(), durable_ends);
-        let replay_from = serving_replay_from(&serving);
-        let streams = region_rows(table, &region, cut, serving, older);
-        // Record the live byte counter with the exclusive published floor. Read
-        // the floor first, then the counter: every batch below the floor was
-        // published before the floor read and is therefore in the counter, so
-        // replaying only batches at or above the floor can never undercount. If
-        // the thread is descheduled between the loads, batches published in that
-        // window are in the counter and at or above the floor, so replay counts
-        // them again; that only makes one index save come earlier. It never
-        // undercounts or loses a byte, and the counter is pacing only.
-        let published_floor = table.current();
-        let byte_counter = table.value_bytes();
-        let next_region = HybridControlRegion::new(
-            snapshot.data,
-            cut,
-            table.shape(),
-            streams,
-            snapshot.flushed_at,
-            table.locations().stored(),
-            byte_counter,
-            published_floor,
-            // Through every captured frontier, not only the head: the blobs this
-            // region names may hold writes up to it, and the open refuses a
-            // recovered end below it.
-            named_through,
-        );
-        // Fail closed: a region over the stream or cell bound is never written
-        // (and never truncated), so the previous region stays authoritative.
-        next_region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(table.shape()))?;
-        region.store(next_region)?;
-        Ok(replay_from)
-    };
-    let replay_from =
-        drain_and_store().inspect_err(|error: &LocalDbError| table.fail_drained_store(error))?;
+    let replay_from = drain_and_store(
+        table,
+        &mut region,
+        cut,
+        snapshot,
+        named_through,
+        older,
+        durable_ends,
+    )
+    .inspect_err(|error| table.fail_drained_store(error))?;
     *drained_unstored = false;
 
     // Store before unlinking: a crash between the two leaves extra files, which
@@ -582,6 +525,96 @@ fn rebuild(
         promotion_cut: stored_promotion,
         replay_from,
     })
+}
+
+/// The index WAL files no position of `snapshot` names, and the highest file one
+/// does name.
+///
+/// A file is reclaimable only below both safety bounds: a file written during
+/// the pass (at or after `written_from`, whose fresh blob's levels live only in
+/// memory) and the highest named file (the writer rewinds to
+/// `next_after(max(live))`).
+fn unreferenced_index_files(
+    index_wal: &Wal,
+    snapshot: &LargeTableContainer<SnapshotEntryData<BatchVersion>>,
+    written_from: u64,
+) -> (Vec<WalFileId>, Option<WalFileId>) {
+    let layout = index_wal.layout();
+    let mut live_files: HashSet<WalFileId> = HashSet::new();
+    let mut max_live_file: Option<WalFileId> = None;
+    for position in snapshot.iter_valid_val_positions() {
+        let file = layout.locate_file(position.offset());
+        live_files.insert(file);
+        max_live_file = Some(max_live_file.map_or(file, |current| current.max(file)));
+    }
+    // Empty snapshot: restart rewinds the writer to offset 0, so every file it
+    // may traverse must stay.
+    let Some(max_named) = max_live_file else {
+        return (Vec::new(), None);
+    };
+    let cutoff = layout.locate_file(written_from).min(max_named);
+    let unreferenced = index_wal
+        .file_ids()
+        .into_iter()
+        .filter(|file| *file < cutoff && !live_files.contains(file))
+        .collect();
+    (unreferenced, max_live_file)
+}
+
+/// Drains the owner streams to `cut` and stores the region there. Returns the
+/// serving streams' summed replay start.
+fn drain_and_store(
+    table: &HybridTable,
+    region: &mut HybridRegionStore,
+    cut: BatchVersion,
+    snapshot: LargeTableSnapshot<BatchVersion>,
+    named_through: BatchVersion,
+    older: &[OlderStream],
+    durable_ends: &[(u32, &AtomicU64)],
+) -> Result<u64, LocalDbError> {
+    // Freeze each owner worker's allocation view at the cut and acknowledge, so
+    // the fronts stored below cover every allocated extent from the cut on,
+    // including one whose batch has not been published yet. A front above a live
+    // extent would leave that extent out of recovery.
+    table.drain_owner_streams(cut)?;
+    hooks::after_drain()?;
+    // The rows: the serving generation's allocation fronts, plus one row per
+    // retained older generation taken from `older` (the manifest's retained
+    // set), never from the previous region, so a trimmed generation drops out at
+    // the next store. The cut is this store's own, computed by the pass and
+    // already drained to, so the rows and the cut are one claim.
+    let serving = bounded_fronts(table.stream_fronts(), durable_ends);
+    let replay_from = serving_replay_from(&serving);
+    let streams = region_rows(table, region, cut, serving, older);
+    // Record the live byte counter with the exclusive published floor. Read the
+    // floor first, then the counter: every batch below the floor was published
+    // before the floor read and is therefore in the counter, so replaying only
+    // batches at or above the floor can never undercount. If the thread is
+    // descheduled between the loads, batches published in that window are in the
+    // counter and at or above the floor, so replay counts them again; that only
+    // makes one index save come earlier. It never undercounts or loses a byte,
+    // and the counter is pacing only.
+    let published_floor = table.current();
+    let byte_counter = table.value_bytes();
+    let next_region = HybridControlRegion::new(
+        snapshot.data,
+        cut,
+        table.shape(),
+        streams,
+        snapshot.flushed_at,
+        table.locations().stored(),
+        byte_counter,
+        published_floor,
+        // Through every captured frontier, not only the head: the blobs this
+        // region names may hold writes up to it, and the open refuses a
+        // recovered end below it.
+        named_through,
+    );
+    // Fail closed: a region over the stream or cell bound is never written (and
+    // never truncated), so the previous region stays authoritative.
+    next_region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(table.shape()))?;
+    region.store(next_region)?;
+    Ok(replay_from)
 }
 
 /// The serving fronts a store may name. Native syncs the value WAL before it
