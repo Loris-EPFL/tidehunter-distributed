@@ -216,6 +216,15 @@ impl PartitionLog {
         Ok(())
     }
 
+    pub(super) fn is_retired(&self, offset: u64) -> Result<bool, StorageError> {
+        Ok(self
+            .state
+            .lock()
+            .wal_root
+            .as_ref()
+            .is_some_and(|root| root.retired.contains(offset)))
+    }
+
     /// Batches this handle adopted or recovered.
     pub fn receipt_count(&self) -> usize {
         self.state.lock().hooks.published.len()

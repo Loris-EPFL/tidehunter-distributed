@@ -257,6 +257,9 @@ pub struct PartitionLog {
     recovery_hole: bool,
     wal: Arc<Wal>,
     registration: Registration,
+    /// `registration.config.layout()`, kept so that naming a WAL file
+    /// allocates nothing but the path.
+    layout: WalLayout,
     shape: ArcSwap<KeyShape>,
     path: PathBuf,
     _lock: DbLock,

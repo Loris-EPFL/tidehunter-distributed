@@ -131,6 +131,7 @@ impl PartitionLog {
             // Set after the scan below.
             recovery_hole: false,
             wal,
+            layout: registration.config.layout(),
             registration,
             shape: ArcSwap::new(Arc::new(shape)),
             path,
@@ -195,8 +196,6 @@ impl PartitionLog {
         // a lost skip marker) with a valid frame later left a hole below the recovered
         // tail. Unwritten space at the tail is not a hole.
         let mut gap = false;
-        // Where the first valid frame above the hole starts.
-        let mut hole_at = None;
         // The first rejected record that was written (not unwritten space),
         // where it costs nothing to tell: the header is read already.
         let mut damaged_at = None;
@@ -326,19 +325,12 @@ impl PartitionLog {
                 & !7;
         }
         self.state.lock().last_sequence = last_sequence;
-        // The scan stops at its first defect; probe the first frame of every later
-        // fragment (bounded by the scan end) for a valid frame above it. An I/O error
-        // leaves continuity unknown, so it fails recovery instead of reading as clean.
-        let mut probe = (cursor / expected.fragment_bytes + 1) * expected.fragment_bytes;
-        while gap && hole_at.is_none() && probe < scan_end {
-            let file_start = probe / expected.wal_file_bytes * expected.wal_file_bytes;
-            if !root.retired.contains(file_start) && self.probe_valid_frame(&mut file, probe)? {
-                hole_at = Some(probe);
-            }
-            probe = probe
-                .checked_add(expected.fragment_bytes)
-                .ok_or(StorageError::Capacity)?;
-        }
+        // Where the first valid frame above the hole starts.
+        let hole_at = if gap {
+            self.valid_frame_above(&mut file, cursor, scan_end, &root.retired)?
+        } else {
+            None
+        };
         if cursor < strict_end {
             return Err(StorageError::Invalid("corrupt durable WAL frame"));
         }
@@ -353,23 +345,7 @@ impl PartitionLog {
         // index will name them: sync them and the directory now. Everything
         // below `strict_end` was synced before that end was recorded.
         self.wal.persist_registered_files_from(strict_end)?;
-        // A durable end in a retired file: the scan cannot see its frames, so
-        // without this floor it would end below `replay_from` and the
-        // coordinator's `require_end` check would refuse the generation for
-        // good. Every byte below `strict_end` is certified: a retired file
-        // always carried a durable seal (`validate_root_sets` refuses
-        // `seal.end > synced_end`), and the start came from a stored front or a
-        // reported sync. `RetiredFiles::end` is deliberately not a floor: the
-        // sealed-stream retirement path retires the last file with
-        // `start + size` above the true end, and a raised end would be reported
-        // as the durable end, keeping such generations non-trimmable.
-        let floor_file =
-            strict_end.saturating_sub(1) / expected.wal_file_bytes * expected.wal_file_bytes;
-        let end = if strict_end > physical_end && root.retired.contains(floor_file) {
-            strict_end
-        } else {
-            physical_end
-        };
+        let end = self.recovered_end(strict_end, physical_end, &root.retired);
         // Nothing keeps the frames above a hole, so this line is the evidence.
         if let Some(offset) = hole_at {
             eprintln!(
@@ -379,6 +355,52 @@ impl PartitionLog {
             );
         }
         Ok((end, hole_at.is_some()))
+    }
+
+    /// The first later fragment below `scan_end` that starts with a valid
+    /// frame, for a scan that stopped at `cursor`. An I/O error leaves
+    /// continuity unknown, so it fails recovery instead of reading as clean.
+    fn valid_frame_above(
+        &self,
+        file: &mut Option<(u64, File)>,
+        cursor: u64,
+        scan_end: u64,
+        retired: &RetiredFiles,
+    ) -> Result<Option<u64>, StorageError> {
+        let fragment = self.config().fragment_bytes;
+        let wal_file = self.config().wal_file_bytes;
+        let mut probe = (cursor / fragment + 1) * fragment;
+        while probe < scan_end {
+            if !retired.contains(probe / wal_file * wal_file)
+                && self.probe_valid_frame(file, probe)?
+            {
+                return Ok(Some(probe));
+            }
+            probe = probe.checked_add(fragment).ok_or(StorageError::Capacity)?;
+        }
+        Ok(None)
+    }
+
+    /// The end of the recovered stream: `physical_end`, where the scan stopped,
+    /// or `strict_end` when it lies in a retired file.
+    ///
+    /// The scan cannot see the frames of a retired file, so without this floor
+    /// it would end below `replay_from` and the coordinator's `require_end`
+    /// check would refuse the generation for good. Every byte below
+    /// `strict_end` is certified: a retired file always carried a durable seal
+    /// (`validate_root_sets` refuses `seal.end > synced_end`), and the start
+    /// came from a stored front or a reported sync. `RetiredFiles::end` is
+    /// deliberately not a floor: the sealed-stream retirement path retires the
+    /// last file with `start + size` above the true end, and a raised end would
+    /// be reported as the durable end, keeping such generations non-trimmable.
+    fn recovered_end(&self, strict_end: u64, physical_end: u64, retired: &RetiredFiles) -> u64 {
+        let wal_file = self.config().wal_file_bytes;
+        let floor_file = strict_end.saturating_sub(1) / wal_file * wal_file;
+        if strict_end > physical_end && retired.contains(floor_file) {
+            strict_end
+        } else {
+            physical_end
+        }
     }
 
     /// The start of the frame that holds `target`, or `target` itself at a frame

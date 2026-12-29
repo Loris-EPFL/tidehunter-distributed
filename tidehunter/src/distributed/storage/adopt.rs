@@ -50,6 +50,19 @@ pub(super) struct AdoptedBatch {
     records: u32,
 }
 
+/// Where the publish phase of one adoption round ends.
+enum RoundEnd {
+    /// The request is answered.
+    Done(nvmeof::live_storage::LiveAdoption),
+    /// The cursor moved during validation: plan again.
+    Stale,
+    /// The validated prefix is published. `incomplete` is the summary with
+    /// which an opportunistic scan stops at a frame it cannot read yet.
+    Published {
+        incomplete: Option<nvmeof::live_storage::LiveAdoption>,
+    },
+}
+
 struct PreparedLiveFrame {
     start: u64,
     len: u64,
@@ -125,7 +138,7 @@ impl PartitionLog {
             // Retain three attempts per minimum-size frame for rechecks,
             // including stale rounds, and the fatal loop bound.
             let steps = self.config().fragment_bytes / 4096 * 3 + 3;
-            'rounds: for _ in 0..steps {
+            for _ in 0..steps {
                 let gate = {
                     let state = self.state.lock();
                     if let Some(summary) = Self::adoption_status(
@@ -215,91 +228,29 @@ impl PartitionLog {
                 self.hooks
                     .round_validated(&self.state, &round.hooks, wall_timer);
                 self.hooks.validated_before_publish();
-                let mut incomplete_summary = None;
                 let frames_before = profile.frames;
-                let publish_timer = Stopwatch::start();
-                // Publish the whole contiguous validated prefix under ONE state
-                // acquisition. Only the bytes above ran without it; a frame
-                // past the first validation failure was never prepared, so the
-                // adopted cursor stops at the last validated frame and the next
-                // round retries the rest. Identity, cursor and lifecycle are
-                // rechecked here, after the unlocked work, under that lock.
-                let mut state = self.state.lock();
-                state.hooks.publish_locked();
-                if let Some(summary) =
-                    Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
-                {
-                    return Ok(summary);
-                }
-                let cursor_now = state
-                    .open_live_extent
-                    .as_ref()
-                    .ok_or(StorageError::Poisoned)?
-                    .adoption
-                    .adopted_end;
-                if cursor_now != cursor {
-                    // A concurrent control moved the cursor after the unlocked
-                    // validation. Discard the stale prefix; the next round
-                    // replans from the real cursor.
-                    drop(state);
-                    drop(prepared);
-                    round.buffer = retained(frames.into_vec());
-                    continue 'rounds;
-                }
-                let mut open = state
-                    .open_live_extent
-                    .take()
-                    .ok_or(StorageError::Poisoned)?;
-                let mut failure = None;
-                for PreparedLiveFrame {
-                    start,
-                    len,
-                    validated,
-                } in prepared.into_iter().flatten()
-                {
-                    let result = validated.and_then(|group| {
-                        self.publish_adoption_frame(&mut state, &mut open, start, len, group)
-                    });
-                    if matches!(result, Ok(LiveFrameStep::Adopted)) {
-                        state.hooks.frame_adopted(len);
-                    }
-                    match result {
-                        Ok(LiveFrameStep::Adopted) => profile.frames += 1,
-                        Err(StorageError::IncompleteLiveFrame) if opportunistic.is_some() => {
-                            incomplete_summary = Some(open.adoption.clone());
-                            break;
-                        }
-                        Err(error) => {
-                            failure = Some(error);
-                            break;
-                        }
-                        // A publish never reports `End`: the caller's frontier
-                        // check owns it. Stopping here re-plans once and answers
-                        // from the adopted summary.
-                        Ok(LiveFrameStep::End) => break,
-                    }
-                }
-                // Publication consumed every prepared frame, so no decoded slice
+                let published = self.publish_round(
+                    token,
+                    through,
+                    close,
+                    opportunistic.as_ref(),
+                    cursor,
+                    prepared,
+                    &mut profile,
+                );
+                // The publish consumed every prepared frame, so no decoded slice
                 // pins the read buffer and taking it back copies nothing.
                 round.buffer = retained(frames.into_vec());
-                state.open_live_extent = Some(open);
-                if let Some(error) = failure {
-                    // The validated prefix above stays published; only the
-                    // frame that failed and everything after it is unadopted.
-                    state.poison = Some(if matches!(error, StorageError::IncompleteLiveFrame) {
-                        WriterPoison::IncompleteLiveFrame
-                    } else {
-                        WriterPoison::Fatal
-                    });
-                    return Err(error);
-                }
-                state.hooks.round_published(publish_timer);
+                let incomplete = match published? {
+                    RoundEnd::Done(summary) => return Ok(summary),
+                    RoundEnd::Stale => continue,
+                    RoundEnd::Published { incomplete } => incomplete,
+                };
                 drop(round);
-                drop(state);
                 if profile.frames > frames_before {
                     self.hooks.after_frame();
                 }
-                if let Some(summary) = incomplete_summary {
+                if let Some(summary) = incomplete {
                     return Ok(summary);
                 }
             }
@@ -310,6 +261,96 @@ impl PartitionLog {
         })();
         profile.adopt_ns = duration_ns(started.elapsed());
         result.map(|adoption| (adoption, profile))
+    }
+
+    /// Publish the whole contiguous validated prefix of a round under ONE state
+    /// acquisition. Only the reads and checks ran without it; a frame past the
+    /// first validation failure was never prepared, so the adopted cursor stops
+    /// at the last validated frame and the next round retries the rest.
+    /// Identity, cursor and lifecycle are rechecked here, under that lock.
+    ///
+    /// Takes `prepared` by value: on return no decoded slice of the round's
+    /// read buffer is left.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the request and what one round prepared; one call site"
+    )]
+    fn publish_round(
+        &self,
+        token: [u8; 16],
+        through: u64,
+        close: bool,
+        opportunistic: Option<&nvmeof::live_storage::LiveAdoption>,
+        cursor: u64,
+        prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES],
+        profile: &mut tcp::AdoptProfile,
+    ) -> Result<RoundEnd, StorageError> {
+        let publish_timer = Stopwatch::start();
+        let mut state = self.state.lock();
+        state.hooks.publish_locked();
+        if let Some(summary) = Self::adoption_status(&state, token, through, close, opportunistic)?
+        {
+            return Ok(RoundEnd::Done(summary));
+        }
+        let cursor_now = state
+            .open_live_extent
+            .as_ref()
+            .ok_or(StorageError::Poisoned)?
+            .adoption
+            .adopted_end;
+        if cursor_now != cursor {
+            // A concurrent control moved the cursor after the unlocked
+            // validation. Discard the stale prefix; the next round replans from
+            // the real cursor.
+            return Ok(RoundEnd::Stale);
+        }
+        let mut open = state
+            .open_live_extent
+            .take()
+            .ok_or(StorageError::Poisoned)?;
+        let mut incomplete = None;
+        let mut failure = None;
+        for PreparedLiveFrame {
+            start,
+            len,
+            validated,
+        } in prepared.into_iter().flatten()
+        {
+            let result = validated.and_then(|group| {
+                self.publish_adoption_frame(&mut state, &mut open, start, len, group)
+            });
+            if matches!(result, Ok(LiveFrameStep::Adopted)) {
+                state.hooks.frame_adopted(len);
+            }
+            match result {
+                Ok(LiveFrameStep::Adopted) => profile.frames += 1,
+                Err(StorageError::IncompleteLiveFrame) if opportunistic.is_some() => {
+                    incomplete = Some(open.adoption.clone());
+                    break;
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+                // A publish never reports `End`: the caller's frontier check
+                // owns it. Stopping here re-plans once and answers from the
+                // adopted summary.
+                Ok(LiveFrameStep::End) => break,
+            }
+        }
+        state.open_live_extent = Some(open);
+        if let Some(error) = failure {
+            // The validated prefix above stays published; only the frame that
+            // failed and everything after it is unadopted.
+            state.poison = Some(if matches!(error, StorageError::IncompleteLiveFrame) {
+                WriterPoison::IncompleteLiveFrame
+            } else {
+                WriterPoison::Fatal
+            });
+            return Err(error);
+        }
+        state.hooks.round_published(publish_timer);
+        Ok(RoundEnd::Published { incomplete })
     }
 
     fn adoption_status(
