@@ -27,7 +27,7 @@ use super::write_core::core::WriteCore;
 use super::*;
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::tcp::{
-    InventoryGeneration, NodeStatus, OwnerGenerationState, TrimReadiness,
+    InventoryGeneration, NodeStatus, OwnerGenerationState, TrimReadiness, host_identity,
 };
 
 mod hooks;
@@ -153,13 +153,13 @@ pub(super) fn reserve(
     let next = generation.checked_add(1).ok_or_else(|| {
         LocalDbError::new(format!(
             "fencing generation exhausted for database {}",
-            hex(&database)
+            host_identity::database_hex(&database)
         ))
     })?;
     if generation > u64::from(u32::MAX) {
         return Err(LocalDbError::new(format!(
             "fencing generation {generation} exceeds the u32 position cap for database {}",
-            hex(&database)
+            host_identity::database_hex(&database)
         )));
     }
     manifest
@@ -515,10 +515,6 @@ fn disagrees(partition: u32, reason: impl std::fmt::Display) -> LocalDbError {
     LocalDbError::new(format!(
         "owner {partition} fencing inventory disagrees: {reason}"
     ))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

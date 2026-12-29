@@ -225,22 +225,16 @@ impl RecoveryPlan {
                 self.touch(served);
             }
         }
-        let tracked: Vec<u64> = {
-            let mut epochs: std::collections::BTreeSet<u64> = self
-                .epochs
-                .keys()
-                .chain(self.recorded.keys())
-                .copied()
-                .filter(|&e| e >= self.cut.epoch && e < epoch)
-                .collect();
-            epochs.extend(
-                retained
-                    .iter()
-                    .copied()
-                    .filter(|&e| e >= self.cut.epoch && e < epoch),
-            );
-            epochs.into_iter().collect()
-        };
+        // Every served retained epoch at or above the cut was touched above.
+        let tracked: Vec<u64> = self
+            .epochs
+            .keys()
+            .chain(self.recorded.keys())
+            .copied()
+            .filter(|&e| e >= self.cut.epoch && e < epoch)
+            .collect::<std::collections::BTreeSet<u64>>()
+            .into_iter()
+            .collect();
         // Apply the cross-epoch check for epochs that had no surviving batch.
         if self.global_stop.is_none() {
             for &earlier in &tracked {
