@@ -89,7 +89,7 @@ pub(crate) const KEEP_ALIVE_TMO_SECS: u32 = 5;
 /// resume budget of `2 x io_timeout_ms`, so the request is the largest whole
 /// second below that budget, capped at the kernel default of 5 s. The kernel's
 /// own minimum is 1 s, which a budget below 2 s cannot outlast; such a
-/// configuration simply fail-stops on a break, as before W1.
+/// configuration fail-stops on a break.
 pub(crate) fn keep_alive_tmo(io_timeout_ms: u64) -> u32 {
     u32::try_from((io_timeout_ms / 500).clamp(1, u64::from(KEEP_ALIVE_TMO_SECS))).unwrap_or(5)
 }

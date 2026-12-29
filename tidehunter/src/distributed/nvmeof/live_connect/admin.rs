@@ -22,7 +22,7 @@ impl LiveController {
     /// identify read-back. The UUID descriptor proves the nsid belongs to the
     /// expected namespace of this subsystem, and the identify write-protect
     /// bit proves the policy is applied.
-    pub(super) fn set_read_only_admin(
+    fn set_read_only_admin(
         &mut self,
         nsid: u32,
         uuid: [u8; 16],
@@ -64,7 +64,7 @@ impl LiveController {
 
     /// Opens the controller's admin character device and verifies that it is
     /// still the pinned controller of this connection.
-    pub(super) fn open_admin_device(&self, deadline: Instant) -> io::Result<(File, PathBuf)> {
+    fn open_admin_device(&self, deadline: Instant) -> io::Result<(File, PathBuf)> {
         let controller_path = Path::new("/dev").join(&self.resolver.name);
         let _ = wait_for_device(
             "open controller admin device",
@@ -88,7 +88,7 @@ impl LiveController {
 pub(super) const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xc048_4e41;
 
 /// NVMe admin Set Features opcode.
-pub(super) const NVME_ADMIN_SET_FEATURES: u8 = 0x09;
+const NVME_ADMIN_SET_FEATURES: u8 = 0x09;
 
 /// NVMe Keep Alive Timer feature identifier.
 pub(super) const NVME_FEAT_KEEP_ALIVE_TIMER: u32 = 0x0f;
@@ -207,7 +207,7 @@ pub(in crate::distributed::nvmeof) fn write_protect_namespace(
 }
 
 /// The kernel admin queue of one owned controller.
-pub(super) struct KernelWriteProtectAdmin<'a> {
+struct KernelWriteProtectAdmin<'a> {
     file: &'a File,
     controller_path: &'a Path,
 }

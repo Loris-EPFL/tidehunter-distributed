@@ -29,7 +29,7 @@ pub(super) fn write_connect_options(control: &mut impl Write, options: &str) -> 
 
 /// Fresh-path fabrics identity validation. Adoption runs the same check first,
 /// so a bad request can never retire an existing controller.
-pub(super) fn validate_connect_target(
+fn validate_connect_target(
     target: &LiveConnectTarget,
     host_nqn: &str,
     host_id: [u8; 16],
@@ -179,7 +179,7 @@ impl LiveController {
         }
     }
 
-    pub(super) fn connect_controller_once(
+    fn connect_controller_once(
         registry: &LiveConnectionRegistry,
         target: &LiveConnectTarget,
         host_nqn: &str,
@@ -315,7 +315,7 @@ impl LiveController {
 
     /// Remove the controller and intent of a connect that returned after its
     /// caller gave up.
-    pub(super) fn settle_late_connect(
+    fn settle_late_connect(
         result: io::Result<Self>,
         registry: &LiveConnectionRegistry,
         target: &LiveConnectTarget,
@@ -459,7 +459,7 @@ impl LiveController {
     }
 
     /// Say so when the host or the target gave fewer queues than asked.
-    pub(super) fn log_fewer_queues(&self) {
+    fn log_fewer_queues(&self) {
         let target = &self.resolver.target;
         let asked = target.geometry.io_queues;
         if let Some(&(queue_count, _)) = self.resolver.queue.get()

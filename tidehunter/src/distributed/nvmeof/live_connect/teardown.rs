@@ -5,23 +5,23 @@ use super::*;
 /// connect returns, so the disk can appear after the caller already asked to
 /// remove the controller. A namespace that never appears is not an error: the
 /// removal then leaves nothing to scan.
-pub(super) const NAMESPACE_SETTLE_CAP: Duration = Duration::from_secs(2);
+const NAMESPACE_SETTLE_CAP: Duration = Duration::from_secs(2);
 
 /// Minimum keep-alive timeout requested before a controller delete.
-pub(super) const DELETE_KEEP_ALIVE_MIN_SECS: u32 = 60;
+const DELETE_KEEP_ALIVE_MIN_SECS: u32 = 60;
 
 /// Maximum keep-alive timeout requested before a controller delete.
-pub(super) const DELETE_KEEP_ALIVE_MAX_SECS: u32 = 255;
+const DELETE_KEEP_ALIVE_MAX_SECS: u32 = 255;
 
 /// Maximum delete deadline when the namespace count is unknown.
 pub(in crate::distributed::nvmeof) const DELETE_MAX_DEADLINE_SECS: u64 = 255;
 
-/// Per-namespace removal cost measured in W2: 13 s for 221 namespaces is
-/// about 59 ms each; 60 ms is the rounded-up cost.
-pub(super) const DELETE_NAMESPACE_COST_MS: u64 = 60;
+/// What the kernel takes to remove one namespace of a controller, rounded up
+/// (13 s for 221 namespaces).
+const DELETE_NAMESPACE_COST_MS: u64 = 60;
 
 /// Extra time beyond the expected namespace removal for the delete deadline.
-pub(super) const DELETE_DEADLINE_MARGIN_MS: u64 = 10_000;
+const DELETE_DEADLINE_MARGIN_MS: u64 = 10_000;
 
 /// The keep-alive timeout to request before deleting a controller with
 /// `namespaces` exported namespaces. nvmet can expire the controller as early
@@ -154,7 +154,7 @@ impl LiveController {
     /// and an empty controller skip the raise; a failed namespace count uses
     /// the maximum KATO. A failed command is logged by the caller and the
     /// delete proceeds as before.
-    pub(super) fn raise_keep_alive_for_delete(
+    fn raise_keep_alive_for_delete(
         &self,
         deadline: Instant,
         namespaces: Option<u32>,
@@ -169,11 +169,7 @@ impl LiveController {
         set_keep_alive_timer(&file, &controller_path, keep_alive, deadline)
     }
 
-    pub(super) fn delete_owned(
-        &mut self,
-        deadline: Instant,
-        namespaces: Option<u32>,
-    ) -> io::Result<()> {
+    fn delete_owned(&mut self, deadline: Instant, namespaces: Option<u32>) -> io::Result<()> {
         let controller_path = self.resolver.controller_root.join(&self.resolver.name);
         let delete_path = self.pinned().join("delete_controller");
         let mut state = self.deletion;
@@ -259,11 +255,7 @@ impl LiveController {
         self.retire_with_udev_settle(deadline, false)
     }
 
-    pub(super) fn retire_with_udev_settle(
-        &mut self,
-        deadline: Instant,
-        udev_settled: bool,
-    ) -> io::Result<()> {
+    fn retire_with_udev_settle(&mut self, deadline: Instant, udev_settled: bool) -> io::Result<()> {
         let resolver = self.resolver.clone();
         let lost = self.resolver.lost();
         let namespaces = if self.deletion == DeletionState::Gone || lost {

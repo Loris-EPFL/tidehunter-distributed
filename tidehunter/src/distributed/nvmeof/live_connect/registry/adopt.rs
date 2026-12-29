@@ -3,7 +3,7 @@ use super::*;
 /// One adoption decision made under the admission lock. The controllers are
 /// built but not retired inside the lock, so a slow teardown cannot block a
 /// concurrent `reserve` or `remove_intent`.
-pub(super) enum AdoptionPlan {
+enum AdoptionPlan {
     /// Reuse `controller`; retire every other matching controller. The intent
     /// stays until `disconnect_inner` removes it.
     Adopt {

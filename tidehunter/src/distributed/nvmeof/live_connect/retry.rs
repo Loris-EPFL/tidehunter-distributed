@@ -1,12 +1,12 @@
 use super::*;
 
-pub(super) const REFUSED_CONNECT_FIRST_BACKOFF: Duration = Duration::from_millis(1);
+const REFUSED_CONNECT_FIRST_BACKOFF: Duration = Duration::from_millis(1);
 
-pub(super) const REFUSED_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(100);
+const REFUSED_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Time a retry needs beyond twice the last attempt, so that a slower attempt
 /// is not cut by its deadline.
-pub(super) const REFUSED_CONNECT_MARGIN: Duration = Duration::from_millis(10);
+const REFUSED_CONNECT_MARGIN: Duration = Duration::from_millis(10);
 
 /// Run `connect`, and run it again while it is refused
 /// ([`is_refused_connect`]), with a growing backoff. `until` names the instant

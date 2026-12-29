@@ -62,13 +62,13 @@ impl LiveConnectionRegistry {
             .is_ok_and(|own| own.contains(path))
     }
 
-    pub(super) fn remember_own_intent(&self, path: &Path) {
+    fn remember_own_intent(&self, path: &Path) {
         if let Ok(mut own) = self.inner.own_intents.lock() {
             own.insert(path.to_owned());
         }
     }
 
-    pub(super) fn forget_own_intent(&self, path: &Path) {
+    fn forget_own_intent(&self, path: &Path) {
         if let Ok(mut own) = self.inner.own_intents.lock() {
             own.remove(path);
         }
@@ -80,7 +80,7 @@ impl LiveConnectionRegistry {
         }
     }
 
-    pub(super) fn forget_adopted_intent(&self, path: &Path) {
+    fn forget_adopted_intent(&self, path: &Path) {
         if let Ok(mut adopted) = self.inner.adopted_intents.lock() {
             adopted.remove(path);
         }
@@ -108,7 +108,7 @@ impl LiveConnectionRegistry {
         self.remove_intent_locked(path)
     }
 
-    pub(super) fn remove_intent_locked(&self, path: &Path) -> io::Result<()> {
+    fn remove_intent_locked(&self, path: &Path) -> io::Result<()> {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}

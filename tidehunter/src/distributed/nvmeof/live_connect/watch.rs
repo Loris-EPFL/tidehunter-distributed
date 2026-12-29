@@ -2,9 +2,9 @@ use super::*;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub(super) static NAMESPACE_WATCH_DEGRADED: AtomicU64 = AtomicU64::new(0);
+static NAMESPACE_WATCH_DEGRADED: AtomicU64 = AtomicU64::new(0);
 
-pub(super) static NAMESPACE_WATCH_DEGRADED_LOGGED: AtomicBool = AtomicBool::new(false);
+static NAMESPACE_WATCH_DEGRADED_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn namespace_watch_degraded_total() -> u64 {
     NAMESPACE_WATCH_DEGRADED.load(Ordering::Relaxed)
@@ -76,7 +76,7 @@ pub(super) fn namespace_appear_timeout() -> io::Error {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) struct UeventWatch {
+struct UeventWatch {
     fd: OwnedFd,
 }
 

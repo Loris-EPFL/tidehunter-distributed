@@ -3,7 +3,7 @@ use super::*;
 /// One failed operation with its path. The typed cause stays in the source
 /// chain, so `controller_lost` still classifies a wrapped verify error.
 #[derive(Debug)]
-pub(super) struct ContextError {
+struct ContextError {
     message: String,
     cause: io::Error,
 }
@@ -102,7 +102,7 @@ pub(super) fn already_connected(error: &io::Error) -> bool {
 /// A fabrics control write the kernel answered with an error. The marker lets
 /// the caller resolve a definitive rejection without matching message text.
 #[derive(Debug)]
-pub(super) struct FabricsWriteError {
+struct FabricsWriteError {
     message: String,
     cause: io::Error,
 }
@@ -147,7 +147,7 @@ pub(super) fn fabrics_write_failed(error: &io::Error) -> bool {
 
 /// Marker for a definitive fabrics rejection with proven controller absence.
 #[derive(Debug)]
-pub(super) struct DefinitiveFabricsRejection {
+struct DefinitiveFabricsRejection {
     message: String,
     cause: io::Error,
 }
@@ -169,7 +169,7 @@ pub(crate) fn error_chain_contains<T: 'static + std::error::Error>(error: &io::E
 }
 
 /// The first `T` in the source chain of `error`.
-pub(super) fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option<&T> {
+fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option<&T> {
     let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
     loop {
         if let Some(found) = current.downcast_ref::<T>() {
@@ -192,7 +192,7 @@ pub(crate) fn is_refused_connect(error: &io::Error) -> bool {
 }
 
 /// The errno of the control write behind a definitive rejection.
-pub(super) fn rejection_errno(error: &io::Error) -> Option<i32> {
+fn rejection_errno(error: &io::Error) -> Option<i32> {
     // Two walks: `source` of an `io::Error` skips the error it wraps, so one
     // walk from `error` would jump over the rejection's `FabricsWriteError`.
     error_chain_find::<DefinitiveFabricsRejection>(error)

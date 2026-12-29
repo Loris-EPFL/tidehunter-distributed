@@ -51,7 +51,7 @@ impl LiveConnectionRegistry {
         Ok(counts)
     }
 
-    pub(super) fn reconcile_retire(&self) -> io::Result<()> {
+    fn reconcile_retire(&self) -> io::Result<()> {
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         for (path, intent) in self.intents()? {
             remaining(deadline)?;
@@ -62,7 +62,7 @@ impl LiveConnectionRegistry {
 
     /// Keep one live controller per intent and retire every other match. The
     /// kept controller is left untouched and its intent stays durable.
-    pub(super) fn reconcile_adopt(&self) -> io::Result<()> {
+    fn reconcile_adopt(&self) -> io::Result<()> {
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         for (path, intent) in self.intents()? {
             remaining(deadline)?;
@@ -157,7 +157,7 @@ impl LiveConnectionRegistry {
     /// Keep or remove only the intents of one identity. The `-EALREADY`
     /// fallback uses this so it can never touch another subsystem's in-flight
     /// connect in the same registry.
-    pub(super) fn reconcile_identity(
+    fn reconcile_identity(
         &self,
         target: &LiveConnectTarget,
         host_nqn: &str,

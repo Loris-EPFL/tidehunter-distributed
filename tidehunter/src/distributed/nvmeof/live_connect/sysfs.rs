@@ -148,7 +148,7 @@ pub(super) fn original_removed(path: &Path, device: u64, inode: u64) -> io::Resu
 /// A store to `delete_controller` of a controller the kernel is already
 /// deleting reports `EACCES`; that is a teardown in progress, not a permission
 /// problem. An unreadable state proves nothing, so the caller keeps its error.
-pub(super) fn retired_already(path: &Path, device: u64, inode: u64) -> io::Result<bool> {
+fn retired_already(path: &Path, device: u64, inode: u64) -> io::Result<bool> {
     if original_removed(path, device, inode)? {
         return Ok(true);
     }

@@ -210,7 +210,7 @@ impl LiveNamespaceResolver {
 
     /// Open the namespace event watch, or enter bounded-rescan degraded mode
     /// when the kernel cannot deliver block/NVMe uevents to this process.
-    pub(super) fn open_namespace_watch(&self) -> Option<Box<dyn NamespaceWatch>> {
+    fn open_namespace_watch(&self) -> Option<Box<dyn NamespaceWatch>> {
         let opened = match self.hooks.namespace_watch() {
             Some(factory) => factory(),
             None => {
@@ -233,7 +233,7 @@ impl LiveNamespaceResolver {
         }
     }
 
-    pub(super) fn wait_for_namespace_watch_and_disk(
+    fn wait_for_namespace_watch_and_disk(
         &self,
         expected_nsid: u32,
         expected_uuid: [u8; 16],
@@ -264,7 +264,7 @@ impl LiveNamespaceResolver {
             .map_err(|error| rescan.explain(error))
     }
 
-    pub(super) fn scan_until_namespace_disk(
+    fn scan_until_namespace_disk(
         &self,
         expected_nsid: u32,
         expected_uuid: [u8; 16],
@@ -328,11 +328,7 @@ impl LiveNamespaceResolver {
 
     /// The indexed disk of `nsid`, if its attributes still name the expected
     /// namespace. A stale entry is dropped and the caller scans.
-    pub(super) fn indexed_disk(
-        &self,
-        nsid: u32,
-        uuid: [u8; 16],
-    ) -> io::Result<Option<(PathBuf, String)>> {
+    fn indexed_disk(&self, nsid: u32, uuid: [u8; 16]) -> io::Result<Option<(PathBuf, String)>> {
         let known = self.disk_index()?.by_nsid.get(&nsid).cloned();
         let Some((name, p)) = known else {
             return Ok(None);
@@ -354,7 +350,7 @@ impl LiveNamespaceResolver {
 
     /// Scan for this controller's disks, index all of them, and return the ones
     /// that are the expected namespace.
-    pub(super) fn scan_disks(
+    fn scan_disks(
         &self,
         ctrl: &Path,
         expected_nsid: u32,
@@ -403,7 +399,7 @@ impl LiveNamespaceResolver {
         Ok(candidates)
     }
 
-    pub(super) fn disk_index(&self) -> io::Result<MutexGuard<'_, DiskIndex>> {
+    fn disk_index(&self) -> io::Result<MutexGuard<'_, DiskIndex>> {
         self.disks
             .lock()
             .map_err(|_| invalid("namespace disk index poisoned"))

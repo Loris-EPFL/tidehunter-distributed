@@ -138,7 +138,7 @@ pub(super) fn owned_visible_disks(
 /// Path information of a native multipath head, from its `multipath`
 /// directory. The kernel exposes that directory from 6.15; a pre-6.15 kernel
 /// has none, so the only evidence of membership is the subsystem link.
-pub(super) enum MultipathPaths {
+enum MultipathPaths {
     /// No path information: the disk has no `multipath` directory (pre-6.15),
     /// or the directory exists but lists no path yet. The kernel adds the
     /// head before it links its paths, so an empty directory is a head whose
@@ -155,7 +155,7 @@ pub(super) enum MultipathPaths {
 /// `multipath` directory is a hidden per-path disk, and each path disk's
 /// `device` link names its controller. An empty directory, or one whose
 /// entries all vanished, carries no path information yet.
-pub(super) fn multipath_paths(disk: &Path, ctrl: &Path) -> io::Result<MultipathPaths> {
+fn multipath_paths(disk: &Path, ctrl: &Path) -> io::Result<MultipathPaths> {
     let paths = disk.join("multipath");
     let entries = match std::fs::read_dir(&paths) {
         Ok(entries) => entries,
@@ -209,7 +209,7 @@ pub(super) fn wait_for_udev_idle_at(queue: &Path, deadline: Instant) -> io::Resu
 /// never becomes 1 (a kernel without the attribute, or a disk type that does
 /// not scan) must not fail teardown; the wait stops at the cap like the
 /// namespace appear wait.
-pub(super) const PARTSCAN_WAIT_CAP: Duration = Duration::from_secs(2);
+const PARTSCAN_WAIT_CAP: Duration = Duration::from_secs(2);
 
 /// Waits until the kernel has entered the deferred partition scan of a
 /// multipath head. The kernel adds the head with `GD_SUPPRESS_PART_SCAN` set
@@ -295,7 +295,7 @@ pub(super) fn wait_for_inflight_idle(sysfs: &Path, deadline: Instant) -> io::Res
 /// is what lets an initial scan race the removal. The wait is bounded, and it
 /// stops as soon as the sysfs entry vanishes or names another device, because
 /// no path of this controller is left to quiesce.
-pub(super) fn open_disk_for_teardown(
+fn open_disk_for_teardown(
     path: &Path,
     sysfs: &Path,
     dev: &str,
@@ -355,8 +355,8 @@ pub(super) fn open_disk_for_teardown(
 /// of the scan, and its reads are one sector per bio, so neither the reopen
 /// nor a zero in-flight sample proves it finished. A scan that starts after
 /// the last path leaves `head->list` and before `del_gendisk(head->disk)`
-/// reads with no path and logs "no available path". The 200x root proof
-/// requires zero such lines and zero "Buffer I/O error" lines over its run.
+/// reads with no path and logs "no available path".
+///
 /// The lock errors name `controller`; the sysfs and open errors name the
 /// check and the path.
 pub(super) fn lock_controller_disks(
