@@ -167,15 +167,12 @@ impl LiveTargetManager {
                     }
                 }
             } else {
-                let started = Instant::now();
                 match self.commission(group, retry_until) {
                     Ok(()) => {
-                        self.stats.write_protect_successes =
-                            self.stats.write_protect_successes.saturating_add(1);
-                        self.stats.write_protect_time_ns =
-                            self.stats.write_protect_time_ns.saturating_add(
-                                started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                            );
+                        #[cfg(test)]
+                        {
+                            self.stats.write_protect_successes += 1;
+                        }
                     }
                     Err(error) => failure = Some(error),
                 }
@@ -196,7 +193,6 @@ impl LiveTargetManager {
             export.readonly = true;
             export.binding.readonly = true;
         }
-        self.stats.fence_count = self.stats.fence_count.saturating_add(1);
         Ok(())
     }
 

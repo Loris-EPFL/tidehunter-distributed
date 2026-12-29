@@ -119,16 +119,16 @@ pub struct LiveTargetConfig {
     pub commissioning_service: u16,
 }
 
-/// Per-process target evidence. Fixture events are not kernel qualifications.
+/// What a target owns and how often it failed, per process. Fixture events are
+/// not kernel qualifications. The fields under `cfg(test)` are events that only
+/// the tests observe.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LiveTargetStats {
     pub fixture_only: bool,
-    pub namespaces_exposed: u64,
-    pub disable_drain_successes: u64,
     pub errors: u64,
     pub owned_namespace_count: u64,
-    pub fence_count: u64,
-    pub disable_drain_time_ns: u64,
+    #[cfg(test)]
+    pub namespaces_exposed: u64,
+    #[cfg(test)]
     pub write_protect_successes: u64,
-    pub write_protect_time_ns: u64,
 }

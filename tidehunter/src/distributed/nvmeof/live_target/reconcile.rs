@@ -115,16 +115,7 @@ impl LiveTargetManager {
                             };
                             self.write_sealed(&identity)?;
                         }
-                        let started = Instant::now();
                         self.put(&ns.join("enable"), "0")?;
-                        if !self.fixture {
-                            self.stats.disable_drain_successes =
-                                self.stats.disable_drain_successes.saturating_add(1);
-                            self.stats.disable_drain_time_ns =
-                                self.stats.disable_drain_time_ns.saturating_add(
-                                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                                );
-                        }
                     }
                     Some("0") => {}
                     Some(_) => return Err(invalid("invalid namespace enable state")),
