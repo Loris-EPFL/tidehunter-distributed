@@ -1,5 +1,20 @@
 use super::*;
 
+impl LiveNvmeCounters {
+    /// Copy of every counter of this producer, for test deltas; the snapshot is
+    /// not a barrier.
+    pub(crate) fn counts(&self) -> LiveNvmeCounts {
+        self.snapshot()
+    }
+
+    /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
+    pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
+        // Relaxed: independent wait evidence, not queue-state publication.
+        self.leased_worker_wait_polls
+            .fetch_add(polls, Ordering::Relaxed);
+    }
+}
+
 /// Bucket of every boundary of the three frame-shape histograms.
 #[test]
 fn frame_shape_buckets_map_each_boundary() {

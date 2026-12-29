@@ -142,7 +142,7 @@ pub fn wal_export_name(
     WalExportName {
         subsystem,
         subsystem_id,
-        // DB/partition scope first (L2): databases sharing a host target never
+        // DB/partition scope first: databases sharing a host target never
         // share a subsystem name, and both sides derive the same name.
         nqn: format!(
             "nqn.2026-01.local.tidehunter:{}sub-{text}",
@@ -240,22 +240,6 @@ pub(crate) struct LiveReadPin {
     log_pins: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[cfg(test)]
-impl LiveReadPin {
-    /// Test-only constructor for a pin built without a record lease.
-    pub(crate) fn new(
-        segment: LiveWalSegment,
-        file_pin: Arc<std::sync::atomic::AtomicUsize>,
-        log_pins: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
-        Self {
-            segment,
-            file_pin,
-            log_pins,
-        }
-    }
-}
-
 impl Drop for LiveReadPin {
     fn drop(&mut self) {
         // Release publishes the end of this pin to both retirement checks.
@@ -299,7 +283,7 @@ pub struct LiveAdoption {
     pub closed: bool,
 }
 
-/// Extend the bounded I5 proof in physical frame order: a running CRC-32 over
+/// Extend the adoption proof in physical frame order: a running CRC-32 over
 /// each frame's CRC, little-endian. That CRC covers the frame's identity,
 /// offset, headers and record CRCs, so it names every batch and no value byte
 /// is hashed here.
@@ -310,10 +294,6 @@ pub fn extend_live_receipt_digest(previous: u32, frame_crc: u32) -> u32 {
 }
 
 #[cfg(test)]
-mod archive_name_tests;
+mod tests;
 #[cfg(test)]
-mod export_name_tests;
-#[cfg(test)]
-mod test_access;
-#[cfg(test)]
-pub use test_access::parse_archive_shard_epoch;
+pub use tests::parse_archive_shard_epoch;

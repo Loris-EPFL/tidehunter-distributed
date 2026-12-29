@@ -6,6 +6,10 @@ use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "tests/unsupported_ring.rs"]
+mod tests;
+
 /// The named error of every remote or owner open on this target.
 pub(crate) fn route_unavailable() -> Option<String> {
     Some(format!(
@@ -98,11 +102,6 @@ impl Ring {
     }
 
     pub(crate) fn submit_and_wait_timeout(&mut self, _timeout: Duration) -> io::Result<usize> {
-        match *self {}
-    }
-
-    #[cfg(test)]
-    pub(crate) fn submit_first(&mut self, _count: u32) -> io::Result<usize> {
         match *self {}
     }
 

@@ -19,10 +19,10 @@ const MAX_FENCES: usize = 1024;
 pub(crate) const FRAME_MEMBER_BUCKETS: usize = 11;
 /// Buckets of `LiveNvmeCounts::leased_frame_batch_buckets`: 1, 2, 3-4, 5-8,
 /// 9-16, >16 batches.
-pub(crate) const FRAME_BATCH_BUCKETS: usize = 6;
+pub(super) const FRAME_BATCH_BUCKETS: usize = 6;
 /// Buckets of `LiveNvmeCounts::leased_frame_last_block_buckets`: the exact
 /// multiple, then 1..=512, 513..=1024, ..., 3585..=4095 bytes.
-pub(crate) const FRAME_LAST_BLOCK_BUCKETS: usize = 9;
+pub(super) const FRAME_LAST_BLOCK_BUCKETS: usize = 9;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveNamespaceIdentity {
@@ -103,13 +103,6 @@ macro_rules! counter_fields {
         }
 
         impl LiveNvmeCounters {
-            /// Copy of every counter of this producer, for test deltas; the
-            /// snapshot is not a barrier.
-            #[cfg(test)]
-            pub(crate) fn counts(&self) -> LiveNvmeCounts {
-                self.snapshot()
-            }
-
             fn snapshot(&self) -> LiveNvmeCounts {
                 LiveNvmeCounts {
                     $($name: self.$name.load(Ordering::Relaxed),)+
@@ -175,7 +168,7 @@ counter_fields!(
     /// frames, so this is not the frame count.
     leased_pages,
     /// Page writes issued while another page write of the same extent was in
-    /// flight: distinct pages overlapped, design §17.2.
+    /// flight: distinct pages overlapped.
     leased_packed_overlapped_writes,
     /// Packed-mode frames whose page flush was deferred by the accumulation
     /// policy: the owner queue was non-empty and fewer than one page of bytes
@@ -285,7 +278,7 @@ counter_fields!(
     leased_submit_ready_left_full_batches,
     /// Submissions of a group that an earlier attempt deferred for credit.
     leased_deferred_submits,
-    /// Write-resume episodes (W1): every attempt past the decision checks, the
+    /// Write-resume episodes: every attempt past the decision checks, the
     /// attempts that rewrote at least one frame, the frames they rewrote, and
     /// the attempts a decision check refused.
     resume_attempts,
@@ -300,8 +293,7 @@ counter_fields!(
     resume_failed_step_reopen,
     resume_failed_step_bound,
     // The publication actor: hand-off to watermark lag, its busy time, its
-    // inbox depth peak, and the caller's floor wait. These replace the publisher
-    // mutex wait/hold split, which named a lock that no longer exists.
+    // inbox depth peak, and the caller's floor wait.
     /// Receipt hand-off to the watermark store for the pass that published it.
     publication_lag_ns,
     publication_lag_samples,
@@ -601,13 +593,6 @@ impl LiveNvmeCounters {
         self.leased_worker_spin_skips
             .fetch_add(1, Ordering::Relaxed);
     }
-    /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
-    #[cfg(test)]
-    pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
-        // Relaxed: independent wait evidence, not queue-state publication.
-        self.leased_worker_wait_polls
-            .fetch_add(polls, Ordering::Relaxed);
-    }
     /// One packed page write: `bytes` is the range submitted to the owner
     /// namespace, a whole number of exported blocks. It is not a device delta.
     pub fn record_leased_page(&self, bytes: u64) {
@@ -648,7 +633,7 @@ impl LiveNvmeCounters {
         // Relaxed: evidence only, not an allocation publication.
         self.extents_leased.fetch_add(1, Ordering::Relaxed);
     }
-    /// One write-resume attempt that reached the reconnect (W1).
+    /// One write-resume attempt that reached the reconnect.
     pub(crate) fn record_resume_attempt(&self) {
         // Relaxed: evidence only, not a stream ordering barrier.
         self.resume_attempts.fetch_add(1, Ordering::Relaxed);
