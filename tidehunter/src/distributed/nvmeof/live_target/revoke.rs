@@ -2,6 +2,29 @@
 use super::*;
 
 impl LiveTargetManager {
+    /// The export of each binding, as positions in `exports`. One index serves
+    /// the whole batch: a search per binding grows with their product.
+    pub(super) fn find_exports<'a>(
+        &self,
+        bindings: impl ExactSizeIterator<Item = &'a LiveTargetBinding>,
+    ) -> io::Result<Vec<usize>> {
+        let index: HashMap<(&str, u32), usize> = self
+            .exports
+            .iter()
+            .enumerate()
+            .map(|(at, export)| ((export.binding.nqn.as_str(), export.binding.nsid), at))
+            .collect();
+        bindings
+            .map(|binding| {
+                index
+                    .get(&(binding.nqn.as_str(), binding.nsid))
+                    .copied()
+                    .filter(|&at| self.exports[at].binding == *binding)
+                    .ok_or_else(|| invalid("unknown target binding"))
+            })
+            .collect()
+    }
+
     /// The owned subsystems not in `keep_nqns`, found by scanning the configfs
     /// scope, so a partial or orphaned subsystem is named even when no export
     /// entry knows it.
@@ -284,13 +307,8 @@ impl LiveTargetManager {
         if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
-        if bindings
-            .iter()
-            .any(|binding| !self.exports.iter().any(|e| e.binding == **binding))
-        {
-            return Err(invalid("unknown target binding"));
-        }
-        let result = self.revoke_all_inner(bindings, true);
+        let selected = self.find_exports(bindings.iter().copied())?;
+        let result = self.revoke_all_inner(&selected, true);
         if let Err(error) = &result {
             self.quarantine("revoke", &bindings[0].nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
@@ -306,10 +324,8 @@ impl LiveTargetManager {
         if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
-        if !self.exports.iter().any(|e| e.binding == *binding) {
-            return Err(invalid("unknown target binding"));
-        }
-        let result = self.revoke_all_inner(&[binding], false);
+        let selected = self.find_exports(std::iter::once(binding))?;
+        let result = self.revoke_all_inner(&selected, false);
         if let Err(error) = &result {
             self.quarantine(
                 "revoke namespace",
@@ -323,21 +339,30 @@ impl LiveTargetManager {
 
     pub(super) fn revoke_all_inner(
         &mut self,
-        bindings: &[&LiveTargetBinding],
+        selected: &[usize],
         remove_empty_subsystem: bool,
     ) -> io::Result<()> {
+        let mut revoked = vec![false; self.exports.len()];
+        for &at in selected {
+            revoked[at] = true;
+        }
         let mut empty = Vec::new();
         if remove_empty_subsystem {
-            for binding in bindings {
-                if !empty.contains(&binding.nqn)
-                    && !self.exports.iter().any(|export| {
-                        export.binding.nqn == binding.nqn
-                            && !bindings.iter().any(|b| **b == export.binding)
-                    })
-                {
-                    empty.push(binding.nqn.clone());
-                }
-            }
+            // Subsystems that keep an export, then those of the batch that keep
+            // none, each once.
+            let mut seen: HashSet<&str> = self
+                .exports
+                .iter()
+                .zip(&revoked)
+                .filter(|(_, revoked)| !**revoked)
+                .map(|(export, _)| export.binding.nqn.as_str())
+                .collect();
+            empty.extend(
+                selected
+                    .iter()
+                    .map(|&at| self.exports[at].binding.nqn.as_str())
+                    .filter(|nqn| seen.insert(nqn)),
+            );
             for nqn in &empty {
                 for port in [self.config.port_id, self.config.commissioning_port_id] {
                     self.remove_link_if_present(
@@ -350,14 +375,12 @@ impl LiveTargetManager {
             }
         }
         let mut sealed = false;
-        for binding in bindings {
-            let export = self
-                .exports
-                .iter()
-                .find(|export| export.binding == **binding)
-                .ok_or_else(|| invalid("unknown target binding"))?;
-            let file = export.file.clone();
-            let readonly = export.readonly;
+        for &at in selected {
+            let Export {
+                binding,
+                file,
+                readonly,
+            } = &self.exports[at];
             let ns = PathBuf::from("subsystems")
                 .join(&binding.nqn)
                 .join(format!("namespaces/{}", binding.nsid));
@@ -376,12 +399,12 @@ impl LiveTargetManager {
                     }
                     // The namespace name alone cannot authenticate its
                     // backing inode after a crash or pathname replacement.
-                    drop(self.file(&file)?);
+                    drop(self.file(file)?);
                 }
                 // A file that was ever enabled writable must never regain a
                 // writable capability, even after its export is removed.
                 if !readonly {
-                    self.write_sealed(&file)?;
+                    self.write_sealed(file)?;
                     sealed = true;
                 }
                 if enabled {
@@ -412,10 +435,16 @@ impl LiveTargetManager {
                 self.remove_dir(&sub)?;
             }
         }
-        for binding in bindings {
-            self.exports.retain(|export| export.binding != **binding);
-            self.pins.remove(&(binding.nqn.clone(), binding.nsid));
-        }
+        drop(empty);
+        let mut revoked = revoked.into_iter();
+        let pins = &mut self.pins;
+        self.exports.retain(|export| {
+            let keep = revoked.next() != Some(true);
+            if !keep {
+                pins.remove(&(export.binding.nqn.clone(), export.binding.nsid));
+            }
+            keep
+        });
         Ok(())
     }
 
