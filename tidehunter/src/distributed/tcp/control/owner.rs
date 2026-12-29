@@ -13,12 +13,6 @@ const CONTROL_WORKERS: usize = 4;
 /// stays bounded by the completions themselves.
 const SLOW_REQUEST_LOG_MS: u64 = 250;
 
-/// Pacing of the resume-probe lines. Ordinary adoptions share the probe's
-/// wire kind (`AdoptLiveExtent { close: false }`), so at most one probe line
-/// per second keeps a healthy run's log bounded. A probe that is slow never
-/// relies on this slot: the slow clause logs it unconditionally.
-const PROBE_LOG_INTERVAL_MS: u64 = 1_000;
-
 pub(super) struct Shared {
     pub(super) queue: Mutex<Queue>,
     pub(super) ready: Condvar,
@@ -47,9 +41,6 @@ pub(super) struct Shared {
     /// passed this many milliseconds. Default `SLOW_REQUEST_LOG_MS`; a test
     /// may lower it.
     pub(super) slow_log_threshold_ms: std::sync::atomic::AtomicU64,
-    /// Epoch-ms of the last rate-limited resume-probe line. Relaxed: pacing
-    /// of one diagnostic line per second, never a coordination value.
-    pub(super) probe_log_last_ms: std::sync::atomic::AtomicU64,
     pub(super) hooks: OwnerHooks,
 }
 
@@ -79,18 +70,6 @@ impl Shared {
         let mut queue = self.queue.lock();
         queue.stopped = true;
         self.ready.notify_all();
-    }
-
-    /// Claim the once-per-second slot for a resume-probe line. Relaxed: a
-    /// lost race only drops or duplicates one diagnostic line.
-    pub(super) fn claim_probe_log_slot(&self) -> bool {
-        let now = super::wall_clock_ms();
-        let last = self.probe_log_last_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < PROBE_LOG_INTERVAL_MS {
-            return false;
-        }
-        self.probe_log_last_ms.store(now, Ordering::Relaxed);
-        true
     }
 
     /// Prepare the first live file of a fenced epoch in the background, as the
@@ -330,7 +309,6 @@ impl ControlOwner {
             syncers: Mutex::new(Vec::new()),
             preparers: Mutex::new(Vec::new()),
             slow_log_threshold_ms: std::sync::atomic::AtomicU64::new(SLOW_REQUEST_LOG_MS),
-            probe_log_last_ms: std::sync::atomic::AtomicU64::new(0),
             hooks: OwnerHooks::default(),
         });
         let flush_shared = shared.clone();
