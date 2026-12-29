@@ -34,8 +34,8 @@ use std::sync::Arc;
 mod allocation;
 mod cut;
 pub(crate) use allocation::{AllocationView, allocation_capacity};
-pub(crate) use cut::{CutFront, CutLatch, CutSources, next_stored_target};
 use cut::compose_last_processed;
+pub(crate) use cut::{CutFront, CutLatch, CutSources, next_stored_target};
 
 /// Fixed prefix tag on every hybrid index blob: magic, blob format version,
 /// position row length and reserved bytes. The tag sits after the WAL entry

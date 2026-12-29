@@ -500,7 +500,6 @@ impl HybridRegionStore {
     pub(crate) fn stream_fronts(&self) -> &[StreamFront] {
         &self.streams
     }
-
 }
 
 fn read_u64(bytes: &[u8], at: usize) -> u64 {

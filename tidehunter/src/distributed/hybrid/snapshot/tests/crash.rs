@@ -160,15 +160,14 @@ fn a_crash_after_the_region_rename_reopens_in_either_directory_state() {
         // collected the way `rebuild_control_region` collects live files. Reading
         // the region, not opening a broken directory, keeps this deterministic.
         let layout = fixture.table.loader().index_wal().layout();
-        let depends_on: std::collections::BTreeSet<_> =
-            HybridRegionStore::read(&region_path)
-                .expect("read the stored region")
-                .expect("a region is stored")
-                .region
-                .snapshot()
-                .iter_valid_val_positions()
-                .map(|position| layout.locate_file(position.offset()))
-                .collect();
+        let depends_on: std::collections::BTreeSet<_> = HybridRegionStore::read(&region_path)
+            .expect("read the stored region")
+            .expect("a region is stored")
+            .region
+            .snapshot()
+            .iter_valid_val_positions()
+            .map(|position| layout.locate_file(position.offset()))
+            .collect();
         let frozen = tempdir::TempDir::new("hybrid-snapshot-rename-frozen").expect("frozen dir");
         let live = fixture.dir.path().to_path_buf();
         let frozen_path = frozen.path().to_path_buf();
