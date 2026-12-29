@@ -477,7 +477,7 @@ impl super::RemoteDatabase {
         result
     }
 
-    /// Final campaign teardown through the same close contract as `shutdown`.
+    /// Teardown of the live targets through the same close contract as `shutdown`.
     pub(super) fn shutdown_live_target_final(
         &self,
     ) -> Result<Vec<(u32, super::super::nvmeof::LiveTargetStats)>, LocalDbError> {

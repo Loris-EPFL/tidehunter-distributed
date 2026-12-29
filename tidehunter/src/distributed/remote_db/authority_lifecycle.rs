@@ -1,4 +1,4 @@
-//! Coordinator side of the database lifecycle (Phase 5 L2): provisioned
+//! Coordinator side of the database lifecycle: provisioned
 //! database identity, owner provisioning, the write-ahead drop intent and
 //! the recursive drop of nested authorities.
 //!
@@ -50,7 +50,7 @@ pub enum AuthorityLifecycle {
     /// Identity and owner reconnect data are durable; provisioning may be
     /// incomplete and is retried with the same identity and spec.
     Provisioning,
-    /// Every owner holds the database; L1 fencing and recovery may run.
+    /// Every owner holds the database; fencing and recovery may run.
     Ready,
     /// Write-ahead drop intent: `generation` is the highest fencing
     /// reservation, sent to every owner. Never served again.

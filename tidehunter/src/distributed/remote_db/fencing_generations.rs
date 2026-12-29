@@ -1,5 +1,4 @@
-//! Monotone, never-reused fencing generations with bounded retained state
-//! (roadmap Phase 5 L1).
+//! Monotone, never-reused fencing generations with bounded retained state.
 //!
 //! The authority manifest allocates generations from `next_generation` and
 //! keeps only generations whose streams may still be needed: the last served
@@ -36,19 +35,17 @@ pub(super) use hooks::TrimHooks;
 #[cfg(test)]
 pub(super) use hooks::{ACK_STALL, TrimCrash};
 
-/// L2 requires a provisioned identity and owner lifecycle metadata.
+/// The authority manifest format: a native index with log frames, a provisioned
+/// identity and owner lifecycle metadata.
 ///
-/// Format 11 is the native-index hybrid (I9) with log frames; format 10 wrote
-/// persistence groups. The archive branch wrote formats 6 to 9 with the Exact
-/// index; each of them can name a checkpoint that this engine cannot read. The
-/// open refuses every earlier manifest before any fence. An older binary refuses
-/// a format-11 manifest by its own ceiling. Raising the constant is the only
-/// gate: a database must never open with its Exact
-/// checkpoint ignored. A database that the archive branch created stays on that
-/// branch (`archive/multi-design`).
+/// Formats 6 to 9 belong to an engine with a different index and can name a
+/// checkpoint that this one cannot read. The open refuses every earlier manifest
+/// before any fence, and an older binary refuses this format by its own ceiling.
+/// Raising the constant is the only gate: a database must never open with such a
+/// checkpoint ignored.
 pub(super) const AUTHORITY_FORMAT: u32 = 11;
 
-/// The authority manifest formats of the Exact-index engine (`archive/multi-design`):
+/// The authority manifest formats of the Exact-index engine:
 /// 6 (unlimited fencing generations), 7 (`DropCells`), 8 (asynchronous
 /// relocation), 9 (multi-database owner host). Format 5 is the removed per-cell
 /// mode (`PER_CELL_MANIFEST_FORMAT`). Formats below 5 and above 11 get the
@@ -292,8 +289,8 @@ pub(super) fn owner_history(
     Ok((history, unused))
 }
 
-/// Offline maintenance of step 4. `record` is the open-time durable-cut record
-/// that the actor will own once this returns.
+/// The offline trim of step 4 above. `record` is the open-time durable-cut
+/// record that the actor will own once this returns.
 pub(super) fn maintain(
     core: &Arc<WriteCore>,
     record: &mut Option<CutRecord>,

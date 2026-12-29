@@ -1,7 +1,7 @@
 //! Durable cut of Native-tier writes (durable-prefix recovery).
 //!
-//! A Native acknowledgement waits for the owner page cache, not for an fsync
-//! (paper §3.1). One native WAL loses at most a suffix after a power loss. With
+//! A Native acknowledgement waits for the owner page cache, not for an fsync,
+//! as in single-node. One WAL loses at most a suffix after a power loss. With
 //! one WAL per owner, each owner can lose a different suffix, so plain recovery
 //! can keep a later batch and lose an earlier one. Recovery stops at the first
 //! missing batch in version order and keeps the exact prefix before it; a
@@ -129,7 +129,7 @@ struct Shared {
     /// The publisher's exclusive contiguous floor. Written by the publication
     /// actor after it advanced the applied cut.
     published: AtomicU64,
-    /// Version B's consistent prefix (exclusive): every batch of `epoch` below
+    /// The consistent prefix (exclusive): every batch of `epoch` below
     /// it is synced on its owner. Written by the actor after it read
     /// the published floor and every owner's receipted end, so it never exceeds
     /// the floor; monotone. Zero means "no batch covered yet".

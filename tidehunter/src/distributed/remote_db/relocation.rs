@@ -1,8 +1,8 @@
-//! R1 relocation pass: native `WalBased` relocation semantics on leased owner
-//! WALs (paper §2.3 principle 3 and §4.4: relocation never blocks writes).
+//! Relocation pass: single-node `WalBased` relocation on the leased owner
+//! WALs. Relocation never blocks writes.
 //!
-//! Convention (A13): cuts are exclusive (`below(cut)` is `version < cut`),
-//! starts are inclusive and ends are exclusive.
+//! Cuts are exclusive (`below(cut)` is `version < cut`), starts are inclusive
+//! and ends are exclusive.
 //!
 //! One pass:
 //! 1. Freeze the scan cut `Q` = `Loader::last_processed()` (`min` of the
@@ -54,7 +54,7 @@
 //!    keyspace copies each live entry below its own stream's target to the
 //!    serving generation at the head, then re-points it by compare-and-set on
 //!    its exact expected position (never `insert`: equal order would be
-//!    dropped, I4b). A copy keeps the logical version and operation index of
+//!    dropped). A copy keeps the logical version and operation index of
 //!    the position it re-points and gets a new address and payload CRC, so the
 //!    winner never changes by version.
 //! 6. The copies of a stripe are made in log order, so that values written
@@ -260,7 +260,7 @@ fn cancelled() -> LocalDbError {
 }
 
 /// Whether a store may carry the pass's adoption and retirement. Every stored
-/// region must cover the scan cut (`cut >= q`, Amendment 13a) because its rows
+/// region must cover the scan cut (`cut >= q`) because its rows
 /// are built at `cut`. A forced store must also have a flush frontier at or
 /// above `q` (`promotion_cut >= q`). A store that covers neither stays
 /// deferred for the next trigger instead of adopting starts or retiring files.

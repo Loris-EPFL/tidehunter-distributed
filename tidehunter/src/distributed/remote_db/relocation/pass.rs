@@ -337,7 +337,7 @@ impl ConcurrentRemoteDatabase {
                 ..
             } = core.snapshot_table_for_relocation(q, cancel)?;
             // The store is usable only when its cut covers the scan cut
-            // (Amendment 13a) and every re-point is in a blob it names; a write
+            // and every re-point is in a blob it names; a write
             // of another cell during the store does not count. The
             // precondition is checked here instead of trusted.
             let usable = usable_after_snapshot(stored, forced, cut, promotion_cut, q);

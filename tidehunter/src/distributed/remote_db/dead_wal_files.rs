@@ -1,6 +1,5 @@
 //! Coordinator pass: retire dead owner WAL files of every retained stream,
-//! keyed to the native value watermark (CAPACITY-R0-R1.md §4 on the native
-//! index). No Exact root and no reference walk decide a victim.
+//! keyed to the native value watermark. No reference walk decides a victim.
 //!
 //! One pass, under the cold `WriteCore::retirement` gate (the caller holds
 //! it; foreground writes, reads and snapshots never take it):
@@ -15,7 +14,7 @@
 //! 2. Serving stream: page the owner inventory over a dedicated authenticated
 //!    session, never the owner worker's control lane. A victim needs an exact
 //!    durable seal of the observed inode, its file end at or below the
-//!    watermark and every batch below the persisted Version B cut. The owner
+//!    watermark and every batch below the persisted durable cut. The owner
 //!    rechecks every bound it can compare, drains and disables the exact
 //!    namespace, and answers `Busy` without a durable decision when a pin, an
 //!    unprepared successor or the pending bound stands in the way. A refused
@@ -67,7 +66,7 @@ struct StreamWatermark {
 }
 
 /// Frozen per-pass evidence: one watermark per retained stream plus the
-/// Version B cut of the serving generation.
+/// durable cut of the serving generation.
 struct Snapshot {
     watermark: BTreeMap<(u32, u64), StreamWatermark>,
     /// Adopted callback start of every retained stream, including a stream
@@ -79,12 +78,11 @@ struct Snapshot {
     durable_end: BTreeMap<(u32, u64), u64>,
     /// In-memory durable cut of the serving generation.
     ///
-    /// `None` means one of exactly two states, never "unknown": Version B is
-    /// disabled at the native tier, where every acknowledged write is already
-    /// durable by the tier's own contract, so the B term is redundant; or the
-    /// cut belongs to another generation, which defers the pass entirely.
-    /// A future config that disables Version B at the native tier must keep
-    /// that invariant or make this `None` impossible for a serving stream.
+    /// `None` means one of exactly two states, never "unknown": no durable cut
+    /// is attached, so the term is redundant; or the cut belongs to another
+    /// generation, which defers the pass entirely. A change that runs without a
+    /// durable cut must keep that invariant or make this `None` impossible for a
+    /// serving stream.
     persisted_cut_next: Option<u64>,
     /// Retained generations per owner, read once with the watermark.
     retained: Vec<Vec<u64>>,
@@ -195,14 +193,10 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
 }
 
 fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
-    // Two guards of the deleted Exact design are replaced, not lost:
-    // `install_seq`/the installed-cut bound existed to freeze one image while
-    // walking its references, and `referenced_files` existed because a file
-    // could hold a live value the index still named. The watermark now supplies
-    // both: the control region is stored under Amendment 11's stored-target
-    // rule (never ahead of an unapplied batch), and the relocation term below
-    // guarantees every live value in a reclaimed file was copied first. Reads
-    // hold their cut latches (I6), which clamps the frontier they need.
+    // The watermark alone proves a file dead: the control region is never stored
+    // ahead of an unapplied batch, and the relocation term below guarantees
+    // every live value in a reclaimed file was copied first. Reads hold their
+    // cut latches, which clamps the frontier they need.
     let (starts, adopted_starts, durable_end, retained) = {
         // One consistent view from the actor: `published_next` names a prefix
         // every position below covers, and no lock is held across the store.
@@ -265,7 +259,7 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
         None => None,
         Some(cut) => {
             let stats = cut.stats();
-            // Disabled, or owned by another generation: no B term.
+            // Disabled, or owned by another generation: no cut term.
             (stats.enabled && stats.epoch == core.epoch).then_some(stats.persisted_next)
         }
     };
