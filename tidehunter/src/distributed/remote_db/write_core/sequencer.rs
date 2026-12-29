@@ -1,8 +1,7 @@
-use super::super::{CompleteBatch, MutationVersion};
-use super::core::PendingExtent;
+use super::super::CompleteBatch;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,15 +28,6 @@ pub(super) enum Resolution {
     Inserting = 6,
 }
 
-/// Prepared before READY, with no publication state held. The owner worker receives
-/// its own batch handle; this payload stays with the logical generation until its
-/// authenticated native-index publication.
-pub(super) struct SlotPublication {
-    /// Shared with the owner queue and the frame that carries it.
-    pub(super) batch: Arc<CompleteBatch>,
-    pub(super) last_mutation: MutationVersion,
-}
-
 pub(super) struct SlotData {
     pub(super) id: BatchId,
     /// The extent this generation recorded at its
@@ -46,10 +36,11 @@ pub(super) struct SlotData {
     /// cursor crossing. The crossing is the only reader: the slot cannot be
     /// reused before the tracker's `complete_resolve` sets FINALIZED at the
     /// crossing, so the payload cannot be reset under the tracker.
-    pub(super) pending: Option<PendingExtent>,
+    pub(super) pending: Option<PhysicalValueAddress>,
     pub(super) receipt: Option<DurableBatch>,
-    pub(super) publication: Option<SlotPublication>,
-    pub(super) last_mutation: Option<MutationVersion>,
+    /// The batch to publish, set before READY and taken by the claim. Shared
+    /// with the owner queue and the frame that carries it.
+    pub(super) publication: Option<Arc<CompleteBatch>>,
     /// The caller-visible outcome, installed exactly once and read under the
     /// same `slot.data` guard.
     ///
@@ -135,7 +126,6 @@ impl Sequencer {
                         outcome: None,
                         publication: None,
                         pending: None,
-                        last_mutation: None,
                         caller_applies: false,
                         waiting: false,
                         handoff: false,
@@ -186,7 +176,6 @@ impl Sequencer {
         data.receipt = None;
         data.outcome = None;
         data.publication = None;
-        data.last_mutation = None;
         data.caller_applies = false;
         data.waiting = false;
         data.handoff = false;

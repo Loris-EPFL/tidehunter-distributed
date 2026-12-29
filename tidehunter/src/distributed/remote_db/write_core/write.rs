@@ -3,7 +3,7 @@ use super::core::WriteCore;
 use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
 use super::range::DropScope;
-use super::sequencer::{Resolution, SlotPublication};
+use super::sequencer::Resolution;
 use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
@@ -574,29 +574,20 @@ impl WriteCore {
                 self.test_hooks.encoding(allocation.sequence)?;
                 // One batch per put, shared by the slot, the owner queue and
                 // the frame that carries it.
-                let batch = Arc::new(
-                    plan.validated
-                        .encode(self.config.storage.database, version)
-                        .map_err(LocalDbError::component)?,
-                );
-                let last_mutation = batch
-                    .mutation_version(batch.mutations().len() - 1)
-                    .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;
-                Ok::<_, LocalDbError>(SlotPublication {
-                    batch,
-                    last_mutation,
-                })
+                plan.validated
+                    .encode(self.config.storage.database, version)
+                    .map(Arc::new)
+                    .map_err(LocalDbError::component)
             })();
             // The encoded batch is queued for its owner from here.
             queued.submitted = Instant::now();
-            let publication = match encoding {
-                Ok(publication) => publication,
+            let batch = match encoding {
+                Ok(batch) => batch,
                 Err(error) => {
                     self.fail(copy_error(&error));
                     return Err(LocalDbError::unknown(version, error));
                 }
             };
-            let batch = Arc::clone(&publication.batch);
             let admitted = (|| {
                 self.ensure_healthy()?;
                 if batch.is_relocated() {
@@ -605,8 +596,7 @@ impl WriteCore {
                 let slot = self.sequencer.slot(allocation.sequence);
                 {
                     let mut data = slot.data.lock();
-                    data.last_mutation = Some(publication.last_mutation);
-                    data.publication = Some(publication);
+                    data.publication = Some(Arc::clone(&batch));
                     data.caller_applies = caller_applies;
                     data.waiting = caller_applies;
                     // Slot READY and its publication payload precede owner READY.

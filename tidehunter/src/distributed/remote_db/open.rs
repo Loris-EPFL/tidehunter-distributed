@@ -262,9 +262,6 @@ impl RemoteDatabase {
                 positions,
                 callback_starts,
                 published_next: 0,
-                upper: None,
-                latest: None,
-                live_latest: None,
                 manifest,
                 retained_epochs: histories
                     .into_iter()
@@ -273,8 +270,6 @@ impl RemoteDatabase {
                         epochs
                     })
                     .collect(),
-                checkpoint_tail_batches: recovery_stats.tail_batches as usize,
-                checkpoint_tail_bytes: recovery_stats.tail_bytes as usize,
             },
             concurrent_failure: failed,
             first_failure,

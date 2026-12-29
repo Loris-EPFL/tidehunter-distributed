@@ -4,7 +4,7 @@
 
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
-    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
+    ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
     concurrent, failure_context, record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
@@ -28,53 +28,14 @@ use std::sync::{
 use std::time::Duration;
 use tidehunter_sync_core::wake::WaitAt;
 
-/// Disjoint mutable references into the publication state. The actor builds one
-/// per update; nothing outside the actor thread ever holds it, so no lock
-/// guards these fields.
-pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
-    pub positions: &'a mut BTreeMap<(u32, u64), StreamPosition>,
-    pub latest: &'a mut Option<MutationVersion>,
-    pub live_latest: &'a mut Option<MutationVersion>,
-    pub checkpoint_tail_batches: &'a mut usize,
-    pub checkpoint_tail_bytes: &'a mut usize,
-}
-
 pub(in crate::distributed::remote_db) struct PublisherState {
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
     /// Adopted callback starts; they only rise.
     pub callback_starts: BTreeMap<(u32, u64), u64>,
-    pub latest: Option<MutationVersion>,
-    pub live_latest: Option<MutationVersion>,
     pub manifest: AuthorityManifest,
     pub retained_epochs: Vec<Vec<u64>>,
-    pub checkpoint_tail_batches: usize,
-    pub checkpoint_tail_bytes: usize,
     /// Exclusive contiguous publication frontier, including an empty epoch 0.
     pub published_next: u64,
-    pub upper: Option<MutationVersion>,
-}
-
-/// One batch inserted into the index but not yet crossed by the published
-/// prefix: what the crossing still has to record.
-#[derive(Clone, Copy)]
-pub(in crate::distributed::remote_db) struct PendingExtent {
-    pub address: crate::distributed::types::PhysicalValueAddress,
-    /// Canonical encoded length, for `checkpoint_tail_bytes`.
-    pub encoded_len: usize,
-}
-
-impl PublisherState {
-    pub(in crate::distributed::remote_db) fn checkpoint_state(
-        &mut self,
-    ) -> PublisherCheckpoint<'_> {
-        PublisherCheckpoint {
-            positions: &mut self.positions,
-            latest: &mut self.latest,
-            live_latest: &mut self.live_latest,
-            checkpoint_tail_batches: &mut self.checkpoint_tail_batches,
-            checkpoint_tail_bytes: &mut self.checkpoint_tail_bytes,
-        }
-    }
 }
 
 /// The engine's runtime counters.

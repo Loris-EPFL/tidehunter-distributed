@@ -5,9 +5,9 @@
 use super::super::super::{
     CompleteBatch, DurableBatch, LocalDbError, Mutation, MutationVersion, stream_positions,
 };
-use super::super::core::{PendingExtent, WriteCore};
+use super::super::core::WriteCore;
 use super::super::range::{Deferred, overflow_error};
-use super::super::sequencer::{Resolution, SlotData, SlotPublication};
+use super::super::sequencer::{Resolution, SlotData};
 use super::guards::{
     ApplyGuard, ChargeToken, HarvesterGuard, PUBLISH_SAMPLE_STRIDE, PublishOneTimer,
 };
@@ -187,8 +187,7 @@ impl PublisherHandle {
             .data
             .lock()
             .publication
-            .as_ref()
-            .map(|publication| Arc::clone(&publication.batch));
+            .clone();
         batch.is_some_and(|batch| {
             core.table
                 .touches_cells(batch.mutations(), scope.keyspace, &scope.first, &scope.last)
@@ -256,7 +255,7 @@ impl PublisherHandle {
         sequence: u64,
         data: &mut SlotData,
         apply_guard: &mut Option<ApplyGuard<'a>>,
-    ) -> Result<Option<(DurableBatch, SlotPublication)>, LocalDbError> {
+    ) -> Result<Option<(DurableBatch, Arc<CompleteBatch>)>, LocalDbError> {
         if core.sequencer.generation(sequence) != Some(sequence)
             || core.sequencer.resolution(sequence) != Some(Resolution::Durable)
         {
@@ -282,11 +281,11 @@ impl PublisherHandle {
         &self,
         core: &WriteCore,
         sequence: u64,
-        payload: Option<(DurableBatch, SlotPublication)>,
+        payload: Option<(DurableBatch, Arc<CompleteBatch>)>,
         apply_guard: Option<ApplyGuard<'_>>,
         returns: &mut ChargeToken<'_>,
     ) -> Result<bool, LocalDbError> {
-        let Some((durable, publication)) = payload else {
+        let Some((durable, batch)) = payload else {
             return Ok(false);
         };
         let Some(apply_guard) = apply_guard else {
@@ -297,7 +296,7 @@ impl PublisherHandle {
         self.apply_claimed(
             core,
             sequence,
-            (durable, publication),
+            (durable, batch),
             &[],
             apply_guard,
             returns,
@@ -315,7 +314,7 @@ impl PublisherHandle {
         sequence: u64,
         data: &mut SlotData,
         apply_guard: &mut Option<ApplyGuard<'a>>,
-    ) -> Result<Option<(DurableBatch, SlotPublication)>, LocalDbError> {
+    ) -> Result<Option<(DurableBatch, Arc<CompleteBatch>)>, LocalDbError> {
         let guard = apply_guard.insert(ApplyGuard::new(core, sequence));
         let payload = match core.sequencer.claim(sequence) {
             Err(error) => Err(error),
@@ -328,11 +327,7 @@ impl PublisherHandle {
             Ok(true) => {
                 core.test_hooks.claim_won(sequence);
                 match (data.receipt, data.publication.take()) {
-                    (Some(durable), Some(publication))
-                        if data.last_mutation == Some(publication.last_mutation) =>
-                    {
-                        Ok(Some((durable, publication)))
-                    }
+                    (Some(durable), Some(batch)) => Ok(Some((durable, batch))),
                     _ => Err(LocalDbError::new(
                         "durable slot lost its publication payload",
                     )),
@@ -352,7 +347,7 @@ impl PublisherHandle {
         &self,
         core: &WriteCore,
         sequence: u64,
-        (durable, publication): (DurableBatch, SlotPublication),
+        (durable, batch): (DurableBatch, Arc<CompleteBatch>),
         source: &[Mutation],
         mut guard: ApplyGuard<'_>,
         returns: &mut ChargeToken<'_>,
@@ -362,7 +357,7 @@ impl PublisherHandle {
             sequence,
         };
         core.test_hooks.before_apply();
-        match self.apply_claimed_inner(core, sequence, durable, publication, source, returns) {
+        match self.apply_claimed_inner(core, sequence, durable, batch, source, returns) {
             Ok(version) => {
                 guard.disarm();
                 Ok(version)
@@ -399,7 +394,7 @@ impl PublisherHandle {
         core: &WriteCore,
         sequence: u64,
         durable: DurableBatch,
-        SlotPublication { batch, .. }: SlotPublication,
+        batch: Arc<CompleteBatch>,
         source: &[Mutation],
         returns: &mut ChargeToken<'_>,
     ) -> Result<BatchVersion, LocalDbError> {
@@ -440,10 +435,7 @@ impl PublisherHandle {
                     "publication slot left Inserting during the index insert",
                 ));
             }
-            data.pending = Some(PendingExtent {
-                address,
-                encoded_len: batch.encoded().len(),
-            });
+            data.pending = Some(address);
             core.sequencer
                 .transition(sequence, Resolution::Inserting, Resolution::Published)?;
             core.test_hooks.published_transition(sequence);
