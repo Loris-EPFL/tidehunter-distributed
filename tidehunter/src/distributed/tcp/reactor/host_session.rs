@@ -102,7 +102,7 @@ fn send_response(
     limits: TcpLimits,
     shutdown: &ServeShutdown,
 ) -> Result<(), TcpError> {
-    stream.queue_response(id, response, limits.max_frame_bytes)?;
+    stream.queue(id, &response, limits.max_frame_bytes)?;
     let deadline = Instant::now() + limits.io_timeout;
     while stream.output_pending(id) {
         if Instant::now() >= deadline {

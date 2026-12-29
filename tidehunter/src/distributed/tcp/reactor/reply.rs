@@ -193,7 +193,7 @@ pub(super) fn flush_responses(
         let Some(response) = request.ready_response.take() else {
             continue;
         };
-        stream.queue_response(id, response, limits.max_frame_bytes)?;
+        stream.queue(id, &response, limits.max_frame_bytes)?;
         request.response_queued = true;
         progressed = true;
     }
