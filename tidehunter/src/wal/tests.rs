@@ -879,12 +879,7 @@ fn test_writer_after() {
 /// occupies 208 bytes and the fourth leaves 192 bytes of slack in a
 /// 1024-byte fragment; with 248 the four entries fill it exactly, so the
 /// next write starts on the fragment boundary.
-fn fill_fragments(
-    dir: &Path,
-    layout: &WalLayout,
-    frags: u64,
-    payload: usize,
-) -> Vec<WalPosition> {
+fn fill_fragments(dir: &Path, layout: &WalLayout, frags: u64, payload: usize) -> Vec<WalPosition> {
     let wal = Wal::open(dir, layout.clone(), Metrics::new()).unwrap();
     let writer = wal.writer_after(None).unwrap();
     (0..frags * 4)
@@ -1179,8 +1174,7 @@ fn test_gc_after_replay_deletes_whole_prefix() {
 #[test]
 fn test_gc_after_replay_deletes_whole_prefix_at_fragment_boundary() {
     // Frames of 256 bytes with their header: four per fragment.
-    let start =
-        gc_after_replay_deletes_whole_prefix(256 - CrcFrame::CRC_HEADER_LENGTH, 6 * 1024);
+    let start = gc_after_replay_deletes_whole_prefix(256 - CrcFrame::CRC_HEADER_LENGTH, 6 * 1024);
     assert_eq!(start, 6 * 1024);
 }
 

@@ -34,9 +34,7 @@ fn validate_rejects_zero_index_blob_cache_budget() {
 }
 
 #[test]
-#[should_panic(
-    expected = "index_blob_cache_min_bytes 1024 exceeds index_blob_cache_bytes 1023"
-)]
+#[should_panic(expected = "index_blob_cache_min_bytes 1024 exceeds index_blob_cache_bytes 1023")]
 fn validate_rejects_index_blob_floor_above_budget() {
     let mut config = Config::small();
     config.index_blob_cache_bytes = Some(1023);

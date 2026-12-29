@@ -99,8 +99,7 @@ fn side_wal_state_is_stored_as_v4() {
         ),
     );
     let reclaimed = vec![vec![WalFileId::new_for_test(0), WalFileId::new_for_test(2)]];
-    let side_wals =
-        SideWalState::for_store(3, vec![4096, 0], vec![KeySpace(0)], reclaimed.clone());
+    let side_wals = SideWalState::for_store(3, vec![4096, 0], vec![KeySpace(0)], reclaimed.clone());
     assert!(side_wals.is_some());
 
     let mut store = ControlRegionStore::new(path.clone(), &cr);
