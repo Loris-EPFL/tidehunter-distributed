@@ -484,7 +484,8 @@ fn leased_recovery_reports_a_hole_only_below_a_later_valid_frame() {
 /// the fault the same bytes recover with the hole.
 #[test]
 fn leased_recovery_probe_io_error_fails_instead_of_reading_as_clean() {
-    use crate::distributed::storage::wal_replay::{RecoveryRead, inject_read_fault};
+    use crate::distributed::storage::hooks::inject_read_fault;
+    use crate::distributed::storage::wal_replay::RecoveryRead;
     for read in [
         RecoveryRead::ProbeOpen,
         RecoveryRead::ProbeHeader,
@@ -506,7 +507,8 @@ fn leased_recovery_probe_io_error_fails_instead_of_reading_as_clean() {
 /// and reports the end of the WAL.
 #[test]
 fn leased_recovery_scan_header_io_error_at_a_skip_marker_fails() {
-    use crate::distributed::storage::wal_replay::{RecoveryRead, inject_read_fault};
+    use crate::distributed::storage::hooks::inject_read_fault;
+    use crate::distributed::storage::wal_replay::RecoveryRead;
     let (temp, config, _) = two_fragment_stream(false);
     let path = temp.path().join("stream");
     inject_read_fault(RecoveryRead::ScanHeader, 4096);
@@ -829,7 +831,7 @@ fn leased_crash_after_reference_publication_recovers_the_same_complete_prefix() 
     write(&extent, 0, &frame);
     // Release publishes the one-shot crash injection to the adopting thread;
     // its AcqRel swap consumes this flag once before frontier publication.
-    log.fail_after_live_publish.store(true, Ordering::Release);
+    log.hooks.fail_after_live_publish.store(true, Ordering::Release);
     assert!(matches!(
         log.adopt_live_extent(authority(&config), extent.token, frame.len() as u64, false),
         Err(StorageError::Unknown(_))

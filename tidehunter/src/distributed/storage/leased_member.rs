@@ -167,35 +167,3 @@ impl PartitionLog {
     }
 }
 
-/// The record address a validated reference descriptor names.
-///
-/// `reference.batch_address` is the batch: its header and records.
-/// `descriptor.offset`/`len` are relative to it and include the record's own
-/// 8-byte header. The result is therefore the exact bytes a hybrid position
-/// names, so both read paths transfer the same range.
-#[cfg(test)]
-pub(crate) fn member_address_of_reference(
-    reference: &ValueRecordReference,
-) -> Result<PhysicalValueAddress, StorageError> {
-    let end = reference
-        .descriptor
-        .offset
-        .checked_add(reference.descriptor.len)
-        .ok_or(StorageError::Invalid("member bounds overflow"))?;
-    let offset = reference
-        .batch_address
-        .offset
-        .checked_add(u64::from(reference.descriptor.offset))
-        .ok_or(StorageError::Invalid("member address overflow"))?;
-    if reference.descriptor.len < crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32
-        || end > reference.batch_address.len
-    {
-        return Err(StorageError::Invalid("member lies outside its batch"));
-    }
-    Ok(PhysicalValueAddress {
-        partition: reference.batch_address.partition,
-        segment_generation: reference.batch_address.segment_generation,
-        offset,
-        len: reference.descriptor.len,
-    })
-}

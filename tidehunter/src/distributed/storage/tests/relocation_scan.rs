@@ -1,5 +1,6 @@
 use super::*;
-use crate::distributed::storage::wal_replay::{RecoveryRead, inject_read_fault};
+use crate::distributed::storage::hooks::inject_read_fault;
+use crate::distributed::storage::wal_replay::RecoveryRead;
 
 /// Four adopted groups of three batches each.
 fn grouped_log(path: &Path, config: &PartitionConfig) -> (PartitionLog, Vec<AppendedBatch>) {
@@ -103,7 +104,7 @@ fn split_relocation_replies_decode_their_fragment_linearly() {
     let (log, receipts) = grouped_log(&temp.path().join("stream"), &config);
     let end = end_of(&receipts[11]);
     assert!(end < config.fragment_bytes);
-    let before = log.replay_decodes.load(Ordering::Relaxed);
+    let before = log.hooks.replay_decodes.load(Ordering::Relaxed);
     let mut from = RelocationCursor::at(0);
     let (mut replies, mut versions) = (0, Vec::new());
     loop {
@@ -117,7 +118,7 @@ fn split_relocation_replies_decode_their_fragment_linearly() {
     }
     assert_eq!(versions, (0..12).collect::<Vec<_>>());
     assert_eq!(replies, 12);
-    assert_eq!(log.replay_decodes.load(Ordering::Relaxed) - before, replies);
+    assert_eq!(log.hooks.replay_decodes.load(Ordering::Relaxed) - before, replies);
 }
 
 /// A read that fails is not a damaged frame: the coordinator retries the first

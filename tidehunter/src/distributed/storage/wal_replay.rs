@@ -43,8 +43,8 @@ fn required_frame_error(error: StorageError, required: bool) -> StorageError {
     }
 }
 
-/// A recovery read beyond the durable frontier. Names the read for the test hook,
-/// which can replace its result with EIO; production code passes results through.
+/// A recovery read beyond the durable frontier. Names the read for the hook
+/// that can replace its result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecoveryRead {
     /// Later-fragment probe: open, header read, body read.
@@ -59,36 +59,18 @@ pub(crate) enum RecoveryRead {
     SkipSuffix,
 }
 
-#[cfg(test)]
-thread_local! {
-    // Recovery runs on the calling thread, so a thread-local hook is deterministic.
-    static READ_FAULT: std::cell::Cell<Option<(RecoveryRead, u64)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test hook: replace the result of the next `read` at WAL `offset` on this thread
-/// with EIO. The faulted reads are on live streams, which need the NVMe-oF feature.
-#[cfg(test)]
-pub(crate) fn inject_read_fault(read: RecoveryRead, offset: u64) {
-    READ_FAULT.with(|slot| slot.set(Some((read, offset))));
-}
-
-/// The read's own result, or EIO when the test hook selects it. Callers classify
-/// the returned error with the production classifier either way.
-#[cfg_attr(not(test), inline(always))]
+/// The read's own result, unless a hook replaces it. Callers classify the
+/// returned error with the same classifier either way.
+#[inline]
 fn read_result<T>(
     read: RecoveryRead,
     offset: u64,
     result: Result<T, StorageError>,
 ) -> Result<T, StorageError> {
-    #[cfg(test)]
-    if READ_FAULT.with(|slot| slot.get()) == Some((read, offset)) {
-        READ_FAULT.with(|slot| slot.set(None));
-        return Err(StorageError::Io(io::Error::from_raw_os_error(libc::EIO)));
+    match hooks::read_fault(read, offset) {
+        Some(error) => Err(error),
+        None => result,
     }
-    #[cfg(not(test))]
-    let _ = (read, offset);
-    result
 }
 
 /// Same path for every root format; `WalRoot.format` selects the grammar.
@@ -298,58 +280,8 @@ impl PartitionLog {
             .is_some_and(|retired_end| retired_end > last_start)
     }
 
-    /// Test helper: sync every WAL file and raise the root to `through` as
-    /// the synced end, with its fragment as the scan start. Production raises
-    /// the synced end only with a file seal.
-    #[cfg(test)]
-    pub(crate) fn persist_wal_through(&self, through: u64) -> Result<u64, StorageError> {
-        self.wal.persist_registered_files()?;
-        let _persistence = self.persistence.lock();
-        let current = self.state.lock().wal_root.clone();
-        let mut root = WalRoot::clone(
-            current
-                .as_deref()
-                .ok_or(StorageError::Invalid("request requires WAL replay history"))?,
-        );
-        let fragment = self.config().fragment_bytes;
-        root.synced_end = root.synced_end.max(through);
-        root.scan_from = root
-            .scan_from
-            .max(through.saturating_sub(1) / fragment * fragment);
-        root.generation += 1;
-        self.install_wal_root(&root)?;
-        let synced_end = root.synced_end;
-        self.state.lock().wal_root = Some(Arc::new(root));
-        Ok(synced_end)
-    }
-
     pub(super) fn install_wal_root(&self, root: &WalRoot) -> Result<(), StorageError> {
-        #[cfg(test)]
-        {
-            let fail = self
-                .fail_wal_root
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
-                    (1..=3).contains(&phase).then_some(0)
-                })
-                .unwrap_or(0);
-            if fail == 1 {
-                return Err(StorageError::Invalid(
-                    "injected crash before WAL root write",
-                ));
-            }
-            if fail == 2 || fail == 3 {
-                let temporary = self.path.join(format!(".{ROOT}.pending"));
-                let mut file = File::create(&temporary)?;
-                file.write_all(&root.encode()?)?;
-                file.sync_all()?;
-                if fail == 3 {
-                    fs::rename(temporary, self.path.join(ROOT))?;
-                }
-                return Err(StorageError::Invalid(
-                    "injected crash during WAL root rename",
-                ));
-            }
-        }
+        self.hooks.before_root_install(&self.path, root)?;
         root.install(&self.path)
     }
 
@@ -379,20 +311,8 @@ impl PartitionLog {
     pub(super) fn frame_header(&self, file: &File, offset: u64) -> Result<[u8; 8], StorageError> {
         let mut header = [0; 8];
         file.read_exact_at(&mut header, offset % self.config().wal_file_bytes)?;
-        self.count_scan_read(header.len());
+        self.hooks.scan_read(header.len());
         Ok(header)
-    }
-
-    #[cfg_attr(
-        not(test),
-        allow(clippy::unused_self, reason = "the counter exists in tests only")
-    )]
-    fn count_scan_read(&self, bytes: usize) {
-        #[cfg(test)]
-        self.scan_read_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
-        #[cfg(not(test))]
-        let _ = bytes;
     }
 
     /// Whether a valid group starts at `offset`. `Ok(false)` only for an absent or
@@ -468,8 +388,7 @@ impl PartitionLog {
                 member_position(position, *member, batch),
             ));
         }
-        #[cfg(test)]
-        self.replay_decodes.fetch_add(1, Ordering::Relaxed);
+        self.hooks.replay_decoded();
         Ok(DecodedGroup {
             group,
             receipts,
@@ -486,7 +405,7 @@ impl PartitionLog {
     ) -> Result<minibytes::Bytes, StorageError> {
         let mut bytes = vec![0; len];
         file.read_exact_at(&mut bytes, offset % self.config().wal_file_bytes)?;
-        self.count_scan_read(len);
+        self.hooks.scan_read(len);
         Ok(bytes.into())
     }
 
@@ -823,7 +742,7 @@ impl PartitionLog {
             }
             Err(error) => return Err(error),
         }
-        self.count_scan_read(len as usize);
+        self.hooks.scan_read(len as usize);
         if padding[..len as usize].iter().any(|byte| *byte != 0) {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
@@ -881,7 +800,7 @@ impl PartitionLog {
                 file.read_exact_at(&mut buffer[..count], cursor % self.config().wal_file_bytes)
                     .map_err(StorageError::Io),
             )?;
-            self.count_scan_read(count);
+            self.hooks.scan_read(count);
             if buffer[..count].iter().any(|byte| *byte != 0) {
                 return Err(StorageError::Invalid(FRAME_BOUNDARY));
             }
@@ -985,8 +904,7 @@ impl PartitionLog {
             File::open(&path)?.sync_all()?;
         }
         let mut log = Self {
-            #[cfg(test)]
-            busy_events: Mutex::new(BusyEvents::default()),
+            hooks: Default::default(),
             state: Mutex::new(State {
                 open_live_extent: None,
                 plain_lease: None,
@@ -996,8 +914,6 @@ impl PartitionLog {
                 lifecycle: Lifecycle::Running,
                 writer: None,
                 wal_root: Some(Arc::new(root.clone())),
-                #[cfg(test)]
-                published: Vec::new(),
                 appended_end: physical_end,
                 durable_end: physical_end,
                 progress: ProgressTail::recovered(physical_end),
@@ -1009,19 +925,10 @@ impl PartitionLog {
                 sealed: true,
                 stats: PartitionStats::default(),
                 live_file_preparation: LiveFilePreparationStats::default(),
-                #[cfg(test)]
-                live_test_diagnostics: LiveTestDiagnostics::default(),
+                hooks: Default::default(),
             }),
             durable_frontier: AtomicU64::new(physical_end),
             replay_next: AtomicU64::new(u64::MAX),
-            #[cfg(test)]
-            replay_decodes: AtomicU64::new(0),
-            #[cfg(test)]
-            scan_read_bytes: AtomicU64::new(0),
-            #[cfg(test)]
-            listing_scans: AtomicU64::new(0),
-            #[cfg(test)]
-            listing_stats: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
@@ -1030,38 +937,6 @@ impl PartitionLog {
             live_stream: live,
             // Set after the scan below.
             recovery_hole: false,
-            #[cfg(test)]
-            fail_wal_root: AtomicU8::new(0),
-            #[cfg(test)]
-            fail_wal_retire: AtomicBool::new(false),
-            #[cfg(test)]
-            r1_crash: AtomicU8::new(0),
-            #[cfg(test)]
-            before_unlink: Mutex::new(None),
-            #[cfg(test)]
-            before_seal_sync: Mutex::new(None),
-            #[cfg(test)]
-            before_persist: file_seal::PersistPauseSlot::default(),
-            #[cfg(test)]
-            fail_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_live_progress: AtomicBool::new(false),
-            #[cfg(test)]
-            failed_live_progress: AtomicBool::new(false),
-            #[cfg(test)]
-            syncer_persist_hold_reached: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_appended_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            failed_appended_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_namespace_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            unready_grants: AtomicBool::new(false),
-            #[cfg(test)]
-            live_pause: Mutex::new(None),
-            #[cfg(test)]
-            fail_after_live_publish: AtomicBool::new(false),
             wal,
             registration,
             shape: ArcSwap::new(Arc::new(shape)),
@@ -1249,13 +1124,7 @@ impl PartitionLog {
                 .batches()
                 .last()
                 .map(|batch| batch.version().sequence);
-            #[cfg(test)]
-            self.state.lock().published.extend(
-                decoded
-                    .receipts
-                    .iter()
-                    .map(|&receipt| (receipt, decoded.frame_end)),
-            );
+            self.hooks.replayed(&self.state, &decoded);
             physical_end = physical_end.max(decoded.frame_end);
             cursor = decoded
                 .frame_end

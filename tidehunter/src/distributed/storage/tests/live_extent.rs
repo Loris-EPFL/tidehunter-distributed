@@ -269,7 +269,7 @@ fn cold_frontiers(log: &PartitionLog) -> (u64, u64, u64, u64, usize) {
         state.durable_end,
         state.wal_root.as_ref().map_or(0, |root| root.synced_end),
         log.readable_frontier(),
-        state.published.len(),
+        state.hooks.published.len(),
     )
 }
 
@@ -308,7 +308,8 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     assert_eq!(
         log.state
             .lock()
-            .live_test_diagnostics
+            .hooks
+            .diagnostics
             .lease
             .persistence_wait_ns,
         0
@@ -511,7 +512,8 @@ fn first_live_file_is_prepared_before_any_grant() {
     assert_eq!(
         log.state
             .lock()
-            .live_test_diagnostics
+            .hooks
+            .diagnostics
             .lease
             .persistence_wait_ns,
         0
