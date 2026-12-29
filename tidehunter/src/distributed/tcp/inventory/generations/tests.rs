@@ -14,6 +14,38 @@ use crate::distributed::tcp::tests::{batch, config, metrics};
 
 const FRAME: usize = 16 * 1024 * 1024;
 
+impl NodeInventory {
+    /// Trim with an exclusively owned inventory: the caller holds the
+    /// lifecycle slot and no other thread can observe it. Production trims use
+    /// `trim_generation_online`.
+    pub(in crate::distributed::tcp) fn trim_generation<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        authority_generation: u64,
+        generation: u64,
+    ) -> Result<(), TcpError> {
+        if !Self::trim_generation_prepare(inventory, slot, authority_generation, generation)? {
+            return Ok(());
+        }
+        let root = inventory.config.root.clone();
+        let file_bytes = inventory.config.partition.wal_file_bytes;
+        let cuts = inventory.hooks.trim_cuts();
+        let target = live_target(&*inventory, slot)?;
+        let mut access = TrimTargetAccess::Owned(target);
+        let result = inventory
+            .released(|| delete_generation(&root, generation, file_bytes, cuts, &mut access));
+        if result.is_err() {
+            inventory.set_healthy(false);
+            return result;
+        }
+        if let Err(error) = inventory.hooks.after_trim_unlink() {
+            inventory.set_healthy(false);
+            return Err(error);
+        }
+        Self::trim_generation_finish(inventory)
+    }
+}
+
 fn fenced(root: &Path, generations: u64) -> NodeInventory {
     let mut inventory = NodeInventory::open(config(root), metrics()).unwrap();
     for generation in 1..=generations {
@@ -1012,7 +1044,7 @@ fn detached_generation_is_unavailable_to_new_reader_snapshots() {
                 // The inventory still holds the hook sender when trim ends before
                 // the hook, by return or by panic. Drop it so the test side sees a
                 // disconnect, not a hang. A panic is re-raised after the drop.
-                drop(inventory.trim_detach_pause.take());
+                drop(inventory.hooks.trim_detach_pause.take());
                 result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
             })
         });

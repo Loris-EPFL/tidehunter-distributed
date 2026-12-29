@@ -1422,17 +1422,18 @@ impl StorageNode {
 
     #[cfg(test)]
     pub(crate) fn fail_next_shape_adopt_after_for_test(&self, streams: usize) {
-        self.inventory.lock().shape_adopt_fail_after = streams;
+        let inventory = self.inventory.lock();
+        inventory.hooks.shape_adopt_fail_after.set(streams);
     }
 
     #[cfg(test)]
     pub(crate) fn clear_shape_adopt_fail_for_test(&self) {
-        self.inventory.lock().shape_adopt_fail_after = 0;
+        self.inventory.lock().hooks.shape_adopt_fail_after.set(0);
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next_shape_adopt_install_for_test(&self) {
-        self.inventory.lock().shape_adopt_install_fail = true;
+        self.inventory.lock().hooks.shape_adopt_install_fail = true;
     }
 
     #[cfg(test)]
@@ -1706,7 +1707,7 @@ impl StorageNode {
     /// Test-only: park the next serving retirement between its revoke and its
     /// root. Returns `(entered, resume)`.
     #[cfg(test)]
-    pub(crate) fn pause_retirement_after_revoke(&self) -> inventory::RevokeParkTest {
+    pub(crate) fn pause_retirement_after_revoke(&self) -> inventory::hooks::RevokeParkTest {
         self.inventory.lock().pause_after_revoke()
     }
 
@@ -1714,7 +1715,7 @@ impl StorageNode {
     /// validated and before it closes the victims' counters. Returns
     /// `(entered, resume)`.
     #[cfg(test)]
-    pub(crate) fn pause_retirement_before_reserve(&self) -> inventory::RevokeParkTest {
+    pub(crate) fn pause_retirement_before_reserve(&self) -> inventory::hooks::RevokeParkTest {
         self.inventory.lock().pause_before_serving_reserve()
     }
 
@@ -1722,7 +1723,7 @@ impl StorageNode {
     /// victims' counters and before it revokes their bindings. Returns
     /// `(entered, resume)`.
     #[cfg(test)]
-    pub(crate) fn pause_retirement_after_reserve(&self) -> inventory::RevokeParkTest {
+    pub(crate) fn pause_retirement_after_reserve(&self) -> inventory::hooks::RevokeParkTest {
         self.inventory.lock().pause_after_serving_reserve()
     }
 

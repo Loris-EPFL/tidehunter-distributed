@@ -20,10 +20,15 @@ mod capacity;
 mod file_maintenance;
 mod health;
 pub(super) use health::ActiveStream;
+pub(super) mod hooks;
 pub(super) mod lease;
 mod ready_binding;
 mod relocation;
 mod retirement;
+#[cfg_attr(any(test, feature = "test-utils"), path = "inventory/tests/fixture.rs")]
+mod target_open;
+#[cfg(any(test, feature = "test-utils"))]
+pub(super) use target_open::with_live_target_fixture;
 
 pub use file_maintenance::FileMaintenanceStats;
 
@@ -132,44 +137,6 @@ pub(super) fn read_live_target_marker(
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-std::thread_local! {
-    static LIVE_FIXTURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Select only configfs emulation; `open` still commissions and validates the
-/// normal durable marker while holding the node lock, before recovering WALs.
-#[cfg(any(test, feature = "test-utils"))]
-pub(super) fn with_live_target_fixture<R>(configfs: PathBuf, open: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            LIVE_FIXTURE.with(|fixture| fixture.borrow_mut().take());
-        }
-    }
-    LIVE_FIXTURE.with(|fixture| assert!(fixture.borrow_mut().replace(configfs).is_none()));
-    let _reset = Reset;
-    open()
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-fn open_live_target_fixture(
-    config: super::super::nvmeof::LiveTargetConfig,
-    expected: Option<super::super::nvmeof::live_target::LiveTargetIdentity>,
-) -> io::Result<super::super::nvmeof::live_target::LiveTargetManager> {
-    use super::super::nvmeof::live_target::LiveTargetManager;
-    if let Some(configfs) = LIVE_FIXTURE.with(|fixture| fixture.borrow().clone()) {
-        return match expected {
-            Some(identity) => LiveTargetManager::open_existing_fixture(config, configfs, identity),
-            None => LiveTargetManager::open_fixture(config, configfs),
-        };
-    }
-    match expected {
-        Some(identity) => LiveTargetManager::open_existing(config, identity),
-        None => LiveTargetManager::open(config),
-    }
-}
-
 /// What the lifecycle gate owns: the live target registry when one is configured.
 pub(super) type LifecycleSlot = Option<super::super::nvmeof::live_target::LiveTargetManager>;
 
@@ -263,22 +230,6 @@ fn revoke_bindings<'a>(
     target.revoke_all(&bindings).map_err(TcpError::component)
 }
 
-/// Test-only: the owner's half of a serving-retirement park, between its
-/// revoke and its root: it signals "entered", then waits for "resume".
-#[cfg(test)]
-type RevokeParkOwner = (
-    std::sync::mpsc::SyncSender<()>,
-    std::sync::mpsc::Receiver<()>,
-);
-
-/// Test-only: the test's half of the same park: wait for "entered", then send
-/// "resume".
-#[cfg(test)]
-pub(crate) type RevokeParkTest = (
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::SyncSender<()>,
-);
-
 pub struct NodeInventory {
     pub(super) config: NodeConfig,
     pub(super) shape: KeyShape,
@@ -300,28 +251,7 @@ pub struct NodeInventory {
     /// next fence to scan; 0 without one. Fixed until that fence, as no target
     /// is writable after a restart.
     unrecovered_unsynced_bytes: u64,
-    #[cfg(test)]
-    pub(super) shape_adopt_fail_after: usize,
-    #[cfg(test)]
-    pub(super) shape_adopt_install_fail: bool,
-    #[cfg(test)]
-    trim_crash: Option<super::generation_control::OwnerTrimCrash>,
-    #[cfg(test)]
-    trim_detach_pause: Option<generations::TrimPause>,
-    #[cfg(test)]
-    trim_delete_pause: Option<generations::TrimPause>,
-    /// Test hook: parks a serving retirement between its revoke and its root,
-    /// the window in which a victim's binding is gone but its file still exists.
-    #[cfg(test)]
-    after_revoke: Option<RevokeParkOwner>,
-    /// Test hook: parks a serving retirement after its proofs are validated and
-    /// before it closes the victims' counters.
-    #[cfg(test)]
-    before_serving_reserve: Option<RevokeParkOwner>,
-    /// Test hook: parks a serving retirement after it closes the victims'
-    /// counters and before it checks pins and revokes their bindings.
-    #[cfg(test)]
-    after_serving_reserve: Option<RevokeParkOwner>,
+    pub(super) hooks: hooks::Hooks,
     /// Value WAL files passed to a successful retirement unlink step by this
     /// process. Read by the R0 inventory page; R0 asserts it does not move.
     value_wal_unlinks: u64,
@@ -430,11 +360,6 @@ impl NodeInventory {
         Ok(manifest.highest_fenced_generation)
     }
 
-    #[cfg(test)]
-    pub fn open(config: NodeConfig, metrics: Arc<Metrics>) -> Result<Self, TcpError> {
-        Self::open_with_mode(config, metrics, OpenMode::Prepare)
-    }
-
     pub(super) fn open_with_mode(
         mut config: NodeConfig,
         metrics: Arc<Metrics>,
@@ -501,8 +426,6 @@ impl NodeInventory {
         // must never revoke a currently running owner's namespaces.
         let mut live_target = {
             let marker = config.root.join(LIVE_TARGET_CONFIG);
-            #[cfg(not(any(test, feature = "test-utils")))]
-            use super::super::nvmeof::live_target::LiveTargetManager;
             match fs::symlink_metadata(&marker) {
                 Ok(metadata) if metadata.file_type().is_file() => {
                     let saved: LiveTargetMarker =
@@ -512,11 +435,7 @@ impl NodeInventory {
                             "live target configuration required and must match persisted configuration",
                         ));
                     }
-                    #[cfg(any(test, feature = "test-utils"))]
-                    let manager = open_live_target_fixture(saved.config, Some(saved.identity))
-                        .map_err(TcpError::component)?;
-                    #[cfg(not(any(test, feature = "test-utils")))]
-                    let manager = LiveTargetManager::open_existing(saved.config, saved.identity)
+                    let manager = target_open::open(saved.config, Some(saved.identity))
                         .map_err(TcpError::component)?;
                     Some(manager)
                 }
@@ -551,11 +470,7 @@ impl NodeInventory {
                         // The host slot's target directory is created only after the
                         // owner inventory has reached its first durable image.
                         super::host::prepare_host_target(&config.root, &target_config)?;
-                        #[cfg(any(test, feature = "test-utils"))]
-                        let manager = open_live_target_fixture(target_config.clone(), None)
-                            .map_err(TcpError::component)?;
-                        #[cfg(not(any(test, feature = "test-utils")))]
-                        let manager = LiveTargetManager::open(target_config.clone())
+                        let manager = target_open::open(target_config.clone(), None)
                             .map_err(TcpError::component)?;
                         let saved = LiveTargetMarker {
                             config: target_config,
@@ -714,23 +629,8 @@ impl NodeInventory {
             metrics,
             incarnation: super::durable_progress::new_incarnation()?,
             revision: 0,
-            #[cfg(test)]
-            shape_adopt_fail_after: 0,
-            #[cfg(test)]
-            shape_adopt_install_fail: false,
             unrecovered_unsynced_bytes,
-            #[cfg(test)]
-            trim_crash: None,
-            #[cfg(test)]
-            trim_detach_pause: None,
-            #[cfg(test)]
-            trim_delete_pause: None,
-            #[cfg(test)]
-            after_revoke: None,
-            #[cfg(test)]
-            before_serving_reserve: None,
-            #[cfg(test)]
-            after_serving_reserve: None,
+            hooks: hooks::Hooks::default(),
             value_wal_unlinks: 0,
             file_maintenance: FileMaintenanceStats::default(),
             live_target_configured: live_target.is_some(),
@@ -753,19 +653,6 @@ impl NodeInventory {
             live_pins: BTreeMap::new(),
             lock,
         })
-    }
-
-    /// Test-only: file indexes with an installed live binding for `epoch`.
-    #[cfg(test)]
-    pub(crate) fn live_binding_files(&self, epoch: u64) -> Vec<u64> {
-        let mut files: Vec<u64> = self
-            .live_bindings
-            .keys()
-            .filter(|(binding_epoch, _)| *binding_epoch == epoch)
-            .map(|(_, file)| *file)
-            .collect();
-        files.sort_unstable();
-        files
     }
 
     pub(super) fn healthy(&self) -> bool {
@@ -864,29 +751,6 @@ impl NodeInventory {
                 }),
             fence_prepare: None,
         })
-    }
-    /// Test-only: persist the installed live target marker so a reopened node
-    /// can recover the same target identity.
-    #[cfg(test)]
-    pub(super) fn save_live_target_marker(&self, slot: &LifecycleSlot) -> Result<(), TcpError> {
-        let target = slot
-            .as_ref()
-            .ok_or_else(|| TcpError::new("live target not installed"))?;
-        let saved = LiveTargetMarker {
-            config: target.config().clone(),
-            identity: target.identity().map_err(TcpError::component)?,
-        };
-        let bytes = encode_metadata(&saved).map_err(TcpError::component)?;
-        install_metadata(&self.config.root, LIVE_TARGET_CONFIG, &bytes).map_err(TcpError::component)
-    }
-
-    /// Test-only: inject the owner archive budget.
-    #[cfg(test)]
-    pub(super) fn set_archive_budget(
-        &mut self,
-        budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
-    ) {
-        self.archive_budget = budget;
     }
     /// Fence prepare report: retained sealed live files of older generations,
     /// current-generation controller count and write geometry, owner NIC
@@ -1152,17 +1016,6 @@ impl NodeInventory {
             .released(|| install_metadata(&root, MANIFEST, &bytes))
             .map_err(TcpError::component)
     }
-    #[cfg(test)]
-    pub(super) fn sealed_log_for_test(&self, epoch: u64) -> Arc<PartitionLog> {
-        assert!(
-            self.manifest
-                .epochs
-                .iter()
-                .any(|entry| { entry.epoch == epoch && entry.state == EpochState::Sealed })
-        );
-        Arc::clone(self.logs.get(&epoch).expect("sealed stream missing"))
-    }
-
     /// Extend the in-memory and durable shape of every stream without opening a
     /// new owner incarnation. Each stream registration is committed before its
     /// descriptor is replaced; the manifest is persisted after all streams.
@@ -1184,21 +1037,10 @@ impl NodeInventory {
             },
         )?;
         let shape_yaml = shape.to_yaml().map_err(TcpError::component)?;
-        #[cfg(test)]
-        let fail_after = inventory.shape_adopt_fail_after;
-        #[cfg(test)]
-        let mut adopted = 0;
-        for log in inventory.logs.values() {
+        for (adopted, log) in inventory.logs.values().enumerate() {
             log.adopt_shape(shape.clone())
                 .map_err(TcpError::component)?;
-            #[cfg(test)]
-            {
-                adopted += 1;
-                if fail_after != 0 && adopted >= fail_after {
-                    inventory.shape_adopt_fail_after = 0;
-                    return Err(TcpError::new("injected crash between owner streams"));
-                }
-            }
+            inventory.hooks.shape_stream_adopted(adopted + 1)?;
         }
         let mut manifest = inventory.manifest.clone();
         manifest.shape_yaml = shape_yaml.clone();
@@ -1207,11 +1049,7 @@ impl NodeInventory {
             .revision
             .checked_add(1)
             .ok_or_else(|| TcpError::new("owner inventory revision exhausted"))?;
-        #[cfg(test)]
-        if inventory.shape_adopt_install_fail {
-            inventory.shape_adopt_install_fail = false;
-            return Err(TcpError::new("injected owner manifest install failure"));
-        }
+        inventory.hooks.before_shape_install()?;
         let root = inventory.config.root.clone();
         inventory
             .released(|| install_metadata(&root, MANIFEST, &bytes))
@@ -1221,11 +1059,6 @@ impl NodeInventory {
         inventory.shape = shape;
         inventory.config.shape_yaml = shape_yaml;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn stream_count(&self) -> usize {
-        self.logs.len()
     }
 
     pub(super) fn active(&self, epoch: u64) -> Result<Arc<PartitionLog>, TcpError> {
@@ -1256,34 +1089,6 @@ impl NodeInventory {
         Ok(!log
             .can_release_live_segment(segment.file_index)
             .map_err(TcpError::component)?)
-    }
-
-    /// Test view of the installed bindings: key, binding and writability.
-    #[cfg(test)]
-    pub(super) fn live_binding_snapshot(
-        &self,
-    ) -> Vec<(
-        (u64, u64),
-        super::super::nvmeof::live_storage::LiveTargetBinding,
-        bool,
-    )> {
-        self.live_bindings
-            .iter()
-            .map(|(key, (_, binding, access))| {
-                (*key, binding.clone(), *access == BindingAccess::Writable)
-            })
-            .collect()
-    }
-
-    /// Test view of one installed binding.
-    #[cfg(test)]
-    pub(super) fn live_binding_snapshot_for(
-        &self,
-        key: (u64, u64),
-    ) -> Option<(super::super::nvmeof::live_storage::LiveTargetBinding, bool)> {
-        self.live_bindings
-            .get(&key)
-            .map(|(_, binding, access)| (binding.clone(), *access == BindingAccess::Writable))
     }
 
     /// Count one export that `kind` created inline.
@@ -1461,46 +1266,6 @@ impl NodeInventory {
     pub(super) fn release_all_pins(&mut self) {
         // Dropping each pin releases its file counters.
         self.live_pins.clear();
-    }
-
-    /// Test-only: whether `file_index`'s read-pin counter in `epoch` is closed.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn file_pin_closed_for_test(
-        &self,
-        epoch: u64,
-        file_index: u64,
-    ) -> bool {
-        self.logs
-            .get(&epoch)
-            .is_some_and(|log| log.file_pin_closed_for_test(file_index))
-    }
-
-    /// Test-only: take one owner read pin on `file_index` of `epoch` under
-    /// `session`, through the file's real read-pin counters.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn pin_file_for_test(
-        &mut self,
-        token: [u8; 16],
-        epoch: u64,
-        session: u64,
-        file_index: u64,
-    ) -> bool {
-        let Some(log) = self.logs.get(&epoch).cloned() else {
-            return false;
-        };
-        let Some(file) = log.pin_file_for_test(file_index) else {
-            return false;
-        };
-        self.live_pins
-            .insert(
-                token,
-                super::super::nvmeof::live_storage::LiveEpochPin {
-                    epoch,
-                    session,
-                    files: vec![file],
-                },
-            )
-            .is_none()
     }
 
     pub(super) fn release_live_pin<H: InventoryAccess>(

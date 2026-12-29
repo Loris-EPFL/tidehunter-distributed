@@ -24,8 +24,6 @@
 //! gate alone. The durable order of fsync, rename and unlink is the same in
 //! all phases and in the open-time resume, which share `delete_generation`.
 
-#[cfg(test)]
-use super::super::generation_control::OwnerTrimCrash;
 use super::super::generation_control::{
     InventoryGeneration, InventoryPageReply, InventoryPageRequest, OwnerGenerationState,
     TrimReadiness, page_capacity,
@@ -154,47 +152,17 @@ fn wal_name(directory: &Path, id: u64) -> PathBuf {
     directory.join(format!("wal_{id:016x}"))
 }
 
+/// Injected crash points of the lookahead deletion; all off in production.
 #[derive(Clone, Copy, Default)]
-struct TrimCrashCuts {
-    before_marker_sync: bool,
-    after_marker: bool,
-    after_unlink: bool,
-    after_file_sync: bool,
-}
-
-/// Test pause of one trim phase: `(entered, resume)`.
-#[cfg(test)]
-pub(super) type TrimPause = (
-    std::sync::mpsc::SyncSender<()>,
-    std::sync::mpsc::Receiver<()>,
-);
-
-/// A pause and the test side of it: the receiver observes entry, the sender
-/// resumes.
-#[cfg(test)]
-fn trim_pause() -> (
-    TrimPause,
-    (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ),
-) {
-    let (entered, observed) = std::sync::mpsc::sync_channel(0);
-    let (resume, resume_rx) = std::sync::mpsc::sync_channel(0);
-    ((entered, resume_rx), (observed, resume))
-}
-
-/// Report entry to the test, then wait for its resume.
-#[cfg(test)]
-fn hold_trim_pause(pause: Option<TrimPause>) {
-    if let Some((entered, resume)) = pause {
-        let _ = entered.send(());
-        let _ = resume.recv();
-    }
+pub(super) struct TrimCrashCuts {
+    pub(super) before_marker_sync: bool,
+    pub(super) after_marker: bool,
+    pub(super) after_unlink: bool,
+    pub(super) after_file_sync: bool,
 }
 
 /// Live target access of one deletion step.
-enum TrimTargetAccess<'a> {
+pub(super) enum TrimTargetAccess<'a> {
     /// Offline (`resume_trim` or an owned test inventory): the caller owns the
     /// lifecycle slot, so the target can be used directly.
     Owned(TrimTarget<'a>),
@@ -224,17 +192,6 @@ impl TrimTargetAccess<'_> {
                 let target = live_target(&guard, &mut slot)?;
                 guard.released(|| run(target))
             }
-        }
-    }
-
-    /// Test pause after one file step, with no gate and no inventory held. The
-    /// pause is taken out of the inventory first, so its guard does not live
-    /// through the wait. The owned access has no inventory and never pauses.
-    #[cfg(test)]
-    fn hold_after_file_step(&self) {
-        if let Self::Gated { inventory, .. } = self {
-            let pause = inventory.lock().trim_delete_pause.take();
-            hold_trim_pause(pause);
         }
     }
 }
@@ -276,8 +233,7 @@ fn delete_generation(
                 let file = wal_name(&path, id);
                 let lookahead = first_ahead.is_some_and(|first| id >= first);
                 access.step(|target| delete_one_file(&path, &file, target, lookahead, cuts))?;
-                #[cfg(test)]
-                access.hold_after_file_step();
+                access.after_file_step();
             }
             fs::remove_dir_all(&path)?;
         }
@@ -372,11 +328,6 @@ impl NodeInventory {
 
     pub(in crate::distributed::tcp) fn highest_fenced_generation(&self) -> u64 {
         self.manifest.highest_fenced_generation
-    }
-
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn inventory_revision(&self) -> u64 {
-        self.revision
     }
 
     pub(in crate::distributed::tcp) fn inventory_page(
@@ -606,8 +557,7 @@ impl NodeInventory {
                 // entry prevents new snapshots; the sole-Arc check catches
                 // snapshots and leases obtained before that removal.
                 inventory.readers.write().logs.remove(&generation);
-                #[cfg(test)]
-                hold_trim_pause(inventory.trim_detach_pause.take());
+                inventory.hooks.trim_detached();
                 inventory.fenced_archive_files = None;
                 let detached = inventory.logs.remove(&generation);
                 if detached
@@ -650,10 +600,7 @@ impl NodeInventory {
                             crate::distributed::storage::install_empty_trim_seal(&path, generation)
                                 .map_err(TcpError::component)
                         })?;
-                        #[cfg(test)]
-                        if inventory.take_trim_crash(OwnerTrimCrash::AfterEmptySeal) {
-                            return Err(TcpError::new("injected owner crash after empty seal"));
-                        }
+                        inventory.hooks.after_empty_seal()?;
                     }
                     if let Some(target) = target.as_deref_mut() {
                         let keys: Vec<_> = inventory
@@ -683,10 +630,7 @@ impl NodeInventory {
                             super::retirement::finish_pending_files(target, log, &pending)
                         })?;
                     }
-                    #[cfg(test)]
-                    if inventory.take_trim_crash(OwnerTrimCrash::AfterPendingFiles) {
-                        return Err(TcpError::new("injected owner crash after pending files"));
-                    }
+                    inventory.hooks.after_pending_files()?;
                     let mut manifest = inventory.manifest.clone();
                     manifest.epochs.remove(index);
                     manifest.trim_pending = Some(generation);
@@ -722,10 +666,9 @@ impl NodeInventory {
                 }
             }
         }
-        #[cfg(test)]
-        if inventory.take_trim_crash(OwnerTrimCrash::AfterLedger) {
+        if let Err(error) = inventory.hooks.after_trim_ledger() {
             inventory.set_healthy(false);
-            return Err(TcpError::new("injected owner crash after trim ledger"));
+            return Err(error);
         }
         Ok(true)
     }
@@ -744,7 +687,7 @@ impl NodeInventory {
             (
                 guard.config.root.clone(),
                 guard.config.partition.wal_file_bytes,
-                Self::take_trim_cuts(&mut guard),
+                guard.hooks.trim_cuts(),
             )
         };
         let mut access = TrimTargetAccess::Gated {
@@ -757,10 +700,9 @@ impl NodeInventory {
             guard.set_healthy(false);
             return result;
         }
-        #[cfg(test)]
-        if guard.take_trim_crash(OwnerTrimCrash::AfterUnlink) {
+        if let Err(error) = guard.hooks.after_trim_unlink() {
             guard.set_healthy(false);
-            return Err(TcpError::new("injected owner crash after trim unlink"));
+            return Err(error);
         }
         Ok(())
     }
@@ -802,108 +744,10 @@ impl NodeInventory {
         }
         Ok(())
     }
-
-    /// Offline trim with an exclusively owned inventory: the caller holds the
-    /// lifecycle slot and no other thread can observe it. Test support for the
-    /// crash-point matrix; production trims use `trim_generation_online`.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn trim_generation<H: InventoryAccess>(
-        inventory: &mut H,
-        slot: &mut LifecycleSlot,
-        authority_generation: u64,
-        generation: u64,
-    ) -> Result<(), TcpError> {
-        if !Self::trim_generation_prepare(inventory, slot, authority_generation, generation)? {
-            return Ok(());
-        }
-        let root = inventory.config.root.clone();
-        let file_bytes = inventory.config.partition.wal_file_bytes;
-        let cuts = Self::take_trim_cuts(inventory);
-        let target = live_target(&*inventory, slot)?;
-        let mut access = TrimTargetAccess::Owned(target);
-        let result = inventory
-            .released(|| delete_generation(&root, generation, file_bytes, cuts, &mut access));
-        if result.is_err() {
-            inventory.set_healthy(false);
-            return result;
-        }
-        if inventory.take_trim_crash(OwnerTrimCrash::AfterUnlink) {
-            inventory.set_healthy(false);
-            return Err(TcpError::new("injected owner crash after trim unlink"));
-        }
-        Self::trim_generation_finish(inventory)
-    }
-
-    #[cfg(test)]
-    fn take_trim_cuts<H: InventoryAccess>(inventory: &mut H) -> TrimCrashCuts {
-        TrimCrashCuts {
-            before_marker_sync: inventory
-                .take_trim_crash(OwnerTrimCrash::AfterLookaheadMarkerUnlink),
-            after_marker: inventory.take_trim_crash(OwnerTrimCrash::AfterLookaheadMarker),
-            after_unlink: inventory.take_trim_crash(OwnerTrimCrash::AfterLookaheadFileUnlink),
-            after_file_sync: inventory.take_trim_crash(OwnerTrimCrash::AfterLookaheadUnlink),
-        }
-    }
-
-    #[cfg(not(test))]
-    fn take_trim_cuts(_inventory: &mut impl InventoryAccess) -> TrimCrashCuts {
-        TrimCrashCuts::default()
-    }
-
-    /// The trim intent in the ledger file on disk (not the in-memory ledger).
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn durable_trim_pending(
-        &self,
-    ) -> Result<Option<u64>, TcpError> {
-        read_manifest(&self.config.root.join(MANIFEST)).map(|manifest| manifest.trim_pending)
-    }
-
-    /// Pause after the first deleted WAL file, with no gate and no inventory
-    /// held: the next file is still present.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn pause_trim_after_file_step(
-        &mut self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (pause, handles) = trim_pause();
-        self.trim_delete_pause = Some(pause);
-        handles
-    }
-
-    /// Pause after reader detachment, while the inventory lock is held.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn pause_trim_after_detach(
-        &mut self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (pause, handles) = trim_pause();
-        self.trim_detach_pause = Some(pause);
-        handles
-    }
-
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn fail_next_trim(&mut self, point: OwnerTrimCrash) {
-        self.trim_crash = Some(point);
-    }
-
-    #[cfg(test)]
-    fn take_trim_crash(&mut self, point: OwnerTrimCrash) -> bool {
-        if self.trim_crash == Some(point) {
-            self.trim_crash = None;
-            return true;
-        }
-        false
-    }
 }
 
 #[cfg(test)]
-#[path = "generations_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "trim_scheduling_tests.rs"]
 mod trim_scheduling_tests;
