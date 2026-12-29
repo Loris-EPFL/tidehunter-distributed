@@ -50,7 +50,8 @@ fn owner_queue_wake_never_lost() {
                     let (owner_sequence, sequence) =
                         queue.reserve(|| next.fetch_add(1, Ordering::AcqRel));
                     assert_eq!(owner_sequence, sequence);
-                    if queue.ready(owner_sequence, sequence, template.clone())
+                    if queue
+                        .ready(owner_sequence, sequence, template.clone())
                         .is_some()
                     {
                         match wake.try_send(()) {

@@ -25,7 +25,6 @@ fn trusted_tcp_is_explicit_recorded_and_never_a_default() {
     let omitted: TlsFiles = serde_json::from_value(json!({})).unwrap();
     assert_eq!(omitted.transport, Transport::Tcp);
     assert_eq!(Transport::default(), Transport::Tcp);
-    assert_eq!(Transport::default().security_label(), "mutual_tls");
 
     // Only the explicit selector yields the trusted mode, and its serialized
     // form (what receipts record) names it.
@@ -37,7 +36,6 @@ fn trusted_tcp_is_explicit_recorded_and_never_a_default() {
     );
     assert_eq!(selected.label(), "tcp-trusted");
     assert!(selected.is_native());
-    assert_eq!(selected.security_label(), "trusted_network_no_tls");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Coordinator file I/O accounting and the diagnostics clock.
+//! Coordinator file I/O accounting.
 //!
 //! Coordinator file I/O is a process-wide cumulative counter set (relaxed
 //! atomics), so a benchmark can assign writes to its windows by the time they
@@ -8,17 +8,7 @@
 use super::install_metadata;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-
-static DIAGNOSTICS_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-/// Nanoseconds since the process diagnostics origin. Window markers and
-/// admission wait rows use this one monotonic clock, never owner clocks.
-pub fn diagnostics_clock_ns() -> u64 {
-    u64::try_from(DIAGNOSTICS_ORIGIN.elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
 
 /// Completed file work: payload bytes and syncs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

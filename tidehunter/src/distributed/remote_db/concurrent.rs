@@ -687,33 +687,9 @@ pub struct ConcurrentRemoteDatabase {
     pub(super) reads: Arc<ReadService>,
     pub(super) cache: Arc<ReadCache>,
     live_metrics: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>>,
-    pub(crate) write_timeline: Arc<WriteTimeline>,
     pub(super) shape: KeyShape,
     pub(super) config: RemoteDatabaseConfig,
     pub(super) epoch: u64,
-    io_clients: Vec<(u32, ControlHandle)>,
-}
-
-fn owner_timeline_error(
-    owner: u32,
-    phase: &'static str,
-    error: LocalDbError,
-) -> super::super::write_timeline::OwnerTimelineError {
-    let mut message = error.to_string();
-    let truncated = message.len() > 128;
-    if truncated {
-        let mut end = 128;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
-    }
-    super::super::write_timeline::OwnerTimelineError {
-        owner,
-        phase,
-        message,
-        truncated,
-    }
 }
 
 impl ConcurrentRemoteDatabase {
@@ -729,23 +705,6 @@ impl ConcurrentRemoteDatabase {
         self.database.database_id()
     }
 
-    /// Upper mutation version of the published cut (the logical frontier);
-    /// `None` before the first publication. Benchmark observation only.
-    pub fn published_frontier(
-        &self,
-    ) -> Result<Option<crate::distributed::types::MutationVersion>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.database.core.publisher.request(|reply| {
-            crate::distributed::remote_db::write_core::publisher_actor::ControlMsg::Frontier {
-                reply,
-            }
-        })
-    }
-
-    pub fn live_nvmeof_stats(&self) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
-        self.live_metrics.as_ref().map(|metrics| metrics.snapshot())
-    }
-
     /// Test observation: the shared write engine, for the hooks a crash or
     /// checkpoint test installs before it drives the adapter.
     #[cfg(test)]
@@ -755,181 +714,6 @@ impl ConcurrentRemoteDatabase {
         &self.database.core
     }
 
-    pub(crate) fn arm_write_timeline(
-        &self,
-        limit: usize,
-        sample_every: usize,
-    ) -> Result<(), LocalDbError> {
-        self.write_timeline
-            .arm(limit, sample_every)
-            .map_err(LocalDbError::new)?;
-        if limit == 0 {
-            for (_, client) in &self.io_clients {
-                let _ = client.control(|client| {
-                    client.leased_tail_arm(0);
-                    Ok(())
-                });
-            }
-            return Ok(());
-        }
-        for (_, client) in &self.io_clients {
-            if let Err(error) = client.owner_timeline_arm(limit) {
-                let mut failures = Vec::new();
-                for (partition, client) in &self.io_clients {
-                    if let Err(cleanup) = client.control(|client| client.owner_timeline_arm(0)) {
-                        failures.push(format!("owner {partition}: {cleanup}"));
-                    }
-                }
-                let _ = self.write_timeline.finish();
-                return Err(LocalDbError::new(format!(
-                    "owner timeline arm failed: {error}; disarm failures: {}",
-                    failures.join(", ")
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn collect_leased_tail(
-        &self,
-        deadline: Option<Instant>,
-        errors: &mut Vec<super::super::write_timeline::OwnerTimelineError>,
-    ) -> super::super::write_timeline::LeasedTailHistogram {
-        let mut total = super::super::write_timeline::LeasedTailHistogram::default();
-        for (partition, client) in &self.io_clients {
-            let result = if let Some(deadline) = deadline {
-                client.control_until(deadline, |client| Ok(client.leased_tail_collect()))
-            } else {
-                client.control(|client| Ok(client.leased_tail_collect()))
-            };
-            match result {
-                Ok(histogram) => total.add(&histogram),
-                Err(error) => errors.push(owner_timeline_error(*partition, "tail", error)),
-            }
-        }
-        total
-    }
-
-    pub(crate) fn finish_write_timeline(
-        &self,
-    ) -> Result<super::super::write_timeline::WriteTimelineExport, LocalDbError> {
-        if !self.write_timeline.enabled() {
-            return Err(LocalDbError::new("write timeline is not armed"));
-        }
-        let mut records = Vec::new();
-        let mut dropped = 0u64;
-        let mut incomplete = 0u64;
-        let mut captured = 0;
-        let mut errors = Vec::new();
-        for (partition, client) in &self.io_clients {
-            match client.control(|client| Ok(client.owner_timeline_fetch_partial())) {
-                Ok((mut page, owner_dropped, owner_incomplete, fetch_error)) => {
-                    for record in &mut page {
-                        record.owner = *partition;
-                    }
-                    records.extend(page);
-                    dropped = dropped.saturating_add(owner_dropped);
-                    incomplete = incomplete.saturating_add(owner_incomplete);
-                    if let Some(error) = fetch_error {
-                        errors.push(owner_timeline_error(
-                            *partition,
-                            "fetch",
-                            LocalDbError::component(error),
-                        ));
-                    } else {
-                        captured += 1;
-                    }
-                }
-                Err(error) => errors.push(owner_timeline_error(*partition, "fetch", error)),
-            }
-        }
-        let mut leased_tail = self.collect_leased_tail(None, &mut errors);
-        for (partition, client) in &self.io_clients {
-            if let Err(error) = client.control(|client| client.owner_timeline_arm(0)) {
-                errors.push(owner_timeline_error(*partition, "disarm", error));
-            }
-        }
-        self.write_timeline.set_owner_records(
-            records,
-            dropped,
-            incomplete,
-            self.io_clients.len(),
-            captured,
-            errors,
-        );
-        let mut export = self.write_timeline.finish().map_err(LocalDbError::new)?;
-        leased_tail.finalize();
-        export.leased_tail = Some(leased_tail);
-        Ok(export)
-    }
-    pub(crate) fn finish_write_timeline_until(
-        &self,
-        deadline: Instant,
-    ) -> Result<super::super::write_timeline::WriteTimelineExport, LocalDbError> {
-        if !self.write_timeline.enabled() {
-            return Err(LocalDbError::new("write timeline is not armed"));
-        }
-        let mut records = Vec::new();
-        let mut dropped = 0u64;
-        let mut incomplete = 0u64;
-        let mut captured = 0;
-        let mut errors = Vec::new();
-        for (partition, client) in &self.io_clients {
-            let mut offset = 0usize;
-            let mut owner_dropped = 0u64;
-            let mut owner_incomplete = 0u64;
-            loop {
-                match client.control_until(deadline, move |client| {
-                    client.owner_timeline_page_until(offset, deadline)
-                }) {
-                    Ok((mut page, page_dropped, page_incomplete, more)) => {
-                        for record in &mut page {
-                            record.owner = *partition;
-                        }
-                        offset += page.len();
-                        records.extend(page);
-                        owner_dropped = page_dropped;
-                        owner_incomplete = page_incomplete;
-                        if !more {
-                            captured += 1;
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        errors.push(owner_timeline_error(*partition, "fetch", error));
-                        break;
-                    }
-                }
-            }
-            dropped = dropped.saturating_add(owner_dropped);
-            incomplete = incomplete.saturating_add(owner_incomplete);
-        }
-        let mut leased_tail = self.collect_leased_tail(Some(deadline), &mut errors);
-        for (partition, client) in &self.io_clients {
-            if let Err(error) = client.control_until(deadline, move |client| {
-                client.owner_timeline_arm_until(0, deadline)
-            }) {
-                errors.push(owner_timeline_error(*partition, "disarm", error));
-            }
-        }
-        let mut export = self
-            .write_timeline
-            .finish_with_owner_until(
-                deadline,
-                super::super::write_timeline::OwnerTimelineCollection {
-                    records,
-                    dropped,
-                    incomplete,
-                    expected: self.io_clients.len(),
-                    captured,
-                    errors,
-                },
-            )
-            .map_err(LocalDbError::new)?;
-        leased_tail.finalize();
-        export.leased_tail = Some(leased_tail);
-        Ok(export)
-    }
     pub fn register_nvmeof_metrics(
         &self,
         registry: &prometheus::Registry,
@@ -954,17 +738,9 @@ impl ConcurrentRemoteDatabase {
             reads: Arc::clone(&core.reads),
             cache: Arc::clone(&core.read_cache),
             live_metrics: core.live_metrics.clone(),
-            write_timeline: Arc::clone(&core.write_timeline),
             shape: core.shape.clone(),
             config: core.config.clone(),
             epoch: core.epoch,
-            io_clients: core
-                .config
-                .endpoints
-                .iter()
-                .zip(&core.clients)
-                .map(|(endpoint, worker)| (endpoint.partition, worker.control_handle()))
-                .collect(),
             database: Arc::clone(&database),
         };
         // Native cadence: a root per `snapshot_written_bytes` of published value
@@ -1037,12 +813,12 @@ impl ConcurrentRemoteDatabase {
         self.database.drain()
     }
 
-    pub(crate) fn write_batch_traced(
+    /// Submit one complete batch and wait for synced, ordered publication.
+    pub(crate) fn write_batch(
         &self,
         mutations: Vec<Mutation>,
-        sample: Option<WriteTimelineSample>,
     ) -> Result<BatchVersion, LocalDbError> {
-        self.database.core.write(mutations, sample)
+        self.database.core.write(mutations)
     }
 
     /// Commit one singleton `DropCells` batch over the inclusive reduced-cell
@@ -1235,16 +1011,9 @@ impl ConcurrentRemoteDatabase {
         self.database.core.pipeline_stats()
     }
 
-    /// Visit one local-only snapshot of write owner, checkpoint, and cache metrics.
-    /// This performs no diagnostic RPC.
-    pub fn visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) {
-        visit(WriteMetricsSnapshot {
-            authority: self.database.core.authority_write_stats(),
-            pipeline: self.pipeline_stats(),
-            read_cache: self.cache.stats(),
-        });
-    }
-    /// Bounded metrics snapshot; lock contention makes the whole snapshot unavailable.
+    /// Visit one local-only snapshot of write owner, checkpoint, and cache
+    /// metrics, without a diagnostic RPC. Lock contention makes the whole
+    /// snapshot unavailable.
     pub fn try_visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) -> Option<()> {
         // Copy each domain separately; metrics must not introduce a reverse
         // stats/Admission→slot lock order.
@@ -1328,6 +1097,8 @@ impl Drop for ConcurrentRemoteDatabase {
     }
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;
 

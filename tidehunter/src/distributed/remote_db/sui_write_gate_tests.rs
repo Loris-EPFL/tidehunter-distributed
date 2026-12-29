@@ -4,14 +4,12 @@
 
 use super::pipeline_tests::Fixture;
 use crate::distributed::sui::Db;
-use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeyType};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
 
 fn one_owner(name: &str) -> Fixture {
     Fixture::new_with_root(
@@ -100,68 +98,6 @@ fn every_remote_commit_is_counted() {
             .expect("commit");
     }
     assert_eq!(counters(&db)["write_commit_calls"], 3);
-    db.wait_for_background_threads_to_finish()
-        .expect("shutdown");
-}
-
-#[test]
-fn a_refused_timeline_arm_keeps_commits_on_the_gate() {
-    let fixture = one_owner("sui-arm-refused");
-    let db = open(&fixture);
-    let ks = db.ks("root");
-    db.arm_write_timeline(4, 1).expect("arm");
-    db.arm_write_timeline(4, 1)
-        .expect_err("the timeline is armed already");
-    db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![1])
-        .expect("commit");
-    assert_eq!(
-        counters(&db)["write_gate_wait_calls"],
-        1,
-        "the commit took its shard: the first sample is still armed",
-    );
-    db.finish_write_timeline().expect("disarm");
-    db.wait_for_background_threads_to_finish()
-        .expect("shutdown");
-}
-
-#[test]
-fn a_timeline_disarm_does_not_overlap_a_commit_in_flight() {
-    let fixture = one_owner("sui-arm-gate");
-    let db = open(&fixture);
-    let ks = db.ks("root");
-    db.arm_write_timeline(1, 1).expect("arm");
-    let (hold, reaped) = {
-        let mut client = db.remote_for_test().write_core().clients[0].client.lock();
-        let hold = client.leased_test_hold(HeldWrite::Frame(0));
-        (hold, client.leased_test_reaped_writes())
-    };
-    thread::scope(|scope| {
-        let writer = scope.spawn(|| db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![1]));
-        let deadline = Instant::now() + PROGRESS_CAP;
-        while db.remote_for_test().write_core().clients[0]
-            .client
-            .lock()
-            .leased_test_reaped_writes()
-            == reaped
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the commit never reached the owner"
-            );
-            thread::yield_now();
-        }
-        let disarm = db.finish_write_timeline_until(Instant::now() + Duration::from_millis(50));
-        db.remote_for_test().write_core().clients[0]
-            .client
-            .lock()
-            .leased_test_release(hold);
-        writer.join().expect("writer thread").expect("commit");
-        let refused = format!("{:?}", disarm.map(|_| ()).expect_err("the disarm waits"));
-        assert!(
-            refused.contains("gate deadline expired"),
-            "the commit in flight holds off the disarm: {refused}"
-        );
-    });
     db.wait_for_background_threads_to_finish()
         .expect("shutdown");
 }

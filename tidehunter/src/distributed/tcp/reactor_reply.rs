@@ -110,8 +110,6 @@ request_kind_codes! {
     Request::Fence { .. } => (6, "fence"),
     Request::Seal { .. } => (10, "seal"),
     Request::ConnectionProfile { .. } => (14, "connection_profile"),
-    Request::OwnerTimelineArm { .. } => (16, "owner_timeline_arm"),
-    Request::OwnerTimelineFetch { .. } => (17, "owner_timeline_fetch"),
     Request::RetireWalFiles { .. } => (20, "retire_wal_files"),
     Request::ReleaseLiveEpochPin { .. } => (26, "release_live_epoch_pin"),
     Request::ResolveLiveRecords { .. } => (29, "resolve_live_records"),

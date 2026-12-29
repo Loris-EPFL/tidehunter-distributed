@@ -69,15 +69,10 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
         let mut client = fixture.writer();
         let mut other = fixture.client();
         client
-            .submit_and_drain_leased_group(
-                1,
-                vec![fixture.batch(0)],
-                &crate::distributed::write_timeline::WriteTimeline::default(),
-                2,
-            )
+            .submit_and_drain_leased_group(1, vec![fixture.batch(0)])
             .unwrap();
         // Harvest the successor request, so that the control slot is free.
-        client.wait_leased_control(&mut Vec::new(), None).unwrap();
+        client.wait_leased_control(&mut Vec::new()).unwrap();
         let (entered, release) = fixture.node.control.pause_next_stream_request();
         let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
         let parked = Request::DurableProgress {
@@ -163,7 +158,11 @@ fn control_admission_keeps_the_existing_session_bound() {
     let bytes = client.stream.output_bytes;
     for _ in 0..128 {
         let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
-        assert!(!client.submit_control(&Request::PartitionStats, deadline).unwrap());
+        assert!(
+            !client
+                .submit_control(&Request::PartitionStats, deadline)
+                .unwrap()
+        );
         assert_eq!(client.reactor.next_id, next_id);
         assert_eq!(client.stream.output.len(), SESSION_REQUESTS);
         assert_eq!(client.stream.output_bytes, bytes);

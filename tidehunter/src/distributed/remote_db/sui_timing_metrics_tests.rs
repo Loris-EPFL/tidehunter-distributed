@@ -48,7 +48,7 @@ fn fallible_scrape_exports_every_infallible_counter() {
     .expect("open the fixture database");
     let mut batch = db.write_batch();
     batch.write(db.ks("root"), 1u32.to_be_bytes().to_vec(), vec![7u8; 32]);
-    batch.commit_traced(1).expect("commit the fixture batch");
+    batch.commit().expect("commit the fixture batch");
 
     let expected = snapshot(&db);
     // The counters the fallible path must carry too, including the retirement

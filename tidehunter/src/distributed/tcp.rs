@@ -7,8 +7,7 @@
 //! The trusted mode omits application authentication and encryption; deployment
 //! isolation is required. WAL integrity, fencing and durability checks remain.
 //! It is always an explicit opt-in (`Transport::TcpTrusted`), never a default,
-//! fallback or downgrade, and receipts record `Transport::security_label()`.
-//! Fair experiments never compare across the two security classes.
+//! fallback or downgrade.
 
 mod capacity;
 pub mod checkpoint;
@@ -200,7 +199,8 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// change in place).
 /// 62 removes the benchmark requests ReadEvidence, ProcessResources, Stats and
 /// StatsDetailed and the retired CheckpointPosition tags; later tags shift.
-const PROTOCOL: u32 = 62;
+/// 63 removes OwnerTimelineArm and OwnerTimelineFetch; later tags shift.
+const PROTOCOL: u32 = 63;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -922,11 +922,14 @@ enum Request {
         /// ends grows with it.
         unsynced_bytes: u64,
     },
-    Seal { epoch: u64 },
+    Seal {
+        epoch: u64,
+    },
     /// Connection-local diagnostics, explicit and disabled by default.
-    ConnectionProfile { enabled: bool, reset: bool },
-    OwnerTimelineArm { limit: usize },
-    OwnerTimelineFetch { offset: usize },
+    ConnectionProfile {
+        enabled: bool,
+        reset: bool,
+    },
     /// Whole-file retirement. `epoch` older than the authority: older
     /// sealed stream (no seals, no witness). `epoch` equal to it: durably
     /// sealed files of the serving stream, with the adopted Exact witness.
@@ -948,7 +951,10 @@ enum Request {
     },
     /// Complete owner persistence counters and owner transport counters.
     PartitionStats,
-    ReleaseLiveEpochPin { epoch: u64, token: [u8; 16] },
+    ReleaseLiveEpochPin {
+        epoch: u64,
+        token: [u8; 16],
+    },
     /// Resolve member frame addresses (a hybrid position's `address`)
     /// to owner-pinned file ranges. Keyed by address alone: the serving
     /// generation is `segment_generation`, never a batch epoch, because a
@@ -959,18 +965,28 @@ enum Request {
         members: Vec<PhysicalValueAddress>,
     },
     LiveTargetStats,
-    ShutdownLiveTarget { epoch: u64 },
+    ShutdownLiveTarget {
+        epoch: u64,
+    },
     /// `request` names one lease call: its repeat is answered with the
     /// extent the first one granted.
-    LeaseLiveExtent { epoch: u64, request: [u8; 16] },
+    LeaseLiveExtent {
+        epoch: u64,
+        request: [u8; 16],
+    },
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
     },
-    OpenLiveExports { authority_epoch: u64 },
-    PreleaseLiveExtent { epoch: u64, after: [u8; 16] },
+    OpenLiveExports {
+        authority_epoch: u64,
+    },
+    PreleaseLiveExtent {
+        epoch: u64,
+        after: [u8; 16],
+    },
     ReplayLiveWal {
         authority_epoch: u64,
         source_epoch: u64,
@@ -1124,8 +1140,6 @@ impl Request {
             | Self::DropDatabase { .. } => true,
             Self::PartitionStats
             | Self::ConnectionProfile { .. }
-            | Self::OwnerTimelineArm { .. }
-            | Self::OwnerTimelineFetch { .. }
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
@@ -1184,13 +1198,7 @@ impl Request {
     }
 
     fn is_measurement_control(&self) -> bool {
-        matches!(
-            self,
-            Self::PartitionStats
-                | Self::ConnectionProfile { .. }
-                | Self::OwnerTimelineArm { .. }
-                | Self::OwnerTimelineFetch { .. }
-        )
+        matches!(self, Self::PartitionStats | Self::ConnectionProfile { .. })
     }
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -1239,13 +1247,6 @@ enum Response {
     Error(WireError),
     /// Diagnostics must not enlarge every ordinary response value.
     ConnectionProfile(Box<ConnectionProfile>),
-    OwnerTimelineArmed,
-    OwnerTimelinePage {
-        records: Vec<super::write_timeline::OwnerTimelineRecord>,
-        dropped: u64,
-        incomplete: u64,
-        more: bool,
-    },
     DurableProgress(DurableProgressReport),
     /// Boxed so ordinary responses do not grow.
     PartitionStats(Box<PartitionStatsReply>),
@@ -1265,10 +1266,18 @@ enum Response {
     FileInventoryPage(Box<super::remote_db::file_inventory::FileInventoryReply>),
     /// Boxed like FileInventoryPage.
     RelocationPage(Box<super::storage::RelocationPage>),
-    ProvisionDatabase { database: [u8; 16], partition: u32 },
-    DropDatabase { database: [u8; 16], generation: u64 },
+    ProvisionDatabase {
+        database: [u8; 16],
+        partition: u32,
+    },
+    DropDatabase {
+        database: [u8; 16],
+        generation: u64,
+    },
     /// The clamped lease duration this owner granted.
-    CoordinatorLease { granted_ms: u32 },
+    CoordinatorLease {
+        granted_ms: u32,
+    },
     /// Single ArchiveReady barrier after old subsystems are disabled.
     LiveArchiveReady(live_wire::LiveArchiveReady),
     /// Bounded page of the archive snapshot.
@@ -2316,114 +2325,6 @@ impl Client {
             response => self.wrong_variant("ConnectionProfile", &response, "ConnectionProfile"),
         }
     }
-    pub(crate) fn owner_timeline_arm(&mut self, limit: usize) -> Result<(), TcpError> {
-        match self.request(Request::OwnerTimelineArm { limit })? {
-            Response::OwnerTimelineArmed => Ok(()),
-            response => self.wrong_variant("OwnerTimelineArm", &response, "OwnerTimelineArmed"),
-        }
-    }
-
-    pub(crate) fn owner_timeline_fetch_partial(
-        &mut self,
-    ) -> (
-        Vec<super::write_timeline::OwnerTimelineRecord>,
-        u64,
-        u64,
-        Option<TcpError>,
-    ) {
-        let mut records = Vec::new();
-        let mut dropped = 0;
-        let mut incomplete = 0;
-        loop {
-            match self.request(Request::OwnerTimelineFetch {
-                offset: records.len(),
-            }) {
-                Ok(Response::OwnerTimelinePage {
-                    records: page,
-                    dropped: d,
-                    incomplete: i,
-                    more,
-                }) => {
-                    if more && page.is_empty() {
-                        return (
-                            records,
-                            dropped,
-                            incomplete,
-                            Some(TcpError::new("empty owner timeline page")),
-                        );
-                    }
-                    records.extend(page);
-                    dropped = d;
-                    incomplete = i;
-                    if !more {
-                        return (records, dropped, incomplete, None);
-                    }
-                }
-                Ok(_) => {
-                    return (
-                        records,
-                        dropped,
-                        incomplete,
-                        Some(TcpError::new("unexpected owner timeline response")),
-                    );
-                }
-                Err(error) => return (records, dropped, incomplete, Some(error)),
-            }
-        }
-    }
-    pub(crate) fn owner_timeline_arm_until(
-        &mut self,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<(), TcpError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(TcpError::new("owner timeline deadline expired"));
-        }
-        let previous = self.timeout;
-        self.timeout = previous.min(remaining);
-        let result = self.owner_timeline_arm(limit);
-        self.timeout = previous;
-        result
-    }
-
-    pub(crate) fn owner_timeline_page_until(
-        &mut self,
-        offset: usize,
-        deadline: Instant,
-    ) -> Result<
-        (
-            Vec<super::write_timeline::OwnerTimelineRecord>,
-            u64,
-            u64,
-            bool,
-        ),
-        TcpError,
-    > {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(TcpError::new("owner timeline deadline expired"));
-        }
-        let previous = self.timeout;
-        self.timeout = previous.min(remaining);
-        let response = self.request(Request::OwnerTimelineFetch { offset });
-        self.timeout = previous;
-        match response? {
-            Response::OwnerTimelinePage {
-                records,
-                dropped,
-                incomplete,
-                more,
-            } => {
-                if more && records.is_empty() {
-                    return Err(TcpError::new("empty owner timeline page"));
-                }
-                Ok((records, dropped, incomplete, more))
-            }
-            response => self.wrong_variant("OwnerTimelineFetch", &response, "OwnerTimelinePage"),
-        }
-    }
-
     fn wrong_response<T>(
         &mut self,
         request: &str,

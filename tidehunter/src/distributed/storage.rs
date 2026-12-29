@@ -123,7 +123,6 @@ pub use crate::wal::WalMemberReadPolicy;
 
 /// Original engine defaults (`Config::default()` in `config.rs`).
 pub const NATIVE_FRAGMENT_BYTES: u64 = 128 * 1024 * 1024;
-pub const NATIVE_WAL_FILE_BYTES: u64 = 10 * (1 << 30);
 const NATIVE_MAX_MAPS: usize = 16;
 const RESEARCH_MAX_MAPS: usize = 3;
 
@@ -3876,23 +3875,6 @@ pub(crate) fn receipt_for(
             len: pos.frame_len_u32(),
         },
     }
-}
-
-/// Test-only measurement arm: restore the pre-change write path (root on
-/// every syncer barrier, no last-moment merge) in this process.
-#[cfg(test)]
-pub(crate) static BASELINE_WRITE_PATH: AtomicBool = AtomicBool::new(false);
-
-/// True when the test-only baseline arm is selected; always false otherwise.
-#[cfg(test)]
-pub(crate) fn baseline_write_path() -> bool {
-    // Relaxed: a measurement arm selected before the fixture opens.
-    BASELINE_WRITE_PATH.load(Ordering::Relaxed)
-}
-
-#[cfg(not(test))]
-pub(crate) fn baseline_write_path() -> bool {
-    false
 }
 
 /// The end a barrier must make durable, or `None` when it already is. An

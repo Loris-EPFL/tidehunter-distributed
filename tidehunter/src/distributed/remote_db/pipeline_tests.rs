@@ -95,7 +95,6 @@ pub(super) fn coordinator_config(
         inbox_spin_us: 0,
         ack_spin_us: 0,
         owner_append_occupancy: DEFAULT_OWNER_APPEND_OCCUPANCY,
-        leased_submit_redrain: true,
         target_inflight: None,
         max_wait_us: 0,
         leased_min_batches_per_frame: 2.0,
@@ -2103,4 +2102,3 @@ fn acknowledged_writes_are_visible_to_reads() {
     );
     db.shutdown().unwrap();
 }
-

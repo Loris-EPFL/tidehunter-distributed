@@ -1,5 +1,7 @@
 use super::*;
 use crate::cell::CellId;
+use crate::crc::IntoBytesFixed;
+use crate::db::WalEntry;
 use crate::key_shape::KeySpace;
 use minibytes::Bytes;
 use rand::rngs::StdRng;
@@ -27,7 +29,12 @@ impl Source {
         let mut records = BytesMut::new();
         let headers = entries
             .iter()
-            .map(|entry| push_record(&mut records, entry).expect("record"))
+            .map(|entry| {
+                push_record_with(&mut records, entry.len(), |records| {
+                    entry.write_into_bytes(records)
+                })
+                .expect("record")
+            })
             .collect();
         Self {
             sequence,
@@ -173,8 +180,8 @@ fn an_accepted_frame_returns_what_was_encoded() {
     bytes.extend_from_slice(&[0xee; 24]);
     let frame = accept(&bytes, &stream(), OFFSET).expect("accept");
     assert_eq!(frame.encoded_len(), len);
-    assert_eq!(frame.last_sequence(), 12);
     let batches: Vec<_> = frame.batches().collect();
+    assert_eq!(batches.last().map(|batch| batch.sequence), Some(12));
     assert_eq!(batches.len(), sources.len());
     for (batch, source) in batches.iter().zip(&sources) {
         assert_eq!(batch.sequence, source.sequence);
@@ -184,14 +191,10 @@ fn an_accepted_frame_returns_what_was_encoded() {
         let headers: Vec<_> = records.iter().map(|record| record.header).collect();
         assert_eq!(headers, source.headers);
         for record in records {
-            let stored = &bytes[record.offset..][..RECORD_HEADER_LEN + record.entry.len()];
-            assert_eq!(
-                &stored[RECORD_HEADER_LEN..],
-                record.entry,
-                "record at {}",
-                record.offset
-            );
-            assert_eq!(&stored[..4], record.header.len.to_be_bytes());
+            // The entry is a slice of the frame; its header lies before it.
+            let at = record.entry.as_ptr() as usize - bytes.as_ptr() as usize;
+            let stored = &bytes[at - RECORD_HEADER_LEN..][..4];
+            assert_eq!(stored, record.header.len.to_be_bytes(), "record at {at}");
         }
     }
 }
@@ -313,20 +316,6 @@ fn entries_must_fit_their_batch_kind() {
 }
 
 #[test]
-fn push_record_refuses_what_accept_refuses() {
-    let relocated_tag = WalEntry::Record(KeySpace(1), Bytes::new(), Bytes::new(), true);
-    for entry in [relocated_tag, WalEntry::BatchStart(1)] {
-        let mut records = BytesMut::new();
-        assert_eq!(
-            push_record(&mut records, &entry),
-            Err(FrameError::Malformed),
-            "{entry:?}"
-        );
-        assert!(records.is_empty(), "{entry:?} left {} bytes", records.len());
-    }
-}
-
-#[test]
 fn sequences_must_increase_within_and_across_frames() {
     let batch = |sequence| Source::new(sequence, Kind::Point, &[put(b"k", b"v")]);
     for second in [4, 5] {
@@ -351,10 +340,6 @@ fn sequences_must_increase_within_and_across_frames() {
             "sequence {second} after 5"
         );
     }
-    let bytes = encoded(&[batch(5), batch(7)], &stream(), OFFSET);
-    let frame = accept(&bytes, &stream(), OFFSET).expect("accept");
-    assert!(frame.follows(None) && frame.follows(Some(4)));
-    assert!(!frame.follows(Some(5)) && !frame.follows(Some(7)));
 }
 
 #[test]
@@ -405,13 +390,11 @@ fn check_accepted(frame: &Frame<'_>, seed: u64) {
             assert_eq!(
                 crc32fast::hash(record.entry),
                 record.header.crc,
-                "seed {seed}: record at {}",
-                record.offset
+                "seed {seed}"
             );
             check_entry(batch.kind, record.entry).expect("entry shape");
         }
     }
-    assert_eq!(previous, Some(frame.last_sequence()), "seed {seed}");
 }
 
 #[test]

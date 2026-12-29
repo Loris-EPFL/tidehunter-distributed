@@ -473,17 +473,11 @@ fn client_polls_over_a_dedicated_connection() {
 
 #[test]
 fn leased_owner_reports_the_adopted_and_synced_prefix() {
-    use crate::distributed::write_timeline::WriteTimeline;
     let fixture = live_client::leased_tests::Fixture::new(16384);
     let mut writer = fixture.writer();
     for sequence in 0..2 {
         writer
-            .submit_and_drain_leased_group(
-                1,
-                vec![fixture.batch(sequence)],
-                &WriteTimeline::default(),
-                2,
-            )
+            .submit_and_drain_leased_group(1, vec![fixture.batch(sequence)])
             .unwrap();
     }
     // A plain connection on a live NVMe-oF owner answers a poll.
@@ -508,7 +502,7 @@ fn leased_owner_reports_the_adopted_and_synced_prefix() {
     // and only a root install reports it. The nudge's raised demand runs a
     // barrier round, so the reply cannot park until the long cap.
     writer
-        .submit_and_drain_leased_group(1, vec![fixture.batch(2)], &WriteTimeline::default(), 2)
+        .submit_and_drain_leased_group(1, vec![fixture.batch(2)])
         .unwrap();
     submit(
         &fixture.node,
@@ -522,7 +516,7 @@ fn leased_owner_reports_the_adopted_and_synced_prefix() {
         (Some(version(2)), Some(version(2)), true)
     );
     assert!(rooted.generation > synced.generation);
-    writer.close_leased_extent(&mut Vec::new(), None).unwrap();
+    writer.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 /// A nudge whose barrier outlives its capped wait: the hub answers at the cap

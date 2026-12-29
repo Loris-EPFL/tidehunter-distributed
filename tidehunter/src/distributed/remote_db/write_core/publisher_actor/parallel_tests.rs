@@ -148,7 +148,7 @@ fn parallel_concurrent_harvesters_across_owners() {
             receivers.push((seed, receiver));
             scope.spawn(move || {
                 let put = put(seed as u32, (seed + 1) as u8);
-                let result = on_owner(partition, || writer.write(vec![put], None))
+                let result = on_owner(partition, || writer.write(vec![put]))
                     .map(|_| ())
                     .map_err(|error| error.message().to_owned());
                 let _ = sender.send(result);
@@ -196,14 +196,14 @@ fn parallel_same_key_chain_orders_writes() {
         let writer_b = Arc::clone(&core);
         scope.spawn(move || {
             let _ = first_sender.send(
-                on_owner(0, || writer_a.write(vec![put(12, 1)], None))
+                on_owner(0, || writer_a.write(vec![put(12, 1)]))
                     .map(|version| (1u8, version.sequence))
                     .map_err(|error| error.message().to_owned()),
             );
         });
         scope.spawn(move || {
             let _ = second_sender.send(
-                on_owner(0, || writer_b.write(vec![put(12, 2)], None))
+                on_owner(0, || writer_b.write(vec![put(12, 2)]))
                     .map(|version| (2u8, version.sequence))
                     .map_err(|error| error.message().to_owned()),
             );
@@ -285,7 +285,7 @@ fn parallel_mixed_batch_writes_keep_the_newest_version_of_each_key() {
             .map(|(_, mutations)| {
                 let core = Arc::clone(&core);
                 let mutations = mutations.clone();
-                scope.spawn(move || on_owner(0, || core.write(mutations, None)))
+                scope.spawn(move || on_owner(0, || core.write(mutations)))
             })
             .collect();
         for writer in writers {
@@ -329,7 +329,7 @@ fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
         let mut outcome: Result<(), String> = Ok(());
         for seed in 0..12usize {
             let put = put((50 + seed) as u32, (seed + 1) as u8);
-            if let Err(error) = on_owner((seed % 2) as u32, || writer.write(vec![put], None)) {
+            if let Err(error) = on_owner((seed % 2) as u32, || writer.write(vec![put])) {
                 outcome = Err(error.message().to_owned());
                 break;
             }
@@ -363,7 +363,7 @@ fn parallel_lone_write_advances_floor_without_waiter() {
     let fixture = Fixture::new_with_capacity(8);
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    on_owner(0, || core.write(vec![put(1, 1)], None)).expect("the lone write acknowledges");
+    on_owner(0, || core.write(vec![put(1, 1)])).expect("the lone write acknowledges");
     // The floor advance is an observable event; a full 12-thread test binary
     // can outlive a 500 ms latency bound, so only the liveness cap applies.
     let deadline = Instant::now() + WAIT;
@@ -398,7 +398,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let (resume, resumed) = mpsc::sync_channel(1);
     core.test_hooks.lock().before_publish = Some((entered, resumed));
     let hole_core = Arc::clone(&core);
-    let hole = std::thread::spawn(move || on_owner(0, || hole_core.write(vec![put(1, 1)], None)));
+    let hole = std::thread::spawn(move || on_owner(0, || hole_core.write(vec![put(1, 1)])));
     entering
         .recv_timeout(WAIT)
         .expect("the held batch reached its publication hand-off");
@@ -409,8 +409,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     );
     // A batch above the hole publishes (owner 1 is free): acknowledged under
     // native visibility, but the cursor cannot cross it past the unresolved hole.
-    on_owner(1, || core.write(vec![put(2, 2)], None))
-        .expect("the write above the hole acknowledges");
+    on_owner(1, || core.write(vec![put(2, 2)])).expect("the write above the hole acknowledges");
     // Wait for the tracker to park indefinitely: the linger elapsed with the
     // backlog stable, so no new work arrived to justify another pass.
     let deadline = Instant::now() + WAIT;
@@ -437,8 +436,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     );
     // Further writes above the hole leave the parked tracker alone.
     for key in 3..7u32 {
-        on_owner(1, || core.write(vec![put(key, 3)], None))
-            .expect("a write above the hole acknowledges");
+        on_owner(1, || core.write(vec![put(key, 3)])).expect("a write above the hole acknowledges");
     }
     thread::sleep(Duration::from_millis(50));
     let woken = db
