@@ -30,7 +30,8 @@ impl ValueReader {
         Self::check_page_len(rows.len())?;
         self.hooks.before_batch_read()?;
         let mut values: Vec<Option<Bytes>> = vec![None; rows.len()];
-        let mut remote: Vec<Option<VersionPosition>> = vec![None; rows.len()];
+        // The slots the cache did not answer, in order.
+        let mut slots = Vec::with_capacity(rows.len());
         let mut wanted = Vec::with_capacity(rows.len());
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
@@ -40,7 +41,7 @@ impl ValueReader {
                 continue;
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
-            remote[slot] = Some(*position);
+            slots.push(slot);
             let (node, address) = self.resolve(*position)?;
             wanted.push((node, slot, address));
         }
@@ -53,16 +54,12 @@ impl ValueReader {
         )?;
         self.drain(&mut batch)?;
         let desc = self.shape.ks(ks);
-        let mut slots = Vec::with_capacity(rows.len());
-        let mut members = Vec::with_capacity(rows.len());
-        for (slot, (key, position)) in rows.iter().enumerate() {
-            if remote[slot].is_none() {
-                continue;
-            }
+        let mut members = Vec::with_capacity(slots.len());
+        for &slot in &slots {
+            let (key, position) = &rows[slot];
             let frame = batch.values[slot]
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            slots.push(slot);
             members.push((MemberKey::Full(key), *position, frame));
         }
         let outcomes = self.decode_page(desc, members);
@@ -224,13 +221,14 @@ impl ValueReader {
         if rows.len() != outcomes.len() {
             return Err(LocalDbError::new("decode page returned the wrong count"));
         }
-        let mut entries: Vec<Option<(Bytes, Bytes)>> = vec![None; rows.len()];
-        for (slot, outcome) in outcomes.into_iter().enumerate() {
-            entries[slot] = outcome.inspect_err(|_| {
-                self.decode_failures.fetch_add(1, Ordering::Relaxed);
-            })?;
-        }
-        Ok(entries)
+        outcomes
+            .into_iter()
+            .map(|outcome| {
+                outcome.inspect_err(|_| {
+                    self.decode_failures.fetch_add(1, Ordering::Relaxed);
+                })
+            })
+            .collect()
     }
 
     /// The page bound of every batched read: one call keeps every fetched frame
