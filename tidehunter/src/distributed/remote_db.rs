@@ -74,7 +74,6 @@ pub use authority_lifecycle::{AuthorityLifecycle, OwnerControlConfig};
 mod concurrent;
 mod dead_wal_files;
 mod owner_sessions;
-mod r1_events;
 mod relocation;
 pub use concurrent::ConcurrentRemoteDatabase;
 pub use concurrent::LiveFinalShutdownEvidence;
@@ -95,8 +94,6 @@ use fencing_generations::GenerationState;
 #[cfg(test)]
 mod checkpoint_read;
 pub(crate) mod pending_read;
-pub(crate) use pending_read::ReadTraceChild;
-pub use pending_read::ReadTraceSnapshot;
 pub(crate) mod write_core;
 use write_core::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
 use write_core::owner_queue::OwnerQueue;
@@ -107,7 +104,6 @@ use write_core::transport_budget::{
 use write_core::worker_group::{GroupDrain, WorkerPolicy, take_ready_group};
 pub(crate) mod read_cache;
 mod transports;
-pub use pending_read::ReadProfileMonitor;
 use pending_read::{PositionHashBuilder, ReadService};
 pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use read_cache::{ReadCache, ReadCachePolicy};
@@ -452,9 +448,6 @@ pub struct RemoteDatabaseConfig {
     pub max_pending_reads: usize,
     #[serde(default = "default_max_pending_read_bytes")]
     pub max_pending_read_bytes: usize,
-    /// Per-append-connection bounded sample; zero keeps storage profiling disabled.
-    #[serde(default = "default_write_profile_limit")]
-    pub write_profile_limit: usize,
     /// Coordinator lease duration in milliseconds, validated to
     /// 1000..=30000. The owner clamps and returns the granted value; the
     /// renewer renews at a fifth of it, so a lapse is detected within about one
@@ -527,10 +520,6 @@ fn default_read_memory_allowance_bytes() -> usize {
 fn default_read_grants_per_owner() -> usize {
     super::tcp::live_read::LIVE_READ_CACHE_CAPACITY
 }
-fn default_write_profile_limit() -> usize {
-    0
-}
-
 fn default_owner_append_occupancy() -> usize {
     DEFAULT_OWNER_APPEND_OCCUPANCY
 }
@@ -960,7 +949,6 @@ impl RemoteDatabaseConfig {
                 .checked_add(self.max_pending_read_bytes)
                 .is_none_or(|bytes| bytes > self.read_memory_allowance_bytes)
             || self.max_pending_reads == 0
-            || self.write_profile_limit > 65_536
             || !(pending_read::MIN_FLIGHT_BYTES..=256 * 1024 * 1024)
                 .contains(&self.max_pending_read_bytes)
             || self.timeout.is_zero()
@@ -1316,18 +1304,9 @@ pub struct PipelineStats {
     pub allocation_cap_hits: u64,
 }
 
-/// Monotonic diagnostic spans. Background checkpoint lifetimes overlap foreground
-/// work; task sums and parent spans are not additive critical-path clocks.
-/// The write path reads the clock for `storage_wait_ns`, `authority_prepare_ns`
-/// and `authority_admit_ns` only while a profile is armed.
+/// Cumulative write counts of the concurrent authority.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuthorityWriteStats {
-    pub storage_wait_ns: u64,
-    /// Exclusive concurrent-authority preparation wall time, including pool join
-    /// waits, but excluding nested admission/publication progress.
-    pub authority_prepare_ns: u64,
-    /// Concurrent-authority planning, admission and publication bookkeeping.
-    pub authority_admit_ns: u64,
     /// Admitted batches; each is one window, so both counts are equal.
     pub authority_windows: u64,
     pub authority_batches: u64,
@@ -1338,18 +1317,6 @@ pub struct WriteMetricsSnapshot {
     pub authority: AuthorityWriteStats,
     pub pipeline: PipelineStats,
     pub read_cache: ReadCacheStats,
-    pub write_profile: WriteProfileSnapshot,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WriteProfileSnapshot {
-    pub limit_per_connection: usize,
-    pub expected_connections: usize,
-    pub captured_connections: usize,
-    pub sampled_requests: u64,
-    pub profile_activation_errors: u64,
-    pub profile_capture_errors: u64,
-    pub profile: super::tcp::ConnectionProfile,
 }
 
 /// The rows of one owner read of a multi-get.
@@ -2267,11 +2234,6 @@ impl RemoteDatabase {
         // The read lanes take the map these sessions paged: the workers own
         // the sessions from here on.
         let archive_maps: Vec<_> = clients.iter().map(Client::shared_live_archive).collect();
-        let write_profile = Arc::new(Mutex::new(WriteProfileSnapshot {
-            limit_per_connection: config.write_profile_limit,
-            expected_connections: clients.len(),
-            ..WriteProfileSnapshot::default()
-        }));
         let write_timeline = Arc::new(WriteTimeline::with_owners(
             config.endpoints.iter().map(|endpoint| endpoint.partition),
         ));
@@ -2298,8 +2260,6 @@ impl RemoteDatabase {
                 concurrent_failure.clone(),
                 WorkerDiagnostics {
                     timeout: config.timeout,
-                    write_profile_limit: config.write_profile_limit,
-                    write_profile: write_profile.clone(),
                     write_timeline: write_timeline.clone(),
                     first_failure: first_failure.clone(),
                     partition,
@@ -2511,7 +2471,6 @@ impl RemoteDatabase {
             reads,
             read_cache,
             controller_end,
-            write_profile,
             write_timeline,
             live_pool,
             live_metrics,
@@ -2750,11 +2709,6 @@ impl RemoteDatabase {
         refill: bool,
     ) -> Result<Option<Bytes>, LocalDbError> {
         self.ensure_healthy()?;
-        // Relaxed: diagnostic time only, never publication authority. The
-        // finite read-profile gate keeps an unarmed or spent sample at one
-        // relaxed load, with no clock and no shared read-modify-write.
-        let timing = self.reader.profile_timing();
-        let resolve_started = timing.then(Instant::now);
         let reduced = self.core.table.ks_desc(ks).reduce_key(key);
         let mut stamp = LevelStamp::new();
         let resolved = self.core.table.resolve_value_stamped(
@@ -2763,21 +2717,10 @@ impl RemoteDatabase {
             cut,
             refill.then_some(&mut stamp),
         )?;
-        if let Some(started) = resolve_started {
-            self.core
-                .read_resolve_ns
-                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-        }
         let Some(resolved) = resolved else {
             return Ok(None);
         };
-        let fetch_started = timing.then(Instant::now);
         let value = self.read_value(ks, key, reduced, cut, resolved, refill.then_some(&stamp));
-        if let Some(started) = fetch_started {
-            self.core
-                .value_read_ns
-                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-        }
         self.ensure_healthy()?;
         value
     }
@@ -2793,15 +2736,8 @@ impl RemoteDatabase {
         cut: BatchVersion,
     ) -> Result<bool, LocalDbError> {
         self.ensure_healthy()?;
-        // Relaxed: diagnostic time only, and only while the read profile is armed.
-        let started = self.reader.profile_timing().then(Instant::now);
         let reduced = self.core.table.ks_desc(ks).reduce_key(key);
         let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
-        if let Some(started) = started {
-            self.core
-                .read_resolve_ns
-                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-        }
         let Some(resolved) = resolved else {
             return Ok(false);
         };
@@ -2846,10 +2782,9 @@ impl RemoteDatabase {
         ks: KeySpace,
         keys: &[K],
         cut: BatchVersion,
-        trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, cut, trace, refill)
+        self.get_many_with(ks, keys, cut, refill)
     }
 
     /// The batch read of the Sui adapter at the live cut: the keys are resolved
@@ -2864,9 +2799,8 @@ impl RemoteDatabase {
         &self,
         ks: KeySpace,
         keys: &[K],
-        trace: Option<&pending_read::ReadTraceCallGuard>,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true)
+        self.get_many_with(ks, keys, self.core.table.live_cut(), true)
     }
 
     /// Both batch reads. A failed owner page is re-read through the scalar path
@@ -2878,14 +2812,10 @@ impl RemoteDatabase {
         ks: KeySpace,
         keys: &[K],
         cut: BatchVersion,
-        trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
         /// Rows one `ValueReader::read_many` call may hold.
         const PAGE_KEYS: usize = 256;
-        if let Some(trace) = trace {
-            trace.event("index_resolution_started");
-        }
         self.ensure_healthy()?;
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -2893,9 +2823,6 @@ impl RemoteDatabase {
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
         let mut results = Vec::with_capacity(keys.len());
-        // Relaxed: page diagnostic time only, and only while the read profile is
-        // armed; one relaxed load per page otherwise.
-        let timing = self.reader.profile_timing();
         // Owners whose read deadline passed in this call: they are not waited
         // for again, so one dead owner costs one timeout per call.
         let mut late: Vec<usize> = Vec::new();
@@ -2911,7 +2838,6 @@ impl RemoteDatabase {
             )
         };
         for page in keys.chunks(PAGE_KEYS) {
-            let resolve_started = timing.then(Instant::now);
             // Allocated on the first position of the page: a page answered
             // entirely from resident values and empty cells touches no owner,
             // and pre-sizing these two vectors would allocate for nothing.
@@ -2976,11 +2902,6 @@ impl RemoteDatabase {
                     Err(error) => results.push(Err(error)),
                 }
             }
-            if let Some(started) = resolve_started {
-                self.core
-                    .read_resolve_ns
-                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-            }
             let waits_on_late = |position: VersionPosition| {
                 self.reader
                     .owner_to_fetch(ks, position, descriptor.need_check_index_key())
@@ -3004,10 +2925,6 @@ impl RemoteDatabase {
             if rows.is_empty() {
                 continue;
             }
-            if let Some(trace) = trace {
-                trace.event("value_fetch_started");
-            }
-            let fetch_started = timing.then(Instant::now);
             // The page is one group. A deadline replaces it with smaller ones
             // (`after_deadline`); only then `split` allocates.
             let mut next = Some(PageRows {
@@ -3072,11 +2989,6 @@ impl RemoteDatabase {
                         }
                     }
                 }
-            }
-            if let Some(started) = fetch_started {
-                self.core
-                    .value_read_ns
-                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
             }
         }
         self.ensure_healthy()?;
@@ -3485,22 +3397,6 @@ fn endpoint_map<T: Send, R: Send>(
 }
 
 type Reply<T> = mpsc::SyncSender<Result<T, LocalDbError>>;
-fn capture_write_profile(
-    shared: &Mutex<WriteProfileSnapshot>,
-    profile: super::tcp::ConnectionProfile,
-) {
-    let mut snapshot = shared.lock();
-    snapshot.profile.add(profile);
-    snapshot.captured_connections += 1;
-}
-fn record_write_profile_error(shared: &Mutex<WriteProfileSnapshot>, activation: bool) {
-    let mut snapshot = shared.lock();
-    if activation {
-        snapshot.profile_activation_errors += 1;
-    } else {
-        snapshot.profile_capture_errors += 1;
-    }
-}
 type Pending<T> = mpsc::Receiver<Result<T, LocalDbError>>;
 /// The owner drain lanes of one database: one control handle per owner worker,
 /// in dense stream order. The snapshot pass drains through it, once per real
@@ -3539,9 +3435,7 @@ impl StreamControls {
 enum Command {
     QueueReady,
     Seal(u64, Reply<()>),
-    ArmProfile(usize, Reply<()>),
     OwnerTimelineArm(usize, Reply<()>),
-    FinishProfile(Reply<()>),
     Control(Box<dyn FnOnce(&mut Client) + Send>),
     DrainTo(BatchVersion, Reply<()>),
 }
@@ -3707,23 +3601,6 @@ fn hand_off(reply: GroupCompletion, receipts: Receipts) -> Result<(), super::tcp
     }
 }
 
-/// Settles the leased route before a worker-initiated control exchange (the
-/// write-profile arm and capture): drains the frames in flight and the pending
-/// adoption, then releases their receipts in frame order. Commands use
-/// `prepare_leased_command` for the same step.
-fn settle_leased_for_control(
-    client: &mut Client,
-    released: &mut Vec<(u64, Receipts)>,
-    write_timeline: &WriteTimeline,
-) -> Result<(), super::tcp::TcpError> {
-    if !client.live_nvme_configured() {
-        return Ok(());
-    }
-    client.wait_leased_control(released, Some(write_timeline))?;
-    let members = client.drain_released_members();
-    release_leased_replies(released, members, write_timeline)
-}
-
 /// The first unresolved leased version of one owner: the oldest frame in
 /// flight, else the frame deferred before submission. A transport failure
 /// leaves the outcome of every such frame unknown, so a failure record names
@@ -3802,8 +3679,6 @@ impl SubmitSeam {
 
 struct WorkerDiagnostics {
     timeout: Duration,
-    write_profile_limit: usize,
-    write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     write_timeline: Arc<WriteTimeline>,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
     partition: u32,
@@ -3855,7 +3730,7 @@ impl ClientWorker {
         }
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
-        match self.queue.ready(owner_sequence, sequence, batch, false) {
+        match self.queue.ready(owner_sequence, sequence, batch) {
             Some(tidehunter_sync_core::wake::WaitAt::Thread) => self
                 .sender
                 .as_ref()
@@ -3905,16 +3780,6 @@ impl ClientWorker {
             }
         }
         Ok(receiver)
-    }
-    fn arm_profile(&self, limit: usize) -> Result<(), LocalDbError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.send(Command::ArmProfile(limit, tx))?;
-        receive(rx)
-    }
-    fn finish_profile(&self) -> Result<(), LocalDbError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.send(Command::FinishProfile(tx))?;
-        receive(rx)
     }
     fn seal(&self, epoch: u64) -> Result<Pending<()>, LocalDbError> {
         let (tx, rx) = mpsc::sync_channel(1);

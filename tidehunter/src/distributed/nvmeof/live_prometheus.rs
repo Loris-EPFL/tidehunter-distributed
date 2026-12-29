@@ -552,36 +552,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "Successful leased block writes including skips: submission return to local CQE harvest; includes worker wake delay; not device time; excludes failed writes and drain",
     );
     stage!(
-        "leased_put_admission",
-        leased_put_admission_ns,
-        leased_put_admission_samples,
-        "Sampled leased put caller admission: write entry to the window READY (validation, credit reservation, allocation, slot encode)",
-    );
-    stage!(
-        "leased_put_encode",
-        leased_put_encode_ns,
-        leased_put_encode_samples,
-        "Sampled leased put frame encode and copy: the leased group build",
-    );
-    stage!(
-        "leased_put_submit",
-        leased_put_submit_ns,
-        leased_put_submit_samples,
-        "Sampled leased put WAL append submission: build complete to submission return (lease or extent step, receipts, io_uring submit)",
-    );
-    stage!(
-        "leased_put_completion",
-        leased_put_completion_ns,
-        leased_put_completion_samples,
-        "Sampled leased put owner completion: its frame's submission return to the local CQE harvest",
-    );
-    stage!(
-        "leased_put_ack",
-        leased_put_ack_ns,
-        leased_put_ack_samples,
-        "Sampled leased put caller acknowledgement at return after publication",
-    );
-    stage!(
         "extent_switch",
         extent_switch_ns,
         extent_switch_samples,

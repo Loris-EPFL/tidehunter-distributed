@@ -22,10 +22,8 @@ pub(crate) enum HeadStop {
 
 struct OwnerEntry {
     state: AtomicU64,
-    /// The sequence, the batch and whether the put that queued it carries an
-    /// armed stage sample. The sample rides the handoff so the frame that ends
-    /// up carrying the batch is the cohort of that put.
-    batch: Mutex<Option<(u64, Arc<CompleteBatch>, bool)>>,
+    /// The sequence and the batch, from READY until the worker takes them.
+    batch: Mutex<Option<(u64, Arc<CompleteBatch>)>>,
 }
 
 /// One worker consumes this bounded ring; callers reserve while holding the
@@ -153,12 +151,11 @@ impl OwnerQueue {
         owner_sequence: u64,
         sequence: u64,
         batch: impl Into<Arc<CompleteBatch>>,
-        sampled: bool,
     ) -> Option<WaitAt> {
         // Converted before the entry lock: an owned batch allocates here.
         let batch = batch.into();
         let entry = self.entry(owner_sequence);
-        *entry.batch.lock() = Some((sequence, batch, sampled));
+        *entry.batch.lock() = Some((sequence, batch));
         // Batch handoff: the batch mutex orders the payload, and the SeqCst
         // READY store followed by the claim is the producer's Dekker half.
         entry
@@ -171,7 +168,7 @@ impl OwnerQueue {
     pub(crate) fn take_ready(
         &self,
         fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
+    ) -> Option<(u64, Arc<CompleteBatch>)> {
         self.take_ready_before(u64::MAX, fits)
     }
 
@@ -179,7 +176,7 @@ impl OwnerQueue {
         &self,
         before_owner_seq: u64,
         mut fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
+    ) -> Option<(u64, Arc<CompleteBatch>)> {
         // Only this owner worker changes head. Acquire also supports park's
         // independent diagnostic/readiness observation without stale data.
         let head = self.head.load(Ordering::Acquire);
@@ -192,7 +189,7 @@ impl OwnerQueue {
             return None;
         }
         let mut batch = entry.batch.lock();
-        if !batch.as_ref().is_some_and(|(_, batch, _)| fits(batch)) {
+        if !batch.as_ref().is_some_and(|(_, batch)| fits(batch)) {
             return None;
         }
         let batch = batch.take();
@@ -298,7 +295,7 @@ impl OwnerQueue {
             let state = entry.state.load(Ordering::Acquire);
             if state == ((owner_sequence << 2) | READY) {
                 let batch = entry.batch.lock();
-                let (sequence, batch, _) = batch.as_ref().expect("READY owns a complete batch");
+                let (sequence, batch) = batch.as_ref().expect("READY owns a complete batch");
                 ready.push((owner_sequence, *sequence, batch.mutations().len()));
             }
         }

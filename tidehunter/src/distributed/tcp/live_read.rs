@@ -16,7 +16,6 @@ use crate::distributed::nvmeof::live_metrics::{
 use crate::distributed::nvmeof::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LivePoolAcquisition};
 use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
-use crate::distributed::remote_db::ReadTraceChild;
 use crate::distributed::tcp::live_wire::{LiveArchiveEntry, LiveArchiveShard};
 use crate::distributed::types::PhysicalValueAddress;
 use connect::{ConnectError, connect_budget, failed, failed_io, pool_deadline};
@@ -249,7 +248,6 @@ enum PinReady {
 struct InFlightRequest {
     positions: Vec<PhysicalValueAddress>,
     deadline: Instant,
-    trace: Option<ReadTraceChild>,
     waiting_pool: bool,
     waiting_pins: bool,
     connect_since: Option<Instant>,
@@ -269,7 +267,6 @@ impl InFlightRequest {
         Self {
             positions: vec![position],
             deadline,
-            trace: None,
             waiting_pool: false,
             waiting_pins: false,
             connect_since: None,
@@ -1230,9 +1227,6 @@ impl LiveReadCache {
         if let Some(counters) = &client.live_counters {
             counters.record_grant_miss();
             counters.record_metadata_request();
-        }
-        if let Some(trace) = &state.trace {
-            trace.event("live_resolve_started");
         }
         let (location, mut lease) = if Self::synthetic_pin(client) {
             match self.acquire_synthetic_pin(

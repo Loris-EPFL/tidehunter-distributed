@@ -561,8 +561,6 @@ struct Slot {
     /// When the page write that covered a sampled frame's last byte was
     /// submitted. Emitted with its completion, which has the timeline.
     io_submitted: Option<Instant>,
-    /// The frame carries a sampled put, so its completion is that put's stage.
-    sampled: bool,
     frame_len: usize,
     /// Exact encoded length before block rounding, for the padding evidence of
     /// this frame's release. Zero on a skip slot.
@@ -3163,7 +3161,7 @@ impl super::Client {
         owner: u32,
     ) -> Result<Vec<super::DurableBatch>, super::TcpError> {
         let LeasedSubmit::Submitted(id) =
-            self.submit_leased_group(epoch, batches, timeline, owner, true, false)?
+            self.submit_leased_group(epoch, batches, timeline, owner, true)?
         else {
             return Err(super::TcpError::new("test group unexpectedly deferred"));
         };
@@ -3903,15 +3901,6 @@ impl super::Client {
                         ));
                         if let Some(counters) = &self.live_counters {
                             counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
-                            if slot.sampled {
-                                // The sampled put's own completion wait: the
-                                // same span, restricted to the sampled cohort.
-                                counters.record_timing(
-                                    LiveTimingStage::LeasedPutCompletion,
-                                    elapsed,
-                                    1,
-                                );
-                            }
                         }
                         if let Some(timeline) = timeline {
                             complete_live_io(timeline, slot);
@@ -3990,11 +3979,6 @@ impl super::Client {
             ));
             if let Some(counters) = &self.live_counters {
                 counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
-                if slot.sampled {
-                    // The sampled put's own completion wait: the same span as
-                    // `leased_write`, but restricted to the sampled cohort.
-                    counters.record_timing(LiveTimingStage::LeasedPutCompletion, elapsed, 1);
-                }
             }
             let completed_id = slot.id;
             slot.completed = true;
@@ -4426,7 +4410,6 @@ impl super::Client {
             released: false,
             sample: None,
             io_submitted: None,
-            sampled: false,
             frame_len: 0,
             encoded_len: 0,
             payload_bytes: 0,
@@ -4578,9 +4561,6 @@ impl super::Client {
         Ok(())
     }
 
-    /// `sampled` is the stage token of the put whose batch this group carries
-    /// (see `GroupCompletion::sampled`): the frame is that put's cohort, so its
-    /// encode, submit and completion are recorded only when it is set.
     pub(crate) fn submit_leased_group(
         &mut self,
         epoch: u64,
@@ -4588,11 +4568,9 @@ impl super::Client {
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
-        sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
         let batches = batches.into_frame_batches();
-        let result =
-            self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty, sampled);
+        let result = self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty);
         if result.is_err() {
             self.live_write_failed = true;
             // A control step hands its group back; any other refusal is about
@@ -4663,7 +4641,6 @@ impl super::Client {
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
-        sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
         use crate::distributed::frame;
         use crate::distributed::group::LiveFrame;
@@ -4696,15 +4673,11 @@ impl super::Client {
         let last_framed = batches
             .last()
             .map(|batch| (epoch, batch.version().sequence));
-        // The build, encode, submit and completion of this frame are the
-        // sampled put's stages when the token rode in with its batch: statistics
-        // only, never a data-path decision.
-        let build_started = (timeline.enabled() || sampled).then(Instant::now);
+        let build_started = timeline.enabled().then(Instant::now);
         // Keep ownership of immutable members, but encode only in the queue buffer.
         let group = LiveFrame::new(batches, self.expected.group_limits)
             .map_err(super::TcpError::component)?;
         let frame_len = group.len();
-        let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
         if frame_len as u64 > self.expected.fragment_bytes {
             return Err(super::TcpError::new("leased frame exceeds the fragment"));
@@ -4724,10 +4697,6 @@ impl super::Client {
         {
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
-        // A sampled put records this frame's encode and submit once, at this
-        // successful submission. The submit stage starts where the build ended;
-        // the copy into the page is its encode and is subtracted from it.
-        let submit_started = sampled.then(|| build_completed.unwrap_or_else(Instant::now));
         // Deferred attempts do not consume timeline membership or group capacity.
         let sample =
             timeline.live_group(owner, group.batches().iter().map(|batch| batch.version()));
@@ -4985,7 +4954,6 @@ impl super::Client {
             .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
         self.live_leased.next_flight_id = id;
         timeline.live_group_event(sample, Stage::LiveIoStarted);
-        let copy_started = sampled.then(Instant::now);
         self.live_leased.framed = last_framed;
         let frame_crc = self.live_leased.packed.append(cursor, &group, &stream)?;
         timeline.live_group_event(sample, Stage::LiveFrameEncoded);
@@ -5002,7 +4970,6 @@ impl super::Client {
             .ok_or_else(|| super::TcpError::new("lease missing"))?
             .prefixes
             .push_back(prefix);
-        let copy_ns = copy_started.map_or(0, super::elapsed_ns);
         let current = self
             .live_leased
             .current
@@ -5044,7 +5011,6 @@ impl super::Client {
             released: false,
             sample,
             io_submitted: None,
-            sampled,
             frame_len,
             encoded_len: frame_encoded_len,
             payload_bytes: frame_payload_bytes,
@@ -5136,18 +5102,6 @@ impl super::Client {
             if let Some(slot) = self.live_leased.slots.back_mut() {
                 slot.token = current.lease.extent.token;
             }
-        }
-        if let (Some(started), Some(counters)) = (submit_started, self.live_counters.as_ref()) {
-            counters.record_timing(
-                LiveTimingStage::LeasedPutEncode,
-                build_ns.unwrap_or(0).saturating_add(copy_ns),
-                1,
-            );
-            counters.record_timing(
-                LiveTimingStage::LeasedPutSubmit,
-                super::elapsed_ns(started).saturating_sub(copy_ns),
-                1,
-            );
         }
         Ok(LeasedSubmit::Submitted(id))
     }

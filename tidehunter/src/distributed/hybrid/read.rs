@@ -183,15 +183,6 @@ pub(crate) struct ValueReader {
 }
 
 impl ValueReader {
-    /// True while the finite read profile still selects reads.
-    ///
-    /// A caller that times its own read gates its clocks and counters on this,
-    /// so an unarmed or exhausted sample costs one relaxed load per read. The
-    /// gate is the one the read stage timers use.
-    pub(crate) fn profile_timing(&self) -> bool {
-        self.lanes.profile_timing()
-    }
-
     pub(crate) fn new(
         lanes: Arc<ReadService>,
         cache: Arc<ReadCache>,
@@ -507,8 +498,7 @@ impl ValueReader {
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
         let mut frames = self
-            .lanes
-            .read_member_before(node, &address, deadline, None)?;
+            .lanes.read_member_before(node, &address, deadline)?;
         frames
             .pop()
             .ok_or_else(|| LocalDbError::new("direct member read returned no value"))

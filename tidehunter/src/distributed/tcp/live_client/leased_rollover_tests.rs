@@ -14,8 +14,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
             let mut batches: crate::distributed::group::FrameBatches =
                 smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
             loop {
-                match client
-                    .submit_leased_group(1, batches, &timeline, 2, true, false)
+                match client.submit_leased_group(1, batches, &timeline, 2, true)
                     .unwrap()
                 {
                     LeasedSubmit::Submitted(_) => break,
@@ -136,8 +135,7 @@ fn per_owner_rebind_route_names_the_opened_member() {
         let mut batches: crate::distributed::group::FrameBatches =
             smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
         loop {
-            match client
-                .submit_leased_group(1, batches, &timeline, 2, true, false)
+            match client.submit_leased_group(1, batches, &timeline, 2, true)
                 .unwrap()
             {
                 LeasedSubmit::Submitted(_) => break,

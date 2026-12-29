@@ -2,6 +2,7 @@ use super::*;
 
 use crate::distributed::codec::Mutation;
 use crate::distributed::tcp::live_client::leased_tests::Fixture;
+use crate::distributed::tcp::live_wire::ReplayCursor;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::KeySpace;
@@ -403,23 +404,17 @@ fn replay_page_barrier_names_the_flush_barrier_timeout() {
 /// Fix 2: the page control of a sealed epoch completes while a stream request
 /// of the serving epoch holds an append ticket. The page must not wait for
 /// stream work; its own bytes are immutable and the gate orders lifecycle
-/// changes. The reply is asserted at the owner (a `ReplayPageStart` event
-/// followed by its `ControlReplied`), not by the client call: the call also
-/// releases the page's epoch pin, a lifecycle control that stays ordered
-/// behind the parked stream request.
+/// changes. The reply is read as the raw response, not through
+/// `replay_live_wal_page`: that call also releases the page's epoch pin, a
+/// lifecycle control that stays ordered behind the parked stream request.
 #[test]
 fn replay_page_completes_while_a_stream_request_is_active() {
-    use crate::distributed::owner_events::{self, OwnerEventKind};
-    let _capture = owner_events::OWNER_EVENTS_TEST_LOCK.lock();
-    owner_events::enable(65_536);
     let source = PageSource::new(PARTITION_COMPLETES);
-    let prior = tempdir::TempDir::new("replay-owner-events").unwrap();
-    // Start from an empty capture: `dropped` then counts only this test.
-    owner_events::drain_json(&prior.path().join("prior-owner-events.json")).unwrap();
-    // Both readers connect before a stream request holds its append ticket: a
+    // All readers connect before a stream request holds its append ticket: a
     // Status handshake is an exclusive control and waits for stream work.
     let mut prover = source.client();
     let mut page_reader = source.client();
+    let mut after_release = source.client();
     let (stream_entered, stream_resume) = source.fixture.node.control.pause_next_stream_request();
     let poll = std::thread::spawn(move || {
         prover.request(Request::DurableProgress {
@@ -434,58 +429,26 @@ fn replay_page_completes_while_a_stream_request_is_active() {
         stream_entered.recv_timeout(PROGRESS_CAP).is_ok(),
         "the progress poll never took its append ticket"
     );
-    let (before, dropped) = owner_events::snapshot();
-    assert_eq!(
-        dropped, 0,
-        "the owner event capture dropped {dropped} events"
-    );
-    let before = before.len();
-    page_reader.reactor.control_cap = Some(WAIT_CAP);
-    let through = source.through;
-    let page = std::thread::spawn(move || page_reader.replay_live_wal_page(2, 1, 0, 1, through));
-    // Follow observed progress: the owner starts the page control and replies
-    // to it while the progress poll still holds its append ticket.
-    let replied_by = Instant::now() + PROGRESS_CAP;
-    let page_id = loop {
-        let (events, dropped) = owner_events::snapshot();
-        assert_eq!(
-            dropped, 0,
-            "the owner event capture dropped {dropped} events"
-        );
-        let started = events[before..]
-            .iter()
-            .find(|event| {
-                event.partition == PARTITION_COMPLETES
-                    && event.kind == OwnerEventKind::ReplayPageStart
-            })
-            .map(|event| event.a);
-        if let Some(id) = started
-            && events[before..].iter().any(|event| {
-                event.partition == PARTITION_COMPLETES
-                    && event.kind == OwnerEventKind::ControlReplied
-                    && event.a == id
-            })
-        {
-            break id;
-        }
-        assert!(
-            Instant::now() < replied_by,
-            "the owner did not reply to a sealed-epoch page while a stream request was active"
-        );
-        std::thread::yield_now();
-    };
+    // The owner starts the page control and replies to it while the progress
+    // poll still holds its append ticket.
+    page_reader.reactor.control_cap = Some(PROGRESS_CAP);
+    let reply = page_reader.request(Request::ReplayLiveWal {
+        authority_epoch: 2,
+        source_epoch: 1,
+        from: ReplayCursor::at(0),
+        limit: 1,
+        require_end: source.through,
+    });
     assert!(
-        page_id != 0,
-        "the page reply is recorded under a request id"
+        matches!(reply, Ok(Response::LiveRecovery(_))),
+        "the owner did not answer a sealed-epoch page while a stream request was active"
     );
-    // Release the stream request: the page's epoch pin release was ordered
-    // behind it and the call now returns the page it read.
     stream_resume
         .send(())
         .expect("the paused progress poll is live");
-    let page = page
-        .join()
-        .expect("the page thread panicked")
+    after_release.reactor.control_cap = Some(WAIT_CAP);
+    let page = after_release
+        .replay_live_wal_page(2, 1, 0, 1, source.through)
         .expect("the page completes after the stream request resumes");
     assert_eq!(
         page.batches.len(),

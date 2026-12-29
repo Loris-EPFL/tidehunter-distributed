@@ -473,7 +473,7 @@ impl NodeInventory {
                 .map_err(TcpError::component)?;
             inventory
                 .released(|| {
-                    super::retirement::finish_tombstones(target, &log, &pending_entries, |_| {})
+                    super::retirement::finish_tombstones(target, &log, &pending_entries)
                 })
                 .map_err(TcpError::component)?;
             inventory

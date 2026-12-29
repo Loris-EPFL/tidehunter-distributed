@@ -139,7 +139,6 @@ impl PartitionLog {
         authority: RequestAuthority,
     ) -> Result<(LiveWriteExtent, LeaseProfile), StorageError> {
         self.lease_live_extent_impl(authority, None, false, None)
-            .map(|(extent, profile, _)| (extent, profile))
     }
 
     pub fn prelease_live_extent(
@@ -148,7 +147,6 @@ impl PartitionLog {
         after: [u8; 16],
     ) -> Result<(LiveWriteExtent, LeaseProfile), StorageError> {
         self.lease_live_extent_impl(authority, Some(after), false, None)
-            .map(|(extent, profile, _)| (extent, profile))
     }
 
     /// Barrier covering everything appended: adopt, then persist.
@@ -665,24 +663,6 @@ impl PartitionLog {
         Ok(outcome)
     }
 
-    pub(crate) fn authorize_file_retirement(
-        &self,
-        proofs: &[RetireProof],
-        witness: &RetirementWitness,
-    ) -> Result<RetirementOutcome, StorageError> {
-        Ok(self
-            .authorize_file_retirement_recorded(proofs, witness)?
-            .outcome)
-    }
-
-    pub(crate) fn finish_file_retirement(&self) -> Result<Vec<PendingRetirement>, StorageError> {
-        Ok(self
-            .finish_file_retirement_outcomes()?
-            .into_iter()
-            .map(|(entry, _)| entry)
-            .collect())
-    }
-
     pub(crate) fn retire_sealed_stream_files(
         &self,
         proofs: &[RetireProof],
@@ -694,5 +674,13 @@ impl PartitionLog {
             return Ok(RetirementOutcome::Busy);
         };
         self.finish_sealed_retirement(reservation)
+    }
+
+    /// Durable seal and pending sets.
+    pub(crate) fn file_retirement_state(&self) -> (Vec<FileSeal>, Vec<PendingRetirement>) {
+        let root = self.state.lock().wal_root.clone();
+        root.map_or_else(Default::default, |root| {
+            (root.sealed_files.clone(), root.cleanup_pending.clone())
+        })
     }
 }

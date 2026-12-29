@@ -37,9 +37,6 @@ const WAKE_USER_DATA: u64 = u64::MAX;
 /// Reserved user data of the poll-remove request issued when the wake is
 /// released or the queue shuts down.
 const WAKE_CANCEL_USER_DATA: u64 = u64::MAX - 1;
-// Assigned lazily only to queues carrying a sampled read.
-static NEXT_TRACE_QUEUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 #[derive(Debug)]
 pub enum LiveIoError {
     Invalid(&'static str),
@@ -417,7 +414,6 @@ struct Request {
     error: Option<LiveIoError>,
     failed_fd: Option<RawFd>,
     charge: usize,
-    trace: Option<crate::distributed::remote_db::ReadTraceChild>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -474,7 +470,6 @@ pub struct LiveIo {
     requests: HashMap<u64, Request, PositionHashBuilder>,
     queued: VecDeque<u64>,
     next_token: u64,
-    trace_queue: Option<u64>,
     closed: bool,
     shutdown_at: Option<Instant>,
     fatal_at: Option<Instant>,
@@ -633,7 +628,6 @@ impl LiveIo {
             requests: HashMap::with_capacity_and_hasher(max_inflight_slots, PositionHashBuilder),
             queued: VecDeque::with_capacity(max_inflight_slots),
             next_token: 1,
-            trace_queue: None,
             closed: false,
             shutdown_at: None,
             fatal_at: None,
@@ -1003,9 +997,8 @@ impl LiveIo {
         plan: ReadPlan,
         deadline: Instant,
         now: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, now, trace, false)
+        self.submit_planned(id, plan, deadline, now, false)
     }
 
     /// Submit every queued SQE and wait up to `timeout` for `wait_nr`
@@ -1058,7 +1051,6 @@ impl LiveIo {
         slot: NamespaceSlot,
         plan: ReadPlan,
         deadline: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         if !self
             .attached
@@ -1067,21 +1059,20 @@ impl LiveIo {
         {
             return Err(LiveIoError::Invalid("invalid namespace slot"));
         }
-        self.submit_planned(id, plan, deadline, Instant::now(), trace, true)
+        self.submit_planned(id, plan, deadline, Instant::now(), true)
     }
 
     /// Submit now for an ordinary lane, or enqueue the SQEs for a deferred
     /// lane-worker batch without entering the kernel.
     #[cfg(test)]
-    pub(crate) fn submit_planned_reads_traced_or_deferred(
+    pub(crate) fn submit_planned_reads_or_deferred(
         &mut self,
         id: u64,
         plan: ReadPlan,
         deadline: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
         defer: bool,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), trace, !defer)
+        self.submit_planned(id, plan, deadline, Instant::now(), !defer)
     }
 
     fn submit_planned(
@@ -1090,10 +1081,9 @@ impl LiveIo {
         plan: ReadPlan,
         deadline: Instant,
         now: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
         submit_now: bool,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let outcome = self.submit(id, plan.reads, None, deadline, now, trace)?;
+        let outcome = self.submit(id, plan.reads, None, deadline, now)?;
         if submit_now && outcome == LiveSubmitOutcome::Submitted {
             // Start the I/O now: a lane keeps several requests in flight and
             // must not wait for its next progress call to submit. A deferred
@@ -1607,7 +1597,6 @@ impl LiveIo {
             Some(WriteData::Owned(buffer)),
             deadline,
             Instant::now(),
-            None,
         )
     }
     fn submit(
@@ -1617,7 +1606,6 @@ impl LiveIo {
         mut data: Option<WriteData<'_>>,
         deadline: Instant,
         now: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         if self.closed || self.fatal_at.is_some() {
             return Err(LiveIoError::Invalid("queue closed"));
@@ -1771,20 +1759,6 @@ impl LiveIo {
             self.unstage(&entries);
             return Ok(LiveSubmitOutcome::Full);
         }
-        if let Some(trace) = trace
-            && self.trace_queue.is_none()
-        {
-            self.trace_queue = NEXT_TRACE_QUEUE
-                .fetch_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |value| value.checked_add(1),
-                )
-                .ok();
-            if self.trace_queue.is_none() {
-                trace.event("live_io_queue_id_exhausted");
-            }
-        }
         // Test-only: an accepted request can be made already overdue at
         // insertion, so its CQE is observed past the deadline, with no sleep.
         #[cfg(test)]
@@ -1809,7 +1783,6 @@ impl LiveIo {
                 error: None,
                 failed_fd: None,
                 charge,
-                trace: trace.cloned(),
             },
         );
         self.used_bytes += charge;
@@ -1950,14 +1923,6 @@ impl LiveIo {
                     .get(&op.request)
                     .is_some_and(|request| request.flush),
             );
-            if let (Some(trace), Some(queue)) = (
-                self.requests
-                    .get(&op.request)
-                    .and_then(|r| r.trace.as_ref()),
-                self.trace_queue,
-            ) {
-                trace.event_io("live_io_sqe_submitted", queue, token);
-            }
         }
         self.stats.submit_ns += elapsed.as_nanos();
         if requests != 0 {
@@ -2073,9 +2038,6 @@ impl LiveIo {
                 eprintln!("live io: operation names missing request {request}");
                 std::process::abort()
             };
-            if let (Some(trace), Some(queue)) = (&req.trace, self.trace_queue) {
-                trace.event_io("live_io_cqe_observed", queue, user_data);
-            }
             #[cfg(test)]
             let result = if let Some((_, failed)) = self
                 .failed_write_requests
