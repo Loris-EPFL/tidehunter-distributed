@@ -48,7 +48,7 @@ impl super::Client {
         let Some(writer) = self.live_writer.as_mut() else {
             return Ok(());
         };
-        let completions = writer.io.shutdown().map_err(super::TcpError::component)?;
+        let completions = writer.io.shutdown();
         self.live_writer.take();
         if !completions.is_empty() {
             return Err(super::TcpError::new(

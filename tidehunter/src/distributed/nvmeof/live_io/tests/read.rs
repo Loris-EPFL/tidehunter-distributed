@@ -81,7 +81,7 @@ fn local_file_exact_write_and_ordered_ranged_reads() {
 
     assert_eq!(io.stats().merged_members, 2);
     assert_eq!(io.stats().read_sqes_saved, 2);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 /// A read whose SQEs were accepted and whose CQE reports success is a
@@ -108,7 +108,7 @@ fn a_successful_read_observed_after_its_deadline_is_still_success() {
     };
     assert_eq!(&records.pop().unwrap()[..], &data[10..30]);
     assert_eq!(io.stats().timeouts, 0, "a late success is not a timeout");
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn member_slice_pins_its_block_until_every_slice_drops_then_recycles() {
     let again = read_member(&mut io, 3, 20, 4);
     assert_eq!(&again[..], &first[20..24]);
     assert_eq!(io.allocated_bytes, 4096 + 4095);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn blocks_returned_together_never_queue_more_bytes_than_the_budget() {
     assert_eq!(io.lane.queued_bytes.load(Ordering::Relaxed), 0);
     assert_eq!(io.pool.len(), 2);
     assert!(io.allocated_bytes <= 2 * block);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn retained_slices_neither_starve_the_queue_nor_dangle_after_it_drops() {
         .map(|n| read_member(&mut io, 10 + n, n * 4, 4))
         .collect();
     assert_eq!(io.allocated_bytes, 0);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
     drop(io);
     for (n, slice) in retained.iter().enumerate() {
         assert_eq!(&slice[..], &data[n * 4..n * 4 + 4]);
@@ -215,7 +215,7 @@ fn requests_run_in_flight_together_and_complete_independently() {
     let patience = Instant::now() + Duration::from_secs(10);
     while done.len() < 3 {
         assert!(Instant::now() < patience, "reads did not retire");
-        done.extend(io.progress().unwrap());
+        done.extend(io.progress());
     }
     done.sort_by_key(|c| c.id);
     let expected = [&first[..8], &second[..8], &first[100..108]];
@@ -251,7 +251,7 @@ fn truncated_local_file_short_read_retires_without_retry() {
     assert_eq!(stats.submissions, 1);
     assert_eq!(stats.completions, 1);
     assert_eq!(stats.errors, 1);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -271,7 +271,7 @@ fn failed_partial_preparation_restores_buffer_capacity() {
     ));
     assert_eq!(io.stats().submissions, 1);
     assert_eq!(io.stats().completions, 1);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]

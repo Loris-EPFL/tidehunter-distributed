@@ -33,7 +33,7 @@ fn direct_read_ring_reads_two_namespaces_in_one_submit_and_wait() {
         ring.submit_and_wait_reads(2, PROGRESS_CAP).unwrap(),
         "both members complete in one wait"
     );
-    let completions = ring.progress().unwrap();
+    let completions = ring.progress();
     assert_eq!(completions.len(), 1, "one request completion");
     let done = &completions[0];
     assert_eq!(done.id, 7);
@@ -48,7 +48,7 @@ fn direct_read_ring_reads_two_namespaces_in_one_submit_and_wait() {
         1,
         "one submit-and-wait enter submitted both SQEs"
     );
-    ring.shutdown().unwrap();
+    ring.shutdown();
 }
 
 /// A direct request spanning two files reports the descriptor whose CQE
@@ -81,7 +81,7 @@ fn direct_read_completion_names_the_failed_descriptor() {
     ring.submit_planned_direct(9, plan, deadline, Instant::now())
         .unwrap();
     let _ = ring.submit_and_wait_reads(2, PROGRESS_CAP);
-    let completions = ring.progress().unwrap();
+    let completions = ring.progress();
     let completion = completions.first().expect("the request completes");
     assert!(
         completion.result.is_err(),
@@ -94,7 +94,7 @@ fn direct_read_completion_names_the_failed_descriptor() {
     );
     drop(completions);
     drop(bad_file);
-    ring.shutdown().unwrap();
+    ring.shutdown();
 }
 
 /// Small idle blocks stay in the read ring cache, while a block larger than
@@ -116,7 +116,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     ring.submit_planned_direct(1, small, deadline, Instant::now())
         .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
-    let completions = ring.progress().unwrap();
+    let completions = ring.progress();
     let Ok(LiveIoResult::Reads(records)) = &completions[0].result else {
         panic!("expected reads");
     };
@@ -134,7 +134,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     ring.submit_planned_direct(2, large, deadline, Instant::now())
         .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
-    let completions = ring.progress().unwrap();
+    let completions = ring.progress();
     let Ok(LiveIoResult::Reads(records)) = &completions[0].result else {
         panic!("expected reads");
     };
@@ -155,7 +155,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
         "allocated bytes stay near the retained cap: {}",
         ring.allocated_bytes
     );
-    ring.shutdown().unwrap();
+    ring.shutdown();
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn direct_read_ring_retries_an_eagain_submit() {
     let mut completion = None;
     let wait_until = Instant::now() + Duration::from_secs(10);
     while completion.is_none() {
-        if let Some(done) = ring.progress().unwrap().pop() {
+        if let Some(done) = ring.progress().pop() {
             completion = Some(done);
             break;
         }
@@ -203,7 +203,7 @@ fn direct_read_ring_retries_an_eagain_submit() {
         panic!("EAGAIN retry must complete the read");
     };
     assert_eq!(records[0].as_ref(), &expected[..512]);
-    ring.shutdown().unwrap();
+    ring.shutdown();
 }
 
 /// A direct read uses the existing EIO page retry and returns the whole range.
@@ -229,7 +229,7 @@ fn direct_read_ring_retries_a_merged_range_after_eio() {
     let mut done = None;
     let wait_until = Instant::now() + Duration::from_secs(10);
     while done.is_none() {
-        let mut completions = ring.progress().unwrap();
+        let mut completions = ring.progress();
         if !completions.is_empty() {
             done = completions.pop();
             break;
@@ -245,5 +245,5 @@ fn direct_read_ring_retries_a_merged_range_after_eio() {
     };
     assert_eq!(records[0].as_ref(), &expected[..]);
     assert_eq!(ring.stats().read_eio_retries, 1);
-    ring.shutdown().unwrap();
+    ring.shutdown();
 }

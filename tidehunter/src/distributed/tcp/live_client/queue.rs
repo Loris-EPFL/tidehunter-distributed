@@ -4,11 +4,9 @@ impl LiveWriteQueue {
     /// The caller owns this detached queue, not the client mutex, while waiting.
     pub(crate) fn drain_failed(&mut self) -> Result<(), super::TcpError> {
         self.hooks.pause_drain()?;
-        let result = self.io.shutdown().map_err(super::TcpError::component);
-        if self.io.outstanding() == 0 {
-            self.publish_failed_counts();
-        }
-        result.map(|_| ())
+        self.io.shutdown();
+        self.publish_failed_counts();
+        Ok(())
     }
 
     pub(super) fn publish_failed_counts(&mut self) {
@@ -50,8 +48,8 @@ impl Drop for LiveWriteQueue {
     fn drop(&mut self) {
         // Direct Client drop also retains DMA to terminal retirement. Worker
         // failures detach first, so this never waits under their client mutex.
-        if self.io.outstanding() != 0 && self.io.shutdown().is_err() {
-            std::process::abort();
+        if self.io.outstanding() != 0 {
+            self.io.shutdown();
         }
         self.publish_failed_counts();
     }

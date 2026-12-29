@@ -197,7 +197,7 @@ fn merged_requests_use_exact_credit_and_cancel_only_after_retirement() {
     let mut done = Vec::new();
     for _ in 0..100 {
         io.wait(Duration::from_millis(100)).unwrap();
-        done.extend(io.progress().unwrap());
+        done.extend(io.progress());
         if done.len() == 2 {
             break;
         }
@@ -365,7 +365,7 @@ fn a_retained_read_is_never_overwritten_and_its_block_returns_after_the_drop() {
     assert_eq!(c.as_ptr(), a_ptr, "C did not reuse the returned block");
     assert_eq!(&c[..], &first[..64]);
     drop(c);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 /// A plan carries exactly the credit and the blocks that submission uses.
@@ -423,7 +423,7 @@ fn deferred_planned_reads_share_one_ring_enter() {
         before.enters,
         "deferred submissions made no kernel enter"
     );
-    let mut completed = io.progress().unwrap().len();
+    let mut completed = io.progress().len();
     let after = io.stats();
     assert_eq!(
         after.enters,
@@ -441,7 +441,7 @@ fn deferred_planned_reads_share_one_ring_enter() {
             Instant::now() < wait_deadline,
             "deferred reads did not retire"
         );
-        completed += io.progress().unwrap().len();
+        completed += io.progress().len();
         if completed < 2 {
             let _ = io.wait(Duration::from_millis(10)).unwrap();
         }
@@ -465,7 +465,7 @@ fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
                 "the local-file queue did not reach the expected state"
             );
             io.wait(Duration::from_millis(10)).unwrap();
-            let _ = io.progress().unwrap();
+            let _ = io.progress();
         }
     }
 
@@ -489,7 +489,7 @@ fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
         "the later success must clear the queue-level errno before the held batch is delivered"
     );
     io.release_held();
-    let completions = io.progress().unwrap();
+    let completions = io.progress();
     assert_eq!(
         completions.len(),
         2,

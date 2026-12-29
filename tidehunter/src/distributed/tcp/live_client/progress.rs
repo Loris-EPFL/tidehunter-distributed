@@ -213,7 +213,7 @@ impl super::Client {
             .as_ref()
             .map_or_else(|| writer.io.write_stats(), |accounting| accounting.before);
         self.live_leased.completions.clear();
-        let progress = writer.io.progress_into(&mut self.live_leased.completions);
+        writer.io.progress_into(&mut self.live_leased.completions);
         let after = writer.io.write_stats();
         // Publish a rewrite that spanned this pass now. The failed CQE of the
         // first pass delivers no completion, so a per-pass statistics delta
@@ -230,12 +230,6 @@ impl super::Client {
                     .saturating_sub(writer.write_eio_published.1),
             );
             writer.write_eio_published = (after.write_eio_retries, after.write_eio_exhausted);
-        }
-        if let Err(error) = progress {
-            let errno = writer.io.last_write_errno();
-            let lost = writer.pinned_controller_lost(&error);
-            self.record_write_failure(LiveWriteFailure::Failed);
-            return Err(resume::classify_io_error(error, errno, lost));
         }
         // Read once under the queue borrow: a lost controller is transient, a
         // rejected or short write is not. The controller probe is paid only

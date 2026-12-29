@@ -93,10 +93,7 @@ fn write_eio_is_rewritten_in_place() {
         (1, 0, 0, 0, 1, 0),
         "one rewrite, nothing exhausted, one completed operation"
     );
-    assert!(
-        io.progress().unwrap().is_empty(),
-        "the request completed once"
-    );
+    assert!(io.progress().is_empty(), "the request completed once");
     let stored = std::fs::read(dir.path().join("wal")).unwrap();
     assert_eq!(
         &stored[..4096],

@@ -65,7 +65,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
             LiveSubmitOutcome::Submitted
         );
         loop {
-            let mut completions = io.progress().unwrap();
+            let mut completions = io.progress();
             if let Some(completion) = completions.pop() {
                 assert!(matches!(completion.result, Ok(LiveIoResult::Written)));
                 break;
@@ -81,7 +81,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
         (2, 8192)
     );
     assert_eq!((counts.queue_samples, counts.cq_samples), (2, 2));
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
     let file = std::fs::File::open(path).unwrap();
     let mut bytes = [0u8; 8192];
     file.read_exact_at(&mut bytes, 0).unwrap();

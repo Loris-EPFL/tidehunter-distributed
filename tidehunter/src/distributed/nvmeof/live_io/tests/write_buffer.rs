@@ -139,7 +139,7 @@ fn write_pool_configuration_is_fixed_at_open() {
         io.configure_write_pool(2, 4096),
         Err(LiveIoError::Invalid(_))
     ));
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn write_pool_capacity_is_bounded_and_reports_full_without_blocking() {
     assert_eq!(io.write_pool.created_buffers(), 2);
     drop((second, third));
     assert_eq!(io.write_pool.free_buffers(), 2);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn owned_write_buffer_returns_to_the_pool_only_after_its_cqe() {
     let reused = io.write_buffer(4096).unwrap();
     assert_eq!(reused.as_ptr(), pointer, "the completed buffer is reused");
     drop(reused);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn failed_write_buffer_submission_returns_the_buffer_exactly_once() {
         Ok(LiveIoResult::Written)
     ));
     assert_eq!(io.write_pool.free_buffers(), 2);
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 #[test]
@@ -307,9 +307,9 @@ fn write_buffer_cannot_be_submitted_to_another_queue() {
         Ok(LiveIoResult::Written)
     ));
     assert_eq!(a.write_pool.free_buffers(), 1);
-    assert!(a.shutdown().unwrap().is_empty());
-    assert!(b.shutdown().unwrap().is_empty());
-    assert!(c.shutdown().unwrap().is_empty());
+    assert!(a.shutdown().is_empty());
+    assert!(b.shutdown().is_empty());
+    assert!(c.shutdown().is_empty());
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn shutdown_with_in_flight_write_buffers_waits_for_every_completion() {
         );
     }
     assert_eq!(io.write_pool.free_buffers(), 0);
-    let mut completed = io.shutdown().unwrap();
+    let mut completed = io.shutdown();
     completed.sort_by_key(|completion| completion.id);
     assert_eq!(completed.len(), 2, "shutdown drained both frames");
     assert!(

@@ -841,10 +841,7 @@ fn timeout_probe_escalates_to_a_fail_stop_when_the_queue_stalls() {
         );
         let writer = client.live_writer.as_mut().expect("a bound queue");
         let mut completions = Vec::new();
-        writer
-            .io
-            .progress_into(&mut completions)
-            .expect("the queue reaps the write");
+        writer.io.progress_into(&mut completions);
     }
     assert_eq!(
         client.leased_test_slots_len(),
