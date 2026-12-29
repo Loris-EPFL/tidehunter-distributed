@@ -216,7 +216,7 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
     }));
     let batch = fixture.batch(0);
     let id = match client
-        .submit_leased_group(1, vec![batch.clone()], true)
+        .submit_test_batches(1, vec![batch.clone()], true)
         .expect("the late namespace batch submits")
     {
         LeasedSubmit::Submitted(id) => id,
