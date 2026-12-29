@@ -17,6 +17,11 @@ use std::ops::{Deref, Range, RangeInclusive};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "experimental-distributed")]
+mod cell_range;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use cell_range::CellRangeError;
+
 pub(crate) const CELL_PREFIX_LENGTH: usize = 4; // in bytes
 pub(crate) const MAX_U32_PLUS_ONE: u64 = u32::MAX as u64 + 1;
 
@@ -629,61 +634,11 @@ impl KeySpaceDesc {
         (from_cell, to_cell)
     }
 
-    /// Checked form of [`Self::map_key_range_to_cell_range`] for untrusted
-    /// reduced keys: the same reduction and boundary math, without panics.
-    /// It does not order the endpoints; the caller rejects a reversed range.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn try_map_key_range_to_cell_range(
-        &self,
-        from_inclusive: &[u8],
-        to_inclusive: &[u8],
-    ) -> Result<(CellId, CellId), CellRangeError> {
-        let key_len = self
-            .index_key_size()
-            .ok_or(CellRangeError::VariableLength)?;
-        let prefix_len = match self.key_type {
-            KeyType::Uniform(_) => CELL_PREFIX_LENGTH,
-            KeyType::PrefixedUniform(config) => config.prefix_len_bytes,
-        };
-        let valid = |key: &[u8]| key.len() == key_len && key_len >= prefix_len && prefix_len != 0;
-        if !valid(from_inclusive) {
-            return Err(CellRangeError::InvalidFrom);
-        }
-        let from_cell = self.cell_id(from_inclusive);
-        let (first_key, _) = self.cell_range_with_len(&from_cell, key_len);
-        if from_inclusive != first_key.as_slice() {
-            return Err(CellRangeError::FromNotFirst);
-        }
-        if !valid(to_inclusive) {
-            return Err(CellRangeError::InvalidTo);
-        }
-        let to_cell = self.cell_id(to_inclusive);
-        let (_, last_key) = self.cell_range_with_len(&to_cell, key_len);
-        if to_inclusive != last_key.as_slice() {
-            return Err(CellRangeError::ToNotLast);
-        }
-        Ok((from_cell, to_cell))
-    }
-
     /// Returns whether this key space uses byte-addressed cells and needs large table cell index.
     /// assume_bytes_id can be used on cell ids for this key space if this returns true.
     pub(crate) fn needs_large_table_cell_index(&self) -> bool {
         matches!(self.key_type, KeyType::PrefixedUniform(_))
     }
-}
-
-/// Rejected endpoint of [`KeySpaceDesc::try_map_key_range_to_cell_range`].
-#[cfg(feature = "experimental-distributed")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CellRangeError {
-    /// The keyspace has variable-length index keys.
-    VariableLength,
-    /// `from_inclusive` has the wrong reduced length.
-    InvalidFrom,
-    /// `to_inclusive` has the wrong reduced length.
-    InvalidTo,
-    FromNotFirst,
-    ToNotLast,
 }
 
 impl KeySpaceConfig {
