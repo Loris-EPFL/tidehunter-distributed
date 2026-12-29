@@ -1,19 +1,9 @@
 use super::*;
 
-/// The seal predicate over the facts an owner observes. `k_target` is the
-/// adaptive bound of the same turn; `max_wait_us == 0` disables the deadline so
-/// the decision never reads a timer.
-pub(super) fn seal_now(
-    in_flight: usize,
-    k_target: usize,
-    max_wait_us: u64,
-    frame_full: bool,
-    waited_us: u64,
-) -> bool {
-    frame_full
-        || in_flight == 0
-        || in_flight < k_target
-        || (max_wait_us != 0 && waited_us >= max_wait_us)
+/// Whether a composed, fully ready frame is sent with `in_flight` frames
+/// already out: a full one always, any other below the `limit` (never zero).
+pub(super) fn seal_now(in_flight: usize, limit: usize, frame_full: bool) -> bool {
+    frame_full || in_flight < limit
 }
 
 impl super::Client {
@@ -25,22 +15,12 @@ impl super::Client {
         })
     }
 
-    /// Hard bound of the adaptive `K_target`: the flight window, one slot less
-    /// than the ring (a tail skip marker can take the last one), at least one.
-    pub(crate) fn leased_seal_limit(&self) -> usize {
+    /// The flight window, one slot less than the ring (a tail skip marker can
+    /// take the last one), at least one.
+    fn leased_seal_limit(&self) -> usize {
         self.leased_write_window()
             .min(LEASED_SLOT_COUNT.saturating_sub(1))
             .max(1)
-    }
-
-    /// Batches carried by frames that are submitted and not yet harvested. The
-    /// owner's seal policy counts them with its staged groups as `unresolved`.
-    pub(crate) fn leased_members_in_flight(&self) -> usize {
-        self.live_leased
-            .slots
-            .iter()
-            .map(|slot| slot.members.len())
-            .sum()
     }
 
     /// Whether a packed frame must wait instead of sealing now: its end falls
@@ -73,24 +53,13 @@ impl super::Client {
         withheld
     }
 
-    /// The seal predicate. A composed, fully ready stage seals when the
-    /// next member does not fit, when nothing is in flight (the latency
-    /// floor), or when the device has room below the adaptive `K_target`. A
-    /// non-zero `max_wait_us` also seals at that deadline; zero never adds a
-    /// timer.
-    pub(crate) fn leased_seal_now(
-        &self,
-        k_target: usize,
-        max_wait_us: u64,
-        frame_full: bool,
-        waited_us: u64,
-    ) -> bool {
+    /// [`seal_now`] over the frames this writer has in flight. There is no
+    /// timer: a held frame is looked at again after a completion.
+    pub(crate) fn leased_seal_now(&self, frame_full: bool) -> bool {
         seal_now(
             self.live_leased.slots.len(),
-            k_target,
-            max_wait_us,
+            self.leased_seal_limit(),
             frame_full,
-            waited_us,
         )
     }
 

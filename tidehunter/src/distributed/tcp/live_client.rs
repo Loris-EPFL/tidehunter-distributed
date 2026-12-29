@@ -454,7 +454,7 @@ mod namespace_late_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
-mod seal_policy_tests;
+mod seal_predicate_tests;
 #[cfg(test)]
 mod write_marker_tests;
 

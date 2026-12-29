@@ -183,8 +183,9 @@ impl LiveClientConfig {
     /// spans several writes.
     pub(crate) const MAX_PAGE_WRITE_BYTES: usize = 16 * 1024 * 1024;
 
-    /// Bytes of page writes in flight: two write windows, hard capped. The
-    /// adaptive seal policy validates that its `target_inflight` writes fit.
+    /// Bytes of page writes in flight: two write windows, hard capped.
+    /// Configuration validation checks that the page writes of
+    /// `target_inflight` fit.
     pub(crate) const fn page_write_budget_for(max_inflight_bytes: usize) -> usize {
         let windows = max_inflight_bytes.saturating_mul(PAGE_WRITE_BUDGET_WINDOWS);
         if windows < PAGE_WRITE_BUDGET_CAP {

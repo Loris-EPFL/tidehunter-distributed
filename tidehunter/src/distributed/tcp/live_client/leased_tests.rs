@@ -2049,9 +2049,9 @@ fn releases_completed_frames_and_pops_the_prefix(window: usize) {
     assert!(client.live_leased.slots.is_empty());
 }
 
-/// Short of the adaptive policy: with no slot in flight a lone batch is sealed
-/// and submitted at once — there is no timer and no
-/// batching delay — and the flight window is what stops the next seal.
+/// With no slot in flight a lone batch is sealed and submitted at once — there
+/// is no timer and no batching delay — and the flight window is what stops the
+/// next seal.
 #[test]
 fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
     for window in [1usize, 2] {

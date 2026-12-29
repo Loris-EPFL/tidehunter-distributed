@@ -54,7 +54,6 @@ pub(super) fn start_workers(
                     config.partition_config(epoch, partition),
                     owner_window,
                     config.effective_owner_append_occupancy(),
-                    config.leased_seal_policy(),
                 )?,
                 submit_hook: SubmitHook::default(),
             },

@@ -124,7 +124,7 @@ impl RemoteDatabaseConfig {
         }
         let live = &self.live_nvme;
         live.validate().map_err(LocalDbError::new)?;
-        self.validate_seal_policy()?;
+        self.validate_page_write_window()?;
         self.validate_archive_geometry()?;
         if !live.owner_identities.is_empty()
             && (live.owner_identities.len() != self.storage.partitions.len()
@@ -162,7 +162,7 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
-    fn validate_seal_policy(&self) -> Result<(), LocalDbError> {
+    fn validate_page_write_window(&self) -> Result<(), LocalDbError> {
         if let Some(target) = self.target_inflight {
             let in_flight_bound = self.leased_in_flight_bound();
             if !(1..=in_flight_bound).contains(&target) {
@@ -170,21 +170,6 @@ impl RemoteDatabaseConfig {
                     "target_inflight {target} outside 1..={in_flight_bound}"
                 )));
             }
-        }
-        if self.max_wait_us > 1_000_000 {
-            return Err(LocalDbError::new(format!(
-                "max_wait_us {} exceeds 1000000",
-                self.max_wait_us
-            )));
-        }
-        if !self.leased_min_batches_per_frame.is_finite()
-            || self.leased_min_batches_per_frame < 0.0
-            || self.leased_min_batches_per_frame > 1024.0
-        {
-            return Err(LocalDbError::new(format!(
-                "leased_min_batches_per_frame {} outside 0.0..=1024.0",
-                self.leased_min_batches_per_frame
-            )));
         }
         Ok(())
     }
