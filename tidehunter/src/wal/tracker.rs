@@ -14,6 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+#[cfg(feature = "experimental-distributed")]
+mod external;
+
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use external::ExternalWalGuard;
+
 /// The externally observed `last_processed` position. The tracker is its
 /// only writer; it is read through [`WalTracker::last_processed`] or by
 /// whoever else holds a clone (`KsContext::last_processed_wal_position`).
@@ -86,21 +92,6 @@ pub struct WalGuard {
 
 pub struct WalGuardMaker {
     shared_guard: Rc<ArcMutexGuard<RawMutex, ()>>,
-}
-
-/// A cross-thread external allocation pin. Only validated adoption may release
-/// it. Dropping it without release stops the tracker rather than advancing its
-/// processed frontier across an uncertain WAL hole.
-#[cfg(feature = "experimental-distributed")]
-pub(crate) struct ExternalWalGuard {
-    release: mpsc::Sender<()>,
-}
-
-#[cfg(feature = "experimental-distributed")]
-impl ExternalWalGuard {
-    pub(crate) fn release(self) -> Result<(), std::sync::mpsc::SendError<()>> {
-        self.release.send(())
-    }
 }
 
 /// A latch pins the externally observed `last_processed` position.
@@ -290,38 +281,6 @@ impl WalTracker {
         WalGuardMaker {
             shared_guard: Rc::new(guard),
         }
-    }
-
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn allocated_external(
-        &self,
-        result: AllocationResult,
-    ) -> Result<ExternalWalGuard, std::io::Error> {
-        let (release, receiver) = mpsc::channel();
-        let sender = self
-            .sender
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("WAL tracker stopped"))?;
-        sender
-            .send(WalTrackerMessage::ExternalAllocation {
-                release: receiver,
-                result,
-            })
-            .map_err(|_| std::io::Error::other("WAL tracker stopped"))?;
-        Ok(ExternalWalGuard { release })
-    }
-
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn ensure_external_file(
-        &self,
-        id: super::position::WalFileId,
-    ) -> std::io::Result<()> {
-        self.mapper.ensure_external_file(id)
-    }
-
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn external_file_preparer(&self) -> super::mapper::ExternalFilePreparer {
-        self.mapper.external_file_preparer()
     }
 
     pub fn last_processed(&self) -> LastProcessed {
