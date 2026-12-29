@@ -52,9 +52,9 @@ mod protect;
 mod reconcile;
 use reconcile::configfs_entries;
 pub(crate) use reconcile::verify_live_epoch_sizes;
+mod retirement;
 mod revoke;
 mod sealed;
-mod retirement;
 mod teardown;
 #[cfg(test)]
 pub(crate) use hooks::{CommissioningDouble, ConfigfsHook};
@@ -74,7 +74,7 @@ const PENDING_MARKER: &str = ".pending-";
 /// One random 16-byte registry identity, written once when the state
 /// directory is created and never rewritten.
 const TARGET_ID: &str = "target-id";
-/// Journal of the removed protocol-35 registry. Its presence is refused.
+/// Journal of an older registry format. Its presence is refused.
 const LEGACY_STATE: &str = "live-target.json";
 const COMMISSIONING_DIRECTORY: &str = "commissioning";
 
@@ -233,7 +233,6 @@ impl LiveTargetManager {
             self.config.transport,
         )
     }
-
 }
 
 #[cfg(test)]

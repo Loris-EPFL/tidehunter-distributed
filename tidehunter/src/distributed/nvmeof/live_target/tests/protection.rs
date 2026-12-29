@@ -246,7 +246,11 @@ fn write_protect_connects_again_after_rejected_connects() {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let mut fake = FakeCommissioning::new(steps.clone());
     fake.refusals = (
-        || crate::distributed::nvmeof::live_connect::definitive_rejection_of_errno_for_test(libc::EIO),
+        || {
+            crate::distributed::nvmeof::live_connect::definitive_rejection_of_errno_for_test(
+                libc::EIO,
+            )
+        },
         3,
     );
     manager.set_commissioning_double(Box::new(fake));
@@ -290,7 +294,11 @@ fn write_protect_does_not_retry_an_invalid_connect() {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let mut fake = FakeCommissioning::new(steps.clone());
     fake.refusals = (
-        || crate::distributed::nvmeof::live_connect::definitive_rejection_of_errno_for_test(libc::EINVAL),
+        || {
+            crate::distributed::nvmeof::live_connect::definitive_rejection_of_errno_for_test(
+                libc::EINVAL,
+            )
+        },
         1,
     );
     manager.set_commissioning_double(Box::new(fake));
@@ -312,7 +320,10 @@ fn write_protect_does_not_retry_a_connect_without_proof_of_absence() {
         .unwrap();
     let steps = Arc::new(Mutex::new(Vec::new()));
     let mut fake = FakeCommissioning::new(steps.clone());
-    fake.refusals = (crate::distributed::nvmeof::live_connect::ambiguous_rejection_for_test, 1);
+    fake.refusals = (
+        crate::distributed::nvmeof::live_connect::ambiguous_rejection_for_test,
+        1,
+    );
     manager.set_commissioning_double(Box::new(fake));
     let error = manager
         .write_protect(std::slice::from_ref(&binding))

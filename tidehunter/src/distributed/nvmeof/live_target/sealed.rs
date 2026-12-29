@@ -26,7 +26,10 @@ pub(super) fn publish_marker(temp: &Path, destination: &Path) -> io::Result<()> 
 
 /// Runs `work` on every item with up to [`TARGET_WORKERS`] threads, for
 /// operations that mostly wait, as file syncs that share journal commits.
-pub(super) fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> io::Result<()> + Sync) -> io::Result<()> {
+pub(super) fn in_parallel<T: Sync>(
+    items: &[T],
+    work: impl Fn(&T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
     if items.len() <= 1 {
         return items.iter().try_for_each(work);
     }

@@ -1,4 +1,6 @@
 //! The test version of the controller pool's hooks.
+// Clippy does not see that a module chosen by `cfg_attr` is test code.
+#![allow(clippy::expect_used)]
 use super::{LiveControllerLease, LiveControllerPool};
 use std::io;
 use std::sync::Condvar;

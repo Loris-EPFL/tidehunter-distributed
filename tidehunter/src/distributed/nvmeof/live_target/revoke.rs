@@ -82,7 +82,11 @@ impl LiveTargetManager {
         result
     }
 
-    pub(super) fn teardown_listed(&mut self, teardown: &mut Teardown<'_>, limit: usize) -> io::Result<bool> {
+    pub(super) fn teardown_listed(
+        &mut self,
+        teardown: &mut Teardown<'_>,
+        limit: usize,
+    ) -> io::Result<bool> {
         let mut budget = limit;
         while let Some((nqn, rest)) = teardown.nqns.split_first() {
             if !self.teardown_owned_subsystem(nqn, &mut teardown.namespaces, &mut budget)? {

@@ -44,7 +44,10 @@ pub(super) fn acquire_scope_lock(configfs: &Path, scope: &str, fixture: bool) ->
 
 /// Read the registry identity and the sealed-marker directory identity, which
 /// are written together once when the state directory is created.
-pub(super) fn read_target_id(state_dir: &Path, fixture: bool) -> io::Result<Option<([u8; 16], u64, u64)>> {
+pub(super) fn read_target_id(
+    state_dir: &Path,
+    fixture: bool,
+) -> io::Result<Option<([u8; 16], u64, u64)>> {
     let path = state_dir.join(TARGET_ID);
     let mut file = match OpenOptions::new()
         .read(true)

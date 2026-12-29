@@ -241,6 +241,4 @@ impl LiveControllerPool {
     fn notify_changed(&self) {
         self.changed.notify_all();
     }
-
 }
-

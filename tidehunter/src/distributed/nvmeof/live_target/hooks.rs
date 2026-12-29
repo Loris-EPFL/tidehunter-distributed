@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 #[derive(Default)]
-pub(crate) struct Hooks;
+pub(crate) struct Hooks {}
 
 /// The test controller that replaces the commissioning one. There is none here.
 pub(super) enum Double {}

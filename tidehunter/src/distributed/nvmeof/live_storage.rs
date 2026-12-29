@@ -142,7 +142,7 @@ pub fn wal_export_name(
     WalExportName {
         subsystem,
         subsystem_id,
-        // DB/partition scope first (L2): databases sharing a host target never
+        // DB/partition scope first: databases sharing a host target never
         // share a subsystem name, and both sides derive the same name.
         nqn: format!(
             "nqn.2026-01.local.tidehunter:{}sub-{text}",
@@ -283,7 +283,7 @@ pub struct LiveAdoption {
     pub closed: bool,
 }
 
-/// Extend the bounded I5 proof in physical frame order: a running CRC-32 over
+/// Extend the adoption proof in physical frame order: a running CRC-32 over
 /// each frame's CRC, little-endian. That CRC covers the frame's identity,
 /// offset, headers and record CRCs, so it names every batch and no value byte
 /// is hashed here.

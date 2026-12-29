@@ -210,7 +210,10 @@ impl LiveControllerPool {
         }
     }
 
-    pub(super) fn enforce_adopt_budget(&self, budget: Option<ControllerResourceBudget>) -> io::Result<()> {
+    pub(super) fn enforce_adopt_budget(
+        &self,
+        budget: Option<ControllerResourceBudget>,
+    ) -> io::Result<()> {
         let mut checked = self
             .adopt_budget
             .lock()
