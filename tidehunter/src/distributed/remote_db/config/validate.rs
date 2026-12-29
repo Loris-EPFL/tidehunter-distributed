@@ -122,119 +122,23 @@ impl RemoteDatabaseConfig {
                 self.coordinator_lease_ms
             )));
         }
+        let live = &self.live_nvme;
+        live.validate().map_err(LocalDbError::new)?;
+        self.validate_seal_policy()?;
+        self.validate_archive_geometry()?;
+        if !live.owner_identities.is_empty()
+            && (live.owner_identities.len() != self.storage.partitions.len()
+                || self
+                    .storage
+                    .partitions
+                    .iter()
+                    .any(|p| !live.owner_identities.contains_key(p)))
         {
-            let live = &self.live_nvme;
-            live.validate().map_err(LocalDbError::new)?;
-            if let Some(target) = self.target_inflight {
-                let in_flight_bound = self.leased_in_flight_bound();
-                if !(1..=in_flight_bound).contains(&target) {
-                    return Err(LocalDbError::new(format!(
-                        "target_inflight {target} outside 1..={in_flight_bound}"
-                    )));
-                }
-            }
-            if self.max_wait_us > 1_000_000 {
-                return Err(LocalDbError::new(format!(
-                    "max_wait_us {} exceeds 1000000",
-                    self.max_wait_us
-                )));
-            }
-            if !self.leased_min_batches_per_frame.is_finite()
-                || self.leased_min_batches_per_frame < 0.0
-                || self.leased_min_batches_per_frame > 1024.0
-            {
-                return Err(LocalDbError::new(format!(
-                    "leased_min_batches_per_frame {} outside 0.0..=1024.0",
-                    self.leased_min_batches_per_frame
-                )));
-            }
-            self.validate_archive_geometry()?;
-            if !live.owner_identities.is_empty()
-                && (live.owner_identities.len() != self.storage.partitions.len()
-                    || self
-                        .storage
-                        .partitions
-                        .iter()
-                        .any(|p| !live.owner_identities.contains_key(p)))
-            {
-                return Err(LocalDbError::new(
-                    "live owner identities must cover every partition",
-                ));
-            }
-            {
-                if self.storage.fragment_bytes >= 1 << 30 {
-                    return Err(LocalDbError::new(
-                        "storage.fragment_bytes must be below 1 GiB: leased live extents are smaller",
-                    ));
-                }
-                let write_frame = self
-                    .storage
-                    .group_limits
-                    .max_encoded_bytes
-                    .checked_add(8 + 4095)
-                    .map(|bytes| bytes & !4095)
-                    .ok_or_else(|| LocalDbError::new("live frame size overflow"))?;
-                // An unaligned recovered member needs an aligned I/O buffer
-                // plus its owned result. Neither logical batch limit is reduced.
-                let recovery_bytes = self
-                    .storage
-                    .batch_limits
-                    .max_encoded_bytes
-                    .checked_add(8)
-                    .and_then(|bytes| bytes.checked_mul(2))
-                    .and_then(|bytes| bytes.checked_add(3 * 4095))
-                    .ok_or_else(|| LocalDbError::new("live recovery size overflow"))?;
-                // A packed page write reproduces its first page's prefix and
-                // pads its last page, so it can exceed the largest frame by two
-                // pages, up to the page write size; a larger frame spans
-                // several writes.
-                let max_write = write_frame
-                    .checked_add(2 * 4096)
-                    .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
-                    .min(crate::distributed::tcp::LiveClientConfig::MAX_PAGE_WRITE_BYTES);
-                let refuse = |reason: String| {
-                    Err(LocalDbError::new(format!(
-                        "live queue or fragment cannot admit the configured write and recovery limits: {reason}"
-                    )))
-                };
-                let needed = (max_write + 4095).max(recovery_bytes);
-                if live.max_inflight_bytes < needed {
-                    return refuse(format!(
-                        "live_nvme.max_inflight_bytes {} is below the {needed} bytes one write or \
-                         recovery read of the group and batch max_encoded_bytes takes",
-                        live.max_inflight_bytes
-                    ));
-                }
-                if !self.storage.fragment_bytes.is_multiple_of(4096)
-                    || !self.storage.wal_file_bytes.is_multiple_of(4096)
-                {
-                    return refuse(
-                        "storage.fragment_bytes and storage.wal_file_bytes must be multiples of 4096"
-                            .to_owned(),
-                    );
-                }
-                if write_frame as u64 > self.storage.fragment_bytes {
-                    return refuse(format!(
-                        "storage.fragment_bytes {} is below one frame of \
-                         storage.group_limits.max_encoded_bytes ({write_frame} bytes)",
-                        self.storage.fragment_bytes
-                    ));
-                }
-                // The page writes in flight at their largest size fit the
-                // writer's page write budget. Its page flush waits for queue
-                // credit under `max_inflight_bytes`.
-                let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_WRITES_ROOM);
-                let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
-                    live.max_inflight_bytes,
-                );
-                let admitted = max_write.checked_mul(page_writes);
-                if admitted.is_none_or(|bytes| bytes > budget) {
-                    return Err(LocalDbError::new(format!(
-                        "{page_writes} x {max_write} page write bytes exceed the {budget}-byte page write budget"
-                    )));
-                }
-            }
+            return Err(LocalDbError::new(
+                "live owner identities must cover every partition",
+            ));
         }
+        self.validate_write_sizes()?;
         validate_owner_occupancy(self.owner_append_occupancy).map_err(LocalDbError::new)?;
         if self
             .live_nvme
@@ -248,6 +152,122 @@ impl RemoteDatabaseConfig {
         self.inventory(1)
             .validate()
             .map_err(LocalDbError::component)?;
+        self.validate_bounds()?;
+        for endpoint in &self.endpoints {
+            self.partition_config(1, endpoint.partition)
+                .validate()
+                .map_err(LocalDbError::component)?;
+        }
+        self.validate_read_memory()?;
+        Ok(())
+    }
+
+    fn validate_seal_policy(&self) -> Result<(), LocalDbError> {
+        if let Some(target) = self.target_inflight {
+            let in_flight_bound = self.leased_in_flight_bound();
+            if !(1..=in_flight_bound).contains(&target) {
+                return Err(LocalDbError::new(format!(
+                    "target_inflight {target} outside 1..={in_flight_bound}"
+                )));
+            }
+        }
+        if self.max_wait_us > 1_000_000 {
+            return Err(LocalDbError::new(format!(
+                "max_wait_us {} exceeds 1000000",
+                self.max_wait_us
+            )));
+        }
+        if !self.leased_min_batches_per_frame.is_finite()
+            || self.leased_min_batches_per_frame < 0.0
+            || self.leased_min_batches_per_frame > 1024.0
+        {
+            return Err(LocalDbError::new(format!(
+                "leased_min_batches_per_frame {} outside 0.0..=1024.0",
+                self.leased_min_batches_per_frame
+            )));
+        }
+        Ok(())
+    }
+
+    /// The largest frame, recovery read and page write of the configured
+    /// limits fit a fragment, the live queue and the page write budget.
+    fn validate_write_sizes(&self) -> Result<(), LocalDbError> {
+        let live = &self.live_nvme;
+        if self.storage.fragment_bytes >= 1 << 30 {
+            return Err(LocalDbError::new(
+                "storage.fragment_bytes must be below 1 GiB: leased live extents are smaller",
+            ));
+        }
+        let write_frame = self
+            .storage
+            .group_limits
+            .max_encoded_bytes
+            .checked_add(8 + 4095)
+            .map(|bytes| bytes & !4095)
+            .ok_or_else(|| LocalDbError::new("live frame size overflow"))?;
+        // An unaligned recovered member needs an aligned I/O buffer plus its
+        // owned result. Neither logical batch limit is reduced.
+        let recovery_bytes = self
+            .storage
+            .batch_limits
+            .max_encoded_bytes
+            .checked_add(8)
+            .and_then(|bytes| bytes.checked_mul(2))
+            .and_then(|bytes| bytes.checked_add(3 * 4095))
+            .ok_or_else(|| LocalDbError::new("live recovery size overflow"))?;
+        // A packed page write reproduces its first page's prefix and pads its
+        // last page, so it can exceed the largest frame by two pages, up to the
+        // page write size; a larger frame spans several writes.
+        let max_write = write_frame
+            .checked_add(2 * 4096)
+            .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
+            .min(crate::distributed::tcp::LiveClientConfig::MAX_PAGE_WRITE_BYTES);
+        let refuse = |reason: String| {
+            Err(LocalDbError::new(format!(
+                "live queue or fragment cannot admit the configured write and recovery limits: {reason}"
+            )))
+        };
+        let needed = (max_write + 4095).max(recovery_bytes);
+        if live.max_inflight_bytes < needed {
+            return refuse(format!(
+                "live_nvme.max_inflight_bytes {} is below the {needed} bytes one write or \
+                 recovery read of the group and batch max_encoded_bytes takes",
+                live.max_inflight_bytes
+            ));
+        }
+        if !self.storage.fragment_bytes.is_multiple_of(4096)
+            || !self.storage.wal_file_bytes.is_multiple_of(4096)
+        {
+            return refuse(
+                "storage.fragment_bytes and storage.wal_file_bytes must be multiples of 4096"
+                    .to_owned(),
+            );
+        }
+        if write_frame as u64 > self.storage.fragment_bytes {
+            return refuse(format!(
+                "storage.fragment_bytes {} is below one frame of \
+                 storage.group_limits.max_encoded_bytes ({write_frame} bytes)",
+                self.storage.fragment_bytes
+            ));
+        }
+        // The page writes in flight at their largest size fit the writer's page
+        // write budget. Its page flush waits for queue credit under
+        // `max_inflight_bytes`.
+        let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_WRITES_ROOM);
+        let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
+            live.max_inflight_bytes,
+        );
+        let admitted = max_write.checked_mul(page_writes);
+        if admitted.is_none_or(|bytes| bytes > budget) {
+            return Err(LocalDbError::new(format!(
+                "{page_writes} x {max_write} page write bytes exceed the {budget}-byte page write budget"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The endpoints and the pending, read and time bounds.
+    fn validate_bounds(&self) -> Result<(), LocalDbError> {
         if self
             .endpoints
             .iter()
@@ -290,12 +310,6 @@ impl RemoteDatabaseConfig {
                 self.read_grants_per_owner
             )));
         }
-        for endpoint in &self.endpoints {
-            self.partition_config(1, endpoint.partition)
-                .validate()
-                .map_err(LocalDbError::component)?;
-        }
-        self.validate_read_memory()?;
         Ok(())
     }
 

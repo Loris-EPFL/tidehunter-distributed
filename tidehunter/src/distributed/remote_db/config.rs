@@ -392,7 +392,7 @@ impl RemoteDatabaseConfig {
     /// timeout, and a session resume retimes an outstanding frame by one more
     /// window (`live_client::resume`), so the deadline covers two live frame
     /// timeouts plus one second. A frame that is slow but alive between
-    /// [`Self::timeout`] and that deadline now resolves for its caller instead
+    /// [`Self::timeout`] and that deadline resolves for its caller instead
     /// of returning a false unknown. A real hang still ends in the existing
     /// fail-stop, which sweeps every unresolved slot to an `Unknown` outcome.
     ///
