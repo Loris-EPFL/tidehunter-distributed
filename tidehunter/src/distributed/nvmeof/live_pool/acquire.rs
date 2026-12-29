@@ -70,6 +70,26 @@ pub(super) fn state_resource_usage(state: &State) -> (u64, u64) {
         })
 }
 
+/// The least recently acquired idle controller, if one exists. One whose delete
+/// failed is taken only when no other is idle: it would otherwise be tried
+/// again before every other one.
+pub(super) fn idle_lru(state: &State) -> Option<PoolKey> {
+    state
+        .entries
+        .iter()
+        .filter_map(|(name, entry)| match entry {
+            Entry::Ready {
+                lease,
+                usable,
+                last_used,
+                ..
+            } if idle(lease) => Some(((!usable, *last_used), name)),
+            _ => None,
+        })
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, name)| name.clone())
+}
+
 /// The least recently acquired idle non-serving controller, if one exists.
 pub(super) fn idle_non_serving_lru(state: &State) -> Option<PoolKey> {
     state
@@ -454,15 +474,7 @@ impl LiveControllerPool {
         if state.entries.len() < self.capacity.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        state
-            .entries
-            .iter()
-            .find_map(|(name, entry)| match entry {
-                Entry::Ready { lease, .. } if idle(lease) => Some(name.clone()),
-                _ => None,
-            })
-            .map(Some)
-            .ok_or_else(full)
+        idle_lru(state).map(Some).ok_or_else(full)
     }
 
     /// Replace the caller's `Pending` entry by the outcome of its connect.

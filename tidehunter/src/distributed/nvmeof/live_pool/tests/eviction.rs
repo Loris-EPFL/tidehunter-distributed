@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn a_full_pool_evicts_the_least_recently_used_idle_controller() {
+    let dir = tempdir::TempDir::new("live-pool-lru").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 1).unwrap();
+    let busy = sealed_target("nqn.2026-01.test:lru-busy");
+    let reused = sealed_target("nqn.2026-01.test:lru-reused");
+    let coldest = sealed_target("nqn.2026-01.test:lru-coldest");
+    let newest = sealed_target("nqn.2026-01.test:lru-newest");
+    let held = acquire_local_sealed(&pool, dir.path(), &busy);
+    drop(acquire_local_sealed(&pool, dir.path(), &reused));
+    drop(acquire_local_sealed(&pool, dir.path(), &coldest));
+    drop(acquire_local_sealed(&pool, dir.path(), &newest));
+    let (_, how) = pool
+        .get_or_connect(
+            &reused,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            LiveNamespaceAccess::ReadOnly,
+            Instant::now() + PROGRESS_CAP,
+        )
+        .unwrap();
+    assert_eq!(how, LivePoolAcquisition::Reused);
+    // An entry whose delete failed is the last choice, however old.
+    let broken = ready_idle(&pool, dir.path(), "nqn.2026-01.test:lru-broken");
+    if let Some(Entry::Ready { usable, .. }) =
+        pool.state.lock().unwrap().entries.get_mut(&broken.nqn)
+    {
+        *usable = false;
+    }
+    pool.raise_capacity(5);
+    drop(acquire_local_sealed(
+        &pool,
+        dir.path(),
+        &sealed_target("nqn.2026-01.test:lru-fifth"),
+    ));
+    let state = pool.state.lock().unwrap();
+    assert!(
+        !state.entries.contains_key(&coldest.nqn),
+        "the controller used longest ago makes room"
+    );
+    for kept in [&busy, &reused, &newest, &broken] {
+        assert!(state.entries.contains_key(&kept.nqn), "{} stays", kept.nqn);
+    }
+    drop(state);
+    drop(held);
+    pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
+}
+
+#[test]
 fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
     let dir = tempdir::TempDir::new("live-pool-idle-shutdown").unwrap();
     let registry =
