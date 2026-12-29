@@ -80,10 +80,9 @@ pub(super) fn answer_session_probe(
 }
 
 // Stable diagnostic codes, independent of bincode enum discriminants and
-// features; codes of removed requests are never reused. The table is
-// documented in owner_events.rs. The macro defines the match, the code list
-// and the diagnostic names from one source, so a test can check every slot
-// of the owner's deadline-close array against it.
+// features; codes of removed requests are never reused. The macro defines the
+// match, the code list and the diagnostic names from one source, so a test can
+// check every slot of the owner's deadline-close array against it.
 macro_rules! request_kind_codes {
     ($($pattern:pat => ($code:expr, $name:literal)),+ $(,)?) => {
         pub(super) fn request_kind_code(request: &Request) -> u64 {
@@ -93,7 +92,7 @@ macro_rules! request_kind_codes {
         }
 
         /// Stable diagnostic name of a request kind, for the owner's control
-        /// request log. The names match the `owner_events.rs` code table.
+        /// request log.
         pub(in crate::distributed::tcp) fn request_kind_name(request: &Request) -> &'static str {
             match request {
                 $($pattern => $name,)+
@@ -110,13 +109,9 @@ request_kind_codes! {
     Request::Status { .. } => (5, "status"),
     Request::Fence { .. } => (6, "fence"),
     Request::Seal { .. } => (10, "seal"),
-    Request::Stats => (11, "stats"),
-    Request::StatsDetailed => (13, "stats_detailed"),
     Request::ConnectionProfile { .. } => (14, "connection_profile"),
     Request::OwnerTimelineArm { .. } => (16, "owner_timeline_arm"),
     Request::OwnerTimelineFetch { .. } => (17, "owner_timeline_fetch"),
-    // Code 18 stays reserved for the retired CheckpointPosition request.
-    Request::RetiredCheckpointPosition { .. } => (18, "checkpoint_position"),
     Request::RetireWalFiles { .. } => (20, "retire_wal_files"),
     Request::ReleaseLiveEpochPin { .. } => (26, "release_live_epoch_pin"),
     Request::ResolveLiveRecords { .. } => (29, "resolve_live_records"),
@@ -127,8 +122,6 @@ request_kind_codes! {
     Request::OpenLiveExports { .. } => (35, "open_live_exports"),
     Request::PreleaseLiveExtent { .. } => (36, "prelease_live_extent"),
     Request::ReplayLiveWal { .. } => (37, "replay_live_wal"),
-    Request::ReadEvidence { .. } => (38, "read_evidence"),
-    Request::ProcessResources { .. } => (39, "process_resources"),
     Request::DurableProgress { .. } => (44, "durable_progress"),
     Request::PartitionStats => (45, "partition_stats"),
     Request::InventoryPage(_) => (46, "inventory_page"),
@@ -184,12 +177,6 @@ pub(super) fn queue_response(
         return Err(TcpError::new("duplicate server completion"));
     }
     request.ready_response = Some(response);
-    crate::distributed::owner_events::record(
-        crate::distributed::owner_events::OwnerEventKind::ControlReplied,
-        request.partition,
-        id,
-        0,
-    );
     Ok(())
 }
 

@@ -1098,8 +1098,7 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_its_keys() {
     cut_db
         .reader
         .set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
-    let outcome = cut_db
-        .get_many_at_cut(ks, &[key(1), key(2)], cut, None, false)
+    let outcome = cut_db.get_many_at_cut(ks, &[key(1), key(2)], cut, false)
         .expect("a page deadline leaves the call answered");
     for (slot, cell) in [1u8, 2].into_iter().enumerate() {
         assert_eq!(
@@ -1109,8 +1108,7 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_its_keys() {
         );
     }
     cut_db.clear_read_cache();
-    let outcome = cut_db
-        .get_many_at_cut(ks, &[key(1), key(2)], cut, None, false)
+    let outcome = cut_db.get_many_at_cut(ks, &[key(1), key(2)], cut, false)
         .expect("a page deadline leaves the call answered");
     assert!(
         outcome.iter().all(Result::is_err),
@@ -1119,7 +1117,7 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_its_keys() {
     cut_db
         .reader
         .set_read_many_fault_for_test(Some(io::ErrorKind::NotFound));
-    let outcome = cut_db.get_many_at_cut(ks, &[key(1), key(2)], cut, None, false);
+    let outcome = cut_db.get_many_at_cut(ks, &[key(1), key(2)], cut, false);
     cut_db.reader.set_read_many_fault_for_test(None);
     let values = outcome.expect("a member error leaves the cut batch answered");
     for (slot, cell) in [1u8, 2].into_iter().enumerate() {

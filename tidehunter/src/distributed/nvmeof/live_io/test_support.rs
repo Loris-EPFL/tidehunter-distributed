@@ -40,7 +40,6 @@ impl LiveIo {
             Some(WriteData::Borrowed(data)),
             deadline,
             Instant::now(),
-            None,
         )
     }
 
@@ -58,14 +57,13 @@ impl LiveIo {
     }
 
     /// Submit a read planned against this queue's own namespace.
-    pub(crate) fn submit_planned_reads_traced(
+    pub(crate) fn submit_planned_reads(
         &mut self,
         id: u64,
         plan: ReadPlan,
         deadline: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), trace, true)
+        self.submit_planned(id, plan, deadline, Instant::now(), true)
     }
 
     /// Plan and submit one read against this queue's own namespace.
@@ -76,7 +74,7 @@ impl LiveIo {
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         let plan = self.plan_read_request(ranges)?;
-        self.submit_planned_reads_traced(id, plan, deadline, None)
+        self.submit_planned_reads(id, plan, deadline)
     }
 
     /// Cancellation does not release ownership or imply that a write had no effect.
@@ -220,15 +218,14 @@ impl LiveIo {
             .ok_or(LiveIoError::Invalid("request charge overflow"))
     }
 
-    /// [`LiveIo::submit_planned_reads_traced`] with the submit left to the
-    /// caller's next waiting enter.
-    pub(crate) fn submit_planned_reads_traced_deferred(
+    /// [`LiveIo::submit_planned_reads`] with the submit left to the caller's
+    /// next waiting enter.
+    pub(crate) fn submit_planned_reads_deferred(
         &mut self,
         id: u64,
         plan: ReadPlan,
         deadline: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), trace, false)
+        self.submit_planned(id, plan, deadline, Instant::now(), false)
     }
 }

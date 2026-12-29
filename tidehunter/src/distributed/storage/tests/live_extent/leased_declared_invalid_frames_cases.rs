@@ -1315,9 +1315,12 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
         .expect("the repeated prelease succeeds");
     first_thread.join().unwrap();
     second_thread.join().unwrap();
-    assert!(first.2, "the first request creates the reservation");
-    assert!(!second.2, "the repeat answers that reservation");
     assert_eq!(first.0, second.0, "both requests receive the same extent");
+    assert_eq!(
+        log.state.lock().writer.as_ref().unwrap().position(),
+        first.0.end,
+        "the repeat takes nothing"
+    );
 }
 
 /// The mapper has not published the next file, so the first request prepares it
@@ -1353,16 +1356,19 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
     preparer
         .ensure(crate::wal::position::WalFileId::from_u64(1))
         .unwrap();
-    let (second, _profile, second_granted) = log
+    let (second, _profile) = log
         .prelease_live_extent_or_repeated(auth, current.token)
         .expect("the second prelease reserves the ready successor");
-    assert!(second_granted, "the second request creates the reservation");
     release_preparing.send(()).unwrap();
-    let (first, _profile, first_granted) = first_rx
+    let (first, _profile) = first_rx
         .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease finishes")
         .expect("the first prelease answers the existing reservation");
     first_thread.join().unwrap();
-    assert!(!first_granted, "the first request answers the reservation");
     assert_eq!(first, second, "both requests receive the same extent");
+    assert_eq!(
+        log.state.lock().writer.as_ref().unwrap().position(),
+        second.end,
+        "the first request takes nothing"
+    );
 }

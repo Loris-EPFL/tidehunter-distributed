@@ -21,15 +21,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_adoption(true);
     producer.record_terminal_write_outcomes(1, 2, 2048);
     producer.record_timing(LiveTimingStage::LeasedWrite, 1_000_000_000, 1);
-    for (stage, ns, samples) in [
-        (LiveTimingStage::LeasedPutAdmission, 7_000_000_000, 4),
-        (LiveTimingStage::LeasedPutEncode, 8_000_000_000, 5),
-        (LiveTimingStage::LeasedPutSubmit, 9_000_000_000, 6),
-        (LiveTimingStage::LeasedPutCompletion, 9_000_000_000, 6),
-        (LiveTimingStage::LeasedPutAck, 10_000_000_000, 7),
-    ] {
-        producer.record_timing(stage, ns, samples);
-    }
     producer.record_timing(LiveTimingStage::ExtentSwitch, 3_000_000_000, 1);
     producer.record_timing(LiveTimingStage::AdoptionAsync, 4_000_000_000, 2);
     producer.record_timing(LiveTimingStage::AdoptionSettle, 6_000_000_000, 3);
@@ -87,16 +78,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("leased_worker_spin_hits_total", 1.0),
         ("leased_worker_spin_skips_total", 1.0),
         ("leased_worker_wait_polls_total", 3.0),
-        ("leased_put_admission_seconds_total", 7.0),
-        ("leased_put_admission_samples_total", 4.0),
-        ("leased_put_encode_seconds_total", 8.0),
-        ("leased_put_encode_samples_total", 5.0),
-        ("leased_put_submit_seconds_total", 9.0),
-        ("leased_put_submit_samples_total", 6.0),
-        ("leased_put_completion_seconds_total", 9.0),
-        ("leased_put_completion_samples_total", 6.0),
-        ("leased_put_ack_seconds_total", 10.0),
-        ("leased_put_ack_samples_total", 7.0),
         ("leased_packed_page_deferrals_total", 2.0),
         ("leased_packed_page_deferral_seconds_total", 3.0),
         ("leased_packed_page_overlap_waits_total", 1.0),

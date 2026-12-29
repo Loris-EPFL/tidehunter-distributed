@@ -90,47 +90,25 @@ impl NodeInventory {
         inventory.value_wal_unlinks = inventory
             .value_wal_unlinks
             .saturating_add(u64::try_from(files.len()).unwrap_or(u64::MAX));
-        let emit = inventory.r1_events.is_some();
         let result = inventory.released(|| -> Result<_, TcpError> {
             let outcome = log
                 .finish_sealed_retirement(reservation)
                 .map_err(TcpError::component)?;
             if outcome == RetirementOutcome::Busy {
-                return Ok((outcome, Vec::new(), Vec::new(), None));
+                return Ok(outcome);
             }
             let done = log.pending_file_retirements();
-            let mut tombstones = Vec::new();
             if let Some(target) = target.as_mut() {
-                if emit {
-                    tombstones.reserve_exact(done.len());
-                }
-                finish_tombstones(target, &log, &done, |removed| {
-                    if emit {
-                        tombstones.push(removed);
-                    }
-                })?;
+                finish_tombstones(target, &log, &done)?;
             }
-            let cleared = log
-                .clear_retirement_cleanup(&done)
+            log.clear_retirement_cleanup(&done)
                 .map_err(TcpError::component)?;
-            Ok((outcome, done, tombstones, cleared))
+            Ok(outcome)
         });
-        let (outcome, done, tombstones, cleared) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                inventory.set_healthy(false);
-                return Err(error);
-            }
-        };
-        // Older sealed stream: only the cleanup completions are published
-        // (its decision and unlink steps are not part of the R1 contract).
-        if let Some(events) = inventory.r1_events.as_mut() {
-            emit_tombstones(events, epoch, &done, &tombstones, Some("older_sealed"));
-            if let Some(cleared) = &cleared {
-                emit_cleared(events, epoch, cleared, Some("older_sealed"));
-            }
+        if result.is_err() {
+            inventory.set_healthy(false);
         }
-        Ok(outcome)
+        result
     }
 
     /// Serving stream: retire durably sealed files proved dead by `witness`.
@@ -159,10 +137,6 @@ impl NodeInventory {
             inventory.lock().file_maintenance.busy_retirements += 1;
             return Ok(RetirementOutcome::Busy);
         }
-        // Durable seals as of this request, read before any lock: the victims'
-        // seals are reported before their first retirement step (the
-        // preparer reports seals only after a whole kick).
-        let seals = log.file_retirement_state().0;
         let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
         // Test hook: the proofs are validated and no counter is closed yet.
         #[cfg(test)]
@@ -233,44 +207,16 @@ impl NodeInventory {
             }
             // The victims are clean and the successor exists: keep the
             // counters closed through the revoke and the durable root.
-            if let Some(events) = guard.r1_events.as_mut() {
-                events.seals(authority_epoch, &seals);
-            }
             let target = live_target(&guard, &mut slot)?;
             // A target error above drops the reservation and rolls the
             // counters back; only a resolved target commits.
             reservation.commit();
-            if let Some(target) = target {
-                let revoked =
-                    match Self::revoke_live_files(&mut guard, target, authority_epoch, &files) {
-                        Ok(revoked) => revoked,
-                        Err(error) => {
-                            guard.set_healthy(false);
-                            return Err(error);
-                        }
-                    };
-                // Only files whose binding this call revoked: zero victim
-                // pins were checked above, and `enable=0` drained their
-                // target I/O and left durable tombstones. A victim with no
-                // binding (never exported, evicted, or revoked by an
-                // earlier attempt) had no target step here.
-                if let Some(events) = guard.r1_events.as_mut() {
-                    events.victims(
-                        "target_io_drained",
-                        authority_epoch,
-                        &revoked,
-                        &serde_json::json!({
-                            "record_pins": 0,
-                            "drain": "namespace_enable_0",
-                        }),
-                    );
-                    events.victims(
-                        "target_removed",
-                        authority_epoch,
-                        &revoked,
-                        &serde_json::json!({"tombstone_durable": true}),
-                    );
-                }
+            if let Some(target) = target
+                && let Err(error) =
+                    Self::revoke_live_files(&mut guard, target, authority_epoch, &files)
+            {
+                guard.set_healthy(false);
+                return Err(error);
             }
             #[cfg(test)]
             {
@@ -287,28 +233,12 @@ impl NodeInventory {
                 let _ = resumed.recv();
             }
         }
-        let authorized = log
-            .authorize_file_retirement_recorded(proofs, witness)
+        let outcome = log
+            .authorize_file_retirement(proofs, witness)
             .map_err(TcpError::component)?;
-        let outcome = authorized.outcome;
         if outcome == RetirementOutcome::Busy {
             inventory.lock().file_maintenance.busy_retirements += 1;
             return Ok(outcome);
-        }
-        // Only entries this call recorded in a new durable root; a repeated
-        // proof of an already retired file made no root change.
-        if let Some(events) = inventory.lock().r1_events.as_mut() {
-            for entry in &authorized.recorded {
-                events.victims(
-                    "retirement_root_durable",
-                    authority_epoch,
-                    &pending_files(std::slice::from_ref(entry)),
-                    &serde_json::json!({
-                        "seal_generation": entry.seal_generation,
-                        "root_generation": authorized.root_generation,
-                    }),
-                );
-            }
         }
         Self::finish_active_retirement(inventory, lifecycle, &log)?;
         Ok(outcome)
@@ -321,10 +251,8 @@ impl NodeInventory {
         lifecycle: &Mutex<LifecycleSlot>,
         log: &Arc<PartitionLog>,
     ) -> Result<(), TcpError> {
-        let outcomes = log
-            .finish_file_retirement_outcomes()
-            .map_err(TcpError::component)?;
-        if outcomes.is_empty() {
+        let done = log.finish_file_retirement().map_err(TcpError::component)?;
+        if done.is_empty() {
             // Pending entries with no outcome: the pass was deferred (see
             // `FileMaintenanceStats::deferred_retirements`), never lost.
             if !log.pending_file_retirements().is_empty() {
@@ -336,74 +264,24 @@ impl NodeInventory {
             }
             return Ok(());
         }
-        let generation = log.config().inventory.epoch;
-        if let Some(events) = inventory.lock().r1_events.as_mut() {
-            events.unlinked(generation, &outcomes, "retirement");
-        }
-        let done: Vec<_> = outcomes.into_iter().map(|(entry, _)| entry).collect();
-        let (configured, emit) = {
-            let guard = inventory.lock();
-            (guard.live_target_configured, guard.r1_events.is_some())
-        };
+        // Read in its own statement: the inventory guard is dropped before
+        // the lifecycle gate is taken (lock order: gate -> inventory).
+        let configured = inventory.lock().live_target_configured;
         if configured {
             let mut slot = lifecycle.lock();
             let target = slot
                 .as_mut()
                 .ok_or_else(|| TcpError::new("live target disappeared"))?;
-            let mut removed = Vec::with_capacity(if emit { done.len() } else { 0 });
-            finish_tombstones(target, log, &done, |did_remove| {
-                if emit {
-                    removed.push(did_remove);
-                }
-            })?;
-            drop(slot);
-            if emit && let Some(events) = inventory.lock().r1_events.as_mut() {
-                emit_tombstones(events, generation, &done, &removed, None);
-            }
+            finish_tombstones(target, log, &done)?;
         }
-        let cleared = log
-            .clear_retirement_cleanup(&done)
+        log.clear_retirement_cleanup(&done)
             .map_err(TcpError::component)?;
-        if let (Some(cleared), Some(events)) = (&cleared, inventory.lock().r1_events.as_mut()) {
-            emit_cleared(events, generation, cleared, None);
-        }
         let mut guard = inventory.lock();
         let count = u64::try_from(done.len()).unwrap_or(u64::MAX);
         guard.value_wal_unlinks = guard.value_wal_unlinks.saturating_add(count);
         guard.file_maintenance.retired_files =
             guard.file_maintenance.retired_files.saturating_add(count);
         Ok(())
-    }
-
-    /// Test-only: make the retirement revoke step report one victim file as
-    /// not revoked, as if its binding were already gone (the R1 contract then
-    /// emits no target step for it). The revoke itself still runs, so the log
-    /// never holds a live file without a binding. Returns whether the file had
-    /// a live binding.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn skip_retirement_revoke_report_for_test(
-        &mut self,
-        epoch: u64,
-        file: u64,
-    ) -> bool {
-        if !self.live_bindings.contains_key(&(epoch, file)) {
-            return false;
-        }
-        self.retirement_revoke_report_skips
-            .push((epoch, file * self.config.partition.wal_file_bytes));
-        true
-    }
-
-    /// See `skip_retirement_revoke_report_for_test`. `start` is a byte offset,
-    /// as the retirement pages use.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn retirement_revoke_report_is_skipped(
-        &self,
-        epoch: u64,
-        start: u64,
-    ) -> bool {
-        self.retirement_revoke_report_skips
-            .contains(&(epoch, start))
     }
 
     #[cfg(test)]
@@ -481,16 +359,15 @@ impl NodeInventory {
 /// Revoke-side helper of the retirement paths above. A separate impl block
 /// keeps it out of the baselined `inventory.rs`; only this module calls it.
 impl NodeInventory {
-    /// Revoke the live bindings of `files` in `epoch`. Returns `(start,
-    /// device, inode)` of every binding actually revoked; a file without a
-    /// binding (never exported, evicted, or revoked by an earlier attempt) is
-    /// absent from the result.
+    /// Revoke the live bindings of `files` in `epoch`. A file without a
+    /// binding (never exported, evicted, or revoked by an earlier attempt)
+    /// needs no step here.
     fn revoke_live_files<H: InventoryAccess>(
         inventory: &mut H,
         target: &mut LiveTarget,
         epoch: u64,
         files: &[u64],
-    ) -> Result<Vec<(u64, u64, u64)>, TcpError> {
+    ) -> Result<(), TcpError> {
         let bytes = inventory.config.partition.wal_file_bytes;
         let retired = |(binding_epoch, file): &(u64, u64)| {
             *binding_epoch == epoch && files.contains(&(file * bytes))
@@ -510,24 +387,7 @@ impl NodeInventory {
             inventory.live_bindings.extend(claimed);
             return Err(error);
         }
-        let revoked: Vec<(u64, u64, u64)> = claimed
-            .iter()
-            .map(|((_, file), (segment, _, _))| (file * bytes, segment.device, segment.inode))
-            .collect();
-        // Test-only: report chosen victims as not revoked, as if their binding
-        // were already gone. Only this result feeds the R1 target steps, and
-        // the revoke itself ran, so no live file is left without a binding
-        // beyond the pass that unlinks it (the invariant `OpenLiveExports`
-        // relies on).
-        #[cfg(test)]
-        let revoked = {
-            let mut revoked = revoked;
-            revoked.retain(|(start, _, _)| {
-                !inventory.retirement_revoke_report_is_skipped(epoch, *start)
-            });
-            revoked
-        };
-        Ok(revoked)
+        Ok(())
     }
 }
 
@@ -554,63 +414,19 @@ pub(super) fn finish_pending_files(
     }
     log.unlink_pending_retirements(pending)
         .map_err(TcpError::component)?;
-    finish_tombstones(target, log, pending, |_| {})
+    finish_tombstones(target, log, pending)
 }
 
 /// Remove each retired inode's tombstone after its unlink and directory sync.
-/// Report per entry whether this call removed its tombstone.
 pub(super) fn finish_tombstones(
     target: &mut LiveTarget,
     log: &PartitionLog,
     done: &[crate::distributed::storage::PendingRetirement],
-    mut report: impl FnMut(bool),
 ) -> Result<(), TcpError> {
     for entry in done {
-        let removed = target
+        target
             .finish_retired_file(&log.wal_file_path(entry.start), entry.device, entry.inode)
             .map_err(TcpError::component)?;
-        report(removed);
     }
     Ok(())
-}
-
-/// `(start, device, inode)` of pending retirement entries.
-fn pending_files(done: &[crate::distributed::storage::PendingRetirement]) -> Vec<(u64, u64, u64)> {
-    done.iter()
-        .map(|entry| (entry.start, entry.device, entry.inode))
-        .collect()
-}
-
-/// One `target_tombstone_synced` per entry: the marker directory sync is
-/// durable; `tombstone_removed` says whether this call removed the marker.
-fn emit_tombstones(
-    events: &mut r1_events::OwnerR1Events,
-    generation: u64,
-    done: &[crate::distributed::storage::PendingRetirement],
-    removed: &[bool],
-    stream: Option<&str>,
-) {
-    for (entry, removed) in done.iter().zip(removed) {
-        events.victims(
-            "target_tombstone_synced",
-            generation,
-            &pending_files(std::slice::from_ref(entry)),
-            &serde_json::json!({"tombstone_removed": removed, "stream": stream}),
-        );
-    }
-}
-
-/// One `cleanup_root_durable` per entry the clear removed, with its root.
-fn emit_cleared(
-    events: &mut r1_events::OwnerR1Events,
-    generation: u64,
-    cleared: &crate::distributed::storage::Cleared,
-    stream: Option<&str>,
-) {
-    events.victims(
-        "cleanup_root_durable",
-        generation,
-        &pending_files(&cleared.removed),
-        &serde_json::json!({"root_generation": cleared.root_generation, "stream": stream}),
-    );
 }

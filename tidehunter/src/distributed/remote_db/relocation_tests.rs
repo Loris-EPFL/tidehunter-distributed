@@ -212,7 +212,6 @@ impl Fixture {
             cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
-            write_profile_limit: 0,
             coordinator_lease_ms: 5_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {

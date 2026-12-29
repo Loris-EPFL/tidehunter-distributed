@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::remote_db::Reply;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::BatchVersion;
@@ -27,6 +28,15 @@ fn batch() -> CompleteBatch {
     .unwrap()
 }
 
+/// A control that carries a reply: its receiver shows what became of it.
+fn a_drain(reply: Reply<()>) -> Command {
+    let below_every_batch = BatchVersion {
+        epoch: 0,
+        sequence: 0,
+    };
+    Command::DrainTo(below_every_batch, reply)
+}
+
 #[test]
 fn full_control_wait_releases_order_and_recaptures_its_fence() {
     let queue = Arc::new(OwnerQueue::new(4));
@@ -37,7 +47,7 @@ fn full_control_wait_releases_order_and_recaptures_its_fence() {
     *sender.waiting.lock() = Some(waiting);
     let (reply, pending) = mpsc::sync_channel(1);
     let sending = Arc::clone(&sender);
-    let send = thread::spawn(move || sending.send(Command::FinishProfile(reply)));
+    let send = thread::spawn(move || sending.send(a_drain(reply)));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     // Full admission has no effect and must not retain owner.order.
     assert!(matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)));
@@ -57,7 +67,7 @@ fn full_control_wait_releases_order_and_recaptures_its_fence() {
             .take_ready_before(control.before_owner_seq, |_| true)
             .is_none()
     );
-    queue.ready(earlier, 1, batch(), false);
+    queue.ready(earlier, 1, batch());
     assert_eq!(
         queue
             .take_ready_before(control.before_owner_seq, |_| true)
@@ -66,8 +76,8 @@ fn full_control_wait_releases_order_and_recaptures_its_fence() {
         1
     );
     assert_eq!(queue.head(), control.before_owner_seq);
-    let Command::FinishProfile(reply) = control.command else {
-        panic!("expected ordered profile control");
+    let Command::DrainTo(_, reply) = control.command else {
+        panic!("expected the ordered drain control");
     };
     drop(reply);
     assert!(matches!(
@@ -83,11 +93,7 @@ fn expired_full_control_has_no_effect_and_receiver_drop_wakes_waiters() {
     let sender = Arc::new(sender);
     sender.send(Command::QueueReady).unwrap();
     let (reply, pending) = mpsc::sync_channel(1);
-    assert!(
-        sender
-            .send_until(Command::FinishProfile(reply), Instant::now())
-            .is_err()
-    );
+    assert!(sender.send_until(a_drain(reply), Instant::now()).is_err());
     assert!(matches!(
         pending.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
@@ -111,7 +117,7 @@ fn explicit_close_wakes_full_sender_and_retains_only_admitted_commands() {
     *sender.waiting.lock() = Some(waiting);
     let sending = Arc::clone(&sender);
     let (reply, pending) = mpsc::sync_channel(1);
-    let send = thread::spawn(move || sending.send(Command::FinishProfile(reply)));
+    let send = thread::spawn(move || sending.send(a_drain(reply)));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     sender.close();
     sender.close();

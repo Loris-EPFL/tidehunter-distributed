@@ -28,15 +28,6 @@ pub struct LocalInventoryConfig {
 pub struct LocalDbStats {
     pub admitted_batches: u64,
     pub published_batches: u64,
-    /// Counted while a profile is armed.
-    pub validation_ns: u64,
-    /// Caller wait, not a device-service or fsync measurement.
-    pub storage_wait_ns: u64,
-    pub publication_ns: u64,
-    pub read_resolve_ns: u64,
-    /// True only when the cumulative resolution timer was enabled for this sample.
-    pub read_resolve_ns_available: bool,
-    pub value_read_ns: u64,
 }
 
 #[derive(Debug)]

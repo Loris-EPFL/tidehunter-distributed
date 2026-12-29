@@ -49,7 +49,7 @@ pub(super) fn write_held(
         let next = held.next().or_else(|| {
             queue
                 .take_ready_before(until, |_| true)
-                .map(|(_, batch, _)| smallvec![batch])
+                .map(|(_, batch)| smallvec![batch])
         });
         let Some(batches) = next else {
             if queue.head() >= until {
@@ -111,7 +111,7 @@ fn write_group(
             drop(client.drain_released_members());
         }
         let epoch = batches[0].version().epoch;
-        match client.submit_leased_group(epoch, batches, timeline, partition, false, false) {
+        match client.submit_leased_group(epoch, batches, timeline, partition, false) {
             Ok(LeasedSubmit::Submitted(_)) => return true,
             Ok(LeasedSubmit::Deferred(returned)) => batches = returned,
             Err(_) => return false,

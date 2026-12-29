@@ -84,21 +84,6 @@ impl ControlContext {
                     .collect(),
             },
         );
-        if let Some(events) = inventory.r1_events.as_mut() {
-            events.pin(
-                "pin_held",
-                "record",
-                token,
-                metadata.iter().map(|(segment, _, _)| {
-                    (
-                        segment.epoch,
-                        segment.file_index,
-                        Some((segment.device, segment.inode)),
-                    )
-                }),
-                "resolve",
-            );
-        }
         let mut locations = Vec::with_capacity(metadata.len());
         let Some(target) = target else {
             // No export was needed: every binding is published.

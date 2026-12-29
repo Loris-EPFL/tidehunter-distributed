@@ -35,15 +35,7 @@ fn resumed_writer(fixture: &Fixture) -> Client {
 }
 
 fn submit(client: &mut Client, fixture: &Fixture, sequence: u64) -> u64 {
-    match client
-        .submit_leased_group(
-            1,
-            vec![fixture.batch(sequence)],
-            &WriteTimeline::default(),
-            2,
-            true,
-            false,
-        )
+    match client.submit_leased_group(1, vec![fixture.batch(sequence)], &WriteTimeline::default(), 2, true)
         .expect("leased submission")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -448,14 +440,7 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
     // every earlier write completed, so the resume runs.
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(
-        1,
-        vec![fixture.batch(1)],
-        &WriteTimeline::default(),
-        2,
-        true,
-        false,
-    ) {
+    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2, true) {
         Err(error) => error,
         Ok(_) => panic!("the resume must fail after the lapse"),
     };
@@ -556,14 +541,7 @@ fn lapsed_lease_refuses_before_a_resume_episode() {
     client.set_lease_validity(Arc::new(
         crate::distributed::remote_db::coordinator_lease::LeaseValidity::expired_for_test(),
     ));
-    let result = client.submit_leased_group(
-        1,
-        vec![fixture.batch(0)],
-        &WriteTimeline::default(),
-        2,
-        true,
-        false,
-    );
+    let result = client.submit_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2, true);
     let error: TcpError = match result {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the frame before it is encoded"),
@@ -607,14 +585,7 @@ fn eio_from_a_deleting_controller_is_a_data_break() {
     // controller is not live: a stopped controller, not a media verdict.
     client.leased_test_controller_lost(true);
     client.leased_test_fail_submit(libc::EIO);
-    let error = match client.submit_leased_group(
-        1,
-        vec![fixture.batch(1)],
-        &WriteTimeline::default(),
-        2,
-        true,
-        false,
-    ) {
+    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2, true) {
         Err(error) => error,
         Ok(_) => panic!("a data break with an outstanding write fail-stops"),
     };
@@ -842,14 +813,7 @@ fn open_break_resume_fails_stop_when_the_lease_lapses_mid_episode() {
     client.leased_test_lapse_lease_after_step(3, validity);
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(
-        1,
-        vec![fixture.batch(1)],
-        &WriteTimeline::default(),
-        2,
-        true,
-        false,
-    ) {
+    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2, true) {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the resume"),
     };
@@ -1633,15 +1597,7 @@ fn submit_big(
     sequence: u64,
 ) {
     for _ in 0..8 {
-        let submitted = client
-            .submit_leased_group(
-                1,
-                vec![fixture.big_batch(sequence)],
-                &WriteTimeline::default(),
-                2,
-                true,
-                false,
-            )
+        let submitted = client.submit_leased_group(1, vec![fixture.big_batch(sequence)], &WriteTimeline::default(), 2, true)
             .expect("leased submission");
         client
             .drain_leased_flights(released, None)
@@ -2397,15 +2353,7 @@ impl PooledWriter {
     }
 
     fn submit_refused(&mut self, fixture: &Fixture, sequence: u64) -> TcpError {
-        self.client
-            .submit_leased_group(
-                1,
-                vec![fixture.batch(sequence)],
-                &WriteTimeline::default(),
-                2,
-                true,
-                false,
-            )
+        self.client.submit_leased_group(1, vec![fixture.batch(sequence)], &WriteTimeline::default(), 2, true)
             .map(|_| ())
             .expect_err("every connect is refused")
     }

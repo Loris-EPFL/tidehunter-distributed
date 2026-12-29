@@ -903,7 +903,7 @@ impl ControlOwner {
         let mut lifecycle = context.lifecycle.lock();
         // Final process teardown releases every pin: no retirement follows it,
         // so a zombie coordinator's pins must not block shutdown.
-        context.inventory.lock().release_all_pins("shutdown");
+        context.inventory.lock().release_all_pins();
         let (done, completed) = mpsc::sync_channel(0);
         {
             let mut queue = self.shared.queue.lock();
@@ -1503,17 +1503,6 @@ fn run(shared: &Shared) {
             profile.control_queue_samples = 1;
             profile.handler_ns = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         }
-        // The replay page is the one control whose start the owner must be able
-        // to name: a session admission is not a worker start, and the peer's
-        // control deadline is stamped before the owner's.
-        if matches!(&request, Request::ReplayLiveWal { .. }) {
-            super::super::owner_events::record(
-                super::super::owner_events::OwnerEventKind::ReplayPageStart,
-                shared.context.partition.partition,
-                id,
-                0,
-            );
-        }
         #[cfg(test)]
         if is_stream_request(&request) {
             // Drop the guard before the pause: the test resumes from another thread.
@@ -1521,20 +1510,6 @@ fn run(shared: &Shared) {
             if let Some(pause) = pause {
                 pause();
             }
-        }
-        if matches!(&request, Request::RetiredCheckpointPosition { .. }) {
-            complete(
-                shared,
-                id,
-                charge,
-                completed,
-                Err(TcpError::new("CheckpointPosition protocol step is retired")),
-                profile,
-                measured,
-                began,
-                diag,
-            );
-            continue;
         }
         if shared.context.terminal.load(Ordering::Acquire)
             && !shared.context.permits_recovery_control(&request)
@@ -1560,8 +1535,8 @@ fn run(shared: &Shared) {
             | Request::AdoptLiveExtent { .. }) => {
                 #[cfg(test)]
                 {
-                    // The stable request-kind codes of owner_events.rs: 33
-                    // lease, 34 adoption, 36 prelease.
+                    // The request-kind codes of `request_kind_code`: 33 lease,
+                    // 34 adoption, 36 prelease.
                     let kind = match &request {
                         Request::LeaseLiveExtent { .. } => 33,
                         Request::AdoptLiveExtent { .. } => 34,
@@ -1813,7 +1788,7 @@ fn run(shared: &Shared) {
         // is a snapshot either way. An owner-wide flush would only couple the
         // status reply to the flusher's health: a wedged syncer turned every
         // status into a 20 s exclusive-control FIFO blockage. Diagnostics
-        // (Status, Stats, StatsDetailed, PartitionStats, LiveTargetStats) read
+        // (Status, PartitionStats, LiveTargetStats) read
         // counters or snapshots and must not join the barrier either.
         let read_owned_barrier = match &request {
             Request::ResolveLiveRecords { .. }
@@ -1823,8 +1798,6 @@ fn run(shared: &Shared) {
             | Request::LiveArchiveRetirementStatus { .. }
             | Request::ReleaseLiveEpochPin { .. }
             | Request::Status { .. }
-            | Request::Stats
-            | Request::StatsDetailed
             | Request::PartitionStats
             | Request::LiveTargetStats => true,
             request => is_maintenance_request(request) && !is_sealed_retirement(request),
@@ -2450,19 +2423,9 @@ impl ControlContext {
             self.poison_readers();
             return;
         }
-        // Read the durable seals before the inventory lock (state lock only);
-        // the events follow the root installs they name. A kick that ends in
-        // an I/O error keeps the seals it installed before it, so they are
-        // reported too.
-        let seals = log.file_retirement_state().0;
-        let generation = log.config().inventory.epoch;
-        let mut inventory = self.inventory.lock();
         if let Ok(sealed) = result {
-            let stats = &mut inventory.file_maintenance;
+            let stats = &mut self.inventory.lock().file_maintenance;
             stats.sealed_files = stats.sealed_files.saturating_add(sealed as u64);
-        }
-        if let Some(events) = inventory.r1_events.as_mut() {
-            events.seals(generation, &seals);
         }
     }
     /// The preparer never waits for the lifecycle gate: fence, seal and final
@@ -2560,12 +2523,11 @@ impl ControlContext {
         let lookup_inventory_wait_ns =
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         // A prelease or plain lease whose reply was lost is answered with the
-        // reservation it already made: the same grant, no second allocation and
-        // no second grant event. The repeat check and the grant share the
-        // owner's state lock, so two sessions cannot both pass the check before
-        // one grants.
+        // reservation it already made: the same grant and no second allocation.
+        // The repeat check and the grant share the owner's state lock, so two
+        // sessions cannot both pass the check before one grants.
         let authority = RequestAuthority { epoch };
-        let (extent, mut profile, granted) = match grant {
+        let (extent, mut profile) = match grant {
             LiveGrant::Lease { request } => log.lease_live_extent_or_repeated(authority, request),
             LiveGrant::Prelease { after } => log.prelease_live_extent_or_repeated(authority, after),
         }
@@ -2576,11 +2538,6 @@ impl ControlContext {
         // seal, retirement revoke or tombstone removal never delays it.
         let published = {
             let mut inventory = self.inventory.lock();
-            // A repeated prelease answers a reservation that already exists, so
-            // it is not a new grant and records no grant event.
-            if granted && let Some(events) = inventory.r1_events.as_mut() {
-                events.grant(&extent.segment);
-            }
             let ready = (|| {
                 // Acquire observes terminal authority published during unlocked I/O.
                 if self.poison_pending.load(Ordering::Acquire)
@@ -3149,9 +3106,6 @@ impl ControlContext {
             Request::ReleaseLiveEpochPin { .. } => {
                 unreachable!("release handled before health check")
             }
-            Request::RetiredCheckpointPosition { .. } => {
-                Err(TcpError::new("CheckpointPosition protocol step is retired"))
-            }
             Request::FileInventoryPage {
                 authority_generation,
                 source_generation,
@@ -3337,16 +3291,6 @@ impl ControlContext {
                 }
                 Ok(Response::Sealed)
             }
-            Request::StatsDetailed => {
-                let stats = self.inventory.lock().stats()?;
-                Ok(Response::StatsDetailed {
-                    groups: stats.appended_groups,
-                    barriers: stats.persistence_barriers,
-                    namespace_syncs: stats.namespace_syncs,
-                    records: stats.registered_records,
-                    metadata: stats.reference_metadata_bytes,
-                })
-            }
             Request::PartitionStats => {
                 let partition = {
                     let inventory = self.inventory.lock();
@@ -3359,38 +3303,11 @@ impl ControlContext {
                     control: self.control_stats(),
                 })))
             }
-            Request::Stats => {
-                let stats = self.inventory.lock().stats()?;
-                Ok(Response::Stats {
-                    groups: stats.appended_groups,
-                    barriers: stats.persistence_barriers,
-                    records: stats.registered_records,
-                    metadata: stats.reference_metadata_bytes,
-                })
-            }
             Request::ConnectionProfile { .. }
             | Request::OwnerTimelineArm { .. }
             | Request::OwnerTimelineFetch { .. } => Err(TcpError::new(
                 "connection diagnostics require an authenticated session",
             )),
-            #[cfg(not(all(target_os = "linux", feature = "test-utils")))]
-            Request::ReadEvidence { .. } | Request::ProcessResources { .. } => {
-                Err(TcpError::new(super::EVIDENCE_UNAVAILABLE))
-            }
-            #[cfg(all(target_os = "linux", feature = "test-utils"))]
-            Request::ReadEvidence { epoch, evict } => {
-                let inventory = self.inventory.lock();
-                inventory.active(epoch)?;
-                inventory
-                    .read_evidence_for_benchmark(epoch, evict)
-                    .map(Response::ReadEvidence)
-            }
-            #[cfg(all(target_os = "linux", feature = "test-utils"))]
-            Request::ProcessResources { epoch } => self
-                .inventory
-                .lock()
-                .process_resources_for_benchmark(epoch)
-                .map(Response::ProcessResources),
             Request::InventoryPage(page) => self
                 .inventory
                 .lock()

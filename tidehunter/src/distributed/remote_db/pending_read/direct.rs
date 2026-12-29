@@ -20,7 +20,7 @@
 
 use super::admission::{GateHold, byte_limits};
 use super::{
-    Frames, PositionHashBuilder, ReadTraceChild, SPLIT, State, check_frame_bound, deadline_error,
+    Frames, PositionHashBuilder, SPLIT, State, check_frame_bound, deadline_error,
     transport_error,
 };
 use crate::distributed::nvmeof::live_io::{
@@ -777,9 +777,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     /// dropped here; otherwise the reaper takes it, submits what is still
     /// queued and waits for the completions. The failure belongs to this read.
     fn fail_after_enter(mut self, error: &io::Error) -> LocalDbError {
-        self.direct
-            .state
-            .note_read_error(self.files.first().map_or(0, |(_, node)| *node));
+        self.direct.state.note_read_error();
         let kind = error.kind();
         let message = format!("live read ring enter: {error}");
         if self.ring_mut().abandon_unsubmitted() {
@@ -1197,7 +1195,7 @@ impl DirectReads {
                         && Instant::now() < deadline)
                     {
                         let local = transport_error(error);
-                        self.state.note_read_error(node);
+                        self.state.note_read_error();
                         // The owner, the controller pool or the session
                         // refused: only this read fails, and the next one asks
                         // again. A superseded epoch is not a read error: another
@@ -1397,8 +1395,8 @@ impl DirectReads {
         LocalDbError::new(message)
     }
 
-    fn ring_error(&self, error: &LiveIoError, node: usize) -> LocalDbError {
-        self.state.note_read_error(node);
+    fn ring_error(&self, error: &LiveIoError) -> LocalDbError {
+        self.state.note_read_error();
         // A syscall/transport error fails only this read; only a ring,
         // protocol or accounting defect stops the authority.
         if let LiveIoError::Io(io_error) = error {
@@ -1475,7 +1473,6 @@ impl DirectReads {
         &self,
         members: &[(usize, PhysicalValueAddress)],
         deadline: Instant,
-        trace: Option<&ReadTraceChild>,
         budget: usize,
     ) -> Result<Frames, LocalDbError> {
         if members.is_empty() {
@@ -1711,7 +1708,7 @@ impl DirectReads {
             }
             match call
                 .ring_mut()
-                .submit_planned_direct(REQUEST_ID, plan, io_deadline, now, trace)
+                .submit_planned_direct(REQUEST_ID, plan, io_deadline, now)
             {
                 Ok(LiveSubmitOutcome::Submitted) => {
                     self.state
@@ -1728,14 +1725,12 @@ impl DirectReads {
                 }
                 Err(LiveIoError::Timeout) => {
                     drop(call);
-                    self.state
-                        .note_read_timeout(resolved.first().map_or(0, |(_, node)| *node));
+                    self.state.note_read_timeout();
                     return Err(deadline_error("remote read deadline expired"));
                 }
                 Err(other) => {
                     let outstanding = call.ring().outstanding();
-                    let error =
-                        self.ring_error(&other, resolved.first().map_or(0, |(_, node)| *node));
+                    let error = self.ring_error(&other);
                     if outstanding > 0 {
                         call.quarantine();
                     } else {
@@ -1766,7 +1761,6 @@ impl DirectReads {
             let mut completion = None;
             let mut progress_error = None;
             loop {
-                let node = resolved.first().map_or(0, |(_, node)| *node);
                 if now >= io_deadline {
                     if let Err(error) = call
                         .ring_mut()
@@ -1786,11 +1780,11 @@ impl DirectReads {
                     // With none in flight the ring drops here: no blame, and
                     // the reaper has nothing to wait for.
                     if call.ring_mut().abandon_unsubmitted() {
-                        self.state.note_read_error(node);
+                        self.state.note_read_error();
                         let _ = call.finish();
                         return Err(deadline_error("remote read I/O deadline expired"));
                     }
-                    self.state.note_read_timeout(node);
+                    self.state.note_read_timeout();
                     let late = self.late_owners(call.ring(), &distinct, io_deadline);
                     call.quarantine();
                     return Err(
@@ -1825,7 +1819,7 @@ impl DirectReads {
                         return Err(call.fail_after_enter(&error));
                     }
                     let outstanding = call.ring().outstanding();
-                    let local = self.ring_error(&other, node);
+                    let local = self.ring_error(&other);
                     if outstanding > 0 {
                         call.quarantine();
                     } else {
@@ -1850,7 +1844,7 @@ impl DirectReads {
                     return Err(call.fail_after_enter(&failure));
                 }
                 let outstanding = call.ring().outstanding();
-                let local = self.ring_error(&error, resolved.first().map_or(0, |(_, node)| *node));
+                let local = self.ring_error(&error);
                 if outstanding > 0 {
                     call.quarantine();
                 } else {
@@ -1868,7 +1862,6 @@ impl DirectReads {
                 let _ = call.finish();
                 return Err(error);
             }
-            let node = resolved.first().map_or(0, |(_, node)| *node);
             let failed_fd = completion.failed_fd;
             match completion.result {
                 Ok(LiveIoResult::Reads(records)) => {
@@ -1899,7 +1892,7 @@ impl DirectReads {
                 }
                 Err(LiveIoError::Timeout) => {
                     let release = call.finish();
-                    self.state.note_read_timeout(node);
+                    self.state.note_read_timeout();
                     release?;
                     return Err(deadline_error("remote read I/O deadline expired"));
                 }
@@ -1941,13 +1934,12 @@ impl DirectReads {
                     // live controller fails only this read. The failed file is
                     // retired so that the next read opens it again; a failed
                     // retirement does not replace the device error.
-                    self.state
-                        .note_read_error(affected.first().map_or(0, |(_, node)| *node));
+                    self.state.note_read_error();
                     let _ = self.retire_files(&affected, false, deadline);
                     return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
                 }
                 Err(other) => {
-                    let error = self.ring_error(&other, node);
+                    let error = self.ring_error(&other);
                     let _ = call.finish();
                     return Err(error);
                 }
@@ -2123,12 +2115,6 @@ impl DirectReads {
             held.1.push(slot);
         }
         held
-    }
-
-    /// Whether no read call is in progress.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(super) fn idle(&self) -> bool {
-        self.active_reads.idle()
     }
 
     #[cfg(test)]

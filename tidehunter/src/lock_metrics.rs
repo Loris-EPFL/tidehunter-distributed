@@ -123,7 +123,6 @@ lock_classes!(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum EvidenceSource {
     WriteProfile = 1,
-    ReadProfile = 2,
     /// Unit tests of the counters. Never disarmed, so a profile that another
     /// test finishes does not stop their counting.
     #[cfg(test)]
