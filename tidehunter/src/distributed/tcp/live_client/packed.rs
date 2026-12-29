@@ -11,8 +11,8 @@ impl HeldFrame {
 }
 
 impl PackedPages {
-    /// Index in `buffer` of the byte at `offset`, which `start` is at or below:
-    /// the buffered bytes from `start` to it, held frames skipped.
+    /// Index in `buffer[head..]` of the byte at `offset`, which `start` is at
+    /// or below: the buffered bytes from `start` to it, held frames skipped.
     pub(super) fn index(&self, offset: u64) -> u64 {
         let held: u64 = self
             .held
@@ -29,6 +29,7 @@ impl PackedPages {
     pub(super) fn reset(&mut self, token: [u8; 16], start: u64) {
         self.token = token;
         self.start = start;
+        self.head = 0;
         self.filled = 0;
         self.held.clear();
         self.appended_end = start;
@@ -134,7 +135,7 @@ impl PackedPages {
         let through = self.appended_end.min(base + out.len() as u64);
         // The buffered bytes from `from` on, into `out`.
         let buffered = |from: u64, out: &mut [u8]| {
-            let at = self.index(from) as usize;
+            let at = self.head + self.index(from) as usize;
             let bytes = self.buffer[..self.filled]
                 .get(at..at + out.len())
                 .ok_or_else(lost)?;
@@ -338,17 +339,22 @@ impl PackedPages {
         let keep_from = crate::distributed::group::packed::page_floor(frontier);
         if keep_from > self.start {
             let drop = usize::try_from(self.index(keep_from)).unwrap_or(usize::MAX);
-            let drop = drop.min(self.filled);
-            self.buffer.copy_within(drop..self.filled, 0);
-            self.filled -= drop;
+            self.head += drop.min(self.filled - self.head);
             self.start = keep_from;
             self.held.retain(|held| held.end() > keep_from);
+            // Moving the rest only once the passed prefix is as long moves at
+            // most one byte for each byte dropped.
+            if self.head >= self.filled - self.head {
+                self.buffer.copy_within(self.head..self.filled, 0);
+                self.filled -= self.head;
+                self.head = 0;
+            }
         }
         while let Some(held) = self.held.first().filter(|held| held.end() <= frontier) {
             // It ends above `start`, or the retain above had dropped it.
             let from = held.at.max(self.start);
             let len = (held.end() - from) as usize;
-            let at = self.index(from) as usize;
+            let at = self.head + self.index(from) as usize;
             let filled = self.filled + len;
             if self.buffer.len() < filled {
                 self.buffer.resize(filled, 0);

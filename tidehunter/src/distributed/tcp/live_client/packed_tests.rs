@@ -403,6 +403,101 @@ fn held_frames_reach_the_pages_as_appended() {
     );
 }
 
+/// Random appends, page writes, completions out of order, trims and extent
+/// resets: every page image is the appended frames' encoding and zeros after
+/// them, held frames included, and the page buffer stays below twice the most
+/// bytes it buffered.
+#[test]
+fn random_page_operations_keep_the_images_and_bound_the_buffer() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    const PAGE: u64 = 4096;
+    const VALUES: [usize; 7] = [10, 300, 3_000, 9_000, 66_000, 100_000, 200_000];
+
+    /// The page image of `[base, end)` must be the encoded frames of the
+    /// extent that starts at `start`, then zeros.
+    fn check(pages: &PackedPages, start: u64, expected: &[u8], base: u64, end: u64) {
+        let image = page_write(pages, base, (end - base) as usize);
+        let from = (base - start) as usize;
+        let written = expected.len().saturating_sub(from).min(image.len());
+        assert_eq!(image[..written], expected[from..from + written]);
+        assert!(image[written..].iter().all(|&byte| byte == 0));
+    }
+
+    let mut scripted = ScriptedPages::new(Fixture::large_values(256 * 1024));
+    let mut random = StdRng::seed_from_u64(0x5eed);
+    let (mut most_buffered, mut id, mut sequence) = (0, 0, 0);
+    let (mut held_frames, mut compactions, mut cursor_trims) = (0, 0, 0);
+    for extent in 0..6u64 {
+        let start = extent * 1024 * PAGE;
+        scripted.pages.reset([1; 16], start);
+        let mut expected = Vec::new();
+        for _ in 0..300 {
+            let head = scripted.pages.head;
+            match random.gen_range(0..10) {
+                0..=3
+                    if scripted.pages.appended_end() - scripted.pages.written_end < 512 * 1024 =>
+                {
+                    sequence += 1;
+                    let value = VALUES[random.gen_range(0..VALUES.len())];
+                    let frame = crate::distributed::group::LiveFrame::new(
+                        vec![scripted.fixture.value_batch(sequence, value)],
+                        scripted.fixture.config.partition.group_limits,
+                    )
+                    .expect("exact frame");
+                    let offset = start + expected.len() as u64;
+                    let mut bytes = vec![0; frame.len()];
+                    frame
+                        .encode_into(&scripted.stream, offset, &mut bytes)
+                        .expect("encode");
+                    expected.extend(bytes);
+                    let held = scripted.pages.held.len();
+                    scripted
+                        .pages
+                        .append(offset, &frame, &scripted.stream)
+                        .expect("append");
+                    held_frames += scripted.pages.held.len() - held;
+                }
+                0..=6 => {
+                    let max_write = PAGE << random.gen_range(0..8);
+                    if let Some((base, end)) = scripted.pages.flush_range(4, max_write) {
+                        check(&scripted.pages, start, &expected, base, end);
+                        id += 1;
+                        let through = scripted.pages.appended_end().min(end);
+                        scripted
+                            .pages
+                            .inflight
+                            .push(scripted_write(id, base, end, through));
+                    }
+                }
+                7..=8 if !scripted.pages.inflight.is_empty() => {
+                    let at = random.gen_range(0..scripted.pages.inflight.len());
+                    scripted.complete(scripted.pages.inflight[at].id);
+                }
+                _ => {
+                    let frontier = random.gen_range(
+                        scripted.pages.start..=scripted.pages.written_end.max(scripted.pages.start),
+                    );
+                    scripted.pages.trim_to(frontier).expect("trim");
+                }
+            }
+            let pages = &scripted.pages;
+            compactions += usize::from(head > 0 && pages.head == 0);
+            cursor_trims += usize::from(pages.head > head);
+            most_buffered = most_buffered.max(pages.filled - pages.head);
+            assert!(pages.buffer.len() <= 2 * most_buffered);
+            if pages.appended_end() > pages.start {
+                let end = packed::page_ceil(pages.appended_end());
+                check(pages, start, &expected, pages.start, end);
+            }
+        }
+    }
+    assert!(
+        held_frames > 50 && compactions > 10 && cursor_trims > 10,
+        "the sequences reach held frames, compaction and the cursor: \
+         {held_frames} {compactions} {cursor_trims}"
+    );
+}
+
 /// A large frame that starts in the page an in-flight write ends in does not
 /// wait for it: its pages above that one are written beside it.
 #[test]
