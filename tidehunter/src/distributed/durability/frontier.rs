@@ -36,7 +36,7 @@ mod syncer;
 #[cfg(test)]
 mod tests;
 
-pub use flush::{FlushTarget, flush_all};
+pub use flush::flush_all;
 pub use syncer::Syncer;
 
 use parking_lot::{Condvar, Mutex};

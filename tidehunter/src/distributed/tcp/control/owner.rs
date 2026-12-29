@@ -220,10 +220,7 @@ impl Shared {
             .filter_map(|log| log.frontier().cloned())
             .collect();
         // Start every flush before waiting for any: logs sync in parallel.
-        let report = flush_all(&frontiers, None);
-        report
-            .into_synced()
-            .map(|_| ())
+        flush_all(&frontiers, None)
             .map_err(|error| TcpError::new(format!("log frontier flush failed: {error}")))
     }
 

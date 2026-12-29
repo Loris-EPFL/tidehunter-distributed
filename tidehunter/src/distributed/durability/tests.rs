@@ -3,7 +3,7 @@
 //! positions). Every wait follows a signal (a channel, a frontier counter, or a
 //! test-only barrier of the frontier) up to `PROGRESS_CAP`; no check relies on a sleep.
 
-use super::frontier::{FlushTarget, Frontier, FrontierError, Syncer, flush_all};
+use super::frontier::{Frontier, FrontierError, Syncer, flush_all};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,16 +108,16 @@ fn flush_waits_for_everything_appended_before_it() {
 
     let first = {
         let f = Arc::clone(&f);
-        thread::spawn(move || f.finish_flush(f.begin_flush()?, soon()))
+        thread::spawn(move || f.wait_flush(f.request_sync()?, soon()))
     };
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(10));
     // `flush_waits` counts only waits that blocked. The first flusher may still be between
-    // `begin_flush` and its wait; release the fsync only once it is parked.
+    // `request_sync` and its wait; release the fsync only once it is parked.
     f.wait_parked_flush_waits(1, soon_instant());
 
     // Appended after the first flush began, before the second one begins.
     f.publish_appended(20, 1).unwrap();
-    let ticket = f.begin_flush().unwrap();
+    let ticket = f.request_sync().unwrap();
     assert_eq!(ticket, 20);
 
     // The fsync of 0..10 finishes. The second flush must not be satisfied by it.
@@ -125,14 +125,14 @@ fn flush_waits_for_everything_appended_before_it() {
     assert_eq!(first.join().unwrap(), Ok(10));
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(20));
     assert_eq!(
-        f.finish_flush(ticket, expired()),
+        f.wait_flush(ticket, expired()),
         Err(FrontierError::Timeout)
     );
     // The timed-out wait parked (count 2). Park the finishing wait (count 3) before the
     // fsync of 0..20 is released, for the same reason as the first one.
     let second = {
         let f = Arc::clone(&f);
-        thread::spawn(move || f.finish_flush(ticket, soon()))
+        thread::spawn(move || f.wait_flush(ticket, soon()))
     };
     f.wait_parked_flush_waits(3, soon_instant());
     stall.release.send(()).unwrap();
@@ -149,7 +149,7 @@ fn flush_of_a_synced_owner_returns_without_waiting() {
     let f = lazy(500);
     let (syncer, calls) = recording(&f);
     let now = Some(Instant::now());
-    assert_eq!(f.finish_flush(f.begin_flush().unwrap(), now), Ok(500));
+    assert_eq!(f.wait_flush(f.request_sync().unwrap(), now), Ok(500));
     assert!(calls.lock().unwrap().is_empty());
     syncer.shutdown().unwrap();
 }
@@ -188,12 +188,12 @@ fn one_fsync_covers_everything_completed_meanwhile() {
     for i in 1..10u64 {
         f.publish_appended(i * 10 + 10, 1).unwrap();
     }
-    let ticket = f.begin_flush().unwrap();
+    let ticket = f.request_sync().unwrap();
     assert_eq!(ticket, 100);
     stall.release.send(()).unwrap();
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(100));
     stall.release.send(()).unwrap();
-    assert_eq!(f.finish_flush(ticket, soon()), Ok(100));
+    assert_eq!(f.wait_flush(ticket, soon()), Ok(100));
 
     let stats = f.stats();
     assert_eq!(stats.fsync_calls, 2);
@@ -272,8 +272,8 @@ fn checkpoint_capture_requests_a_sync_and_cuts_at_the_synced_frontier() {
     f.publish_appended(40, 2).unwrap();
     f.wait_undue_rounds_above(baseline, soon_instant());
     assert_eq!(f.synced(), 0);
-    let ticket = f.begin_flush().unwrap();
-    let cut = f.finish_flush(ticket, soon()).unwrap();
+    let ticket = f.request_sync().unwrap();
+    let cut = f.wait_flush(ticket, soon()).unwrap();
     assert!(cut >= ticket && cut == f.synced());
     assert_eq!(cut, 40);
     syncer.shutdown().unwrap();
@@ -325,7 +325,7 @@ fn failed_fsync_fails_every_waiter_and_never_advances_synced() {
     })
     .unwrap();
     f.publish_appended(10, 1).unwrap();
-    let flushed = f.begin_flush().and_then(|end| f.finish_flush(end, soon()));
+    let flushed = f.request_sync().and_then(|end| f.wait_flush(end, soon()));
     assert_eq!(flushed, Err(FrontierError::Failed));
     assert_eq!(f.synced(), 0);
     assert_eq!(f.publish_appended(20, 1), Err(FrontierError::Failed));
@@ -340,7 +340,7 @@ fn syncer_panic_fails_the_frontier() {
     let f = lazy(0);
     let syncer = Syncer::spawn("panicking", Arc::clone(&f), |_| panic!("injected")).unwrap();
     f.publish_appended(10, 1).unwrap();
-    let flushed = f.begin_flush().and_then(|end| f.finish_flush(end, soon()));
+    let flushed = f.request_sync().and_then(|end| f.wait_flush(end, soon()));
     assert_eq!(flushed, Err(FrontierError::Failed));
     assert_eq!(syncer.shutdown(), Err(FrontierError::Failed));
 }
@@ -379,8 +379,9 @@ fn flush_all_starts_every_owner_before_waiting_for_any() {
     for stall in &stalls {
         stall.release.send(()).unwrap();
     }
-    let report = flushing.join().unwrap();
-    assert_eq!(report.into_synced().unwrap(), vec![10, 20, 30]);
+    flushing.join().unwrap().unwrap();
+    let synced: Vec<_> = owners.iter().map(|owner| owner.synced()).collect();
+    assert_eq!(synced, vec![10, 20, 30]);
 }
 
 #[test]
@@ -391,12 +392,9 @@ fn flush_all_reports_each_owner_and_waits_for_the_healthy_ones() {
         owner.publish_appended(10, 1).unwrap();
     }
     owners[1].fail("injected");
-    let report = flush_all(&owners, soon());
-    assert_eq!(report.owners[0], Ok(10));
-    assert_eq!(report.owners[1], Err(FrontierError::Failed));
-    assert_eq!(report.owners[2], Ok(10));
-    let error = report.into_synced().unwrap_err();
+    let error = flush_all(&owners, soon()).unwrap_err();
     assert_eq!((error.owner, error.error), (1, FrontierError::Failed));
+    assert_eq!((owners[0].synced(), owners[2].synced()), (10, 10));
     for syncer in syncers {
         let _ = syncer.shutdown();
     }
@@ -458,7 +456,7 @@ fn concurrent_writers_keep_checkpoints_behind_the_device() {
     }
     checkpoints.join().unwrap();
     let total = *log_end.lock().unwrap();
-    assert_eq!(f.finish_flush(f.begin_flush().unwrap(), soon()), Ok(total));
+    assert_eq!(f.wait_flush(f.request_sync().unwrap(), soon()), Ok(total));
     assert_eq!(device.load(Ordering::SeqCst), total);
     let stats = f.stats();
     assert_eq!(stats.appended.batches, WRITERS * PER_WRITER);
