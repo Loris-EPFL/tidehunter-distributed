@@ -71,32 +71,7 @@ impl StorageNode {
             control_slow_requests: AtomicU64::new(0),
             control_queue_wait_max_ns: AtomicU64::new(0),
             deadline_closes: std::array::from_fn(|_| AtomicU64::new(0)),
-            #[cfg(test)]
-            adopt_pause: Mutex::new(None),
-            #[cfg(test)]
-            before_fence: Mutex::new(None),
-            #[cfg(test)]
-            before_open_live_exports: Mutex::new(None),
-            #[cfg(test)]
-            fail_next_live_exports: AtomicBool::new(false),
-            #[cfg(test)]
-            refuse_next_renewal: AtomicBool::new(false),
-            #[cfg(test)]
-            before_open_live_archive: Mutex::new(None),
-            #[cfg(test)]
-            after_open_live_archive: Mutex::new(None),
-            #[cfg(test)]
-            before_replay_live_wal: Mutex::new(None),
-            #[cfg(test)]
-            before_stage_shard: Mutex::new(None),
-            #[cfg(test)]
-            after_first_teardown_step: Mutex::new(None),
-            #[cfg(test)]
-            before_publish_live_leases: Mutex::new(None),
-            #[cfg(test)]
-            live_exports_served: AtomicUsize::new(0),
-            #[cfg(test)]
-            live_archives_served: AtomicUsize::new(0),
+            hooks: Default::default(),
         });
         let control = control::ControlOwner::start(control_context.clone())?;
         Ok(Arc::new(Self {

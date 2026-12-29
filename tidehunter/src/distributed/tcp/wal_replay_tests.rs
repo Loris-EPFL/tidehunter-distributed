@@ -254,7 +254,13 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
     let mut released = source.client();
     let (entered_tx, entered_rx) = sync_channel(1);
     let (resume_tx, resume_rx) = sync_channel(1);
-    *source.fixture.node.control_context.before_fence.lock() = Some(Box::new(move || {
+    *source
+        .fixture
+        .node
+        .control_context
+        .hooks
+        .before_fence
+        .lock() = Some(Box::new(move || {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));

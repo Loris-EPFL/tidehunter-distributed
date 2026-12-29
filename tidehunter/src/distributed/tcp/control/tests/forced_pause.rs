@@ -1,11 +1,11 @@
-//! Control-level forced pause (CAPACITY-R0-R1.md §6, decision 5): while
+//! Control-level forced pause: while
 //! file maintenance holds the owner lifecycle gate, as a retirement revoke or
 //! tombstone removal does, a prepared prelease, the extent closes and a
 //! prepared rollover into the next file all complete through the control
 //! handlers, and no grant records a prepared gate wait. Journal-only target
 //! fixture: this is not evidence of kernel namespace I/O drain.
-use super::tests::live_fencing::{extent_exchange, open_live, shutdown, wait_prepared};
-use super::*;
+use super::super::*;
+use super::live_fencing::{extent_exchange, open_live, shutdown, wait_prepared};
 use crate::distributed::tcp::inventory::InlineExport;
 use std::os::unix::fs::FileExt;
 

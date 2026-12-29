@@ -138,6 +138,7 @@ impl StorageNode {
     pub(crate) fn live_archives_served(&self) -> usize {
         // Relaxed, like the counter it reads: test evidence, not a barrier.
         self.control_context
+            .hooks
             .live_archives_served
             .load(Ordering::Relaxed)
     }
@@ -146,6 +147,7 @@ impl StorageNode {
     pub(crate) fn live_exports_served(&self) -> usize {
         // Relaxed, like the counter it reads: test evidence, not a barrier.
         self.control_context
+            .hooks
             .live_exports_served
             .load(Ordering::Relaxed)
     }
@@ -240,24 +242,25 @@ impl StorageNode {
     }
 
     pub(crate) fn set_before_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_open_live_archive.lock() = Some(hook);
+        *self.control_context.hooks.before_open_live_archive.lock() = Some(hook);
     }
 
     pub(crate) fn set_after_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.after_open_live_archive.lock() = Some(hook);
+        *self.control_context.hooks.after_open_live_archive.lock() = Some(hook);
     }
 
     pub(crate) fn set_before_replay_live_wal_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_replay_live_wal.lock() = Some(hook);
+        *self.control_context.hooks.before_replay_live_wal.lock() = Some(hook);
     }
 
     pub(crate) fn set_before_open_live_exports_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_open_live_exports.lock() = Some(hook);
+        *self.control_context.hooks.before_open_live_exports.lock() = Some(hook);
     }
 
     pub(crate) fn fail_next_live_exports_for_test(&self) {
         // Relaxed: armed before the request that reads it is sent.
         self.control_context
+            .hooks
             .fail_next_live_exports
             .store(true, Ordering::Relaxed);
     }
@@ -265,16 +268,17 @@ impl StorageNode {
     pub(crate) fn refuse_next_renewal_for_test(&self) {
         // Relaxed: armed before the request that reads it is sent.
         self.control_context
+            .hooks
             .refuse_next_renewal
             .store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn set_before_stage_shard_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_stage_shard.lock() = Some(hook);
+        *self.control_context.hooks.before_stage_shard.lock() = Some(hook);
     }
 
     pub(crate) fn set_after_first_teardown_step_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.after_first_teardown_step.lock() = Some(hook);
+        *self.control_context.hooks.after_first_teardown_step.lock() = Some(hook);
     }
 
     pub(crate) fn pause_before_publish_live_leases(
@@ -285,7 +289,7 @@ impl StorageNode {
     ) {
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
-        *self.control_context.before_publish_live_leases.lock() = Some(Box::new(move || {
+        *self.control_context.hooks.before_publish_live_leases.lock() = Some(Box::new(move || {
             // A dropped test receiver means "do not park".
             if entered.send(()).is_ok() {
                 let _ = resume_rx.recv();

@@ -1,9 +1,5 @@
 //! Completion of one admitted control: retire its admission, then publish its
-//! reply.
-//!
-//! Moved from `control.rs` to stay under that file's length baseline; the
-//! delivery call is now a sibling module path. The reply is the last effect of
-//! an admitted command, so the admission is retired first.
+//! reply. The reply is the last effect of an admitted command.
 
 use super::*;
 

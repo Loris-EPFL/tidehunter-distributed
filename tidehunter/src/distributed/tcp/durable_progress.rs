@@ -13,7 +13,6 @@ use super::*;
 use std::sync::{Weak, mpsc};
 
 #[cfg(test)]
-#[path = "durable_progress_tests.rs"]
 mod tests;
 
 /// Longest wait an owner grants one poll; a longer request is capped.
@@ -312,7 +311,6 @@ fn run(receiver: &mpsc::Receiver<Command>) {
         };
         match next {
             Some(Command::Wait(waiter)) if waiters.len() < MAX_WAITERS => {
-                #[cfg(test)]
                 if let Some(progress) = &waiter.progress {
                     progress.parked(waiter.id);
                 }
@@ -400,28 +398,5 @@ impl Client {
                 "DurableProgress with matching database, partition, authority_epoch and epoch",
             ),
         }
-    }
-}
-
-#[cfg(test)]
-impl StorageNode {
-    /// The report a poll of stream `epoch` under `authority_epoch` would return now.
-    pub(crate) fn durable_progress_for_test(
-        &self,
-        authority_epoch: u64,
-        epoch: u64,
-    ) -> Result<DurableProgressReport, TcpError> {
-        let inventory = self.inventory.lock();
-        let identity = PollIdentity {
-            database: self.control_context.partition.inventory.database,
-            partition: self.control_context.partition.partition,
-            authority_epoch,
-            epoch,
-            incarnation: inventory.incarnation(),
-        };
-        let log = inventory.durable_progress_log(authority_epoch, epoch)?;
-        drop(inventory);
-        Ok(identity
-            .report(log.map_or_else(LogDurableProgress::default, |log| log.durable_progress())))
     }
 }

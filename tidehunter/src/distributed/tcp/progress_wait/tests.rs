@@ -1,13 +1,11 @@
-//! Durable-progress lane readiness (design option A): the actual coordinator
+//! Durable-progress lane readiness: the actual coordinator
 //! client and owner session loops over loopback mTLS, instrumented by test-only
 //! wait hooks, plus scripted CQ-arm fixtures. Every assertion follows an issued
 //! event; the watchdog only detects a hang.
-use super::inventory::NodeInventory;
-use super::progress_wait::{
-    HookEvent, SPIN_LIMIT, ScriptStep, WAIT_UNAVAILABLE, WaitHook, WaitSet, WakeFd, Woke,
-};
-use super::tests::{batch, certificates, config, metrics};
-use super::*;
+use super::super::inventory::NodeInventory;
+use super::super::tests::{batch, certificates, config, metrics};
+use super::super::*;
+use super::{HookEvent, SPIN_LIMIT, ScriptStep, WAIT_UNAVAILABLE, WaitHook, WaitSet, WakeFd, Woke};
 use crate::distributed::storage::live_append::append_frame;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -23,14 +21,14 @@ const IO_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Point `config` at a journal-only live target under `root` and return its
 /// configfs tree. The logs an owner fences with it are live.
-pub(super) fn live_fixture(config: &mut NodeConfig, root: &Path) -> PathBuf {
+pub(in crate::distributed::tcp) fn live_fixture(config: &mut NodeConfig, root: &Path) -> PathBuf {
     let configfs = root.join("configfs");
     for name in ["hosts", "ports", "subsystems"] {
         std::fs::create_dir_all(configfs.join(name)).unwrap();
     }
     let state_dir = root.join("target");
     std::fs::create_dir_all(&state_dir).unwrap();
-    config.live_target = Some(super::tests::live_fixture_target_config(
+    config.live_target = Some(super::super::tests::live_fixture_target_config(
         &config.partition,
         state_dir,
     ));
@@ -38,13 +36,16 @@ pub(super) fn live_fixture(config: &mut NodeConfig, root: &Path) -> PathBuf {
 }
 
 /// An owner with the live target of [`live_fixture`].
-pub(super) fn open_live_node(config: &mut NodeConfig, root: &Path) -> Arc<StorageNode> {
+pub(in crate::distributed::tcp) fn open_live_node(
+    config: &mut NodeConfig,
+    root: &Path,
+) -> Arc<StorageNode> {
     let configfs = live_fixture(config, root);
     StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs).unwrap()
 }
 
 /// Fence a live owner through its lifecycle gate.
-pub(super) fn fence_live(node: &StorageNode, epoch: u64) {
+pub(in crate::distributed::tcp) fn fence_live(node: &StorageNode, epoch: u64) {
     node.with_lifecycle(|inventory, slot| {
         NodeInventory::fence(inventory, slot, epoch, &[], false, |_| Ok(()))
     })

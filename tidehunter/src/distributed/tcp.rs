@@ -44,8 +44,6 @@ mod connection_tests;
 #[path = "tcp/probe_tests.rs"]
 mod probe;
 #[cfg(test)]
-mod progress_wait_tests;
-#[cfg(test)]
 pub(crate) mod test_replies;
 #[cfg(test)]
 mod tests;

@@ -521,7 +521,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
         .expect("the first fence activates epoch 1");
     let (entered_tx, entered_rx) = sync_channel(1);
     let (resume_tx, resume_rx) = sync_channel(1);
-    *server.node.control_context.before_fence.lock() = Some(Box::new(move || {
+    *server.node.control_context.hooks.before_fence.lock() = Some(Box::new(move || {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));

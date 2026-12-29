@@ -1,7 +1,5 @@
 //! Readiness primitives of the durable-progress lane (`Request::DurableProgress`).
-//!
-//! Design: `checkpoint-work/research/DURABLE-PROGRESS-WAIT-DESIGN-2026-11-18.md`,
-//! option A. The coordinator poller and the owner session thread each wait in one
+//! The coordinator poller and the owner session thread each wait in one
 //! `poll(2)` on a fixed set of descriptors instead of repeating empty sweeps:
 //!
 //! - transport readiness: the session socket;
@@ -11,17 +9,19 @@
 //! - the nearest existing deadline.
 //!
 //! A wake is never evidence of durability. It only makes the session sweep again.
-//! No wire message or persisted format changes.
 
 use super::*;
 use std::fs::File;
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 
+mod hooks;
+pub(super) use hooks::Probe;
+use hooks::WaitProbe;
 #[cfg(test)]
-use std::sync::atomic::AtomicU64;
+pub(super) use hooks::{HookEvent, SPIN_LIMIT, ScriptStep, WaitHook};
 #[cfg(test)]
-use std::sync::mpsc;
+pub(super) mod tests;
 
 /// Prefix of every error that reports a missing or lost readiness capability on
 /// the progress lane. The owner sends it in its close notice (plain text, not a
@@ -84,17 +84,13 @@ impl WakeFd {
 /// that drop. It holds no log reference and never blocks.
 pub(super) struct CompletionNotify {
     wake: Arc<WakeFd>,
-    #[cfg(test)]
-    hook: Option<Arc<WaitHook>>,
+    probe: Probe,
 }
 
 impl CompletionNotify {
-    /// Test hook: the hub registered the poll that owns this notify.
-    #[cfg(test)]
+    /// The hub registered the poll that owns this notify.
     pub(super) fn parked(&self, id: u64) {
-        if let Some(hook) = &self.hook {
-            hook.send(HookEvent::Parked(id));
-        }
+        self.probe.parked(id);
     }
 }
 
@@ -137,8 +133,7 @@ pub(super) struct WaitSet {
     roles: [Role; WAIT_FDS],
     len: usize,
     deadline: Option<Instant>,
-    #[cfg(test)]
-    hook: Option<(Arc<WaitHook>, u64)>,
+    probe: WaitProbe,
 }
 
 impl WaitSet {
@@ -158,15 +153,13 @@ impl WaitSet {
             roles: [Role::Socket; WAIT_FDS],
             len: 0,
             deadline,
-            #[cfg(test)]
-            hook: None,
+            probe: WaitProbe::default(),
         }
     }
 
-    /// Test hook: record this wait (outstanding request `id`) in `hook`.
-    #[cfg(test)]
-    pub(super) fn instrument(&mut self, hook: Option<&Arc<WaitHook>>, id: u64) {
-        self.hook = hook.map(|hook| (hook.clone(), id));
+    /// Report this wait, for the outstanding request `id`, to `probe`.
+    pub(super) fn instrument(&mut self, probe: &Probe, id: u64) {
+        self.probe.arm(probe, id);
     }
 
     fn add(&mut self, fd: RawFd, events: i16, role: Role) -> io::Result<()> {
@@ -221,16 +214,13 @@ impl WaitSet {
     /// eventfd: the readiness capability is lost. Socket errors and hangups are
     /// `Woke::Transport`, so ordinary progress reports the peer loss.
     pub(super) fn wait(&mut self) -> io::Result<Woke> {
-        #[cfg(test)]
-        if let Some((hook, id)) = self.hook.take() {
-            let woke = match hook.enter(id) {
-                Some(scripted) => scripted?,
-                None => self.poll_once()?,
-            };
-            hook.woke(woke);
-            return Ok(woke);
-        }
-        self.poll_once()
+        let mut probe = std::mem::take(&mut self.probe);
+        let woke = match probe.enter() {
+            Some(scripted) => scripted?,
+            None => self.poll_once()?,
+        };
+        probe.woke(woke);
+        Ok(woke)
     }
 
     fn poll_once(&mut self) -> io::Result<Woke> {
@@ -339,178 +329,15 @@ impl TcpError {
     }
 }
 
-/// Watchdog for scripted waits: only a hang reaches it.
-#[cfg(test)]
-const SCRIPT_WATCHDOG: Duration = Duration::from_secs(120);
-
-/// Consecutive empty sweeps after which a hook reports a spin. A loop that waits
-/// on readiness never has more than one empty sweep before a wait entry.
-#[cfg(test)]
-pub(super) const SPIN_LIMIT: u64 = 64;
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum HookEvent {
-    /// The owner hub registered request `id`.
-    Parked(u64),
-    /// Wait entry number `entry` while request `id` was outstanding.
-    Waiting {
-        entry: u64,
-        id: u64,
-    },
-    Woke(Woke),
-    /// The owner session harvested the completion of request `id`.
-    Completed(u64),
-    /// `SPIN_LIMIT` consecutive empty sweeps without a wait entry.
-    Spin,
-}
-
-/// One scripted readiness result. Each step applies to one wait; later waits
-/// use real readiness.
-#[cfg(test)]
-pub(super) enum ScriptStep {
-    Finish(Woke),
-    /// The wait fails as `poll` does when the readiness capability is lost.
-    Fail(&'static str),
-}
-
-#[cfg(test)]
-type Script = Arc<Mutex<mpsc::Receiver<ScriptStep>>>;
-#[cfg(test)]
-type Injection = Box<dyn FnOnce() + Send>;
-
-/// Test-only instrumentation of one side of the progress lane (one client, or
-/// every progress session of one node). Each side's loop is single-threaded;
-/// counters use Relaxed and tests read them after a channel event, which orders
-/// them.
-#[cfg(test)]
-pub(super) struct WaitHook {
-    events: mpsc::SyncSender<HookEvent>,
-    lost: AtomicBool,
-    readiness_disabled: AtomicBool,
-    script: Mutex<Option<Script>>,
-    before_poll: Mutex<Option<Injection>>,
-    entries: AtomicU64,
-    empty_run: AtomicU64,
-    repeated: AtomicU64,
-}
-
-#[cfg(test)]
-impl WaitHook {
-    pub(super) fn new() -> (Arc<Self>, mpsc::Receiver<HookEvent>) {
-        let (events, received) = mpsc::sync_channel(4096);
-        (
-            Arc::new(Self {
-                events,
-                lost: AtomicBool::new(false),
-                readiness_disabled: AtomicBool::new(false),
-                script: Mutex::new(None),
-                before_poll: Mutex::new(None),
-                entries: AtomicU64::new(0),
-                empty_run: AtomicU64::new(0),
-                repeated: AtomicU64::new(0),
-            }),
-            received,
-        )
-    }
-
-    fn send(&self, event: HookEvent) {
-        if self.events.try_send(event).is_err() {
-            self.lost.store(true, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn lost_events(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
-    }
-
-    /// Scripted readiness: the next wait blocks on the returned channel.
-    pub(super) fn script(&self) -> mpsc::SyncSender<ScriptStep> {
-        let (steps, received) = mpsc::sync_channel(16);
-        *self.script.lock() = Some(Arc::new(Mutex::new(received)));
-        steps
-    }
-
-    /// Negative control: the loop keeps its active progress path.
-    pub(super) fn disable_readiness(&self) {
-        self.readiness_disabled.store(true, Ordering::Relaxed);
-    }
-
-    pub(super) fn readiness_enabled(&self) -> bool {
-        !self.readiness_disabled.load(Ordering::Relaxed)
-    }
-
-    /// Run `inject` once at the next wait entry, immediately before `poll`.
-    pub(super) fn inject_before_poll(&self, inject: impl FnOnce() + Send + 'static) {
-        *self.before_poll.lock() = Some(Box::new(inject));
-    }
-
-    pub(super) fn entries(&self) -> u64 {
-        self.entries.load(Ordering::Relaxed)
-    }
-
-    /// Empty sweeps that followed another empty sweep with no wait between.
-    pub(super) fn repeated_empty_sweeps(&self) -> u64 {
-        self.repeated.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn sweep(&self, progressed: bool) {
-        if progressed {
-            self.empty_run.store(0, Ordering::Relaxed);
-            return;
-        }
-        let run = self.empty_run.fetch_add(1, Ordering::Relaxed) + 1;
-        if run > 1 {
-            self.repeated.fetch_add(1, Ordering::Relaxed);
-        }
-        if run == SPIN_LIMIT {
-            self.send(HookEvent::Spin);
-        }
-    }
-
-    pub(super) fn completed(&self, id: u64) {
-        self.send(HookEvent::Completed(id));
-    }
-
-    pub(super) fn woke(&self, woke: Woke) {
-        self.send(HookEvent::Woke(woke));
-    }
-
-    /// A wait entry. Returns the scripted result in scripted mode.
-    pub(super) fn enter(&self, id: u64) -> Option<io::Result<Woke>> {
-        self.empty_run.store(0, Ordering::Relaxed);
-        let entry = self.entries.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send(HookEvent::Waiting { entry, id });
-        if let Some(inject) = self.before_poll.lock().take() {
-            inject();
-        }
-        let script = self.script.lock().clone()?;
-        let step = script
-            .lock()
-            .recv_timeout(SCRIPT_WATCHDOG)
-            .expect("scripted readiness watchdog: the test hung");
-        *self.script.lock() = None;
-        Some(match step {
-            ScriptStep::Finish(woke) => Ok(woke),
-            ScriptStep::Fail(reason) => Err(io::Error::other(reason)),
-        })
-    }
-}
-
 /// Owner side of the wake, kept by the session (lazily) and by its notifies.
 pub(super) struct CompletionWake {
     wake: Option<Arc<WakeFd>>,
-    #[cfg(test)]
-    pub(super) hook: Option<Arc<WaitHook>>,
+    pub(super) probe: Probe,
 }
 
 impl CompletionWake {
-    pub(super) fn new() -> Self {
-        Self {
-            wake: None,
-            #[cfg(test)]
-            hook: None,
-        }
+    pub(super) fn new(probe: Probe) -> Self {
+        Self { wake: None, probe }
     }
 
     /// The session's eventfd, allocated at its first worker request.
@@ -529,8 +356,7 @@ impl CompletionWake {
         };
         Ok(CompletionNotify {
             wake,
-            #[cfg(test)]
-            hook: self.hook.clone(),
+            probe: self.probe.clone(),
         })
     }
 
@@ -548,16 +374,14 @@ impl CompletionWake {
 pub(super) struct ClientProgressWait {
     /// Level-triggered stop wake of the owning poller. Never drained here.
     pub(super) stop: Arc<WakeFd>,
-    #[cfg(test)]
-    pub(super) hook: Option<Arc<WaitHook>>,
+    pub(super) probe: Probe,
 }
 
 impl ClientProgressWait {
     pub(super) fn new(stop: Arc<WakeFd>) -> Self {
         Self {
             stop,
-            #[cfg(test)]
-            hook: None,
+            probe: Probe::default(),
         }
     }
 }

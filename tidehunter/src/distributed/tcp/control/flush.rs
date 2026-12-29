@@ -1,8 +1,5 @@
-//! The owner's single flusher thread and its ordered commands.
-//!
-//! Moved from `control.rs` to stay under that file's length baseline; only the
-//! visibility differs. A barrier answers after every earlier command and after
-//! every log's pending bytes are durable.
+//! The owner's single flusher thread and its ordered commands. A barrier answers
+//! after every earlier command and after every log's pending bytes are durable.
 
 use super::*;
 
