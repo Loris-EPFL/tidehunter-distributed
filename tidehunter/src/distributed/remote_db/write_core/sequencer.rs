@@ -1,5 +1,6 @@
 use super::super::{CompleteBatch, MutationVersion};
 use super::core::PendingExtent;
+use crate::distributed::hybrid::position::{MAX_SEQUENCE, SEQUENCE_LIMIT};
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion};
@@ -13,6 +14,9 @@ const SHIFT: u32 = 5;
 const RESOLUTION: u64 = 7;
 const RELEASED: u64 = 8;
 const FINALIZED: u64 = 16;
+/// The draw that warns, once, that the open nears [`SEQUENCE_LIMIT`].
+const SEQUENCE_WARN: u64 = SEQUENCE_LIMIT / 10 * 9;
+const _: () = assert!(MAX_SEQUENCE < u64::MAX >> SHIFT);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
@@ -110,16 +114,14 @@ pub(super) struct Sequencer {
     slots: Box<[Slot]>,
     /// Written by the retiring resolvers.
     reuse_next: CacheLine<AtomicU64>,
+    /// Set once [`SEQUENCE_LIMIT`] is drawn; admission then refuses.
+    exhausted: AtomicBool,
 }
 
 impl Sequencer {
-    pub(super) fn new(capacity: usize) -> Self {
-        Self::with_next(capacity, 0)
-    }
-
     pub(super) fn with_next(capacity: usize, next: u64) -> Self {
         assert!(capacity != 0, "validated nonzero pending capacity");
-        assert!(next < u64::MAX >> SHIFT, "valid initial sequence",);
+        assert!(next <= MAX_SEQUENCE, "valid initial sequence");
         Self {
             next: CacheLine(AtomicU64::new(next)),
             slots: (0..capacity)
@@ -147,6 +149,7 @@ impl Sequencer {
                 })
                 .collect(),
             reuse_next: CacheLine(AtomicU64::new(next)),
+            exhausted: AtomicBool::new(next >= SEQUENCE_LIMIT),
         }
     }
 
@@ -161,11 +164,33 @@ impl Sequencer {
         // includes AcqRel and orders the draw against the fail-stop sweep, see
         // `WriteCore::ensure_healthy`.
         let sequence = self.next.fetch_add(1, Ordering::SeqCst);
-        assert!(
-            sequence < u64::MAX >> SHIFT,
-            "sequence generation exhausted"
-        );
+        if sequence >= SEQUENCE_WARN {
+            self.near_limit(sequence);
+        }
         sequence
+    }
+
+    #[cold]
+    fn near_limit(&self, sequence: u64) {
+        // Admission stops at the limit, so only writes admitted before it draw
+        // above it; the pending bounds keep them far below the position cap.
+        assert!(sequence <= MAX_SEQUENCE, "batch sequences exhausted");
+        if sequence == SEQUENCE_WARN {
+            eprintln!(
+                "warning: this open used 90 percent of its {SEQUENCE_LIMIT} batch sequences; \
+                 close and open the database again before it uses them all"
+            );
+        }
+        if sequence + 1 >= SEQUENCE_LIMIT {
+            // Relaxed: the flag publishes no other data, and a writer that
+            // reads it late draws one of the sequences above the limit.
+            self.exhausted.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the open used all its sequences and takes no new batch.
+    pub(super) fn exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::Relaxed)
     }
 
     /// Initialises the slot of a drawn `sequence`, with the admission charge

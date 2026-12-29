@@ -252,7 +252,10 @@ impl RemoteDatabase {
             publisher: write_core::core::PublisherState {
                 positions,
                 callback_starts,
-                published_next: 0,
+                published_next: hooks
+                    .first_sequence()
+                    .filter(|&(first, _)| first == epoch)
+                    .map_or(0, |(_, sequence)| sequence),
                 upper: None,
                 latest: None,
                 live_latest: None,

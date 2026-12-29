@@ -30,11 +30,11 @@ impl VersionPosition {
         offset: u64,
         len: u32,
     ) -> Result<Self, LocalDbError> {
-        let packed = Self::pack(location_id, offset)?;
-        Ok(Self {
-            packed,
-            len,
-            ..self
-        })
+        self.repointed_to(location_id, offset, len)
+    }
+
+    /// [`Self::max_len`], exact for the short records of most tests.
+    pub(crate) fn len(&self) -> u32 {
+        self.max_len()
     }
 }

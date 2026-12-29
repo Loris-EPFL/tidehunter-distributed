@@ -71,8 +71,8 @@ impl StreamRoom {
 
     /// The limit for which the stream of `owner`, granted up to `granted_end`,
     /// takes no more batches, if any. `cold` batches (relocation copies, cell
-    /// drops) free space and keep only half the reserve. Warns once at 80
-    /// percent of a limit.
+    /// drops) free space and keep only half the reserve. Warns once at 90
+    /// percent of the byte limit or 80 percent of the file limit.
     pub(in crate::distributed::remote_db) fn full(
         &self,
         owner: usize,
@@ -95,18 +95,19 @@ impl StreamRoom {
             .div_ceil(self.wal_file_bytes)
             .saturating_add(reserve.div_ceil(self.wal_file_bytes).min(file_limit / 4))
             .saturating_sub(stream.retired_files.load(Relaxed));
-        if (end > byte_limit / 5 * 4 || files.saturating_mul(5) > file_limit.saturating_mul(4))
+        let bytes_high = end > byte_limit / 10 * 9;
+        if (bytes_high || files.saturating_mul(5) > file_limit.saturating_mul(4))
             && !stream.warned.load(Relaxed)
             && !stream.warned.swap(true, Relaxed)
         {
-            let remedy = if self.controller_bound && end > byte_limit / 5 * 4 {
+            let remedy = if self.controller_bound && bytes_high {
                 "the byte limit is the RDMA controller limit; a reopen starts a new stream"
             } else {
                 "relocation frees files, a reopen starts a new stream"
             };
             eprintln!(
-                "warning: the WAL stream of owner {owner} is 80 percent full ({end} of \
-                 {byte_limit} bytes, {files} of {file_limit} unretired files); {remedy}"
+                "warning: the WAL stream of owner {owner} is nearly full ({end} of {byte_limit} \
+                 bytes, {files} of {file_limit} unretired files); {remedy}"
             );
         }
         if end > byte_limit {
@@ -114,6 +115,12 @@ impl StreamRoom {
         } else {
             (files > file_limit).then_some(Full::Files)
         }
+    }
+
+    /// The percent of the byte limit that a stream granted up to `granted_end`
+    /// used.
+    pub(in crate::distributed::remote_db) fn used_percent(&self, granted_end: u64) -> u64 {
+        granted_end / (self.byte_limit.load(Relaxed) / 100).max(1)
     }
 
     /// Records that `files` files of the serving stream of `owner` are retired.

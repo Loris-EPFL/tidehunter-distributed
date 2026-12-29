@@ -1011,7 +1011,8 @@ fn pre_generation_authority_manifest_is_rejected_without_rewrite() {
     assert_eq!(
         error.to_string(),
         format!(
-            "unsupported distributed authority manifest format 2 (expected {})",
+            "unsupported distributed authority manifest format 2 (expected {}): a build with \
+             another index layout wrote this database; load it again into a new directory",
             fencing_generations::AUTHORITY_FORMAT
         )
     );

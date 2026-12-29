@@ -1430,7 +1430,7 @@ fn single_host_create_runs_no_live_materialization() {
 }
 
 #[test]
-fn the_owner_refuses_a_frame_at_the_45_bit_offset_bound() {
+fn the_owner_refuses_a_frame_at_the_stream_end() {
     assert!(check_stream_end(0, 1).is_ok());
     assert!(check_stream_end(MAX_STREAM_END - 2, 1).is_ok());
     assert!(check_stream_end(MAX_STREAM_END - 1, 1).is_err());
@@ -1438,7 +1438,7 @@ fn the_owner_refuses_a_frame_at_the_45_bit_offset_bound() {
 }
 
 #[test]
-fn the_owner_refuses_a_wal_file_size_above_the_45_bit_bound() {
+fn the_owner_refuses_a_wal_file_size_above_the_stream_end() {
     let dir = tempdir::TempDir::new("owner-offset-cap").expect("temp dir");
     let mut cfg = live_config();
     cfg.wal_file_bytes = MAX_STREAM_END;
@@ -1453,7 +1453,7 @@ fn the_owner_refuses_a_wal_file_size_above_the_45_bit_bound() {
 }
 
 #[test]
-fn the_owner_refuses_a_live_extent_grant_at_the_45_bit_offset_bound() {
+fn the_owner_refuses_a_live_extent_grant_at_the_stream_end() {
     let dir = tempdir::TempDir::new("live-grant-offset-cap").expect("temp dir");
     let cfg = live_config();
     let log = PartitionLog::create_live_with_prewrite(

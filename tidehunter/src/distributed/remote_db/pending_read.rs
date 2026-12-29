@@ -254,6 +254,11 @@ impl ReadService {
         self.direct.request_budget(self.max_bytes)
     }
 
+    /// Bytes of one owner WAL file.
+    pub(crate) fn wal_file_bytes(&self) -> u64 {
+        self.direct.wal_file_bytes()
+    }
+
     /// Count a relocation pass deferred by a filter read.
     pub(crate) fn note_relocation_deferral(&self) {
         self.state

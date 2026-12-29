@@ -8,13 +8,14 @@ fn rows(groups: &[usize]) -> Vec<Survivor> {
         .flat_map(|(&length, sequence)| {
             std::iter::repeat_n(
                 Survivor {
-                    old: 0,
-                    new: PENDING,
+                    old_low: 0,
+                    old_high: 0,
+                    new_low: PENDING as u64,
+                    new_high: (PENDING >> 64) as u16,
                     sequence,
-                    epoch: 1,
+                    epoch_keyspace: 1 << 8,
                     len: 10,
                     sum: 0,
-                    keyspace: 0,
                 },
                 length,
             )

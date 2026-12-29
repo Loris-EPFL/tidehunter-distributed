@@ -43,11 +43,11 @@ const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
 /// [`LIVE_BLOCK_SIZE`] for offsets and lengths.
 const BLOCK_BYTES: u64 = LIVE_BLOCK_SIZE as u64;
-/// Exclusive end of the 45-bit stream offset space: a frame must end below
-/// this bound so its start offset fits the V5 packed address.
-pub(crate) const MAX_STREAM_END: u64 = 1u64 << 45;
+/// Exclusive end of the 59-bit stream offset space: a frame must end below
+/// this bound so its member offsets fit an index position.
+pub(crate) const MAX_STREAM_END: u64 = 1u64 << 59;
 
-/// Refuses a frame whose exclusive end reaches the 45-bit offset bound.
+/// Refuses a frame whose exclusive end reaches [`MAX_STREAM_END`].
 fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {
     let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
     if end >= MAX_STREAM_END {

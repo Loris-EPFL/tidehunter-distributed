@@ -4,6 +4,11 @@ use parking_lot::Mutex;
 use std::sync::Barrier;
 use std::thread;
 
+/// A sequencer as an open of a new generation builds it.
+fn fresh(capacity: usize) -> Sequencer {
+    Sequencer::with_next(capacity, 0)
+}
+
 struct Credits {
     available: Mutex<usize>,
     changed: Condvar,
@@ -133,7 +138,7 @@ fn prefix_stress_from(start: u64) {
 /// past what it read first; loading `next` first underflowed here.
 #[test]
 fn retained_count_with_retirement_between_its_loads() {
-    let sequencer = Sequencer::new(4);
+    let sequencer = fresh(4);
     let retained = sequencer.retained_with(|| {
         for expected in 0..2 {
             let sequence = sequencer.allocate([0; 16], 1, WriteGrant::default());
@@ -273,7 +278,7 @@ fn released_early_slots_wait_for_outcomes_from(start: u64) {
 
 #[test]
 fn credit_cancellation_and_unknown_never_reclaim() {
-    let sequencer = Sequencer::new(1);
+    let sequencer = fresh(1);
     let credits = Credits::new(1);
     drop(credits.reserve());
     assert_eq!(*credits.available.lock(), 1);
@@ -295,7 +300,7 @@ fn credit_cancellation_and_unknown_never_reclaim() {
 
 #[test]
 fn empty_slot_is_not_an_allocated_zero_generation() {
-    let sequencer = Sequencer::new(1);
+    let sequencer = fresh(1);
     assert_eq!(sequencer.next(), 0);
     assert_eq!(sequencer.reuse_next(), 0);
     assert_eq!(sequencer.generation(0), None);
@@ -336,7 +341,7 @@ fn an_allocation_derives_the_batch_id_from_its_version() {
 
 #[test]
 fn claim_has_one_winner_and_a_loser_does_nothing() {
-    let sequencer = Sequencer::new(2);
+    let sequencer = fresh(2);
     let seq = sequencer.allocate([1; 16], 1, WriteGrant::default());
     assert_eq!(seq, 0, "the first allocation is sequence 0");
     sequencer
@@ -383,7 +388,7 @@ fn claim_has_one_winner_and_a_loser_does_nothing() {
 
 #[test]
 fn claim_loses_quietly_on_a_non_durable_generation() {
-    let sequencer = Sequencer::new(2);
+    let sequencer = fresh(2);
     let seq = sequencer.allocate([3; 16], 1, WriteGrant::default());
     // Allocated, not Durable: the claim loses and changes nothing.
     assert!(

@@ -3,6 +3,8 @@
 //! parent's.
 
 use super::*;
+use crate::distributed::remote_db::fencing_generations::read_authority_manifest;
+use crate::distributed::remote_db::manifest::MANIFEST;
 use crate::distributed::storage::LostWrites;
 
 /// Fail-stops `db` while owner 0 holds version 1 and cannot write it out, below
@@ -46,8 +48,13 @@ fn an_open_that_would_drop_confirmed_writes_is_refused_until_named() {
     };
     stop_with_a_batch_unwritten(db, 20);
     assert_eq!(refusal(&fixture, None), Some(lost));
-    // Nothing was stored: the next open finds the same loss.
+    let manifest = fixture.temp.path().join("authority").join(MANIFEST);
+    let next_generation = || read_authority_manifest(&manifest).unwrap().next_generation;
+    let reserved = next_generation();
+    // The refused open stored only its loss: the next one refuses with it
+    // before it fences, and uses up no generation.
     assert_eq!(refusal(&fixture, None), Some(lost));
+    assert_eq!(next_generation(), reserved);
     // Another loss than the named one is not accepted.
     let other = LostWrites {
         last: lost.last - 1,

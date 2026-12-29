@@ -74,6 +74,29 @@ fn tombstone_frame(shape: &KeyShape, key: &[u8]) -> Bytes {
     Bytes::copy_from_slice(CrcFrame::new(&entry).as_ref())
 }
 
+/// The position of a record of 16 MiB or more holds its length rounded up:
+/// the fetched bytes may run past the record by up to 63 bytes, and a record
+/// outside that class is refused.
+#[test]
+fn a_large_record_is_accepted_only_within_its_rounded_length() {
+    let shape = shape();
+    let ks = keyspace(&shape);
+    let key = b"key-l";
+    let value = vec![7u8; crate::distributed::hybrid::position::LARGE_LEN as usize];
+    let frame = member_frame(&shape, key, &value);
+    let position = position_of(&frame);
+    let mut fetched = frame.to_vec();
+    fetched.resize(position.max_len() as usize, 0xee);
+    let decoded = decode_member(&shape, ks, key, position, &Bytes::from(fetched.clone()))
+        .expect("trailing bytes within the bound");
+    assert!(decoded.as_deref() == Some(&value[..]));
+    let short = Bytes::from(fetched[..frame.len() - 1].to_vec());
+    assert!(decode_member(&shape, ks, key, position, &short).is_err());
+    // A position of the next class does not name this record.
+    let longer = position_of(&vec![0; position.max_len() as usize + 1]);
+    assert!(decode_member(&shape, ks, key, longer, &Bytes::from(fetched)).is_err());
+}
+
 /// The checks of a scan or relocation read, which hold the index key only.
 fn decode_member_entry(
     shape: &KeyShape,

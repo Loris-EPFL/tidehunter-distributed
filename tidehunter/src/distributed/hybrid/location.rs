@@ -12,22 +12,26 @@
 //! translate an owner `(partition, generation)` to a location ID.
 
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
-use crate::distributed::storage::LocalDbError;
+use crate::distributed::storage::{LocalDbError, MAX_STREAM_END};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 19-bit location ID bound: 524,288 distinct `(partition, generation)` streams.
+/// A lifetime bound of the database; an open that would pass it is refused
+/// before it reserves a fencing generation.
 /// IDs are never reused and every open that stores a region takes one per
 /// owner, so a database has `524,288 / owners` such opens: 16,384 at 32 owners.
-pub(super) const MAX_LOCATIONS: usize = 1 << 19;
+pub(crate) const MAX_LOCATIONS: usize = 1 << 19;
 /// Largest valid location ID.
 pub(super) const MAX_LOCATION_ID: u32 = (MAX_LOCATIONS - 1) as u32;
-/// Bits of the packed address reserved for the stream offset.
-const OFFSET_BITS: u32 = 45;
-/// Largest valid stream offset (32 TiB per stream).
+/// Bits of a stream offset in an index row.
+pub(super) const OFFSET_BITS: u32 = 59;
+/// Largest valid stream offset (512 PiB per stream and open).
 pub(super) const MAX_OFFSET: u64 = (1u64 << OFFSET_BITS) - 1;
+// An owner refuses a frame that would pass the offsets a position holds.
+const _: () = assert!(MAX_OFFSET + 1 == MAX_STREAM_END);
 
 /// One persisted location-table row: the owner stream a location ID names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -145,8 +149,9 @@ impl LocationTableBuilder {
         }
         if self.stored.len() >= MAX_LOCATIONS {
             return Err(LocalDbError::new(format!(
-                "location table exhausted: cannot allocate a 19-bit id for stream \
-                 ({partition}, {generation})"
+                "location table exhausted: the database used all {MAX_LOCATIONS} 19-bit location \
+                 IDs of its life and none is left for stream ({partition}, {generation}); load it \
+                 again into a new database"
             )));
         }
         let id = u32::try_from(self.stored.len())
@@ -157,6 +162,11 @@ impl LocationTableBuilder {
         });
         self.reverse.insert((partition, generation), id);
         Ok(id)
+    }
+
+    /// Location IDs in use.
+    pub(crate) fn len(&self) -> usize {
+        self.stored.len()
     }
 
     pub(crate) fn freeze(self, partitions: &[u32]) -> Result<Arc<LocationTable>, LocalDbError> {

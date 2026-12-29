@@ -1,12 +1,15 @@
-//! Position ordering, V5 flat codec, caps and sentinel contract.
+//! Position ordering, flat codec, caps and sentinel contract.
 
-use super::{TaggedVersionPosition, VersionPosition};
+use super::{
+    LARGE_LEN, LEN_SLACK, MAX_EPOCH, MAX_LEN, MAX_LOCATION_ID, MAX_OFFSET, MAX_OPERATION_INDEX,
+    MAX_SEQUENCE, TaggedVersionPosition, VersionPosition,
+};
 use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::types::{
     BatchVersion, OwnerPosition, PhysicalValueAddress, RecordDescriptor, RecordKind,
 };
 use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -129,11 +132,11 @@ fn flat_round_trip_is_24_bytes_for_every_kind() {
     assert_eq!(<VersionPosition as IndexPosition>::LENGTH, 24);
 
     let original = VersionPosition::from_parts(
-        batch(9, (1u64 << 40) - 1),
-        (1u32 << 19) - 1,
-        (1u64 << 45) - 1,
-        (1u32 << 30) - 1,
-        (1u32 << 20) - 1,
+        batch(MAX_EPOCH, MAX_SEQUENCE),
+        MAX_LOCATION_ID,
+        MAX_OFFSET,
+        MAX_LEN,
+        MAX_OPERATION_INDEX,
     )
     .expect("maximal fields fit");
     for kind in 0..4u8 {
@@ -182,7 +185,7 @@ fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
         KeyType::uniform(4),
         Default::default(),
     );
-    let ks = shape.ks(KeySpace::first());
+    let ks = shape.ks(KeySpace(0));
     let mut table = IndexTable::<VersionPosition>::default();
     let put = Bytes::copy_from_slice(&[1; 4]);
     let removed = Bytes::copy_from_slice(&[2; 4]);
@@ -236,59 +239,141 @@ fn every_field_cap_is_refused_fail_closed() {
     let cases: Vec<(&str, Result<VersionPosition, _>)> = vec![
         (
             "epoch",
-            VersionPosition::from_parts(batch(u64::from(u32::MAX) + 1, 0), 0, 0, 1, 0),
+            VersionPosition::from_parts(batch(MAX_EPOCH + 1, 0), 0, 0, 1, 0),
         ),
         (
             "sequence",
-            VersionPosition::from_parts(batch(1, 1u64 << 40), 0, 0, 1, 0),
+            VersionPosition::from_parts(batch(1, MAX_SEQUENCE + 1), 0, 0, 1, 0),
         ),
         (
             "operation",
-            VersionPosition::from_parts(base, 0, 0, 1, 1u32 << 20),
+            VersionPosition::from_parts(base, 0, 0, 1, MAX_OPERATION_INDEX + 1),
         ),
         (
             "length",
-            VersionPosition::from_parts(base, 0, 0, 1u32 << 30, 0),
+            VersionPosition::from_parts(base, 0, 0, MAX_LEN + 1, 0),
         ),
         (
             "location",
-            VersionPosition::from_parts(base, 1u32 << 19, 0, 1, 0),
+            VersionPosition::from_parts(base, MAX_LOCATION_ID + 1, 0, 1, 0),
         ),
         (
             "offset",
-            VersionPosition::from_parts(base, 0, 1u64 << 45, 1, 0),
+            VersionPosition::from_parts(base, 0, MAX_OFFSET + 1, 1, 0),
         ),
     ];
     for (field, result) in cases {
         let error = result.expect_err("cap overflow must fail closed");
         assert!(error.to_string().contains("cap"), "{field}: {error}");
     }
-    // The exact maxima are accepted.
-    assert!(
-        VersionPosition::from_parts(
-            batch(u64::from(u32::MAX), (1u64 << 40) - 1),
-            (1u32 << 19) - 1,
-            (1u64 << 45) - 1,
-            (1u32 << 30) - 1,
-            (1u32 << 20) - 1,
-        )
-        .is_ok()
-    );
 }
 
+/// The row of one position, computed by hand from the layout.
 #[test]
-#[should_panic(expected = "nonzero spare bits")]
-fn blob_decode_rejects_nonzero_spare_operation_bits() {
-    let mut buf = BytesMut::with_capacity(24);
-    let valid = position(1, 1, 0);
-    valid.write_flat(0, &mut buf);
-    // The operation index is the 3-byte little-endian field at bytes 21..24;
-    // its high four bits are spare. Set one of them. The hot flat decoder is
-    // branch-free (the file CRC covers integrity); the blob decoder rejects
-    // the malformed row.
-    buf[23] |= 0x10;
-    let mut row = &buf[..];
-    let _ = VersionPosition::read_blob(&mut row);
+fn a_row_keeps_its_bytes() {
+    let position = VersionPosition::from_parts(
+        batch(0x2_0001, (1u64 << 48) | 5),
+        3,
+        (0x2001 << 45) | 0x10,
+        0x1234,
+        0xA_BCDE,
+    )
+    .expect("within the caps");
+    let mut row = BytesMut::new();
+    position.write_flat(IndexEntryKind::Modified.to_u8(), &mut row);
+    let mut expected = BytesMut::new();
+    expected.put_u64((3u64 << 45) | 0x10);
+    let kind = u32::from(IndexEntryKind::Modified.to_u8());
+    expected.put_u32((kind << 30) | (0x1234 << 5) | (0xA_BCDE >> 15));
+    expected.put_u32((0x2001 << 18) | 0x2_0001);
+    expected.put_u64_le((u64::from(0xA_BCDE_u32 & 0x7FFF) << 49) | (1 << 48) | 5);
+    assert_eq!(&row[..], &expected[..]);
+}
+
+/// Encoding loses no field, and rows order as their versions do.
+#[test]
+fn random_rows_round_trip_and_keep_their_order() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(17);
+    // Half of the draws near a cap or a field boundary.
+    let mut pick = |max: u64| match rng.gen_range(0..4) {
+        0 => rng.gen_range(0..=max.min(3)),
+        1 => max - rng.gen_range(0..=max.min(3)),
+        _ => rng.gen_range(0..=max),
+    };
+    let mut previous: Option<VersionPosition> = None;
+    for _ in 0..20_000 {
+        let (epoch, sequence) = (pick(MAX_EPOCH).max(1), pick(MAX_SEQUENCE));
+        let location = u32::try_from(pick(u64::from(MAX_LOCATION_ID))).expect("location");
+        let offset = pick(MAX_OFFSET);
+        let len = u32::try_from(pick(u64::from(MAX_LEN))).expect("length");
+        let operation = u32::try_from(pick(u64::from(MAX_OPERATION_INDEX))).expect("operation");
+        let position =
+            VersionPosition::from_parts(batch(epoch, sequence), location, offset, len, operation)
+                .expect("within the caps");
+        assert_eq!(position.batch(), batch(epoch, sequence));
+        assert_eq!(position.location_id(), location);
+        assert_eq!(position.offset(), offset);
+        assert_eq!(position.operation_index(), operation);
+        assert!(position.names_len(len as usize), "length {len}");
+        assert!(
+            position.max_len() >= len && position.max_len() - len <= LEN_SLACK,
+            "length {len} is held as {}",
+            position.max_len()
+        );
+
+        let mut row = BytesMut::new();
+        position.write_flat(IndexEntryKind::Clean.to_u8(), &mut row);
+        let (flat, _) = VersionPosition::read_flat(&mut &row[..]);
+        let mut row = BytesMut::new();
+        position.write_blob(&mut row);
+        let blob = VersionPosition::read_blob(&mut &row[..]);
+        for decoded in [flat, blob] {
+            assert_eq!(decoded.batch(), position.batch());
+            assert_eq!(decoded.operation_index(), operation);
+            assert!(decoded.same_physical(&position), "{decoded:?} {position:?}");
+        }
+        assert!(
+            position
+                .with_address(position.address(), position.max_len())
+                .same_physical(&position)
+        );
+        if let Some(previous) = previous {
+            let key = |p: VersionPosition| (p.epoch(), p.sequence(), p.operation_index());
+            assert_eq!(position.cmp(&previous), key(position).cmp(&key(previous)));
+            assert_eq!(
+                position.address().cmp(&previous.address()),
+                (location, offset).cmp(&(previous.location_id(), previous.offset()))
+            );
+        }
+        previous = Some(position);
+    }
+}
+
+/// Lengths are exact below 16 MiB and bounded to 64 bytes from there on.
+#[test]
+fn a_position_holds_lengths_around_the_large_bound() {
+    let held = |len: u32| {
+        let position =
+            VersionPosition::from_parts(batch(1, 1), 0, 0, len, 0).expect("within the caps");
+        let mut row = BytesMut::new();
+        position.write_flat(0, &mut row);
+        let (decoded, _) = VersionPosition::read_flat(&mut &row[..]);
+        assert_eq!(decoded.max_len(), position.max_len(), "length {len}");
+        (position.exact_len(), position.max_len())
+    };
+    assert_eq!(held(LARGE_LEN - 1), (Some(LARGE_LEN - 1), LARGE_LEN - 1));
+    assert_eq!(held(LARGE_LEN), (None, LARGE_LEN));
+    assert_eq!(held(LARGE_LEN + 1), (None, LARGE_LEN + 64));
+    assert_eq!(held(LARGE_LEN + 63), (None, LARGE_LEN + 64));
+    assert_eq!(held(LARGE_LEN + 64), (None, LARGE_LEN + 64));
+    let frame = u32::try_from(crate::distributed::MAX_FRAME_BYTES).expect("frame");
+    assert_eq!(
+        held(frame),
+        (None, frame),
+        "the largest frame is a multiple of 64"
+    );
 }
 
 #[test]
@@ -397,9 +482,9 @@ fn replay_member_refuses_over_cap_frames() {
     let batch_address = address(1, 2, 100, 64);
     let descriptor = descriptor(12, 30);
     let cases = [
-        (batch(u64::from(u32::MAX) + 1, 0), 0u32),
-        (batch(1, 1u64 << 40), 0u32),
-        (batch(1, 1), 1u32 << 20),
+        (batch(MAX_EPOCH + 1, 0), 0u32),
+        (batch(1, MAX_SEQUENCE + 1), 0u32),
+        (batch(1, 1), MAX_OPERATION_INDEX + 1),
     ];
     for (batch, operation) in cases {
         let error = VersionPosition::member(batch, 0, batch_address, operation, descriptor)
