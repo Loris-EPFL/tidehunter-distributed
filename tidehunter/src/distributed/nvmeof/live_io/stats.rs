@@ -15,7 +15,7 @@ pub struct LiveIoStats {
     /// Terminal nonnegative write CQEs shorter than the submitted buffer.
     pub short_write_ops: u64,
     /// Read CQEs that returned `EIO` and were resubmitted (see
-    /// [`READ_EIO_RETRIES`]).
+    /// `RETRY_PAGE`).
     pub read_eio_retries: u64,
     /// Read operations that still returned `EIO` after every retry.
     pub read_eio_exhausted: u64,
