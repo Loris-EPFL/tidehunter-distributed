@@ -300,6 +300,16 @@ fn validate_checks_the_auto_shard_fragment_ceiling() {
 }
 
 #[test]
+fn a_native_side_wal_configuration_is_refused_by_validate_not_by_a_panic() {
+    let mut native = Config::small();
+    native.wal_generations = 2;
+    let error = HybridIndexConfig::from_native(&native)
+        .validate()
+        .expect_err("side WALs are not supported");
+    assert!(error.to_string().contains("wal_generations = 1"), "{error}");
+}
+
+#[test]
 fn validate_accepts_native_small_geometry() {
     let config = HybridIndexConfig::from_native(&Config::small());
     config.validate().expect("Config::small is valid");
