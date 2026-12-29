@@ -385,7 +385,7 @@ impl PartitionLog {
                 format: SEAL_FORMAT,
                 epoch: authority.epoch,
                 generation: self.config().inventory.segment_generation,
-                physical_end: physical_end(&state),
+                physical_end: state.appended_end,
             };
             if let Some(root) = state.wal_root.as_mut().map(Arc::make_mut) {
                 root.generation = root

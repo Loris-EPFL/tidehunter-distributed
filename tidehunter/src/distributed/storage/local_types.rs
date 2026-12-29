@@ -53,6 +53,8 @@ pub struct LocalDbError {
     /// poisoned, so the cut can never cover the wait. Distinct from a timeout,
     /// which is a retryable deferral.
     cut_failed: bool,
+    /// Set only by [`LocalDbError::evicted_during_read`].
+    evicted: bool,
     /// Set only by [`LocalDbError::defer_relocation`]: a relocation filter
     /// read failed on a deadline or a refused request.
     defers_relocation: bool,
@@ -74,6 +76,7 @@ impl LocalDbError {
             uncertain_version: None,
             exact_era_manifest: false,
             cut_failed: false,
+            evicted: false,
             defers_relocation: false,
             late_owners: Vec::new(),
             lost_writes: None,
@@ -145,15 +148,17 @@ impl LocalDbError {
     ) -> Self {
         // `Other`, not `NotFound`: `NotFound` is the value path's "retry this
         // once" marker, and a typed eviction is terminal.
-        Self::with_kind(
-            io::ErrorKind::Other,
-            format!("value evicted during read: {version:?}: {first}; re-resolve: {second}"),
-        )
+        Self {
+            evicted: true,
+            ..Self::new(format!(
+                "value evicted during read: {version:?}: {first}; re-resolve: {second}"
+            ))
+        }
     }
 
     /// True for [`Self::evicted_during_read`].
     pub(crate) fn is_evicted_during_read(&self) -> bool {
-        self.message.starts_with("value evicted during read:")
+        self.evicted
     }
 
     /// The durable cut cannot cover the wait because an owner reported a
@@ -173,14 +178,8 @@ impl LocalDbError {
 
     pub(crate) fn unknown(version: BatchVersion, error: impl fmt::Display) -> Self {
         Self {
-            message: format!("outcome requires recovery for {version:?}: {error}"),
-            kind: io::ErrorKind::Other,
             uncertain_version: Some(version),
-            exact_era_manifest: false,
-            cut_failed: false,
-            defers_relocation: false,
-            late_owners: Vec::new(),
-            lost_writes: None,
+            ..Self::new(format!("outcome requires recovery for {version:?}: {error}"))
         }
     }
 

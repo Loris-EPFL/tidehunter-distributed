@@ -75,7 +75,6 @@ mod open;
 mod partition;
 pub use partition::{NATIVE_FRAGMENT_BYTES, PartitionConfig, StaticInventory};
 mod persist;
-use persist::physical_end;
 mod receipt;
 use receipt::validate_batch;
 pub use receipt::{AppendedBatch, DurableBatch};

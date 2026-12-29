@@ -262,7 +262,3 @@ fn pending_appended(state: &State) -> Result<Option<u64>, StorageError> {
     }
     Ok((state.appended_end > state.durable_end).then_some(state.appended_end))
 }
-
-pub(super) fn physical_end(state: &State) -> u64 {
-    state.appended_end
-}
