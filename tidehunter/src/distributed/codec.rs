@@ -31,7 +31,7 @@ pub(crate) use super::types::{
 };
 use crate::cell::CellId;
 use crate::db::MAX_KEY_LEN;
-use crate::key_shape::{KeyIndexing, KeyShape, KeySpace};
+use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};
 use bytes::{BufMut, BytesMut};
 use cursor::Cursor;
 pub use error::CodecError;
@@ -203,17 +203,9 @@ impl CompleteBatch {
         Ok(())
     }
 
-    // The validated borrowed token below keeps input immutable through encoding.
-    /// Validate and size caller-owned mutations without allocating or hashing.
-    /// Used to reserve bounded parallel preparation before workers build records.
-    pub(crate) fn encoded_len_for_mutations(
-        shape: &KeyShape,
-        mutations: &[Mutation],
-        limits: BatchLimits,
-    ) -> Result<usize, CodecError> {
-        Ok(Self::validated_mutations(shape, mutations, limits)?.encoded_len())
-    }
-
+    /// Validate and size caller-owned mutations without allocating or hashing,
+    /// so that a write can be admitted before it is encoded. The returned token
+    /// borrows them, so they cannot change in between.
     pub(crate) fn validated_mutations<'a>(
         shape: &KeyShape,
         mutations: &'a [Mutation],
@@ -271,19 +263,6 @@ impl CompleteBatch {
             routing_heap_bound,
             kind: Kind::Point,
         })
-    }
-
-    /// The batch of `version` in the log of `database`. Its id is derived from
-    /// both, as [`BatchId::of_version`] names it.
-    pub fn new(
-        shape: &KeyShape,
-        database: [u8; 16],
-        version: BatchVersion,
-        mutations: Vec<Mutation>,
-        limits: BatchLimits,
-    ) -> Result<Self, CodecError> {
-        let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
-        Self::encode_validated(database, version, &mutations, size, Kind::Point)
     }
 
     fn encode_validated(
@@ -667,6 +646,20 @@ fn check_drop_cells_singleton(mutations: &[Mutation]) -> Result<(), CodecError> 
     Ok(())
 }
 
+/// The live keyspace `id` of `shape`. A keyspace's id is its position in the
+/// shape, so the lookup does not scan; every write makes it.
+fn live_keyspace(shape: &KeyShape, id: KeySpace) -> Result<&KeySpaceDesc, CodecError> {
+    let descriptor = shape
+        .iter_ks()
+        .nth(id.as_usize())
+        .filter(|descriptor| descriptor.id() == id)
+        .ok_or(CodecError::UnknownKeySpace(id.0))?;
+    if descriptor.destroyed() {
+        return Err(CodecError::DestroyedKeySpace(id.0));
+    }
+    Ok(descriptor)
+}
+
 fn validate_mutation(shape: &KeyShape, mutation: &Mutation) -> Result<(), CodecError> {
     let key = match mutation {
         Mutation::Put { key, .. } | Mutation::Delete { key, .. } => key,
@@ -677,15 +670,7 @@ fn validate_mutation(shape: &KeyShape, mutation: &Mutation) -> Result<(), CodecE
         } => return drop_cells::validate(shape, *keyspace, first_cell, last_cell),
     };
     let keyspace = mutation.keyspace();
-    let Some(descriptor) = shape
-        .iter_ks()
-        .find(|descriptor| descriptor.id() == keyspace)
-    else {
-        return Err(CodecError::UnknownKeySpace(keyspace.0));
-    };
-    if descriptor.destroyed() {
-        return Err(CodecError::DestroyedKeySpace(keyspace.0));
-    }
+    let descriptor = live_keyspace(shape, keyspace)?;
     let len = key.len();
     let valid = len <= MAX_KEY_LEN
         && match descriptor.key_indexing() {
