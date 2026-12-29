@@ -218,7 +218,6 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        serving: false,
         file: None,
     };
     // The pool keys a subsystem, not one of its members.
@@ -251,7 +250,6 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        serving: false,
         file: None,
     };
     quarantined_identity.target.nsid = 0;

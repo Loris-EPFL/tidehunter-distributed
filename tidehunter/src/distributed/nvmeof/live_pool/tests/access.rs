@@ -121,7 +121,6 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
-            serving: false,
             file: None,
         };
         identity.target.nsid = 0;

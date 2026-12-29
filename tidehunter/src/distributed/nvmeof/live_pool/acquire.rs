@@ -55,19 +55,31 @@ pub(super) fn resource_bound_error(
     )
 }
 
-pub(super) fn state_resource_usage(state: &State) -> (u64, u64) {
-    state
-        .entries
-        .values()
-        .map(|entry| match entry {
-            Entry::Pending(identity)
-            | Entry::Closing { identity, .. }
-            | Entry::Ready { identity, .. }
-            | Entry::Quarantined { identity, .. } => controller_resources(identity.target.geometry),
-        })
+fn resources_of<'a>(identities: impl Iterator<Item = &'a Identity>) -> (u64, u64) {
+    identities
+        .map(|identity| controller_resources(identity.target.geometry))
         .fold((0u64, 0u64), |(mr, qp), (add_mr, add_qp)| {
             (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
         })
+}
+
+pub(super) fn state_resource_usage(state: &State) -> (u64, u64) {
+    resources_of(state.entries.values().map(|entry| match entry {
+        Entry::Pending(identity)
+        | Entry::Closing { identity, .. }
+        | Entry::Ready { identity, .. }
+        | Entry::Quarantined { identity, .. } => identity,
+    }))
+}
+
+/// What deleting every idle controller would free.
+fn idle_resource_usage(state: &State) -> (u64, u64) {
+    resources_of(state.entries.values().filter_map(|entry| match entry {
+        Entry::Ready {
+            identity, lease, ..
+        } if idle(lease) => Some(identity),
+        _ => None,
+    }))
 }
 
 /// The least recently acquired idle controller, if one exists. One whose delete
@@ -88,25 +100,6 @@ pub(super) fn idle_lru(state: &State) -> Option<PoolKey> {
         })
         .min_by_key(|(order, _)| *order)
         .map(|(_, name)| name.clone())
-}
-
-/// The least recently acquired idle non-serving controller, if one exists.
-pub(super) fn idle_non_serving_lru(state: &State) -> Option<PoolKey> {
-    state
-        .entries
-        .iter()
-        .filter_map(|(name, entry)| match entry {
-            Entry::Ready {
-                identity,
-                lease,
-                usable: true,
-                last_used,
-                ..
-            } if !identity.serving && idle(lease) => Some((*last_used, name.clone())),
-            _ => None,
-        })
-        .min_by_key(|(last_used, _)| *last_used)
-        .map(|(_, name)| name)
 }
 
 impl LiveControllerPool {
@@ -398,7 +391,6 @@ impl LiveControllerPool {
         if current != identity {
             return Err(invalid("controller identity conflicts with cached target"));
         }
-        current.serving |= identity.serving;
         *last_used = now;
         let lease = lease.clone();
         state.clock = now;
@@ -465,9 +457,21 @@ impl LiveControllerPool {
             if used.0.saturating_add(requested.0) > budget.max_mr
                 || used.1.saturating_add(requested.1) > budget.max_qp
             {
-                return idle_non_serving_lru(state).map(Some).ok_or_else(|| {
-                    resource_bound_error(budget, used, requested, identity.target.geometry)
-                });
+                // Idle controllers make room, one at a time, if together they
+                // hold enough: otherwise none is disconnected for nothing.
+                let idle = idle_resource_usage(state);
+                if used.0.saturating_sub(idle.0).saturating_add(requested.0) <= budget.max_mr
+                    && used.1.saturating_sub(idle.1).saturating_add(requested.1) <= budget.max_qp
+                    && let Some(victim) = idle_lru(state)
+                {
+                    return Ok(Some(victim));
+                }
+                return Err(resource_bound_error(
+                    budget,
+                    used,
+                    requested,
+                    identity.target.geometry,
+                ));
             }
         }
         // Relaxed: see `raise_capacity`.
