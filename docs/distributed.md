@@ -1,0 +1,205 @@
+
+# Distributed Tidehunter
+
+Distributed Tidehunter keeps the values of one database on several machines and the index in the
+application process. It is a mode of Tidehunter behind the `experimental-distributed` feature. It
+does not replace `Db`, and neither the wire format nor the disk formats are stable yet. The code
+is in `tidehunter/src/distributed/`.
+
+## Roles
+
+| Role | Runs in | Holds |
+|---|---|---|
+| Coordinator | The application process | The index (the large table over positions with versions), the control region, the write and read paths |
+| Storage owner | `tidehunter-storage-node` | One value WAL, its *log*, on a local disk, exported as NVMe-oF namespaces |
+
+Each value is stored once, on one owner. Control messages go over TCP, with mutual TLS or, on an
+isolated network, without it. Values go over NVMe-oF (TCP or RDMA) between the coordinator and
+the NVMe target of the owner's kernel; the owner process is not on that path.
+
+One owner host serves several databases, each in its own directory and subsystem. One database
+spreads its batches over several owners. A database has at most one writing coordinator at a
+time.
+
+## Write path
+
+1. **Choose an owner.** The calling thread draws two owners and takes the one with fewer
+   unfinished batches.
+2. **Admit.** The write takes its share of the limits on unfinished batches and bytes, in total
+   and per owner, so that a slow owner leaves room for the others. If there is none it waits, and
+   fails after `admission_timeout` (by default the outcome timeout of a write).
+3. **Assign a version.** A version is the *generation*, the number of this coordinator session,
+   and a sequence number. It orders all writes of the database. The caller encodes the records,
+   each with a CRC-32, and queues the batch for the owner.
+4. **Write.** One sender thread per owner packs the queued batches into a *frame* and writes it
+   with one NVMe-oF write into an *extent*, a range of the log that the owner reserved for this
+   coordinator. The next extent is requested before the current one is full. Concurrent writes
+   share a frame without waiting for each other.
+5. **Confirm and apply.** A batch is confirmed when its write completes, which places its bytes
+   in the page cache of the owner host. The caller inserts its batch into the index in one
+   transaction and returns. No sync is part of a write.
+
+Writes of one key may reach the index in any order; the index keeps the one with the highest
+version. A tracker thread advances the longest prefix of versions that are all in the index,
+which snapshots, relocation and recovery use.
+
+A batch must fit one frame and a frame one WAL fragment. The largest batch is set by the
+`batch_limits` of the database, and a batch holds at most 999,999 writes.
+
+Frames follow each other at their exact length, 8-byte aligned. A device writes whole 4 KiB
+pages, so a write starts at a page boundary and sends again the bytes already in that page. A
+frame is `len | crc | body`; its CRC also covers the database, the partition, the generation and
+the offset, so a frame from another log or another place is rejected.
+
+## Read path
+
+The coordinator resolves a key to a position: the version, the index of the record in its batch,
+the owner and the offset in its log. A value comes from the value cache of the keyspace, from
+the read cache of the coordinator (`read_cache_bytes`, 8 MiB by default), or from one read of
+the owner's namespace on an `io_uring` ring of the calling thread.
+
+A read from an owner checks the record CRC, the length against the position and the key, as
+single-node does; a read that fails a check fails. A file that is being retired
+carries a reader count and a retiring flag, so that a reader and the retirement cannot miss each
+other (`tidehunter-sync-core`); a reader whose record was retired resolves the key again.
+
+A multi-key read resolves pages of keys and reads them concurrently. Iterators follow the live
+index, as in single-node Tidehunter; they are not snapshots.
+
+## Snapshots and recovery
+
+The control region records for every cell its latest flushed index, and for every owner log
+where replay starts and which end the owner reported as synced. A region is stored only after
+every version that it can name is synced on its owner: the value log reaches disk before the
+index that names it, as in single-node Tidehunter. See
+[the snapshot mechanism](snapshot_mechanism.md).
+
+On open, the coordinator loads the region and fences the previous generation on every owner.
+Each owner scans its open log from the replay position, keeps whole frames up to the first
+missing or invalid one, syncs them and *seals* the log, which closes it for good. It returns the
+records without their values, since the index needs only keys and positions. The coordinator
+merges the logs by version and applies whole batches above the cut of the region.
+
+Owners can lose different suffixes of their logs. Recovery keeps the batches of the crashed
+generation before the first version that no log holds, and records the ends it dropped, so that
+a dropped batch never returns. A log that lost data it had reported as synced makes the open
+fail.
+
+## Fencing and leases
+
+Every open reserves a new generation that is never used again. An owner refuses requests of a
+generation whose log it sealed. Before recovery reads, the fence write-protects and drains the
+files that are still open for the previous generation, so that every write the target had
+accepted has ended. Sealed files are exported for reading only.
+
+Each owner also grants the coordinator a lease (`coordinator_lease_ms`, 5 seconds by default).
+The coordinator renews it several times per period and stops writing 500 ms before it ends; the
+owner waits 1 s beyond the end before it write-protects the files.
+
+| Failure | Result |
+|---|---|
+| A control connection breaks, the owner keeps running | Resumed (`resume_transient_writes`, on by default) |
+| A read controller is lost | The coordinator connects a new one and reads again |
+| A write fails or a write controller is lost | The database stops: a late older page write could erase a confirmed frame. Reopen |
+| A lease lapses, or an owner restarts | The database stops. Reopen |
+
+## Relocation
+
+Relocation frees the space of dead values on the owner logs while writes continue. It follows
+the WAL-based strategy of single-node Tidehunter, one pass at a time per database. A pass waits
+until the batches up to its cut are synced. Then, one stripe of the log at a time, it copies the
+live values to new frames, moves each index entry with a compare-and-set on its old position,
+waits until the copies are synced, stores a region that names the new positions and lets the
+owner delete the old files. A copy keeps the version of the value, so relocation never changes
+which write wins.
+
+A file is deleted only below both the start of relocation and the replay start of the stored
+region, and only when no reader holds it. A crash at any step leaves the old entries with their
+old files or the new entries with synced copies.
+
+## Guarantees compared with single-node
+
+The goal is the single-node contract.
+
+| Property | Distributed |
+|---|---|
+| A write returns when its value is in a WAL page cache and in the index, without sync | Same |
+| Later reads see a returned write or a newer one; a batch is visible whole | Same |
+| The newest write of a key wins | Same |
+| State after a crash is a prefix of the write order | Same |
+| A flush makes every earlier write survive a power failure | Same |
+| Values are checked against their CRC and key on every read | Same |
+| What a crash can lose | **Weaker.** Recovery stops at the first missing write and drops the returned writes after it. An earlier write can still be on its way to another owner, so even a crash of the coordinator alone can lose a returned write. A returned flush protects everything before it |
+| An error from a write | **Weaker.** A write that timed out can still be applied |
+| Availability | **Weaker.** A failed owner stops the database until it returns; there are no replicas |
+| Loss of power on the coordinator host | **Stronger.** Returned writes are on other machines, subject to the crash row |
+
+Failures are assumed to be crashes. A database is lost if the disk of one owner is lost, or the
+disk of the coordinator, which holds the index and the identity of the database: the index
+cannot be rebuilt from the logs. Every write passes through the coordinator, which therefore
+bounds the write bandwidth, and the index bounds the number of keys.
+
+## Running it
+
+A storage node takes one configuration file:
+
+```yaml
+listen: 10.0.0.2:9000
+tls:
+  transport:
+    kind: tcp          # mutual TLS
+  ca: /etc/tidehunter/ca.pem
+  cert: /etc/tidehunter/node.pem
+  key: /etc/tidehunter/node.key
+host:
+  root: /var/lib/tidehunter
+  live_target_pool:
+    address: 10.0.0.2
+    transport: tcp     # or `rdma`
+    public_port_base: 1
+    public_service_base: 4420
+    commissioning_port_base: 17
+    commissioning_service_base: 4436
+```
+
+```bash
+cargo build --release -p tidehunter --features experimental-distributed
+sudo ./target/release/tidehunter-storage-node node.yaml
+```
+
+The node prints `listening on <address>` and stops on SIGTERM or SIGINT, after it has removed
+its targets. `root` and every directory above it must belong to root and be writable by root
+only.
+
+For plain TCP on an isolated network, set `kind: tcp-trusted`, leave `ca`, `cert` and `key`
+out, and give `host` a `trusted_coordinator_id` of 32 bytes, the identity under which the node
+admits its coordinator.
+
+The coordinator opens a database with `tidehunter::distributed::sui::Db::open_remote`, given a
+`RemoteDatabaseConfig`: the partitions and their WAL geometry, one endpoint per owner, the TLS
+files and the NVMe initiator identity (`live_nvme`). All processes must be built from the same
+version and use the same transport.
+
+## Requirements and host settings
+
+* Linux and root on every machine. Storage nodes need the `nvmet` module with `nvmet-tcp` or
+  `nvmet-rdma` and a mounted configfs. Coordinators need `nvme-tcp` or `nvme-rdma`: they connect
+  through `/dev/nvme-fabrics` and use the block devices.
+* RDMA needs network cards whose drivers serve both the NVMe/RDMA host and target.
+* Each owner log must be reached over one path: set `nvme_core.multipath=N` on coordinator
+  hosts, or keep every other host away from these subsystems, and do not connect to them or
+  reset their controllers by hand.
+* With NVMe/TCP, load `nvme_tcp` with `wq_unbound=1`. A worker bound to one CPU starves beside
+  busy callers; the open of a database warns when the option is off.
+* The kernel's file-backed target can fail a buffered read or write that it could only partly
+  serve without blocking. The coordinator then repeats the range one 4 KiB page per command.
+
+## Tests
+
+| What | How |
+|---|---|
+| Engine, with owners in the test process on ordinary files | `cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods` |
+| Interleavings of the lock-free cores | `cargo test -p tidehunter-sync-core --features shuttle` (and `loom`) |
+| Storage node process | `cargo test -p tidehunter --features experimental-distributed --test storage_node` |
+| Kernel NVMe/TCP | The same with `--test kernel_nvme_tcp -- --ignored --test-threads=1`, as root (see the README) |
+| Long crash sweeps | The `Crash Sweeps` workflow |
