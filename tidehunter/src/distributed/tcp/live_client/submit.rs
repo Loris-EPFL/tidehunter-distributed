@@ -72,7 +72,7 @@ impl super::Client {
                         .live_leased
                         .current
                         .as_ref()
-                        .is_some_and(|current| current.prefixes.len() == 1024)))
+                        .is_some_and(|current| current.prefixes.len() == PREFIX_HISTORY_LIMIT)))
         {
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
@@ -80,7 +80,7 @@ impl super::Client {
             .live_leased
             .current
             .as_ref()
-            .is_some_and(|current| current.prefixes.len() == 1024)
+            .is_some_and(|current| current.prefixes.len() == PREFIX_HISTORY_LIMIT)
         {
             if let Err(error) = self.settle_leased_extent(&mut Vec::new()) {
                 self.live_leased.refused = Some(group.into_batches());

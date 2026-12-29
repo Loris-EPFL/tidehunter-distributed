@@ -118,7 +118,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
     client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     assert!(
-        client.live_leased.worker_wake_registered,
+        client.live_leased.hooks.worker_wake_registered,
         "the fixture queue did not register the wake descriptor"
     );
     // Frame 1 teaches the gate: its completion sets the span estimate.
@@ -305,7 +305,7 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
     client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     assert!(
-        client.live_leased.worker_wake_registered,
+        client.live_leased.hooks.worker_wake_registered,
         "the fixture queue did not register the wake descriptor"
     );
 

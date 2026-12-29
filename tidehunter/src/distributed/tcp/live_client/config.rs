@@ -77,7 +77,7 @@ where
 {
     let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
     Err(serde::de::Error::custom(
-        "live_nvme.leased_sync was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+        "live_nvme.leased_sync was removed: a write is durable through the owner's sync; remove the key",
     ))
 }
 
@@ -87,7 +87,7 @@ where
 {
     let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
     Err(serde::de::Error::custom(
-        "live_nvme.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+        "live_nvme.leased_flush_min_frame_bytes was removed: a write is durable through the owner's sync; remove the key",
     ))
 }
 
@@ -108,7 +108,7 @@ where
     match <String as serde::Deserialize>::deserialize(deserializer) {
         Ok(tier) if tier == "native" => Ok(()),
         _ => Err(serde::de::Error::custom(
-            "live_nvme.leased_durability was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+            "live_nvme.leased_durability was removed: the only durability is native; remove the key",
         )),
     }
 }
@@ -192,11 +192,6 @@ impl LiveClientConfig {
         } else {
             PAGE_WRITE_BUDGET_CAP
         }
-    }
-
-    /// Acknowledgement contract of a leased write.
-    pub const fn acknowledgement() -> &'static str {
-        "leased extent: page-cache write"
     }
 
     pub(super) fn for_owner(

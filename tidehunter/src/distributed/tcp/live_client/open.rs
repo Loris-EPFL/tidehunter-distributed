@@ -408,17 +408,17 @@ impl super::Client {
 
     pub(crate) fn clear_worker_wake(&mut self) {
         self.live_leased.worker_wake = None;
-        self.live_leased.worker_wake_registered = false;
+        self.live_leased.hooks.wake_registered(false);
         if let Some(writer) = self.live_writer.as_mut() {
             writer.io.clear_worker_wake();
         }
     }
 
     pub(super) fn register_leased_worker_wake(&mut self) {
-        self.live_leased.worker_wake_registered = false;
+        self.live_leased.hooks.wake_registered(false);
         if let (Some(fd), Some(writer)) = (self.live_leased.worker_wake, &mut self.live_writer) {
             if writer.io.register_worker_wake(fd).is_ok() {
-                self.live_leased.worker_wake_registered = true;
+                self.live_leased.hooks.wake_registered(true);
             } else if let Some(counters) = &self.live_counters {
                 counters.record_leased_eventfd_unavailable();
             }

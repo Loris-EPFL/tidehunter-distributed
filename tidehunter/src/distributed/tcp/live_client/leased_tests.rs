@@ -1519,7 +1519,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     let mut client = fixture.writer();
     client.leased_test_open_queue();
     client.set_worker_wake(-1);
-    assert!(!client.live_leased.worker_wake_registered);
+    assert!(!client.live_leased.hooks.worker_wake_registered);
     assert_eq!(
         fixture.metrics.snapshot().counts.leased_eventfd_unavailable,
         1

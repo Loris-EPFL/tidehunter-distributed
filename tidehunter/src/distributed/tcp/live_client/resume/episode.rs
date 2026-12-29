@@ -78,9 +78,8 @@ impl Client {
         attempts_left: u32,
     ) -> Result<(), TcpError> {
         // Step 1: a fresh control session on the same authenticated route.
-        let started = Instant::now();
         let rebuilt = self.rebuild_session(ceiling, attempts_left);
-        self.resume_step(ResumeStep::Session, ceiling, started, rebuilt)?;
+        self.resume_step(ResumeStep::Session, rebuilt)?;
         self.live_leased.hooks.resume_step_done();
         // Step 2: only the state the old session owned is reset. The flight
         // deque, the receipts and the leased replies belong to the worker.
@@ -99,36 +98,28 @@ impl Client {
         // Step 3: the owner is the oracle for each extent's real frontier. The
         // probe declares `through = adopted.end`, which is always at or below
         // the owner's frontier, so the owner answers from memory without a scan.
-        // Both probe sub-steps below log the probe bound; start from a clean
-        // flag so the reharvest never reads a previous attempt's refusal.
-        self.live_leased.probe_bound_lease = false;
         if dropped_prelease {
-            let started = Instant::now();
             let reharvest = self.reharvest_dropped_prelease(ceiling);
-            self.resume_step(ResumeStep::Probe, ceiling, started, reharvest)?;
+            self.resume_step(ResumeStep::Probe, reharvest)?;
         }
-        let started = Instant::now();
         let probe = self.probe_leased_extents(ceiling);
-        self.resume_step(ResumeStep::Probe, ceiling, started, probe)?;
+        self.resume_step(ResumeStep::Probe, probe)?;
         self.live_leased.hooks.resume_step_done();
         // Step 4: rebuild the data path, or keep a live queue as it is.
-        let started = Instant::now();
         let data = self.resume_data_step(kind, ceiling);
-        self.resume_step(ResumeStep::Data, ceiling, started, data)?;
+        self.resume_step(ResumeStep::Data, data)?;
         self.live_leased.hooks.resume_step_done();
         // Step 5: declare what the owner can now prove, and settle the flights
         // it covers. Nothing is popped and nothing is reordered.
         self.live_leased.hooks.before_declaration();
-        let started = Instant::now();
         let declaration = self.declare_resumed_adoption(ceiling);
-        self.resume_step(ResumeStep::Declare, ceiling, started, declaration)?;
+        self.resume_step(ResumeStep::Declare, declaration)?;
         self.live_leased.hooks.resume_step_done();
         // Step 7: the lease is the authority on the right to write, and the
         // budget is the bound the caller was promised: neither may have lapsed
         // while the last exchange ran.
-        let started = Instant::now();
         let bounded = self.remaining_resume(ceiling).map(|_| ());
-        self.resume_step(ResumeStep::Bound, ceiling, started, bounded)?;
+        self.resume_step(ResumeStep::Bound, bounded)?;
         self.live_leased.hooks.resume_step_done();
         Ok(())
     }
@@ -136,44 +127,7 @@ impl Client {
     /// Name the step a failed attempt was in and count it by step. The suffix
     /// is stable, so two attempts that fail in the same step with the same
     /// cause still dedup into one message.
-    ///
-    /// Also logs one line per step: the step name, the request deadline the
-    /// step ran under, the live lease remaining, the outcome and the elapsed
-    /// time, so a stalled step is visible before any failure is recorded.
-    fn resume_step<T>(
-        &self,
-        step: ResumeStep,
-        ceiling: Instant,
-        started: Instant,
-        result: Result<T, TcpError>,
-    ) -> Result<T, TcpError> {
-        let now = Instant::now();
-        let outcome = match &result {
-            Ok(_) => "ok",
-            Err(_) => "error",
-        };
-        // The read-only probe runs under the episode ceiling; every other step
-        // is capped by the earlier of the ceiling and the live lease. A probe
-        // whose entry lease check refused is bounded by the lease.
-        let (bound, deadline) =
-            if matches!(step, ResumeStep::Probe) && !self.live_leased.probe_bound_lease {
-                ("probe_ceiling", ceiling)
-            } else {
-                ("lease", self.resume_bound(ceiling))
-            };
-        eprintln!(
-            "resume step={} partition={} t={} bound={} deadline_ms={} lease_remaining_ms={} elapsed_ms={} outcome={}",
-            step.name(),
-            self.expected.partition,
-            wall_clock_ms(),
-            bound,
-            millis(deadline.saturating_duration_since(now)),
-            self.lease_validity.as_ref().map_or(0, |validity| {
-                millis(validity.admitted_until().saturating_duration_since(now))
-            }),
-            millis(started.elapsed()),
-            outcome,
-        );
+    fn resume_step<T>(&self, step: ResumeStep, result: Result<T, TcpError>) -> Result<T, TcpError> {
         match result {
             Ok(value) => Ok(value),
             Err(error) => {
