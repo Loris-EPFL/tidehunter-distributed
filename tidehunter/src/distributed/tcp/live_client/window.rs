@@ -1,6 +1,6 @@
 use super::*;
 
-/// The §5.5 seal predicate over the facts an owner observes. `k_target` is the
+/// The seal predicate over the facts an owner observes. `k_target` is the
 /// adaptive bound of the same turn; `max_wait_us == 0` disables the deadline so
 /// the decision never reads a timer.
 pub(super) fn seal_now(
@@ -73,11 +73,11 @@ impl super::Client {
         withheld
     }
 
-    /// The §5.5 seal predicate. A composed, fully ready stage seals when the
+    /// The seal predicate. A composed, fully ready stage seals when the
     /// next member does not fit, when nothing is in flight (the latency
     /// floor), or when the device has room below the adaptive `K_target`. A
     /// non-zero `max_wait_us` also seals at that deadline; zero never adds a
-    /// timer, so the default path keeps today's latency.
+    /// timer.
     pub(crate) fn leased_seal_now(
         &self,
         k_target: usize,
@@ -96,7 +96,7 @@ impl super::Client {
 
     /// Frames submitted and not yet released. The leased write window bounds
     /// these; page writes have their own bound.
-    pub(crate) fn leased_frames_in_flight(&self) -> usize {
+    pub(super) fn leased_frames_in_flight(&self) -> usize {
         self.live_leased.slots.len()
     }
 

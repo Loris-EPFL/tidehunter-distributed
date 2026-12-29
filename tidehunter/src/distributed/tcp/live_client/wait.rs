@@ -2,21 +2,19 @@ use super::*;
 
 /// Spin budget before the leased write worker blocks in the ring enter.
 ///
-/// One park-to-wake pair of the completed-frame eventfd costs 3.79 us at p50
-/// and 41 us at p90 on this class of host, and one poll plus one drain of that
-/// descriptor costs 0.2 us. A completion that lands inside the park cost is
-/// therefore cheaper to harvest by spinning. The budget equals that p50 cost,
-/// so a spin that finds nothing spends no more CPU than the park it avoids,
-/// and every slower completion still blocks in the enter. The spin itself runs
+/// A park-to-wake pair of the completed-frame eventfd costs a few
+/// microseconds, so a completion that lands inside that cost is cheaper to
+/// harvest by spinning. The budget equals the median cost, so a spin that finds
+/// nothing spends no more CPU than the park it avoids, and every slower
+/// completion still blocks in the enter. The spin itself runs
 /// only when the measured write span puts the next completion inside this
 /// budget, so a wait that cannot win gives the time to the submitting enter
 /// instead.
 pub(super) const LEASED_WAIT_SPIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(4);
 
-/// Spin iterations between two clock reads of the spin budget. One
-/// `spin_loop` is a few nanoseconds on this class of host and one `Instant::now`
-/// is 12 ns, so this chunk keeps the clock below a tenth of the loop and the
-/// budget overshoot below 0.3 us.
+/// Spin iterations between two clock reads of the spin budget: enough that the
+/// clock is a small part of the loop, few enough that the budget is overshot by
+/// well under a microsecond.
 pub(super) const LEASED_WAIT_SPIN_CHUNK: u32 = 64;
 
 /// One work-wake poll slice on the acknowledgement path. It is the fallback
@@ -25,11 +23,10 @@ pub(super) const LEASED_WAIT_SPIN_CHUNK: u32 = 64;
 /// authoritative. The ring is re-checked between two slices, so a release or
 /// adopt signal that races the poll is still seen inside the window.
 ///
-/// One poll(2) costs 0.164 us and a park-to-wake pair costs 3.79 us at p50 and
-/// 41 us at p90 on this class of host, so a 50 us slice costs at most one extra
-/// syscall on a wait that a working wake ends anyway, and it bounds the
-/// no-wake reaction to about the p90 wake cost. `ppoll` carries the interval:
-/// `poll` cannot express a timeout below one millisecond.
+/// A 50 us slice costs at most one extra syscall on a wait that a working wake
+/// ends anyway, and it bounds the reaction without a wake to about the slow
+/// tail of a wake-up. `ppoll` carries the interval: `poll` cannot express a
+/// timeout below one millisecond.
 pub(super) const LEASED_WAIT_POLL_SLICE: std::time::Duration = std::time::Duration::from_micros(50);
 
 /// Poll slices one wait call may spend. A hard cap, so an interrupted poll

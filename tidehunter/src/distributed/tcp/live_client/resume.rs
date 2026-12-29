@@ -1,4 +1,4 @@
-//! W1: resume a leased write after a transient transport break.
+//! Resume a leased write after a transient transport break.
 //!
 //! A break of the coordinator's connection to one owner WAL, while that owner
 //! process keeps running and its coordinator lease stays valid, reconnects the
@@ -9,8 +9,8 @@
 //!
 //! Bounds: one reconnect after the first break (`MAX_RESUME_ATTEMPTS`), at most
 //! three resumes without an adopted frame between them
-//! (`MAX_CONSECUTIVE_RESUMES`), and one absolute ceiling of `2 x io_timeout_ms`
-//! (D-W1-5). The ceiling is the caller's promised bound, not a copy of the
+//! (`MAX_CONSECUTIVE_RESUMES`), and one absolute ceiling of
+//! `2 x io_timeout_ms`. The ceiling is the caller's promised bound, not a copy of the
 //! lease: every state-changing step computes
 //! `min(ceiling, lease.admitted_until()) - now` from the live lease stamp, so a
 //! renewal during the episode extends the window up to the ceiling while a real
@@ -222,9 +222,9 @@ impl Client {
         }
     }
 
-    /// Resume the leased write path after a transient break (W1).
+    /// Resume the leased write path after a transient break.
     ///
-    /// Decision rule (D25): the same owner incarnation, a valid unexpired
+    /// Decision rule: the same owner incarnation, a valid unexpired
     /// coordinator lease, and a healthy recovery-clean owner. A new
     /// incarnation, a lapsed lease or a dirty owner fails the database, and the
     /// application reopens it. A shutdown close resumes while it still holds the
@@ -249,7 +249,7 @@ impl Client {
     /// With no detached queue and no frame or page write outstanding, every
     /// write of the file has its completion, so no older page image exists in
     /// any layout.
-    pub(crate) fn resume_after_open_break(&mut self) -> Result<(), TcpError> {
+    pub(super) fn resume_after_open_break(&mut self) -> Result<(), TcpError> {
         let settled = !self.live_leased.queue_detached
             && self.live_leased.slots.is_empty()
             && self.live_leased.packed.inflight.is_empty();

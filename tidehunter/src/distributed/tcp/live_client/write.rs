@@ -23,7 +23,7 @@ impl super::Client {
     }
 
     /// Submit one assembled frame. A queue that cannot be opened for a transient
-    /// reason is resumed once (W1): no byte of the frame is on the device yet, so
+    /// reason is resumed once: no byte of the frame is on the device yet, so
     /// the retry seals the same bytes into the fresh queue. A failed submission
     /// lost the queue, which the resume refuses.
     ///
@@ -68,7 +68,7 @@ impl super::Client {
                 len,
                 deadline,
             };
-            // Phase 2 self-fence: the lease is the authority on the right to
+            // Self-fence: the lease is the authority on the right to
             // write. It is read directly before the write, because a resume or
             // a queue bind that retried its connect consumes the window. One
             // `Acquire` load, and the loop runs once on the unresumed path.
@@ -244,7 +244,7 @@ impl super::Client {
         let token = current.lease.extent.token;
         let prefix = current.reserved;
         // Packed frames may end inside a page. The marker is a whole block, so
-        // it starts at the next page boundary (design §15.4); everything
+        // it starts at the next page boundary; everything
         // between the written prefix and that boundary is the zero padding of
         // the last page write.
         let mut marker = crate::distributed::group::packed::page_ceil(cursor);

@@ -33,14 +33,13 @@ impl super::Client {
             .ok_or_else(|| super::TcpError::new("live frame size overflow"))
     }
 
-    /// Write every appended packed byte the flush policy admits as whole pages,
-    /// design §17.1-§17.2.
+    /// Write every appended packed byte the flush policy admits as whole pages.
     ///
     /// The write starts strictly above the last page of every in-flight write
     /// of the extent and covers whole pages through the last appended byte.
     /// Its first page may already hold earlier frames, so their bytes are
     /// reproduced identically from the buffer (the native tier's
-    /// acknowledgement needs no atomicity across the page, §16.2). A write of
+    /// acknowledgement needs no atomicity across the page). A write of
     /// a fresh page above an in-flight write is legal; a write of a page an
     /// in-flight write covers is not, and the buffer keeps its bytes for the
     /// rewrite that follows that completion. The in-flight bound caps how many

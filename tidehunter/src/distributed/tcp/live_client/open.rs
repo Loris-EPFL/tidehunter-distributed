@@ -150,7 +150,7 @@ impl super::Client {
 
     /// Bind the queue for a close whose released queue must be recreated,
     /// retrying a definitive connect rejection until `deadline`. The wait uses
-    /// the #405 namespace/controller event watch when available and otherwise
+    /// the namespace/controller event watch when available and otherwise
     /// the degraded exponential backoff; no fixed sleep ignores the deadline.
     pub(super) fn ensure_leased_queue_until(
         &mut self,

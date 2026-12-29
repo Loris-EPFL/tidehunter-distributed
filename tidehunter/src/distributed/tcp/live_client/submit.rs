@@ -38,7 +38,7 @@ impl super::Client {
                 "leased batch epoch differs from stream",
             ));
         }
-        // Design §7. Adoption refuses a break of this order only after native
+        // Adoption refuses a break of this order only after native
         // may have confirmed the frame, so refuse it before it is written.
         if let Some(first) = batches.first()
             && self
@@ -240,7 +240,7 @@ impl super::Client {
             .as_ref()
             .ok_or_else(|| super::TcpError::new("lease missing"))?;
         let token = current.lease.extent.token;
-        // Bytes before position (I5): the frame is encoded and submitted at
+        // Bytes before position: the frame is encoded and submitted at
         // the reservation front, and only its successful submission reserves
         // the range with one CAS. A resume that runs inside the submission
         // (a lost queue open or a rebind) therefore still sees `cursor()` as
@@ -298,7 +298,7 @@ impl super::Client {
             self.resume_leased_queue_open(error, "bind_queue")?;
         }
         // The exact frame is appended at the reservation front, bytes before
-        // position (I5), and the page write is deferred until the flush policy
+        // position, and the page write is deferred until the flush policy
         // says so. The frame's slot is completed by that page write.
         let id = self
             .live_leased
@@ -375,8 +375,8 @@ impl super::Client {
             self.flush_packed_page()?;
         } else {
             // The frame's page write was not issued now. Attribute the wait
-            // to the gate that stopped it: the accumulation policy (W2) or
-            // an in-flight page write blocking a due flush (W3). The flush
+            // to the gate that stopped it: the accumulation policy or
+            // an in-flight page write blocking a due flush. The flush
             // that submits this frame's last byte resolves it.
             let kind = if flush_due {
                 PackedWaitKind::Overlap

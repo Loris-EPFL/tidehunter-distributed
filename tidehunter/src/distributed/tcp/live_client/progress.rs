@@ -2,11 +2,9 @@ use super::*;
 
 /// EWMA shift of one leased write span: alpha is 1/8.
 ///
-/// The span a frame owes (submission return to CQE harvest) is stable inside
-/// one cell: 23.9-25.9 us at concurrency 1 and 41.6-42.1 us at concurrency 16
-/// across three ABBA pairs (NativeResidual report, section 2). An estimate
-/// that follows a change in eight frames is accurate enough to predict the
-/// next completion, and it does not inherit one slow frame.
+/// The span a frame owes (submission return to CQE harvest) is stable under a
+/// steady load, so an estimate that follows a change in eight frames predicts
+/// the next completion and does not inherit one slow frame.
 pub(super) const LEASED_WRITE_SPAN_EWMA_SHIFT: u32 = 3;
 
 /// Fold one measured leased write span into the EWMA.
@@ -40,7 +38,7 @@ impl super::Client {
     }
 
     /// Harvest completions, resuming once when the queue or a frame reports a
-    /// transient break (W1). A resumed pass returns `Ok`, so the wrapper never
+    /// transient break. A resumed pass returns `Ok`, so the wrapper never
     /// poisons the writer for a break the resume healed.
     pub(super) fn progress_leased_flights_inner(
         &mut self,
@@ -59,7 +57,7 @@ impl super::Client {
                     resumes += 1;
                     // A kept queue is a probe of the owner's health: if its
                     // window passes without a CQE the next expiry reports a
-                    // data break, which stops the database (design 7.3).
+                    // data break, which stops the database.
                     self.live_leased.probe_unhealed = kind == BreakKind::Session;
                     self.record_original_break(kind, "progress_flights", &error);
                     self.resume_after_break(kind)?;
@@ -104,7 +102,7 @@ impl super::Client {
             // so the first one keeps the queue and grants one more window. An
             // expiry while `probe_unhealed` is set means that window passed
             // without a single CQE, so the queue does not progress: the data
-            // class stops the database (design 7.3).
+            // class stops the database.
             return Err(if self.live_leased.probe_unhealed {
                 super::TcpError::with_kind(
                     std::io::ErrorKind::ConnectionAborted,
@@ -167,7 +165,7 @@ impl super::Client {
         let harvested = !self.live_leased.completions.is_empty();
         if harvested {
             // A CQE proves the kept queue still progresses, so a deadline that
-            // expires later is a fresh probe, not an escalation (design 7.3).
+            // expires later is a fresh probe, not an escalation.
             self.live_leased.probe_unhealed = false;
             // Publish counts before the completion loop: an error completion
             // returns early, and the terminal counters must still account for
@@ -247,8 +245,8 @@ impl super::Client {
                 // The write's own page range `[start, end)` proves the bytes of
                 // its pages; a frame is complete only when every byte of it is
                 // covered, so a frame that crosses from a page an older write
-                // still owes into this fresh page waits for both (design
-                // §17.4). Completions may arrive in any order, so the sweep
+                // still owes into this fresh page waits for both.
+                // Completions may arrive in any order, so the sweep
                 // marks every slot the completed union now covers, never only
                 // the ones below this write's fill point.
                 let frontier = self.live_leased.packed.written_end;
@@ -469,8 +467,7 @@ impl super::Client {
                         // for: a data break stops the database.
                         Some(kind) => {
                             // A kept queue is a probe; its window decides
-                            // whether the next break is a data break (design
-                            // 7.3).
+                            // whether the next break is a data break.
                             self.live_leased.probe_unhealed = kind == BreakKind::Session;
                             self.record_original_break(kind, "drain_flights", &error);
                             self.resume_after_break(kind)?;

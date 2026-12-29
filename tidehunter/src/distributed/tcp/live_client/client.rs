@@ -19,7 +19,7 @@ impl super::Client {
 
     /// Drain accepted DMA before dropping the cached queue and controller lease.
     /// An error retains the queue so its buffers and namespace remain owned.
-    pub(crate) fn drain_live_writer(
+    pub(super) fn drain_live_writer(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
     ) -> Result<(), super::TcpError> {

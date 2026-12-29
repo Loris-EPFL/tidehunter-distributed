@@ -161,7 +161,7 @@ struct Slot {
 ///
 /// `next_seq - release_seq` is the in-flight count. The assembler is the only
 /// writer: reservation appends at `next_seq` and release pops at `release_seq`,
-/// so the physical order of the ring is the owner's sequence order (I1).
+/// so the physical order of the ring is the owner's sequence order.
 struct SlotRing {
     slots: Box<[Option<Slot>]>,
     next_seq: u64,
@@ -180,8 +180,8 @@ struct Extent {
     /// opening a fabrics connection.
     queue_bound: bool,
     /// Reservation front: the next byte no frame has claimed. One CAS per
-    /// sealed frame (design §5.4); the assembler is the only writer today, and
-    /// the atomic keeps a second sealer legal without a redesign.
+    /// sealed frame. The assembler is the only writer; the atomic keeps a
+    /// second sealer legal.
     wal_cursor: std::sync::atomic::AtomicU64,
     written_end: u64,
     acknowledged: LeasedPrefix,
@@ -223,7 +223,7 @@ enum FrameSeal<'a> {
     Skip { lead: &'a [u8] },
 }
 
-/// One packed page write in flight, design §17.2. Its page range is disjoint
+/// One packed page write in flight. Its page range is disjoint
 /// from every other in-flight write's range, and a page is never written twice
 /// at the same time. One writer (the assembler) owns the list.
 struct PackedPendingWrite {
@@ -248,11 +248,11 @@ struct PackedPendingWrite {
 /// `buffer` starts at the page boundary `start` and holds every byte from
 /// there to `appended_end()`. A flush writes whole pages; bytes below the
 /// locally appended frontier are reproduced identically, so a later rewrite of
-/// the same page cannot change an earlier frame (design §16.1). Once a write
+/// the same page cannot change an earlier frame. Once a write
 /// completes, the buffer keeps only the page that holds the contiguous written
 /// frontier, which is the only part a later write must reproduce.
 ///
-/// Writes of distinct pages overlap (design §17.2): `inflight` holds up to the
+/// Writes of distinct pages overlap: `inflight` holds up to the
 /// configured bound, their page ranges are disjoint, and a new write starts at
 /// the first page above every in-flight write. A completion can arrive out of
 /// order, so `done` keeps the completed byte intervals and `written_end` is the
@@ -302,10 +302,10 @@ struct HeldFrame {
 /// Why a packed frame's page write was not issued at its submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PackedWaitKind {
-    /// W2: the flush policy deferred the frame because the owner queue was
+    /// The flush policy deferred the frame because the owner queue was
     /// non-empty and fewer than one page of bytes was unwritten.
     Accumulation,
-    /// W3: a flush was due, but an in-flight page write of the extent blocked
+    /// A flush was due, but an in-flight page write of the extent blocked
     /// it (page overlap or the in-flight page-write bound).
     Overlap,
 }
@@ -366,14 +366,9 @@ pub(super) struct LeasedWriter {
     next_flight_id: u64,
     /// EWMA of one leased write span (submission return to CQE harvest),
     /// integer nanoseconds with alpha 1/8. The pre-park spin reads it to decide
-    /// whether the completion it would wait for falls inside its budget.
-    ///
-    /// c1 spends 23.9-25.9 us per frame against a 4 us budget, so a spin there
-    /// can only see a completion that is already overdue: it hit 0.04% of
-    /// 1.264 M waits and cost 0.64-0.83 us of SQE dwell per frame. c16 spends
-    /// 41.6-42.1 us and hit 12% of 1.03 M waits, so the gate keeps the spin
-    /// there (NativeResidual report, sections 2, 3 (C10) and 5 (F2)). `None`
-    /// until the first frame completes: with no history the gate never spins.
+    /// whether the completion it would wait for falls inside its budget: a
+    /// spin for a completion far in the future only delays submissions.
+    /// `None` until the first frame completes, and then the wait never spins.
     leased_write_span_ewma_ns: Option<u64>,
     worker_wake: Option<std::os::fd::RawFd>,
     worker_wake_registered: bool,
@@ -383,7 +378,7 @@ pub(super) struct LeasedWriter {
     /// Packed frame assembly.
     packed: PackedPages,
     /// Packed frames whose covering page write has not been submitted yet,
-    /// with the gate that deferred them (W2/W3 evidence). Bounded by the
+    /// with the gate that deferred them, for the counters. Bounded by the
     /// leased flight window; cleared when an extent is installed.
     packed_waits: Vec<PackedWait>,
     /// A detached queue the reaper could not take. It is never dropped on the
@@ -404,7 +399,7 @@ pub(super) struct LeasedWriter {
     /// A probe resume kept the surviving queue and granted the outstanding
     /// work one more window, and no CQE has arrived since. A deadline that
     /// expires while it is set proves the queue does not progress: a data
-    /// break, which stops the database (design 7.3).
+    /// break, which stops the database.
     probe_unhealed: bool,
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
