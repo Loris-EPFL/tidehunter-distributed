@@ -124,9 +124,9 @@ def run(spec):
     shape, method, target = spec.split(":")
     count, namespaces = map(int, shape.split("x"))
     destroy(count)
-    create(count, namespaces)
     names = []
     try:
+        create(count, namespaces)
         started = time.monotonic()
         names = [connect(index) for index in range(count)]
         settle(names, namespaces)
