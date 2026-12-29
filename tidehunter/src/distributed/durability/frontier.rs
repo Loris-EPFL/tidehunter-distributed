@@ -36,16 +36,19 @@
 //! success for lost data). The frontier fails, every waiter gets [`FrontierError::Failed`],
 //! and the synced frontier never advances again. The owner must reopen and recover.
 
+mod flush;
 mod hooks;
+mod syncer;
 #[cfg(test)]
 mod tests;
 
+pub use flush::{FlushAllError, FlushReport, FlushTarget, flush_all};
+pub use syncer::Syncer;
+
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
-use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Construction parameters of one [`Frontier`].
@@ -613,198 +616,3 @@ impl Frontier {
     }
 }
 
-/// Clears the syncer state when the thread ends, including by panic.
-struct SyncerExit<'a>(&'a Frontier);
-
-impl Drop for SyncerExit<'_> {
-    fn drop(&mut self) {
-        let mut st = self.0.state.lock();
-        st.syncer_exited = true;
-        st.syncer_running = false;
-        if std::thread::panicking() {
-            st.failure
-                .get_or_insert_with(|| "syncer thread panicked".to_owned());
-        }
-        // Under the state lock: `wait_synced`/`wait_flush` check
-        // `syncer_exited` under it and then park, and a parking_lot notify
-        // issued outside it can be dropped in that window.
-        self.0.wake_all();
-    }
-}
-
-/// The one background syncer thread of an owner WAL.
-///
-/// Thread role: flush (slow disk work; never runs on network or request threads).
-/// Shutdown: [`Syncer::shutdown`] or drop stops the frontier, drains with one final
-/// fsync of the appended frontier, and joins the thread.
-pub struct Syncer {
-    pub(super) frontier: Arc<Frontier>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Syncer {
-    /// Start the syncer of `frontier`. `sync(end)` must make every WAL byte below `end`
-    /// durable (fsync of the data and of any namespace change that locates it) before it
-    /// returns `Ok`. It may make more durable. It runs without any frontier lock.
-    /// An `Err` fails the frontier permanently.
-    pub fn spawn(
-        name: &str,
-        frontier: Arc<Frontier>,
-        mut sync: impl FnMut(u64) -> io::Result<u64> + Send + 'static,
-    ) -> io::Result<Self> {
-        {
-            let mut st = frontier.state.lock();
-            if st.syncer_running || st.syncer_exited {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "frontier already has a syncer",
-                ));
-            }
-            st.syncer_running = true;
-        }
-        let worker = Arc::clone(&frontier);
-        let spawned = std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                let _exit = SyncerExit(&worker);
-                // Terminates when `next_capture` returns None (stop or failure).
-                while let Some(capture) = worker.next_capture() {
-                    match sync(capture.end) {
-                        Ok(end) => worker.finish_sync(&capture, end),
-                        Err(error) => {
-                            worker.fail_sync(format!("fsync through {}: {error}", capture.end));
-                            return;
-                        }
-                    }
-                }
-            });
-        match spawned {
-            Ok(thread) => Ok(Self {
-                frontier,
-                thread: Some(thread),
-            }),
-            Err(error) => {
-                frontier.state.lock().syncer_running = false;
-                Err(error)
-            }
-        }
-    }
-
-    /// Stop, drain, and join. `Err(Failed)` if the frontier failed.
-    pub fn shutdown(mut self) -> Result<(), FrontierError> {
-        self.stop_and_join();
-        if self.frontier.state.lock().failure.is_some() {
-            Err(FrontierError::Failed)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn stop_and_join(&mut self) {
-        self.frontier.stop();
-        if let Some(thread) = self.thread.take() {
-            // A panicked syncer already failed the frontier through `SyncerExit`.
-            let _ = thread.join();
-        }
-    }
-}
-
-impl Drop for Syncer {
-    fn drop(&mut self) {
-        self.stop_and_join();
-    }
-}
-
-/// One owner that can be asked to make everything it has appended durable.
-/// The two phases let [`flush_all`] start every owner before it waits for any.
-pub trait FlushTarget {
-    /// What `begin_flush` hands to `finish_flush`.
-    type Ticket;
-
-    /// Request a sync of everything appended now. Must not block on the sync itself.
-    fn begin_flush(&self) -> Result<Self::Ticket, FrontierError>;
-
-    /// Wait for the sync and return the owner's synced frontier.
-    fn finish_flush(
-        &self,
-        ticket: Self::Ticket,
-        deadline: Option<Instant>,
-    ) -> Result<u64, FrontierError>;
-}
-
-impl FlushTarget for Frontier {
-    type Ticket = u64;
-
-    fn begin_flush(&self) -> Result<u64, FrontierError> {
-        self.request_sync()
-    }
-
-    fn finish_flush(&self, ticket: u64, deadline: Option<Instant>) -> Result<u64, FrontierError> {
-        self.wait_flush(ticket, deadline)
-    }
-}
-
-impl<T: FlushTarget + ?Sized> FlushTarget for Arc<T> {
-    type Ticket = T::Ticket;
-
-    fn begin_flush(&self) -> Result<Self::Ticket, FrontierError> {
-        (**self).begin_flush()
-    }
-
-    fn finish_flush(
-        &self,
-        ticket: Self::Ticket,
-        deadline: Option<Instant>,
-    ) -> Result<u64, FrontierError> {
-        (**self).finish_flush(ticket, deadline)
-    }
-}
-
-/// Per-owner outcome of [`flush_all`], in the order of the input slice.
-#[derive(Debug)]
-pub struct FlushReport {
-    pub owners: Vec<Result<u64, FrontierError>>,
-}
-
-/// The first failing owner of a [`FlushReport`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FlushAllError {
-    pub owner: usize,
-    pub error: FrontierError,
-}
-
-impl std::fmt::Display for FlushAllError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "flush of owner {} failed: {}", self.owner, self.error)
-    }
-}
-
-impl std::error::Error for FlushAllError {}
-
-impl FlushReport {
-    /// The synced frontier of every owner, or the first failure.
-    pub fn into_synced(self) -> Result<Vec<u64>, FlushAllError> {
-        self.owners
-            .into_iter()
-            .enumerate()
-            .map(|(owner, result)| result.map_err(|error| FlushAllError { owner, error }))
-            .collect()
-    }
-}
-
-/// Request a sync on every owner, then wait for all of them against one shared deadline.
-///
-/// Every owner's syncer starts before the first wait begins, so the fsyncs run in parallel
-/// and the total time is the slowest owner, not the sum. Each owner's flush covers
-/// everything in its appended frontier when `begin_flush` was called, so the call
-/// covers no write that is not yet published there. A failing owner does not stop the
-/// others; the report holds one result per owner.
-pub fn flush_all<T: FlushTarget>(owners: &[T], deadline: Option<Instant>) -> FlushReport {
-    let tickets: Vec<_> = owners.iter().map(FlushTarget::begin_flush).collect();
-    let owners = owners
-        .iter()
-        .zip(tickets)
-        .map(|(owner, ticket)| ticket.and_then(|ticket| owner.finish_flush(ticket, deadline)))
-        .collect();
-    FlushReport { owners }
-}

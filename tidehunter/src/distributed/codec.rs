@@ -17,7 +17,10 @@
 //! A `DropCells` batch is a singleton with one native `DropCells` entry (tag 6,
 //! see `drop_cells`). It has no value and no record descriptor.
 
+mod cursor;
 mod drop_cells;
+mod error;
+mod mutation;
 mod relocated;
 mod replay;
 
@@ -28,14 +31,15 @@ pub(crate) use super::types::{
     ValueRecordReference,
 };
 use crate::cell::CellId;
-use crate::crc::IntoBytesFixed;
-use crate::db::{MAX_KEY_LEN, WalEntry};
+use crate::db::MAX_KEY_LEN;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpace};
 use bytes::{BufMut, BytesMut};
+use cursor::Cursor;
+pub use error::CodecError;
 use minibytes::Bytes;
+pub use mutation::Mutation;
 pub use replay::ReplayBatch;
 use smallvec::SmallVec;
-use std::fmt;
 
 pub(crate) const HEADER_LEN: usize = frame::BATCH_HEADER_LEN;
 pub(crate) const MEMBER_HEADER_LEN: usize = frame::RECORD_HEADER_LEN;
@@ -68,82 +72,6 @@ impl BatchLimits {
             return Err(CodecError::InvalidLimits);
         }
         Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Mutation {
-    Put {
-        keyspace: KeySpace,
-        key: Bytes,
-        value: Bytes,
-    },
-    Delete {
-        keyspace: KeySpace,
-        key: Bytes,
-    },
-    /// Clear every key of the inclusive reduced-cell range at this version.
-    /// Valid only as the sole member of a batch; it has no key or value.
-    DropCells {
-        keyspace: KeySpace,
-        first_cell: CellId,
-        last_cell: CellId,
-    },
-}
-
-impl Mutation {
-    pub fn keyspace(&self) -> KeySpace {
-        match self {
-            Self::Put { keyspace, .. }
-            | Self::Delete { keyspace, .. }
-            | Self::DropCells { keyspace, .. } => *keyspace,
-        }
-    }
-
-    /// The key of a point member; `None` for `DropCells`.
-    pub fn point_key(&self) -> Option<&Bytes> {
-        match self {
-            Self::Put { key, .. } | Self::Delete { key, .. } => Some(key),
-            Self::DropCells { .. } => None,
-        }
-    }
-
-    /// Length of [`Self::native_entry`], without cloning the key and value.
-    pub(crate) fn native_len(&self) -> usize {
-        match self {
-            Self::Put { key, value, .. } => WalEntry::record_len(key, value),
-            Self::Delete { key, .. } => WalEntry::remove_len(key),
-            Self::DropCells { .. } => self.native_entry().len(),
-        }
-    }
-
-    /// Writes [`Self::native_entry`], without cloning the key and value.
-    fn write_native(&self, buf: &mut BytesMut) {
-        match self {
-            Self::Put {
-                keyspace,
-                key,
-                value,
-            } => WalEntry::write_record(buf, *keyspace, key, value, false),
-            Self::Delete { keyspace, key } => WalEntry::write_remove(buf, *keyspace, key),
-            Self::DropCells { .. } => self.native_entry().write_into_bytes(buf),
-        }
-    }
-
-    fn native_entry(&self) -> WalEntry {
-        match self {
-            Self::Put {
-                keyspace,
-                key,
-                value,
-            } => WalEntry::Record(*keyspace, key.clone(), value.clone(), false),
-            Self::Delete { keyspace, key } => WalEntry::Remove(*keyspace, key.clone()),
-            Self::DropCells {
-                keyspace,
-                first_cell,
-                last_cell,
-            } => WalEntry::DropCells(*keyspace, first_cell.clone(), last_cell.clone()),
-        }
     }
 }
 
@@ -811,104 +739,6 @@ fn validate_mutation(shape: &KeyShape, mutation: &Mutation) -> Result<(), CodecE
         });
     }
     Ok(())
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CodecError {
-    InvalidLimits,
-    InvalidOperationCount,
-    TooLarge,
-    Truncated,
-    InvalidFormat,
-    InvalidMutation,
-    InvalidReference,
-    /// A member's entry does not match its CRC.
-    ChecksumMismatch,
-    TrailingBytes,
-    UnknownKeySpace(u8),
-    DestroyedKeySpace(u8),
-    InvalidKeyLength {
-        keyspace: u8,
-        actual: usize,
-    },
-    InvalidRouting {
-        keyspace: u8,
-    },
-    /// A `DropCells` member shares its batch with another member.
-    DropCellsNotSingleton,
-    /// Malformed, noncanonical or reversed `DropCells` cells for the shape.
-    InvalidDropCells {
-        keyspace: u8,
-    },
-    /// A value reference was requested for the `DropCells` member.
-    DropCellsReference,
-}
-
-/// Only the frame writer's refusal of an entry reaches the codec.
-impl From<frame::FrameError> for CodecError {
-    fn from(error: frame::FrameError) -> Self {
-        match error {
-            frame::FrameError::TooLarge => Self::TooLarge,
-            _ => Self::InvalidMutation,
-        }
-    }
-}
-
-impl fmt::Display for CodecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DropCellsNotSingleton => {
-                f.write_str("DropCells must be the only member in a batch")
-            }
-            Self::InvalidDropCells { keyspace } => {
-                write!(f, "invalid DropCells cell encoding for keyspace {keyspace}")
-            }
-            Self::DropCellsReference => f.write_str("DropCells does not have a value reference"),
-            _ => write!(f, "invalid complete batch: {self:?}"),
-        }
-    }
-}
-impl std::error::Error for CodecError {}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-    fn take(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
-        let end = self
-            .position
-            .checked_add(len)
-            .ok_or(CodecError::Truncated)?;
-        let result = self
-            .bytes
-            .get(self.position..end)
-            .ok_or(CodecError::Truncated)?;
-        self.position = end;
-        Ok(result)
-    }
-    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], CodecError> {
-        // `take` returns exactly `N` bytes or errors, so the copy has matching
-        // lengths and cannot panic.
-        let mut array = [0; N];
-        array.copy_from_slice(self.take(N)?);
-        Ok(array)
-    }
-    fn u8(&mut self) -> Result<u8, CodecError> {
-        Ok(self.take(1)?[0])
-    }
-    fn u16(&mut self) -> Result<u16, CodecError> {
-        Ok(u16::from_be_bytes(self.take_array::<2>()?))
-    }
-    fn u32(&mut self) -> Result<u32, CodecError> {
-        Ok(u32::from_be_bytes(self.take_array::<4>()?))
-    }
-    fn u64(&mut self) -> Result<u64, CodecError> {
-        Ok(u64::from_be_bytes(self.take_array::<8>()?))
-    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Unit tests of the complete-batch codec.
 use super::*;
+use crate::db::WalEntry;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 
 fn shape() -> KeyShape {
