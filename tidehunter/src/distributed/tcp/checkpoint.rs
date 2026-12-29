@@ -1,5 +1,5 @@
-//! Retained-file retirement over the authenticated transport. The retired
-//! CheckpointPosition proof had no live caller after the hybrid index.
+//! Client side of WAL file retirement: the retained files of a stream and the
+//! requests that remove them.
 
 use super::*;
 use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};

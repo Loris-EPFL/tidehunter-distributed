@@ -1,11 +1,10 @@
 //! Client construction: the transport session and its authenticated Status
 //! handshake.
 //!
-//! Split out of `tcp.rs` to hold that file under its length ratchet. One
-//! absolute deadline bounds the TCP connect, the transport handshake and the
-//! Status reply. Every stage asks for the remaining budget, so a replacement
-//! cannot outlive the read deadline that asked for it, and a stage that finds
-//! no budget left returns `TimedOut` without touching the network.
+//! One absolute deadline bounds the TCP connect, the transport handshake and
+//! the Status reply. Every stage asks for the remaining budget, so a
+//! replacement cannot outlive the read deadline that asked for it, and a stage
+//! that finds no budget left returns `TimedOut` without touching the network.
 
 use super::listener;
 use super::progress_wait;
@@ -20,7 +19,7 @@ use std::time::{Duration, Instant};
 
 /// The immutable authenticated route of one client session, kept so the read
 /// lane can rebuild an aborted session on the same owner. It carries no pin
-/// state: the lifetime-export model removed the export pins.
+/// state.
 #[derive(Clone)]
 pub(super) struct ReconnectRoute {
     pub(super) endpoint: String,
@@ -69,9 +68,7 @@ pub(super) fn connect(
 ///
 /// The sessions a write depends on use this (resume, lease renewal, durable-cut
 /// poll): the first request is a `SessionProbe`, answered inline by the
-/// reactor, so it never waits for the owner's control queue. The tag ships with a
-/// protocol bump; a peer that predates it refuses at the preface, so the resume
-/// fails closed before any request.
+/// reactor, so it never waits for the owner's control queue.
 pub(super) fn connect_probe(
     endpoint: &str,
     tls: &TlsFiles,

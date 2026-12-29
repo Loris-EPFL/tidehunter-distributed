@@ -123,5 +123,4 @@ impl Write for DeadlineIo {
 }
 
 #[cfg(test)]
-#[path = "deadline_io_tests.rs"]
 mod tests;

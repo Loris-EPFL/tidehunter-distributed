@@ -1,3 +1,5 @@
+mod access;
+
 use super::*;
 use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::tcp::progress_wait_tests::live_fixture;

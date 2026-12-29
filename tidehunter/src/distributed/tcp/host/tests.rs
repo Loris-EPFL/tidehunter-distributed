@@ -6,6 +6,7 @@
 
 use super::actor::*;
 use super::catalog::*;
+use super::hooks::StepHook;
 use super::tombstone::{self, DroppedDb};
 use super::*;
 use crate::distributed::codec::BatchLimits;
@@ -97,7 +98,7 @@ fn try_open_fixture(temp: &Path, max_databases: usize) -> Result<Arc<OwnerHost>,
     for name in ["hosts", "ports", "subsystems"] {
         fs::create_dir_all(configfs.join(name))?;
     }
-    OwnerHost::open_inner(host_config(&root, max_databases), metrics(), Some(configfs))
+    OwnerHost::open_with_live_fixture(host_config(&root, max_databases), metrics(), configfs)
 }
 
 struct Served {
@@ -442,6 +443,12 @@ fn drop_before_provision_blocks_a_delayed_provision() {
         .unwrap_err();
     assert!(error.to_string().contains("database was dropped"));
     served.crash();
+}
+
+impl<T> Reply<T> {
+    fn recv(self) -> Result<Result<T, TcpError>, std::sync::mpsc::RecvError> {
+        self.receiver.recv()
+    }
 }
 
 const PROVISION_STEPS: [HostStep; 5] = [

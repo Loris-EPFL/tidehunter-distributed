@@ -7,6 +7,108 @@ use crate::distributed::tcp::live_wire::{
     ArchiveRetiredEntry, ArchiveRetirementPhase, ArchiveRetirementState,
 };
 
+/// Summary of a control request answered by an injected reply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TestRequestSummary {
+    RetireArchiveFiles { victims: Vec<(u64, u64)> },
+    AckArchiveRetirement { identities: Vec<(u64, u64)> },
+    WaitLiveArchiveRetirementStatus,
+    LiveArchiveRetirementStatus,
+    Other,
+}
+
+/// Injected control reply, converted to the private `Response` inside
+/// `Client::push_test_reply`.
+pub(crate) enum TestReply {
+    ArchiveRetirementStatus {
+        retired: Vec<live_wire::ArchiveRetiredEntry>,
+        status_revision: u64,
+    },
+    RetireArchiveFilesAccepted {
+        request_id: u64,
+        pending_ids: Vec<(u64, u64)>,
+        state: live_wire::ArchiveRetirementPhase,
+        durable_root: bool,
+    },
+    ArchiveRetirementAcked {
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+    },
+    NotFound(String),
+}
+
+impl Client {
+    pub(crate) fn push_test_reply(&mut self, reply: TestReply) {
+        let reply = match reply {
+            TestReply::ArchiveRetirementStatus {
+                retired,
+                status_revision,
+            } => Ok(Response::LiveArchiveRetirementStatus(
+                live_wire::LiveArchiveRetirementStatusReply {
+                    status_revision,
+                    retired,
+                    shards: Vec::new(),
+                    next_status: None,
+                    next_retired: None,
+                    archive_map_revision: 1,
+                },
+            )),
+            TestReply::RetireArchiveFilesAccepted {
+                request_id,
+                pending_ids,
+                state,
+                durable_root,
+            } => Ok(Response::RetireArchiveFilesAccepted(
+                live_wire::RetireArchiveFilesAccepted {
+                    request_id,
+                    pending_ids,
+                    state,
+                    durable_root,
+                },
+            )),
+            TestReply::ArchiveRetirementAcked {
+                request_id,
+                identities,
+            } => Ok(Response::ArchiveRetirementAcked(
+                live_wire::ArchiveRetirementAcked {
+                    request_id,
+                    identities,
+                },
+            )),
+            TestReply::NotFound(message) => {
+                Err(TcpError::with_kind(std::io::ErrorKind::NotFound, message))
+            }
+        };
+        self.test_replies.push_back(reply);
+    }
+
+    pub(crate) fn take_test_request_summary(&mut self) -> Vec<TestRequestSummary> {
+        std::mem::take(&mut self.test_requests)
+            .into_iter()
+            .map(|request| match request {
+                Request::RetireArchiveFiles { victims, .. } => {
+                    TestRequestSummary::RetireArchiveFiles {
+                        victims: victims
+                            .into_iter()
+                            .map(|victim| (victim.generation, victim.file_index))
+                            .collect(),
+                    }
+                }
+                Request::AckArchiveRetirement { identities, .. } => {
+                    TestRequestSummary::AckArchiveRetirement { identities }
+                }
+                Request::WaitLiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::WaitLiveArchiveRetirementStatus
+                }
+                Request::LiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::LiveArchiveRetirementStatus
+                }
+                _ => TestRequestSummary::Other,
+            })
+            .collect()
+    }
+}
+
 pub(crate) fn archive_retirement_status(
     retired: Vec<ArchiveRetiredEntry>,
     status_revision: u64,

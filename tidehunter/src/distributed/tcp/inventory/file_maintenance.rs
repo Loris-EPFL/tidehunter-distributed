@@ -1,7 +1,7 @@
 //! Owner file-maintenance counters: seal, retirement and the live grant paths
 //! that must never wait for them.
 
-/// Owner file-maintenance counters of this process (R1 seal and retirement,
+/// Owner file-maintenance counters of this process (seal and retirement,
 /// and the live grant paths they must never delay). Changed only under the
 /// inventory mutex.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]

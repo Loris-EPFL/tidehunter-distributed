@@ -1,4 +1,5 @@
-//! Stream lookup for the R1 relocation scan (CAPACITY-R0-R1.md §5).
+//! Stream lookup for the relocation scan.
+
 use super::*;
 use crate::distributed::storage::{RelocationCursor, RelocationPage};
 use crate::distributed::types::BatchVersion;

@@ -11,7 +11,7 @@
 //! `Status { database: None }` binds the host (provision, drop, status only);
 //! `Status { database: Some(id) }` binds that database for the session's life.
 //!
-//! Concurrency (kvstore-concurrency design order):
+//! Concurrency:
 //! - Catalogue, slots and tombstones have one owner, the cold lifecycle
 //!   actor (`host/actor.rs`), reached only through its bounded queue.
 //! - The routing map is a short `RwLock` held only to copy or replace one
@@ -22,6 +22,7 @@
 
 pub(super) mod actor;
 pub(crate) mod catalog;
+mod hooks;
 pub mod identity;
 pub(crate) mod tombstone;
 
@@ -84,7 +85,7 @@ pub struct OwnerHostConfig {
     /// trusted (no-TLS) transports, where no client CA defines the principal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_coordinator_id: Option<[u8; 32]>,
-    /// Retained owner read policy setting; it no longer changes owner behavior.
+    /// Accepted in configuration files; the owner does not use it.
     #[serde(default = "super::default_async_read_policy")]
     pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,
     #[serde(default = "super::default_wal_prewrite")]
@@ -137,9 +138,6 @@ pub(crate) enum HostStep {
     DropAfterCatalogClear,
 }
 
-#[cfg(test)]
-pub(crate) type StepHook = Arc<dyn Fn(HostStep) -> Result<(), TcpError> + Send + Sync>;
-
 /// State shared by the host handle, its sessions and its lifecycle actor.
 pub(super) struct HostCore {
     root: PathBuf,
@@ -155,10 +153,7 @@ pub(super) struct HostCore {
     /// Fixed by the first `serve`: transport limits and the client-trust
     /// principal derived from its credentials.
     serving: OnceLock<(TcpLimits, [u8; 32])>,
-    #[cfg(any(test, feature = "test-utils"))]
-    fixture_configfs: Option<PathBuf>,
-    #[cfg(test)]
-    step_hook: Mutex<Option<StepHook>>,
+    hooks: hooks::Hooks,
 }
 
 /// A database-bound host session holds one lease until its loop returns.
@@ -244,18 +239,6 @@ impl HostCore {
         })
     }
 
-    fn step(&self, step: HostStep) -> Result<(), TcpError> {
-        #[cfg(test)]
-        {
-            let hook = self.step_hook.lock().clone();
-            if let Some(hook) = hook {
-                return hook(step);
-            }
-        }
-        let _ = step;
-        Ok(())
-    }
-
     /// The per-database owner configuration of one catalogue entry.
     fn database_config(&self, entry: &catalog::HostEntry) -> Result<NodeConfig, TcpError> {
         let root = catalog::database_root(&self.root, &entry.database);
@@ -289,14 +272,9 @@ impl HostCore {
                 ));
             }
         };
-        let open = || StorageNode::open_inner(config, Arc::clone(&self.metrics), mode);
-        #[cfg(any(test, feature = "test-utils"))]
-        let node = match &self.fixture_configfs {
-            Some(configfs) => super::inventory::with_live_target_fixture(configfs.clone(), open)?,
-            None => open()?,
-        };
-        #[cfg(not(any(test, feature = "test-utils")))]
-        let node = open()?;
+        let node = self
+            .hooks
+            .open_database(|| StorageNode::open_inner(config, Arc::clone(&self.metrics), mode))?;
         node.set_durability(DurabilityConfig {
             max_pending_completions: self.config.durability.max_pending_completions,
         })?;
@@ -317,7 +295,7 @@ impl HostCore {
         let _lock = DbLock::acquire(&root, Duration::ZERO)?;
         {
             use crate::distributed::nvmeof::live_target::LiveTargetManager;
-            let fixture = self.fixture_configfs();
+            let fixture = self.hooks.fixture_configfs();
             if let Some((config, identity)) = super::inventory::read_live_target_marker(&root)? {
                 return LiveTargetManager::teardown(config, Some(identity), fixture).map_err(
                     |error| {
@@ -370,18 +348,6 @@ impl HostCore {
         }
         Ok(())
     }
-
-    /// Ordinary-file target fixture of test harnesses; target teardown only.
-    fn fixture_configfs(&self) -> Option<PathBuf> {
-        #[cfg(any(test, feature = "test-utils"))]
-        {
-            self.fixture_configfs.clone()
-        }
-        #[cfg(not(any(test, feature = "test-utils")))]
-        {
-            None
-        }
-    }
 }
 
 /// One routed database and its live-target shutdown statistics (`None` when
@@ -404,30 +370,13 @@ impl OwnerHost {
     /// Open or create the host root, recover the catalogue and open every
     /// Ready database. Pending drops resume on the lifecycle actor.
     pub fn open(config: OwnerHostConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, TcpError> {
-        Self::open_inner(
-            config,
-            metrics,
-            #[cfg(any(test, feature = "test-utils"))]
-            None,
-        )
-    }
-
-    /// Test harnesses: every database this host opens uses the ordinary-file
-    /// live target fixture under `configfs` (`hosts`, `ports`, `subsystems`)
-    /// instead of kernel nvmet. Journal-only: it does not prove target drain.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn open_with_live_fixture(
-        config: OwnerHostConfig,
-        metrics: Arc<Metrics>,
-        configfs: PathBuf,
-    ) -> Result<Arc<Self>, TcpError> {
-        Self::open_inner(config, metrics, Some(configfs))
+        Self::open_inner(config, metrics, hooks::Hooks::default())
     }
 
     fn open_inner(
         mut config: OwnerHostConfig,
         metrics: Arc<Metrics>,
-        #[cfg(any(test, feature = "test-utils"))] fixture_configfs: Option<PathBuf>,
+        hooks: hooks::Hooks,
     ) -> Result<Arc<Self>, TcpError> {
         if let Some(error) = super::super::sys::route_unavailable() {
             return Err(TcpError::new(error));
@@ -446,10 +395,7 @@ impl OwnerHost {
             session_counts: Mutex::new(HashMap::new()),
             sessions_done: Condvar::new(),
             serving: OnceLock::new(),
-            #[cfg(any(test, feature = "test-utils"))]
-            fixture_configfs,
-            #[cfg(test)]
-            step_hook: Mutex::new(None),
+            hooks,
         });
         for entry in &catalog.entries {
             if entry.state == catalog::HostState::Ready {
@@ -553,12 +499,6 @@ impl OwnerHost {
             total.resolve += next.resolve;
         }
         total
-    }
-
-    /// Install a hook that runs at every persisted lifecycle boundary.
-    #[cfg(test)]
-    pub(crate) fn set_step_hook(&self, hook: Option<StepHook>) {
-        *self.core.step_hook.lock() = hook;
     }
 }
 

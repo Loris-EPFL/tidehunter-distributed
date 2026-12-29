@@ -428,26 +428,6 @@ impl NodeInventory {
         Ok(())
     }
 
-    /// Stage every archive shard of the next epoch. The background stager
-    /// computes the segments once and calls `stage_next_archive_chunk` per
-    /// shard so the lifecycle gate is released between shards; this wrapper is
-    /// for direct callers and tests.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn stage_next_archive<H: InventoryAccess>(
-        inventory: &mut H,
-        slot: &mut LifecycleSlot,
-        epoch: u64,
-    ) -> Result<(), TcpError> {
-        let segments = Self::staging_segments(inventory, slot, epoch)?;
-        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
-        for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
-            let shard = u32::try_from(shard)
-                .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
-            Self::stage_next_archive_chunk(inventory, slot, epoch, shard, chunk)?;
-        }
-        Ok(())
-    }
-
     /// The read-only binding of an archived file, installed in `live_bindings`
     /// by `open_live_archive`. Returns `None` for a file outside the immutable
     /// archive snapshot so the caller publishes a current-generation export.
@@ -471,7 +451,7 @@ impl NodeInventory {
     }
 
     /// Bounded page of the immutable archive snapshot. Tombstones are applied
-    /// by later retirement status overlays; this PR2 page is the open snapshot.
+    /// by later retirement status overlays; this page is the open snapshot.
     pub(in crate::distributed::tcp) fn live_archive_page(
         &self,
         epoch: u64,
@@ -550,5 +530,4 @@ impl NodeInventory {
 }
 
 #[cfg(test)]
-#[path = "archive_tests.rs"]
 mod tests;
