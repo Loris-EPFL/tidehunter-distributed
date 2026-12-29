@@ -285,19 +285,27 @@ impl CoordinatorLease {
             #[cfg(test)]
             send_hook,
         );
-        let mut threads = Vec::with_capacity(targets.len());
+        // Built before the renewers, so that a failed spawn drops it, which
+        // stops and joins those that already run.
+        let mut lease = Self {
+            validity,
+            stop,
+            closing,
+            wakes,
+            threads: Mutex::new(Vec::with_capacity(targets.len())),
+        };
         for (index, (target, (_, client, granted, _))) in
             targets.into_iter().zip(grants).enumerate()
         {
-            let validity = validity[index].clone();
-            let thread_stop = stop.clone();
-            let wake = wakes[index].clone();
+            let validity = lease.validity[index].clone();
+            let thread_stop = lease.stop.clone();
+            let wake = lease.wakes[index].clone();
             let core = core.clone();
-            let closing = closing.clone();
+            let closing = lease.closing.clone();
             let cadence =
                 Duration::from_millis(u64::from(granted) / 5).max(Duration::from_millis(1));
             let hooks = renew_hooks.clone();
-            let spawned = thread::Builder::new()
+            let thread = thread::Builder::new()
                 .name(format!("coordinator-lease-{}", target.partition))
                 .spawn(move || {
                     renew_loop(
@@ -316,27 +324,13 @@ impl CoordinatorLease {
                         closing,
                         hooks,
                     );
-                });
-            match spawned {
-                Ok(thread) => threads.push(thread),
-                Err(error) => {
-                    stop.stop();
-                    for wake in &wakes {
-                        let _ = wake.signal();
-                    }
-                    return Err(LocalDbError::new(format!(
-                        "coordinator lease renewer thread: {error}"
-                    )));
-                }
-            }
+                })
+                .map_err(|error| {
+                    LocalDbError::new(format!("coordinator lease renewer thread: {error}"))
+                })?;
+            lease.threads.get_mut().push(thread);
         }
-        Ok(Self {
-            validity,
-            stop,
-            closing,
-            wakes,
-            threads: Mutex::new(threads),
-        })
+        Ok(lease)
     }
 
     /// The validity stamp of `owner`, in endpoint order.

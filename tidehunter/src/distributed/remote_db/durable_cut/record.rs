@@ -156,12 +156,14 @@ pub(in crate::distributed::remote_db) fn mark_confirmed(
 /// `None` when no fail-stop left a mark, or it cannot be read.
 pub(in crate::distributed::remote_db) fn confirmed_mark(path: &Path) -> Option<BatchVersion> {
     let file = path.join(CONFIRMED);
-    if !file.exists() {
-        return None;
+    match read_metadata(&file) {
+        Ok(version) => Some(version),
+        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!("unreadable {}: {error}", file.display());
+            None
+        }
     }
-    read_metadata(&file)
-        .inspect_err(|error| eprintln!("unreadable {}: {error}", file.display()))
-        .ok()
 }
 
 /// The next open need not report the same loss again.

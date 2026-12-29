@@ -197,14 +197,12 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     // ahead of an unapplied batch, and the relocation term below guarantees
     // every live value in a reclaimed file was copied first. Reads hold their
     // cut latches, which clamps the frontier they need.
-    let (starts, adopted_starts, durable_end, retained) = {
+    let (adopted_starts, durable_end, retained) = {
         // One consistent view from the actor: `published_next` names a prefix
         // every position below covers, and no lock is held across the store.
         let state = core.capture_publisher()?;
-        let mut starts = BTreeMap::new();
         let mut adopted_starts = BTreeMap::new();
         let mut durable_end = BTreeMap::new();
-        let retained = state.retained_epochs.clone();
         for (node, generations) in state.retained_epochs.iter().enumerate() {
             let partition = core.config.endpoints[node].partition;
             for &generation in generations {
@@ -220,15 +218,14 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
                 let Some(position) = state.positions.get(&key) else {
                     continue;
                 };
-                starts.insert(key, callback_from);
                 durable_end.insert(key, position.durable_end);
             }
         }
-        (starts, adopted_starts, durable_end, retained)
+        (adopted_starts, durable_end, state.retained_epochs)
     };
     // Per stream, never one global term: independent owner offset spaces.
     //
-    // Read order matters: `starts` above came first, the stored rows come now.
+    // Read order matters: the streams above came first, the stored rows come now.
     // A store between the two reads can only add rows (the retained set changes
     // at open only), so the subset check below cannot trip on that race.
     let mut fronts: BTreeMap<(u32, u64), u64> = BTreeMap::new();
@@ -240,12 +237,13 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     // file, and a read through it whose frame a pass reclaimed answers absent,
     // as native's unreachable-position read does.
     let mut watermark = BTreeMap::new();
-    for (&key, &callback_from) in &starts {
+    for &key in durable_end.keys() {
         // A stream the durable control region never covered has no replay
         // floor yet: no byte of it can be proven dead.
         let Some(&replay_from) = fronts.get(&key) else {
             continue;
         };
+        let callback_from = adopted_starts.get(&key).copied().unwrap_or(0);
         watermark.insert(
             key,
             StreamWatermark {
@@ -281,7 +279,7 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
         .keys()
         .any(|&(_, generation)| generation == core.epoch);
     if stored_by_this_process {
-        let missing: Vec<(u32, u64)> = starts
+        let missing: Vec<(u32, u64)> = durable_end
             .keys()
             .filter(|key| !fronts.contains_key(key))
             .copied()
@@ -340,7 +338,7 @@ fn retire_serving_stream(
     };
     // The page lists every file the stream still has, so the files below the
     // last one that it does not list are retired.
-    let file_bytes = core.config.partition_config(1, partition).wal_file_bytes;
+    let file_bytes = core.config.storage.wal_file_bytes;
     let mut retired = rows.last().map_or(0, |last| {
         (last.file_start / file_bytes + 1).saturating_sub(rows.len() as u64)
     });
@@ -374,8 +372,9 @@ fn retire_proofs(
     proofs: &[RetireProof],
     witness: RetirementWitness,
 ) -> Result<bool, LocalDbError> {
-    let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
-    let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(files.clone());
+    let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(
+        proofs.iter().map(|proof| proof.file_start).collect(),
+    );
     if !core
         .reads
         .evict_retirement_grants(node, core.epoch, &offsets)
@@ -397,7 +396,7 @@ fn retire_proofs(
     core.table
         .metrics()
         .wal_retired_files
-        .inc_by(files.len() as u64);
+        .inc_by(proofs.len() as u64);
     Ok(true)
 }
 
@@ -431,7 +430,7 @@ fn retire_sealed_stream(
         // seal scan's zero or skip suffix. Without that full coverage a file is
         // only dead when its *end* is at or below the watermark, exactly like
         // the serving stream: a mid-file target leaves live bytes above it.
-        let size = core.config.partition_config(1, partition).wal_file_bytes;
+        let size = core.config.storage.wal_file_bytes;
         let dead: Vec<u64> = files
             .iter()
             .copied()

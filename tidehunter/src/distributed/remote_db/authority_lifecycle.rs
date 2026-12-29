@@ -322,7 +322,6 @@ pub(super) fn open_authority(
     declared_shape: &KeyShape,
     new_manifest: impl FnOnce(&RemoteDatabaseConfig, &str) -> AuthorityManifest,
 ) -> Result<OpenedAuthority, LocalDbError> {
-    let declared = declared_shape.clone();
     let namespace = NamespaceGuard::acquire(path, NamespaceMode::Open)?;
     step(AuthorityStep::OpenAfterNamespace)?;
     let lock = acquire_authority_lock(namespace.target(), &config.index)?;
@@ -367,7 +366,7 @@ pub(super) fn open_authority(
         let registry = shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
             .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
         let reconciled =
-            shape_compat::reconcile(declared.clone(), Some(&registry)).map_err(|error| {
+            shape_compat::reconcile(declared_shape.clone(), Some(&registry)).map_err(|error| {
                 LocalDbError::with_kind(error.kind(), format!("schema reconciliation: {error}"))
             })?;
         let canonical_yaml = reconciled
@@ -424,7 +423,7 @@ pub(super) fn open_authority(
             "storage.database is provisioned and must not appear in remote configuration",
         ));
     }
-    let reconciled = shape_compat::reconcile(declared, None).map_err(|error| {
+    let reconciled = shape_compat::reconcile(declared_shape.clone(), None).map_err(|error| {
         LocalDbError::with_kind(error.kind(), format!("schema validation: {error}"))
     })?;
     let canonical_yaml = reconciled
