@@ -272,8 +272,7 @@ impl RemoteDatabaseConfig {
             .endpoints
             .iter()
             .map(|e| e.partition)
-            .collect::<Vec<_>>()
-            != self.storage.partitions
+            .ne(self.storage.partitions.iter().copied())
             || self
                 .endpoints
                 .iter()

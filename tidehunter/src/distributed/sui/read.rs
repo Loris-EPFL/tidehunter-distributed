@@ -62,19 +62,15 @@ impl Db {
     }
     /// Whether `key` is present, as native's `exists`.
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.read_keys.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
-            Backend::Native(db) => {
-                self.read_calls.fetch_add(1, Ordering::Relaxed);
-                self.read_keys.fetch_add(1, Ordering::Relaxed);
-                db.exists(ks, key)
-            }
+            Backend::Native(db) => db.exists(ks, key),
             Backend::Remote(remote) => {
                 let _timer = self
                     .engine_ops
                     .as_ref()
                     .map(|metrics| metrics.exists_timer(ks));
-                self.read_calls.fetch_add(1, Ordering::Relaxed);
-                self.read_keys.fetch_add(1, Ordering::Relaxed);
                 remote.db.contains(ks, key).map_err(remote_error)
             }
         }
@@ -114,12 +110,12 @@ impl Db {
         if keys.is_empty() {
             return Vec::new();
         }
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.read_keys
+            .fetch_add(keys.len() as u64, Ordering::Relaxed);
         if self.shape.ks(ks).need_check_index_key()
             && let Backend::Remote(remote) = &self.backend
         {
-            self.read_calls.fetch_add(1, Ordering::Relaxed);
-            self.read_keys
-                .fetch_add(keys.len() as u64, Ordering::Relaxed);
             let began = Instant::now();
             let values = remote_contains_many(remote, ks, keys);
             if let Some(metrics) = &self.engine_ops {
@@ -127,9 +123,6 @@ impl Db {
             }
             return values;
         }
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.read_keys
-            .fetch_add(keys.len() as u64, Ordering::Relaxed);
         match &self.backend {
             Backend::Native(db) => keys.iter().map(|key| db.exists(ks, key)).collect(),
             Backend::Remote(remote) => keys
