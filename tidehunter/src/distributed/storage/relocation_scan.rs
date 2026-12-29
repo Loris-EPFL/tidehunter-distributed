@@ -26,7 +26,7 @@
 //! The scan reads only bytes the owner already adopted (`end` at or below the
 //! adopted end), so it never races a leased write; a corrupt group below that
 //! end is an error, never an end of history.
-use super::wal_replay::{FRAME_BOUNDARY, ReplayStart, StartProof};
+use super::wal_replay::{FRAME_BOUNDARY, ReplayPage, ReplayStart, StartProof};
 use super::*;
 use crate::distributed::types::OwnerPosition;
 use minibytes::Bytes;
@@ -184,6 +184,31 @@ impl PartitionLog {
                 "relocation cursor names no group frame",
             ));
         }
+        let (batches, next) = self.page_batches(&page, from, end, max_bytes)?;
+        // A reply cut inside this read resumes at a frame before its end, which
+        // `replay_groups` cached: keep the boundary proof at the resume frame,
+        // or the next request walks its fragment again.
+        if let Some(next) = next {
+            // Relaxed, as in `replay_groups`: a proof about immutable bytes.
+            self.replay_next.store(next.offset, Ordering::Relaxed);
+        }
+        Ok(RelocationPage {
+            start,
+            available_end,
+            batches,
+            next,
+        })
+    }
+
+    /// The batches of `page` that start in `[from, end)` with their puts, as
+    /// many as fit a reply of `max_bytes`, and the cursor of the rest.
+    fn page_batches(
+        &self,
+        page: &ReplayPage,
+        from: RelocationCursor,
+        end: u64,
+        max_bytes: usize,
+    ) -> Result<(Vec<RelocationBatch>, Option<RelocationCursor>), StorageError> {
         let shape = self.shape.load();
         let mut room = max_bytes.saturating_sub(REPLY_BYTES);
         let mut batches: Vec<RelocationBatch> =
@@ -268,19 +293,7 @@ impl PartitionLog {
                 }
             }
         }
-        // A reply cut inside this read resumes at a frame before its end, which
-        // `replay_groups` cached: keep the boundary proof at the resume frame,
-        // or the next request walks its fragment again.
-        if let Some(next) = next {
-            // Relaxed, as in `replay_groups`: a proof about immutable bytes.
-            self.replay_next.store(next.offset, Ordering::Relaxed);
-        }
-        Ok(RelocationPage {
-            start,
-            available_end,
-            batches,
-            next,
-        })
+        Ok((batches, next))
     }
 
     /// The first batch at or above `cut` that starts in `[from, end)`, without
