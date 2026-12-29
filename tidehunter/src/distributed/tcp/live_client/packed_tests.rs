@@ -7,7 +7,6 @@ use crate::distributed::group::packed;
 use crate::distributed::storage::{PartitionLog, log_stream};
 use crate::distributed::tcp::Client;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::os::unix::fs::FileExt;
 
 fn read_extent(client: &Client) -> (Vec<u8>, u64, u64) {
@@ -48,17 +47,17 @@ fn decode_frame(fixture: &Fixture, offset: u64, frame: &[u8]) -> CompleteGroup {
 fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
     let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let first = fixture.batch(1);
     let second = fixture.batch(2);
     let first_len =
         crate::distributed::group::LiveFrame::frame_len_for_batches(std::slice::from_ref(&first))
             .expect("exact length");
     client
-        .submit_and_drain_leased_group(1, vec![first], &timeline, 2)
+        .submit_and_drain_leased_group(1, vec![first])
         .expect("first packed frame");
     client
-        .submit_and_drain_leased_group(1, vec![second], &timeline, 2)
+        .submit_and_drain_leased_group(1, vec![second])
         .expect("second packed frame");
     // The owner re-plans the packed stream from exact lengths; its scan must
     // accept the layout and stop at the zero padding of the last page.
@@ -162,7 +161,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
     ));
     let mut released = Vec::new();
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("frame 1 is written");
     assert_eq!(released.len(), 1);
     assert!(matches!(
@@ -203,7 +202,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
         assert!(std::time::Instant::now() < deadline, "fresh page CQE");
         let _ = client.wait_leased_flights();
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("the fresh page completion is harvested");
     }
     assert_eq!(
@@ -251,7 +250,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
     // contiguous.
     client.leased_test_release_held();
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the hole repair completes");
     assert_eq!(released.len(), 2, "both frames release once");
     let (frames, _) = raw_scan(&client);
@@ -436,10 +435,10 @@ fn a_held_frame_writes_its_free_pages_beside_an_in_flight_write() {
 fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
     let fixture = Fixture::large_values(256 * 1024);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     // Opens the queue with its whole budget, before the writes are made small.
     client
-        .submit_and_drain_leased_group(1, vec![fixture.value_batch(1, 10)], &timeline, 2)
+        .submit_and_drain_leased_group(1, vec![fixture.value_batch(1, 10)])
         .expect("warm frame");
     client
         .live_config
@@ -448,13 +447,7 @@ fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
         .max_inflight_bytes = 64 * 1024;
     assert!(matches!(
         client
-            .submit_leased_group(
-                1,
-                vec![fixture.value_batch(2, 200_000)],
-                &timeline,
-                2,
-                true,
-            )
+            .submit_leased_group(1, vec![fixture.value_batch(2, 200_000)], true,)
             .expect("submit"),
         LeasedSubmit::Submitted(_)
     ));
@@ -467,11 +460,9 @@ fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
     assert_eq!(client.live_leased.packed.inflight.len(), 2);
     let mut released = Vec::new();
     client
-        .progress_leased_flights(&mut released, Some(&timeline))
+        .progress_leased_flights(&mut released)
         .expect("the frame is on time");
-    client
-        .drain_leased_flights(&mut released, Some(&timeline))
-        .expect("drain");
+    client.drain_leased_flights(&mut released).expect("drain");
     assert_eq!(released.len(), 1);
 }
 
@@ -493,7 +484,6 @@ fn a_frame_packs_up_to_one_page_write() {
 /// frame after it in its last page was written too.
 #[test]
 fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
-    let timeline = WriteTimeline::default();
     let fixture = Fixture::large_values(256 * 1024);
     let large = fixture.value_batch(1, 100_000);
     let small = fixture.value_batch(2, 10);
@@ -503,7 +493,7 @@ fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
         for (batch, queue_empty) in [(large.clone(), true), (small.clone(), false)] {
             assert!(matches!(
                 client
-                    .submit_leased_group(1, vec![batch], &timeline, 2, queue_empty)
+                    .submit_leased_group(1, vec![batch], queue_empty)
                     .expect("submit"),
                 LeasedSubmit::Submitted(_)
             ));
@@ -518,9 +508,7 @@ fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
         let (path, start) = (extent.segment.path.clone(), extent.start);
         let offset = start % extent.segment.bytes;
         if drained {
-            client
-                .drain_leased_flights(&mut Vec::new(), None)
-                .expect("drain");
+            client.drain_leased_flights(&mut Vec::new()).expect("drain");
         }
         // The queue retires its writes before the client is gone.
         drop(client);
@@ -1309,7 +1297,7 @@ fn random_packed_flushes_keep_pages_disjoint_and_rewrite_only_boundary_pages() {
 fn pack_mode_measures_file_and_submitted_write_amplification() {
     let fixture = Fixture::native_geometry();
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
     let config = &fixture.config.partition;
     let before = client.live_counters().expect("live counters").counts();
@@ -1344,7 +1332,8 @@ fn pack_mode_measures_file_and_submitted_write_amplification() {
             std::slice::from_ref(&batch),
         )
         .expect("exact frame length");
-        match client.submit_leased_group(1, vec![batch], &timeline, 2, true)
+        match client
+            .submit_leased_group(1, vec![batch], true)
             .expect("packed submission")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -1354,7 +1343,7 @@ fn pack_mode_measures_file_and_submitted_write_amplification() {
         }
         let mut released = Vec::new();
         client
-            .drain_leased_flights(&mut released, Some(&timeline))
+            .drain_leased_flights(&mut released)
             .expect("packed frame completes");
         assert_eq!(released.len(), 1, "value={value_len}: one frame released");
         expected_file += exact as u64;
@@ -1402,7 +1391,7 @@ fn seal_shape_samples_each_frame_once() {
     let fixture = Fixture::native_geometry();
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let before = client.live_counters().expect("live counters").counts();
     let mut expected_members = 0u64;
     let mut expected_batches = 0u64;
@@ -1429,7 +1418,8 @@ fn seal_shape_samples_each_frame_once() {
         expected_members += members;
         expected_batches += u64::try_from(batch_count).expect("batch count fits");
         expected_buckets[LiveNvmeCounters::frame_member_bucket(members)] += 1;
-        match client.submit_leased_group(1, batches, &timeline, 2, true)
+        match client
+            .submit_leased_group(1, batches, true)
             .expect("sealed frame")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -1439,7 +1429,7 @@ fn seal_shape_samples_each_frame_once() {
         }
         let mut released = Vec::new();
         client
-            .drain_leased_flights(&mut released, Some(&timeline))
+            .drain_leased_flights(&mut released)
             .expect("frame completes");
         assert_eq!(
             released.len(),
@@ -1530,7 +1520,8 @@ fn submit_packed(
     sequence: u64,
     queue_empty: bool,
 ) -> LeasedSubmit {
-    client.submit_leased_group(1, vec![fixture.batch(sequence)], &WriteTimeline::default(), 2, queue_empty)
+    client
+        .submit_leased_group(1, vec![fixture.batch(sequence)], queue_empty)
         .expect("packed submission")
 }
 
@@ -1548,7 +1539,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         .as_mut()
         .expect("a configured writer")
         .io_timeout_ms = 60_000;
-    let timeline = WriteTimeline::default();
+
     for sequence in 0..2 {
         assert!(
             matches!(
@@ -1611,7 +1602,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
             "the rewritten page did not complete"
         );
         client
-            .progress_leased_flights(&mut released, Some(&timeline))
+            .progress_leased_flights(&mut released)
             .expect("the rewritten page is harvested");
     }
     assert_eq!(
@@ -1686,7 +1677,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
     // The queued fourth frame's page write was submitted by the rewrite's
     // completion pass; the drain waits for it to finish.
     client
-        .drain_leased_flights(&mut released, Some(&timeline))
+        .drain_leased_flights(&mut released)
         .expect("the queued frame's page completes after the rewrite");
     assert_eq!(released.len(), 4, "the fourth frame releases once");
     assert_eq!(
@@ -1716,7 +1707,7 @@ fn writer_with_an_adopted_tail(
         LeasedSubmit::Submitted(_)
     ));
     client
-        .settle_leased_extent(released, None)
+        .settle_leased_extent(released)
         .expect("the owner adopts the frame");
     client
 }
@@ -1737,7 +1728,7 @@ fn a_page_write_leaves_the_adopted_tail_unchanged() {
         LeasedSubmit::Submitted(_)
     ));
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the page write completes");
     assert_eq!(
         read_extent(&client).0[..adopted.len()],
@@ -1774,7 +1765,7 @@ fn a_full_last_page_tail_recovers_the_next_extent() {
             LeasedSubmit::Submitted(_)
         ));
         client
-            .drain_leased_flights(&mut released, None)
+            .drain_leased_flights(&mut released)
             .expect("the page write acknowledges its frame");
     }
     let current = client
@@ -1804,7 +1795,7 @@ fn a_full_last_page_tail_recovers_the_next_extent() {
                     deferred.into_iter().next().expect("one batch"),
                 );
                 client
-                    .drain_leased_flights(&mut released, None)
+                    .drain_leased_flights(&mut released)
                     .expect("the deferred switch settles");
             }
         }
@@ -1821,7 +1812,7 @@ fn a_full_last_page_tail_recovers_the_next_extent() {
         "no marker at the cursor"
     );
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the fifth frame is written");
     assert_eq!(released.len(), 5, "every frame is confirmed");
 
@@ -1891,7 +1882,7 @@ fn a_page_write_waits_for_queue_credit() {
         "premise: the first page write is still the only one"
     );
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the held pages are written");
     assert_eq!(released.len(), 4, "every frame is confirmed");
     scan_released_frames(&client, &fixture, 4);
@@ -1903,7 +1894,8 @@ fn submit_packed_batch(
     batch: crate::distributed::codec::CompleteBatch,
     queue_empty: bool,
 ) -> LeasedSubmit {
-    client.submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, queue_empty)
+    client
+        .submit_leased_group(1, vec![batch], queue_empty)
         .expect("packed submission")
 }
 
@@ -1984,7 +1976,7 @@ fn pack_mode_counts_accumulation_deferral_until_the_page_flushes() {
     );
     let mut released = Vec::new();
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the drain flushes the open page");
     assert_eq!(released.len(), 1, "the deferred frame releases");
     let after = client.live_counters().expect("live counters").counts();
@@ -2023,7 +2015,7 @@ fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
     );
     let mut released = Vec::new();
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the overlapped page writes complete and release both frames");
     assert_eq!(released.len(), 2, "both frames release");
     let after = client.live_counters().expect("live counters").counts();
@@ -2105,7 +2097,7 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
     );
     let mut released = Vec::new();
     client
-        .progress_leased_flights(&mut released, None)
+        .progress_leased_flights(&mut released)
         .expect("the first page write completes");
     let after = client.live_counters().expect("live counters").counts();
     assert_eq!(
@@ -2128,7 +2120,7 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
         "the blocked frame records exactly one overlap wait"
     );
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the rewrite completes");
     assert_eq!(released.len(), 2, "both frames release once");
 }
@@ -2140,7 +2132,7 @@ fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
     // is released only when both writes landed (rule 2 of the task).
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let before = client.live_counters().expect("live counters").counts();
     let ranges = two_frames_two_page_writes(&fixture, &mut client);
     for &(start, end) in &ranges {
@@ -2162,7 +2154,7 @@ fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
     );
     let mut released = Vec::new();
     client
-        .drain_leased_flights(&mut released, Some(&timeline))
+        .drain_leased_flights(&mut released)
         .expect("overlapped packed pages complete");
     let after = client.live_counters().expect("live counters").counts();
     assert_eq!(
@@ -2187,11 +2179,11 @@ fn pack_extent_settle_writes_every_in_flight_page_before_adopting() {
     // declares the prefix, so the owner never scans a page still owed.
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     two_frames_two_page_writes(&fixture, &mut client);
     let mut released = Vec::new();
     client
-        .settle_leased_extent(&mut released, Some(&timeline))
+        .settle_leased_extent(&mut released)
         .expect("the extent settles with two page writes in flight");
     assert_eq!(released.len(), 2, "both frames release before the settle");
     assert!(
@@ -2208,13 +2200,14 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
     // its tail marker would sit above a hole the owner cannot scan.
     let fixture = Fixture::new(16 * 1024);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let mut released = Vec::new();
     let mut switched = 0usize;
     for sequence in 0..8u64 {
         let mut batch = fixture.big_batch(sequence);
         loop {
-            match client.submit_leased_group(1, vec![batch], &timeline, 2, true)
+            match client
+                .submit_leased_group(1, vec![batch], true)
                 .expect("packed submission")
             {
                 LeasedSubmit::Submitted(_) => break,
@@ -2224,7 +2217,7 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
                         deferred.into_iter().next().expect("one batch"),
                     );
                     client
-                        .drain_leased_flights(&mut released, Some(&timeline))
+                        .drain_leased_flights(&mut released)
                         .expect("the deferred switch settles the packed page");
                     client
                         .wait_closing_extent(true)
@@ -2255,7 +2248,7 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
     }
     assert!(switched > 0, "the frames crossed at least one extent");
     client
-        .drain_leased_flights(&mut released, Some(&timeline))
+        .drain_leased_flights(&mut released)
         .expect("the last extent drains");
     assert_eq!(
         released.len(),
@@ -2300,7 +2293,7 @@ fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
     let marker = crate::distributed::group::packed::page_ceil(cursor);
     let mut released = Vec::new();
     let started = std::time::Instant::now();
-    let result = client.close_leased_extent_for_control(&mut released, None);
+    let result = client.close_leased_extent_for_control(&mut released);
     let waited = started.elapsed();
     assert!(
         result.is_err(),
@@ -2336,11 +2329,12 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     // it must never append to the closing one.
     let fixture = Fixture::new(16 * 1024);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let mut released = Vec::new();
     let mut deferred_once = false;
     for sequence in 0..8u64 {
-        match client.submit_leased_group(1, vec![fixture.big_batch(sequence)], &timeline, 2, true)
+        match client
+            .submit_leased_group(1, vec![fixture.big_batch(sequence)], true)
             .expect("packed submission")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -2362,7 +2356,8 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
                     "the deferred turn decided the rollover"
                 );
                 // A frame of one 32-byte value is small and would still fit.
-                match client.submit_leased_group(1, vec![fixture.batch(1000 + sequence)], &timeline, 2, true)
+                match client
+                    .submit_leased_group(1, vec![fixture.batch(1000 + sequence)], true)
                     .expect("small packed submission")
                 {
                     LeasedSubmit::Deferred(_) => {
@@ -2382,7 +2377,7 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
                     }
                 }
                 client
-                    .drain_leased_flights(&mut released, Some(&timeline))
+                    .drain_leased_flights(&mut released)
                     .expect("the deferred switch settles");
                 client
                     .wait_closing_extent(true)
@@ -2392,7 +2387,7 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     }
     assert!(deferred_once, "the frames crossed an extent");
     client
-        .drain_leased_flights(&mut released, Some(&timeline))
+        .drain_leased_flights(&mut released)
         .expect("the last extent drains");
 }
 
@@ -2403,7 +2398,7 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
     // flight complete: no livelock, and every frame lands in order.
     let fixture = Fixture::new(16 * 1024);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let mut released = Vec::new();
     let mut switches = 0usize;
     let first_extent = client
@@ -2422,7 +2417,8 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
                 turns < 64,
                 "the rollover did not settle within bounded turns"
             );
-            match client.submit_leased_group(1, vec![batch], &timeline, 2, false)
+            match client
+                .submit_leased_group(1, vec![batch], false)
                 .expect("packed submission")
             {
                 LeasedSubmit::Submitted(_) => break,
@@ -2431,7 +2427,7 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
                         deferred.into_iter().next().expect("one batch"),
                     );
                     client
-                        .drain_leased_flights(&mut released, Some(&timeline))
+                        .drain_leased_flights(&mut released)
                         .expect("the deferred turn settles");
                     client
                         .wait_closing_extent(true)
@@ -2452,7 +2448,7 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
         "the frames advanced past the first grant"
     );
     client
-        .drain_leased_flights(&mut released, Some(&timeline))
+        .drain_leased_flights(&mut released)
         .expect("the last extent drains");
     assert_eq!(released.len(), 48, "every frame releases exactly once");
     // Version order proves every frame landed in reservation order across the

@@ -4,10 +4,9 @@
 //! first and last keys of their cells; the drop clears every key of every
 //! reduced cell between them. The remote path reuses native reduction and
 //! boundary math (checked), rejects bad input before any slot or WAL byte,
-//! and commits one batch under the shared write gate. It never enumerates
-//! keys, fetches records or takes the exclusive gate.
+//! and commits one batch. It never enumerates keys or fetches records.
 
-use super::{Backend, Db, Result, error, remote_error};
+use super::{Backend, Db, Result, error};
 use crate::db::MAX_KEY_LEN;
 use crate::key_shape::{CellRangeError, KeyIndexing, KeySpace};
 use std::sync::atomic::Ordering;
@@ -76,14 +75,7 @@ impl Db {
         if first_cell > last_cell {
             return Err(error("drop_cells_in_range: reversed cell range"));
         }
-        let _guard = self.commit_gate();
         self.operations.fetch_add(1, Ordering::Relaxed);
-        self.run_commit(&remote.write_commit, || {
-            remote
-                .db
-                .drop_cells(ks, first_cell, last_cell)
-                .map(|_| ())
-                .map_err(remote_error)
-        })
+        remote.committed(remote.db.drop_cells(ks, first_cell, last_cell))
     }
 }
