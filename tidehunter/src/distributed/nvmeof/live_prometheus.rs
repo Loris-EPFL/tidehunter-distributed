@@ -4,7 +4,6 @@ use super::live_metrics::{
     FRAME_BATCH_BUCKETS, FRAME_LAST_BLOCK_BUCKETS, FRAME_MEMBER_BUCKETS, LiveNvmeMetrics,
     LiveNvmeStats,
 };
-use crate::lock_metrics;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Counter, Gauge, Metric, MetricFamily, MetricType};
 use std::collections::HashMap;
@@ -111,18 +110,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.leased_worker_spin_skips,
             false,
             "Acknowledgement waits whose pre-park spin the expected-completion gate turned off",
-        ),
-        (
-            "leased_inbox_spin_hits_total",
-            c.leased_inbox_spin_hits,
-            false,
-            "Worker inbox spins that found a READY owner-queue entry and did not park",
-        ),
-        (
-            "leased_inbox_spin_skips_total",
-            c.leased_inbox_spin_skips,
-            false,
-            "Worker inbox spins whose budget expired with nothing ready, so the worker parked",
         ),
         (
             "leased_worker_wait_timeouts_total",
@@ -339,18 +326,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.inline_installs,
             false,
             "Frames published by the owner worker on its own thread",
-        ),
-        (
-            "leased_ack_spin_hits_total",
-            c.leased_ack_spin_hits,
-            false,
-            "Caller ack spins that found the slot outcome installed and did not park",
-        ),
-        (
-            "leased_ack_spin_skips_total",
-            c.leased_ack_spin_skips,
-            false,
-            "Caller ack spins whose budget expired, so the caller parked on the slot",
         ),
         (
             "leased_seal_members_total",
@@ -919,17 +894,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Controller rescans asked for while an expected namespace had no disk",
         ),
     ]);
-    // Lock evidence of the whole process: one row per class and part,
-    // named exactly as the JSON delta fields, so a scrape and an artifact rank
-    // the same locks.
-    lock_metrics::visit(&s.locks, &mut |name, value| {
-        values.push((
-            name,
-            value,
-            false,
-            "Lock acquisitions, contention, blocking wait and sampled hold (process-global)",
-        ));
-    });
     values
 }
 

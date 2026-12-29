@@ -47,7 +47,6 @@ pub(crate) struct TestPosition(pub(crate) WalPosition);
 impl IndexPosition for TestPosition {
     type Cut = TestCut;
     type Tagged = TaggedWalPosition;
-    type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
     type Extra = crate::wal::position::CadenceEntryExtra<TestCut>;
     type RequestCut = ();
     const SEPARATE_CADENCE: bool = true;
@@ -258,7 +257,6 @@ impl std::hash::Hash for LogicalTagged {
 impl IndexPosition for LogicalPosition {
     type Cut = TestCut;
     type Tagged = LogicalTagged;
-    type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
     type Extra = crate::wal::position::CadenceEntryExtra<TestCut>;
     type RequestCut = TestCut;
     const SEPARATE_CADENCE: bool = true;

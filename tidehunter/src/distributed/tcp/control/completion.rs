@@ -15,8 +15,6 @@ pub(super) fn complete(
     charge: usize,
     completed: mpsc::SyncSender<reactor::WorkCompletion>,
     response: Result<Response, TcpError>,
-    profile: ConnectionProfile,
-    measured: bool,
     began: Option<Instant>,
     diag: super::ControlDiag,
 ) {
@@ -42,7 +40,7 @@ pub(super) fn complete(
         shared,
         began.map_or(Duration::ZERO, |began| began.elapsed()),
     );
-    super::deliver(id, completed, response, profile, measured, began);
+    super::deliver(id, completed, response);
 }
 
 /// Retire one admitted command's request and byte credits.

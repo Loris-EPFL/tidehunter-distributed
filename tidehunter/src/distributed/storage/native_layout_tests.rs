@@ -1,5 +1,8 @@
 use super::*;
 
+/// The original engine's WAL file size (`Config::default()`).
+const NATIVE_WAL_FILE_BYTES: u64 = 10 * (1 << 30);
+
 #[test]
 fn native_layout_matches_the_original_engine_defaults() {
     let native = crate::config::Config::default();

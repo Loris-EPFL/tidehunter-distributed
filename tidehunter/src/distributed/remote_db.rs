@@ -80,9 +80,7 @@ pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
 pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
-pub use coordinator_io::{
-    CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot, diagnostics_clock_ns,
-};
+pub use coordinator_io::{CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot};
 pub use durable_cut::{DurableCutStats, RecoveredCut, RecoveryReason};
 mod archive_retirement;
 mod fencing_generations;
@@ -333,16 +331,6 @@ pub struct RemoteDatabaseConfig {
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
     pub owner_append_occupancy: usize,
-    /// Leased live writes only: before each frame submission, the owner
-    /// worker polls the owner queue again and merges groups that became
-    /// READY after the drain at the top of its turn. `false` keeps only that
-    /// first drain; it is an A/B measurement control, valid only with leased
-    /// live writes. Absent means `true`, so documents are unchanged.
-    #[serde(
-        default = "default_leased_submit_redrain",
-        skip_serializing_if = "is_true"
-    )]
-    pub leased_submit_redrain: bool,
     /// Adaptive leased seal policy: the owner keeps at most this many frames
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
     /// would allow. Absent means the transport flight window, the §5.5 clamp;
@@ -386,24 +374,6 @@ pub struct RemoteDatabaseConfig {
     /// document names the mode it ran.
     #[serde(default)]
     pub leased_seal_mode: LeasedSealMode,
-    /// Opt-in bounded spin before the owner worker blocks on its inbox, in
-    /// microseconds. The worker has just found its queue empty; instead of
-    /// paying a park and the producer's unpark, it re-reads the queue head for
-    /// this long and drains what a producer publishes meanwhile. Zero (the
-    /// default) keeps the park path byte-identical: one re-check, then block.
-    /// The spin occupies the worker, so a budget above about 50 us costs more
-    /// CPU than the wake it removes.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub inbox_spin_us: u64,
-    /// Opt-in bounded spin before a caller blocks on its write outcome, in
-    /// microseconds. The caller has queued its batch; instead of parking on
-    /// the slot condvar it retries the slot guard for this long, so an outcome
-    /// installed in that window returns without a park and a wake. Zero (the
-    /// default) keeps the condvar path byte-identical. A closed-loop caller
-    /// usually waits far longer than any useful budget, so this trades idle
-    /// CPU for latency only at low caller counts.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub ack_spin_us: u64,
     /// Parallel tracker linger window, in microseconds. After a tracker pass
     /// that left the cursor backlog empty, the off-path tracker parks with this
     /// timeout instead of blocking immediately, so a lone write on an idle
@@ -486,9 +456,6 @@ fn default_max_pending_read_bytes() -> usize {
     64 * 1024 * 1024
 }
 
-fn default_leased_submit_redrain() -> bool {
-    true
-}
 fn default_leased_min_batches_per_frame() -> f64 {
     LeasedSealPolicy::default().min_batches_per_frame
 }
@@ -503,9 +470,6 @@ fn default_tracker_linger_us() -> u64 {
 }
 fn is_default_tracker_linger_us(value: &u64) -> bool {
     *value == default_tracker_linger_us()
-}
-fn is_true(value: &bool) -> bool {
-    *value
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -577,16 +541,6 @@ impl RemoteDatabaseConfig {
 
     /// The admission wait budget: [`Self::admission_timeout`] when configured,
     /// else the effective outcome timeout ([`Self::effective_outcome_timeout`]).
-    /// Worker inbox spin budget; zero disables it.
-    pub(crate) fn inbox_spin(&self) -> Duration {
-        Duration::from_micros(self.inbox_spin_us)
-    }
-
-    /// Caller acknowledgement spin budget; zero disables it.
-    pub(crate) fn ack_spin(&self) -> Duration {
-        Duration::from_micros(self.ack_spin_us)
-    }
-
     /// Deadline an admission wait may spend before it fails. An explicit
     /// `admission_timeout` wins; otherwise it is the resolved outcome timeout, so
     /// a caller never waits for a slot longer than it would wait for the result.
@@ -809,14 +763,6 @@ impl RemoteDatabaseConfig {
                     "max_wait_us {} exceeds 1000000",
                     self.max_wait_us
                 )));
-            }
-            for (name, budget) in [
-                ("inbox_spin_us", self.inbox_spin_us),
-                ("ack_spin_us", self.ack_spin_us),
-            ] {
-                if budget > 1_000 {
-                    return Err(LocalDbError::new(format!("{name} {budget} exceeds 1000")));
-                }
             }
             if !self.leased_min_batches_per_frame.is_finite()
                 || self.leased_min_batches_per_frame < 0.0
@@ -1289,15 +1235,6 @@ pub struct PipelineStats {
     pub concurrent_pending_peak: usize,
     pub concurrent_queued_peak: usize,
     pub concurrent_queue_bytes_peak: usize,
-    /// Owner-worker drains that took a batch or stopped at a nonempty head,
-    /// the batches they took, and why each stopped.
-    pub owner_drains: u64,
-    pub owner_drain_batches: u64,
-    pub owner_drain_stop_empty: u64,
-    pub owner_drain_stop_allocated: u64,
-    pub owner_drain_stop_fence: u64,
-    pub owner_drain_stop_limit: u64,
-    pub owner_drain_stop_credit: u64,
     /// Owner-worker extent-queue cap hits: passes that merged the neighbouring
     /// entries of a full queue, which makes the snapshot's replay table coarser.
     pub allocation_cap_hits: u64,
@@ -2262,9 +2199,7 @@ impl RemoteDatabase {
                         config.partition_config(epoch, partition),
                         owner_window,
                         config.effective_owner_append_occupancy(),
-                        config.leased_submit_redrain,
                         config.leased_seal_policy(),
-                        config.inbox_spin(),
                     )?,
                     #[cfg(test)]
                     before_submit: None,
@@ -3140,11 +3075,6 @@ impl RemoteDatabase {
         self.core.read_cache.configure_policy(policy);
     }
 
-    /// Discard derivative cache contents without changing index/WAL state.
-    pub fn clear_read_cache(&mut self) {
-        self.core.read_cache.clear();
-    }
-
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
         for (_, stats) in self.storage_stats_by_partition()? {
@@ -3224,7 +3154,6 @@ fn write_effective_settings(
                 "max_frame_bytes": status.max_frame_bytes,
                 "max_reads": status.max_reads,
                 "recovery_page_batches": status.recovery_page_batches,
-                "polling": status.polling,
                 "live_nvmeof": status.live_nvmeof,
                 "batch_limits": status.partition.batch_limits,
                 "group_limits": status.partition.group_limits,
@@ -3758,9 +3687,6 @@ mod packing_bytes_tests;
 mod admission_timeout_tests;
 #[cfg(test)]
 mod seal_mode_config_tests;
-
-#[cfg(test)]
-mod spin_config_tests;
 
 #[cfg(test)]
 mod retained_generation_counter_tests;

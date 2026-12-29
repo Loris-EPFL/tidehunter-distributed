@@ -26,7 +26,6 @@ fn start_worker(fixture: &Fixture, client: Client) -> (ClientWorker, Arc<AtomicB
         16,
         Arc::new(std::sync::OnceLock::new()),
         (completion.clone(), completion),
-        true,
         None,
         LeasedSealPolicy::default(),
     )

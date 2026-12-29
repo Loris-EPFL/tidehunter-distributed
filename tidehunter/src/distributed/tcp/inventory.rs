@@ -846,7 +846,6 @@ impl NodeInventory {
             max_frame_bytes: HARD_FRAME_LIMIT,
             max_reads: 256,
             recovery_page_batches: 1024,
-            polling: PollingPolicy::Adaptive,
             live_nvmeof: self.live_target_configured && !self.live_shutdown,
             incarnation: self.incarnation,
             // Every log this incarnation recovered stays in `logs` (a live fence

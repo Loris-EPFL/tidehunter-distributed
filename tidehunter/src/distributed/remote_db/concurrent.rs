@@ -11,7 +11,7 @@ use super::super::native_publication::member_positions;
 #[allow(clippy::wildcard_imports)]
 // Private implementation shares its parent's internal types.
 use super::*;
-use crate::lock_metrics::ProbedMutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
     Charge as WriteGrant, OwnerCharge,
@@ -115,7 +115,7 @@ pub(in crate::distributed::remote_db) struct AdmissionCharges {
 /// releases made while one waits.
 pub(super) struct Admission {
     ledger: Ledger,
-    queue: ProbedMutex<WaitQueues>,
+    queue: Mutex<WaitQueues>,
     // Cold shutdown/diagnostic wait paired with queue. Its watchers raise the
     // ledger's gate, so releases take the mutex and notify them.
     drained: parking_lot::Condvar,
@@ -249,13 +249,10 @@ impl Admission {
         );
         Arc::new(Self {
             ledger: Ledger::new(owners),
-            queue: ProbedMutex::new(
-                WaitQueues {
-                    owner_waiters: vec![VecDeque::new(); owners],
-                    ..WaitQueues::default()
-                },
-                crate::lock_metrics::LockClass::AdmissionBudget,
-            ),
+            queue: Mutex::new(WaitQueues {
+                owner_waiters: vec![VecDeque::new(); owners],
+                ..WaitQueues::default()
+            }),
             drained: parking_lot::Condvar::new(),
             limits: Limits {
                 requests: bounds.unfinished,
@@ -311,7 +308,7 @@ impl Admission {
         deadline: Instant,
         done: impl Fn(AdmissionCharges) -> bool,
     ) -> bool {
-        let mut queues = self.queue.lock_parking();
+        let mut queues = self.queue.lock();
         self.ledger.raise();
         let done = loop {
             if done(self.charges()) {
@@ -620,7 +617,7 @@ impl Admission {
         done: impl Fn() -> bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
-        let mut queues = self.queue.lock_parking();
+        let mut queues = self.queue.lock();
         self.ledger.raise();
         let result = loop {
             if done() {
@@ -703,23 +700,6 @@ impl ConcurrentRemoteDatabase {
     /// The provisioned database identity of the wrapped authority.
     pub fn database_id(&self) -> [u8; 16] {
         self.database.database_id()
-    }
-
-    /// Upper mutation version of the published cut (the logical frontier);
-    /// `None` before the first publication. Benchmark observation only.
-    pub fn published_frontier(
-        &self,
-    ) -> Result<Option<crate::distributed::types::MutationVersion>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.database.core.publisher.request(|reply| {
-            crate::distributed::remote_db::write_core::publisher_actor::ControlMsg::Frontier {
-                reply,
-            }
-        })
-    }
-
-    pub fn live_nvmeof_stats(&self) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
-        self.live_metrics.as_ref().map(|metrics| metrics.snapshot())
     }
 
     /// Test observation: the shared write engine, for the hooks a crash or
@@ -1028,16 +1008,9 @@ impl ConcurrentRemoteDatabase {
         self.database.core.pipeline_stats()
     }
 
-    /// Visit one local-only snapshot of write owner, checkpoint, and cache metrics.
-    /// This performs no diagnostic RPC.
-    pub fn visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) {
-        visit(WriteMetricsSnapshot {
-            authority: self.database.core.authority_write_stats(),
-            pipeline: self.pipeline_stats(),
-            read_cache: self.cache.stats(),
-        });
-    }
-    /// Bounded metrics snapshot; lock contention makes the whole snapshot unavailable.
+    /// Visit one local-only snapshot of write owner, checkpoint, and cache
+    /// metrics, without a diagnostic RPC. Lock contention makes the whole
+    /// snapshot unavailable.
     pub fn try_visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) -> Option<()> {
         // Copy each domain separately; metrics must not introduce a reverse
         // stats/Admission→slot lock order.
@@ -1121,6 +1094,8 @@ impl Drop for ConcurrentRemoteDatabase {
     }
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;
 

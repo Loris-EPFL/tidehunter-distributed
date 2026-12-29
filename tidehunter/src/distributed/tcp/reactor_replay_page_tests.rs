@@ -11,9 +11,6 @@ fn page_entry(now: Instant) -> ServerPending {
         charge: 0,
         response_queued: false,
         ready_response: None,
-        measured: false,
-        output_started: None,
-        control_queued: None,
         is_append: false,
     }
 }

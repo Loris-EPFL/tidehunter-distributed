@@ -2,9 +2,10 @@ use super::super::{
     AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, WorkerItem,
     check_frame_capacity,
 };
-use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
+use super::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
 use crate::distributed::group::{CompleteGroup, FrameBatches};
+use crate::distributed::nvmeof::live_metrics::OwnerDrainStop;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -15,14 +16,8 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub window: usize,
     pub append_occupancy: usize,
     pub append_bytes: AppendByteBudget,
-    /// `RemoteDatabaseConfig::leased_submit_redrain`; only leased live writes
-    /// have the pre-submit re-drain.
-    pub leased_submit_redrain: bool,
     /// Adaptive seal policy of the leased write path (S6).
     pub seal: LeasedSealPolicy,
-    /// Bounded spin before the worker blocks on its empty inbox; zero blocks
-    /// at once.
-    pub inbox_spin: std::time::Duration,
 }
 
 impl WorkerPolicy {
@@ -30,9 +25,7 @@ impl WorkerPolicy {
         storage: PartitionConfig,
         window: usize,
         append_occupancy: usize,
-        leased_submit_redrain: bool,
         seal: LeasedSealPolicy,
-        inbox_spin: std::time::Duration,
     ) -> Result<Self, LocalDbError> {
         let largest_charge = storage
             .group_limits
@@ -50,9 +43,7 @@ impl WorkerPolicy {
             window,
             append_occupancy,
             append_bytes,
-            leased_submit_redrain,
             seal,
-            inbox_spin,
         })
     }
 }
@@ -79,7 +70,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
 ) -> Result<GroupDrain, LocalDbError> {
     // Worker-only flow accounting; these atomics publish no payload or cut.
     if accounting.groups.load(Ordering::Relaxed) >= policy.append_occupancy {
-        record_drain(client, accounting, 0, DrainStop::Credit);
+        record_drain(client, 0, OwnerDrainStop::Credit);
         return Ok(GroupDrain::CreditBlocked);
     }
     let outstanding_bytes = accounting.bytes.load(Ordering::Relaxed);
@@ -92,7 +83,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let mut sequences = SmallVec::<[u64; 1]>::new();
     let mut rejected = false;
     let mut credit_blocked = false;
-    let mut stop = DrainStop::Limit;
+    let mut stop = OwnerDrainStop::Limit;
     let live = client
         .live_nvme_configured()
         .then(|| client.live_group_budget());
@@ -149,15 +140,15 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
         });
         let Some((sequence, batch)) = next else {
             stop = if credit_blocked {
-                DrainStop::Credit
+                OwnerDrainStop::Credit
             } else if rejected {
-                DrainStop::Limit
+                OwnerDrainStop::Limit
             } else {
                 match queue.head_stop(before_owner_seq) {
                     // At the snapshot bound nothing more was allocated.
-                    HeadStop::Fence if control_fence => DrainStop::Fence,
-                    HeadStop::Fence | HeadStop::Empty => DrainStop::Empty,
-                    HeadStop::Allocated => DrainStop::Allocated,
+                    HeadStop::Fence if control_fence => OwnerDrainStop::Fence,
+                    HeadStop::Fence | HeadStop::Empty => OwnerDrainStop::Empty,
+                    HeadStop::Allocated => OwnerDrainStop::Allocated,
                 }
             };
             break;
@@ -167,8 +158,8 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     }
     // A geometry rejection with nothing taken can never fit any group. An empty
     // queue with nothing taken is a poll, not a drain.
-    if !(batches.is_empty() && (rejected || stop == DrainStop::Empty)) {
-        record_drain(client, accounting, batches.len(), stop);
+    if !(batches.is_empty() && (rejected || stop == OwnerDrainStop::Empty)) {
+        record_drain(client, batches.len(), stop);
     }
     let Some(first) = batches.first() else {
         if rejected {
@@ -196,10 +187,9 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     Ok(GroupDrain::Ready(WorkerItem::Append(batches, result)))
 }
 
-fn record_drain(client: &Client, accounting: &WorkerAccounting, batches: usize, stop: DrainStop) {
-    accounting.record_drain(batches, stop);
+fn record_drain(client: &Client, batches: usize, stop: OwnerDrainStop) {
     if let Some(counters) = client.live_counters() {
-        counters.record_owner_drain(batches as u64, stop.live());
+        counters.record_owner_drain(batches as u64, stop);
     }
 }
 
