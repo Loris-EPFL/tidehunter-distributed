@@ -1,5 +1,5 @@
-//! W1 end to end: a data break fail-stops the database and loses no confirmed
-//! write; a stalled owner control path heals by a session resume.
+//! Write resume end to end: a data break fail-stops the database and loses no
+//! confirmed write; a stalled owner control path heals by a session resume.
 //!
 //! Every wait follows an observable event (a caller reply, the worker's failure
 //! flag) under a bounded cap; nothing here is a sleep or a latency premise.

@@ -1886,8 +1886,8 @@ fn large_groups_bypass_small_tail_window_but_respect_admission_cap() {
     for key in 0..4u32 {
         assert_eq!(value(&mut reopened, key), Some(vec![key as u8; 33 * 1024]));
         assert_eq!(value(&mut reopened, 100 + key), Some(vec![key as u8; 32]));
-        // OWNER decision (BOARD 2026-11-20, decision 2): the retry window is
-        // empty after a restart, so the retry is a new write in a later epoch.
+        // The retry window is empty after a restart, so the retry is a new
+        // write in a later epoch.
         let retried = on_owner(0, || reopened.submit(mutations(key))).unwrap();
         assert!(retried.epoch > versions[key as usize].epoch);
     }
@@ -2049,8 +2049,8 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
             ])
         })
         .unwrap();
-        // OWNER decision (BOARD 2026-11-20, decision 2): the retry window is
-        // empty after a restart, so the retry is a new write in a later epoch.
+        // The retry window is empty after a restart, so the retry is a new
+        // write in a later epoch.
         assert!(version.epoch > versions[key as usize].epoch);
     }
     reopened.drain().unwrap();

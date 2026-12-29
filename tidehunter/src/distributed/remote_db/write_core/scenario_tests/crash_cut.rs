@@ -31,8 +31,7 @@ use crate::distributed::remote_db::tests::crash_on_fail_stop;
 ///    intact and both published batches are replayed, exactly once each, because
 ///    no checkpoint ran. Version B extends across a contiguous surviving prefix,
 ///    so a durable batch is replayed rather than hidden; "never exposed" below
-///    durability (the cut-prefix discard) is S5/S6's and covered by
-///    `durable_cut_tests`.
+///    durability (the cut-prefix discard) is covered by `durable_cut_tests`.
 ///
 /// The typed "value evicted during read" error belongs to a different state: an
 /// acknowledged, published position whose bytes are gone (native-tier page-cache

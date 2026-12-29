@@ -14,8 +14,7 @@ fn resolver_waits_for_a_late_namespace_event_past_the_old_window() {
         waiting_rx
             .recv()
             .expect("resolver waits on the uevent watch");
-        // Stimulus: reproduce the kernel rescan/disk-add latency observed in
-        // W2, beyond the removed fixed 2 s appear window.
+        // Stimulus: a kernel rescan and disk add that take longer than 2 s.
         std::thread::sleep(Duration::from_millis(2_100));
         let disk = block_root.join("nvme7n1");
         std::fs::create_dir_all(&disk).unwrap();

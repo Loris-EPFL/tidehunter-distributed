@@ -1,6 +1,6 @@
-//! Counted model of the S6 adaptive seal policy (design note §5.6).
+//! Counted model of the adaptive seal policy.
 //!
-//! A row is one fleet cell: five owners, one put in flight per caller, a
+//! A row is one deployment: five owners, one put in flight per caller, a
 //! 4 KiB frame. With `K_target` frames in flight the identity
 //! `batches_per_frame = callers_per_owner / K_target` needs no timing, so the
 //! model counts frames and bytes and reproduces the table exactly.
@@ -9,8 +9,8 @@ use crate::distributed::remote_db::{LeasedSealMode, LeasedSealPolicy};
 const OWNERS: usize = 5;
 const FRAME_BYTES: usize = 4096;
 
-/// One row of the §5.6 table. `today_wa` is the measured cell; `None` marks a
-/// caller count the note did not measure (it lists no today WA there).
+/// One row of the table. `today_wa` is the measured write amplification; `None`
+/// marks a caller count that was not measured.
 struct Row {
     size: &'static str,
     callers: usize,
@@ -78,12 +78,12 @@ fn callers_of_owner(callers: usize, owner: usize) -> usize {
 }
 
 /// `K_target = ceil(callers / p_min)` per owner, clamped by the configured
-/// target. The fleet totals then give `p = callers / frames` and
+/// target. The totals over all owners then give `p = callers / frames` and
 /// `WA = frames * frame_bytes / callers`.
 #[test]
 fn write_amplification_table_is_reproduced_by_counted_frames_and_bytes() {
-    // §5.6 chooses K from caller occupancy alone; the optional hard target is
-    // a packed-page knob and stays absent here.
+    // The policy chooses K from caller occupancy alone; the optional hard target
+    // is a packed-page setting and stays absent here.
     let policy = LeasedSealPolicy {
         target_inflight: None,
         max_wait_us: 0,

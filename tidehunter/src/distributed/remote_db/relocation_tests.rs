@@ -1,5 +1,5 @@
-//! R1 logical pruning through the Sui adapter on the leased ordinary-file
-//! fixture (CAPACITY-R0-R1.md §5 and §7).
+//! Logical pruning through the Sui adapter on the leased ordinary-file
+//! fixture.
 //!
 //! The filter decides from the value's `(sequence, member)`. The tests move
 //! the Stop after writing, once the WAL placement of each batch is known, so
@@ -855,7 +855,7 @@ fn first_in_second_file(offsets: &[u64]) -> u64 {
     offsets.iter().position(|&offset| offset >= FILE).unwrap() as u64
 }
 
-/// Design §7 fixtures (a)–(d) against native's whole-file gate: below one
+/// Fixtures (a)–(d) against native's whole-file gate: below one
 /// complete file the pass is `NoWork` (filters called, nothing removed);
 /// from a Stop at or after the first file boundary it removes the older
 /// `Remove` rows and keeps every member of the Stop batch.

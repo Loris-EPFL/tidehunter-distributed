@@ -187,8 +187,8 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
             "the write path must wait on the namespace resolver's event watch"
         );
         drop(_guard);
-        // Stimulus: reproduce the W2 kernel appearance latency beyond the
-        // removed fixed 2 s appear window. The write must not fail or reserve.
+        // Stimulus: the kernel shows the namespace only after more than 2 s.
+        // The write must not fail or reserve.
         std::thread::sleep(Duration::from_millis(2_100));
         write_disk(&helper_block_root, &helper_controller, &helper_target);
         let (lock, cv) = &*helper_state;

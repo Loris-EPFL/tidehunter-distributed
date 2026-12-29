@@ -245,7 +245,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     assert!(!failure.load(Ordering::Acquire));
 }
 
-/// PR #62 P2: a pending adoption with no leased flight, and full local
+/// A pending adoption with no leased flight, and full local
 /// controls behind an earlier ALLOCATED owner entry. After the owner replies,
 /// no sender, READY entry or eventfd signal wakes the worker: the reply on the
 /// session socket alone must, and the worker harvests the adoption.
@@ -1222,7 +1222,7 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
     }
 }
 
-/// S6 gate: at a higher caller occupancy the policy keeps `K_target` frames
+/// At a higher caller occupancy the policy keeps `K_target` frames
 /// in flight, so one more READY cohort waits for a completion instead of
 /// opening another frame. The transport window alone would admit four.
 #[test]
@@ -1239,7 +1239,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
         target_inflight: Some(2),
         max_wait_us: 0,
         min_batches_per_frame: 2.0,
-        // The K_target floor under test is the §5.5 adaptive policy; the
+        // The K_target floor under test is the adaptive policy; the
         // engine default is now work-conserving.
         mode: LeasedSealMode::Adaptive,
     };
@@ -1339,9 +1339,9 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     assert!(!failure.load(Ordering::Acquire));
 }
 
-/// S3 gate: the slot ring keeps K = 2 frames in flight with one submitter and
-/// resumes submission as soon as the release walk frees a slot. This is the
-/// in-process source of the campaign counters `max_leased_in_flight` and
+/// The slot ring keeps K = 2 frames in flight with one submitter and resumes
+/// submission as soon as the release walk frees a slot. This pins the counters
+/// `max_leased_in_flight` and
 /// `leased_slots_in_flight_mean = leased_slots_in_flight / samples`.
 #[test]
 fn leased_worker_reports_two_slot_window_and_seal_shape() {
@@ -1408,7 +1408,7 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
     }
 }
 
-/// S2 decouples submit from harvest: with K = 4 and only the front frame's
+/// Submission does not wait for harvest: with K = 4 and only the front frame's
 /// completion held, the worker seals frames 2..4 while frame 1 is outstanding,
 /// releases frames 2..4 on their own completions, and leaves the written
 /// frontier at the held front until frame 1 completes.

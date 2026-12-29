@@ -482,8 +482,7 @@ fn a_reopened_epoch_keeps_earlier_epoch_entries_through_the_l1_clean_up() {
 }
 
 /// Layout pin for the fixture: the stored address is the member frame, i.e. the
-/// batch offset plus the descriptor offset, never the batch address (EFFECTIVE
-/// §1).
+/// batch offset plus the descriptor offset, never the batch address.
 #[test]
 fn the_fixture_member_address_is_the_member_frame() {
     let member = position(3, 128);

@@ -2049,8 +2049,8 @@ fn releases_completed_frames_and_pops_the_prefix(window: usize) {
     assert!(client.live_leased.slots.is_empty());
 }
 
-/// §10.2 equivalent, short of the adaptive policy (S6): with no slot in flight
-/// a lone batch is sealed and submitted at once — there is no timer and no
+/// Short of the adaptive policy: with no slot in flight a lone batch is sealed
+/// and submitted at once — there is no timer and no
 /// batching delay — and the flight window is what stops the next seal.
 #[test]
 fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
@@ -2099,7 +2099,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
     }
 }
 
-/// §10.7: a rollover while the grant's page writes are in flight. It writes no
+/// A rollover while the grant's page writes are in flight. It writes no
 /// marker and switches nothing until they completed; the retry switches, and
 /// the closing grant is recycled only after its adoption round.
 #[test]

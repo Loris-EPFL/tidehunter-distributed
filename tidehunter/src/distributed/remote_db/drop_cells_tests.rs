@@ -439,9 +439,8 @@ fn drop_evicts_cached_values_and_a_pinned_cut_sees_only_surviving_rows() {
     );
     // `DropCells` is destructive and index-only, as in native (`drop_cells_in_range`):
     // the Exact index kept the old rows readable at an older cut, the hybrid
-    // does not, and iterators are live, not point-in-time (owner-accepted
-    // weakening, BOARD C25). A cut pinned before the drop sees only the
-    // surviving rows.
+    // does not, and iterators are live, not point-in-time (an accepted
+    // weakening). A cut pinned before the drop sees only the surviving rows.
     let old: Vec<_> = checkpoint
         .iterator(ks)
         .map(|row| row.unwrap().0.to_vec())
@@ -544,10 +543,9 @@ fn reopen_recovers_drops_in_every_checkpoint_ordering() {
                     "{case} reopen {reopen} key {n}"
                 );
             }
-            // OWNER decision (BOARD 2026-11-20, decision 2): the retry window
-            // is empty after a restart, so the retried range is a new write
-            // in the new epoch, not the original version. It drops the
-            // rewritten key again, which the next reopen shows.
+            // The retry window is empty after a restart, so the retried range is
+            // a new write in the new epoch, not the original version. It drops
+            // the rewritten key again, which the next reopen shows.
             let retried = db.core.write_drop_cells(mutation.clone()).unwrap();
             assert!(
                 retried.epoch > version.epoch,

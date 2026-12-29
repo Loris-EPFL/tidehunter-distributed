@@ -375,7 +375,7 @@ fn packed_tail_padding_is_skipped_to_the_next_page_marker() {
 
 #[test]
 fn a_landed_page_above_an_unwritten_page_is_not_the_recovery_prefix() {
-    // Two page writes may overlap (design §17.2), so a crash can leave page 0
+    // Two page writes may overlap, so a crash can leave page 0
     // valid up to its fill point, zeros above it, and page 1's frames landed.
     // Recovery parses from the durable root and must stop at the first zero,
     // because the frames above the gap were never released.

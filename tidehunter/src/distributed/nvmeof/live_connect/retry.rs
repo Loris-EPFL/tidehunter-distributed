@@ -67,7 +67,7 @@ pub(crate) fn retry_connect_while<T>(
 
 /// Wait for one connect-retry turn within `deadline`.
 ///
-/// Uses the kernel namespace/controller uevent watch from #405 while it is
+/// Uses the kernel namespace/controller uevent watch while it is
 /// available, resetting the backoff on an event; otherwise it falls back to
 /// the same degraded exponential backoff (1 ms doubling to 20 ms) bounded by
 /// the deadline. There is no fixed sleep independent of the deadline.

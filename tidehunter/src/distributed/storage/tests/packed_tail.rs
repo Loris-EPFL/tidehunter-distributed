@@ -370,7 +370,7 @@ fn write_packed_page(
 
 #[test]
 fn packed_torn_page_rewrite_stops_replay_at_the_gap() {
-    // Two page writes may overlap (design §17.2), so a crash can leave page 0
+    // Two page writes may overlap, so a crash can leave page 0
     // written up to its fill point, zeros above it, and page 1's frames landed.
     // Frames above the gap were never released, so replay must stop at the
     // first zero header instead of crossing it to the next page boundary: the
@@ -486,7 +486,7 @@ fn packed_extent_with_a_full_last_page_replays_into_its_successor() {
 }
 
 /// A replay page that starts below a packed extent's rollover crosses the
-/// extent's zero tail exactly as the open scan does (design §15.4).
+/// extent's zero tail exactly as the open scan does.
 ///
 /// A packed extent's last frame ends inside a page, so its unused tail is zero
 /// padding up to the marker page at the next page boundary, never the block
@@ -633,7 +633,7 @@ fn a_replay_page_refuses_unmarked_zero_padding() {
 /// A crash cut at the packed page rewrite replays exactly the acknowledged
 /// frames, in WAL order, and never a frame above them.
 ///
-/// Two page writes overlap (design §17.2), so a crash can leave page 1 landed
+/// Two page writes overlap, so a crash can leave page 1 landed
 /// while the rewrite that would fill the rest of page 0 was still in flight.
 /// The frames of page 1 were then never released: replay must return the
 /// acknowledged prefix in operation order (the later value of a key is applied

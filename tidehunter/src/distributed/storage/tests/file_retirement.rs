@@ -1,4 +1,4 @@
-//! R1 owner retirement: compressed retired history, lease-logical seals,
+//! Owner retirement: compressed retired history, lease-logical seals,
 //! retirement crash cuts against a no-GC control, and the prepared grant
 //! staying independent of maintenance.
 use super::*;

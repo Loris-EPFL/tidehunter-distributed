@@ -184,7 +184,7 @@ fn assert_no_failed_namespace_io(marker: &str) {
     );
 }
 
-/// Root-only proof of the fleet failure: connect the commissioning controller,
+/// Root-only check: connect the commissioning controller,
 /// write-protect through its admin queue, and remove it in one cycle, 200
 /// times. The kernel log after the start marker must show no
 /// `no available path` or `Buffer I/O error` line. Run with

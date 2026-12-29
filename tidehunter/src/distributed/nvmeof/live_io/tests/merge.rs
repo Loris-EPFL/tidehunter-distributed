@@ -448,7 +448,7 @@ fn deferred_planned_reads_share_one_ring_enter() {
     }
 }
 
-/// S3: each write CQE keeps its own errno.
+/// Each write CQE keeps its own errno.
 ///
 /// A pass can reap several write CQEs, and the queue-level `last_write_errno`
 /// then names the latest write only. Here a failed frame and a successful

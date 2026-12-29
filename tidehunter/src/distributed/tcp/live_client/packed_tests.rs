@@ -648,7 +648,7 @@ fn page_end() -> u64 {
 
 #[test]
 fn same_page_writes_never_overlap_and_fresh_pages_do() {
-    // §17.2: at most one write of a given page is in flight, so two in-flight
+    // At most one write of a given page is in flight, so two in-flight
     // page writes never rewrite one block concurrently; writes of distinct
     // pages overlap freely.
     let fixture = Fixture::single_partition(1 << 20);
@@ -873,8 +873,8 @@ fn a_fully_written_mid_page_frontier_is_not_flushable() {
 
 #[test]
 fn target_inflight_one_reproduces_the_serial_page_sequence() {
-    // §19.2: `target_inflight = 1` is exactly the single-page-write rule this
-    // change relaxes: one write in flight, and nothing else until it completes.
+    // `target_inflight = 1` is the serial page sequence: one write in flight,
+    // and nothing else until it completes.
     let fixture = Fixture::single_partition(1 << 20);
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
@@ -1954,7 +1954,7 @@ fn two_frames_two_page_writes(fixture: &Fixture, client: &mut Client) -> Vec<(u6
     ranges
 }
 
-/// W2: a sub-page frame with a non-empty owner queue defers its page write;
+/// A sub-page frame with a non-empty owner queue defers its page write;
 /// the flush that later submits its bytes records one deferral wait, and the
 /// wait is not counted twice.
 #[test]
@@ -1991,7 +1991,7 @@ fn pack_mode_counts_accumulation_deferral_until_the_page_flushes() {
     );
 }
 
-/// W3: with one page write already in flight, a second flush-due frame waits
+/// With one page write already in flight, a second flush-due frame waits
 /// for the overlap; the rewrite that submits its bytes records the wait once.
 #[test]
 fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
@@ -2030,7 +2030,7 @@ fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
     );
 }
 
-/// W3 completion wakeup: the frame blocked behind an in-flight page write is
+/// Completion wakeup: the frame blocked behind an in-flight page write is
 /// submitted by the progress pass that harvests that write's CQE, with no
 /// further worker turn or flush trigger.
 #[test]
@@ -2127,9 +2127,9 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
 
 #[test]
 fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
-    // §17.2: a write of a fresh page may be in flight while an older page's
-    // rewrite is. The frame that crosses from the older page into the fresh one
-    // is released only when both writes landed (rule 2 of the task).
+    // A write of a fresh page may be in flight while an older page's rewrite is.
+    // The frame that crosses from the older page into the fresh one is released
+    // only when both writes landed.
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
 

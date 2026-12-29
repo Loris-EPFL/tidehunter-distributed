@@ -1,6 +1,5 @@
 //! Equality cases of the cut comparisons in the hybrid table, one table per
-//! site (RustReview4 audit `AUDIT-conventions-blob-and-cuts.md`, Part B). A cut
-//! is exclusive (`below(cut)` = `version < cut`), so each comparison has an
+//! site. A cut is exclusive (`below(cut)` = `version < cut`), so each comparison has an
 //! "equal" case that is the normal state and a "one above" case that must be
 //! refused; the three values (limit - 1, limit, limit + 1) are asserted here so
 //! an off-by-one in either direction fails a test that names the site.

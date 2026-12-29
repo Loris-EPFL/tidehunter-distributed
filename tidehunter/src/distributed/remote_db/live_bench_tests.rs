@@ -1102,8 +1102,8 @@ fn owner_sample(nodes: &[Arc<StorageNode>]) -> Vec<(PartitionStats, u64, u64)> {
         })
         .collect()
 }
-/// One attribution case: two owners like the G35 fleet shape, leased writes to
-/// buffered local WAL files (`C-buf`).
+/// One attribution case: two owners, leased writes to buffered local WAL files
+/// (`C-buf`).
 #[allow(clippy::too_many_lines)]
 fn overhead_case(
     probe: &DiskProbe,

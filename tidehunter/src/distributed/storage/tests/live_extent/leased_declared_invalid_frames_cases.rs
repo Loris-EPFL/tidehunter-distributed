@@ -1139,7 +1139,7 @@ fn native_geometry() -> PartitionConfig {
     config
 }
 
-/// One frame of a 32 x 64 KiB `put_batch`: the campaign's write unit.
+/// One frame of a 32 x 64 KiB `put_batch`.
 fn batch_64k(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
     let mutations = (0..32)
         .map(|slot| Mutation::Put {

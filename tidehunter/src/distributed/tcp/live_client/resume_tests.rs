@@ -1,4 +1,4 @@
-//! W1 write-resume tests against a local-file leased owner.
+//! Write-resume tests against a local-file leased owner.
 //!
 //! Every wait is on an observable signal: a reply the fixture queue delivers, a
 //! CQE the test harvests, or a counter read after the operation returned. No

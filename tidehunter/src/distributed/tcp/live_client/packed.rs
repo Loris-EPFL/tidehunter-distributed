@@ -170,7 +170,7 @@ impl PackedPages {
     /// appended byte not covered by a completed write, capped by the queue's
     /// write bound. `None` when nothing is uncovered or every such page
     /// overlaps an in-flight write, so a page is never written twice at the
-    /// same time (design §17.2).
+    /// same time.
     ///
     /// A range above a covered interval may be written while a lower hole is
     /// blocked by an in-flight write; the two are disjoint pages. A hole below

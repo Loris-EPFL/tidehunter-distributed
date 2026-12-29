@@ -1,9 +1,9 @@
-//! R1 coordinator pass on the leased ordinary-file fixture.
+//! The coordinator pass over dead WAL files on the leased ordinary-file fixture.
 //!
 //! * A dead, durably sealed file of the serving fencing generation is
 //!   unlinked by `retire_history_before` while a writer keeps appending into
 //!   later files, with no authority restart.
-//! * Crash equivalence: the GC run and a no-GC control (R0 shadow mode keeps
+//! * Crash equivalence: the GC run and a no-GC control (shadow mode keeps
 //!   the same logical pruning, checkpoints and floor and suppresses every
 //!   physical retirement) are crashed after the same writes, including at
 //!   each owner-side retirement boundary, and must reopen to the same

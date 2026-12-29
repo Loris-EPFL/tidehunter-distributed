@@ -4,9 +4,7 @@
 //! (`dead_wal_files`) and caps each relocation pass by
 //! `relocation_max_reclaim_pct` (`relocation`). Both need the same two things:
 //! the page types the owner's `FileInventoryPage` request carries, and the
-//! exclusive budget end per owner stream. This module holds exactly those; the
-//! R0 shadow accounting that used to sit beside them (blockers, ledger,
-//! retained-put attribution, the observer thread) is gone with the Exact index.
+//! exclusive budget end per owner stream. This module holds exactly those.
 //!
 //! Nothing here decides eligibility: a file is retired only from the native
 //! watermark, so no blocker set is evaluated.

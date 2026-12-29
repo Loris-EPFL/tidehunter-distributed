@@ -1,7 +1,7 @@
 //! Tests for the hybrid value path: bounded retry, identity-keyed cache and
 //! member integrity.
 //!
-//! These are the S8 acceptance tests that need no engine: the retry policy, the
+//! These are the acceptance tests that need no engine: the retry policy, the
 //! identity-keyed cache (a relocated position keeps its cache entry), the CRC
 //! check over the fetched member and the native key binding behind it. The crash-cut test
 //! for a held latch and the end-to-end count of re-resolves belong to the
