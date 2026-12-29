@@ -1,3 +1,4 @@
+use super::stats::load;
 use super::*;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShapeBuilder, KeyType};
