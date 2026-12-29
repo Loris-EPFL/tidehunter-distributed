@@ -8,10 +8,11 @@
 //! There is no target journal. Recovery scans the configfs objects of this
 //! owner's NQN scope, seals every namespace it finds enabled, disables it, and
 //! removes every owned object before the target is commissioned again. A
-//! periodic `flock` on the scope stops two processes from scanning the same
-//! objects. The state directory and WAL paths must be protected from untrusted
-//! local users. The NVMe data plane assumes trusted, non-Byzantine initiators:
-//! namespace write protection can be changed by an authorized controller.
+//! `flock` on the scope, held for the manager's life, stops two processes from
+//! scanning the same objects. The state directory and WAL paths must be
+//! protected from untrusted local users. The NVMe data plane assumes trusted,
+//! non-Byzantine initiators: namespace write protection can be changed by an
+//! authorized controller.
 use super::live_connect::{
     LiveConnectTarget, LiveConnectionRegistry, LiveController, RegistryMode,
     is_retryable_protect_connect, retry_connect_while,
@@ -27,7 +28,6 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Component, Path, PathBuf};

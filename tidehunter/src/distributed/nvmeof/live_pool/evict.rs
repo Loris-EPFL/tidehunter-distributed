@@ -25,60 +25,6 @@ impl LiveControllerPool {
         drop(closed);
     }
 
-    /// Disconnect only controllers for the exact retirement files. Busy/pending
-    /// entries refuse immediately; unrelated controllers stay cached.
-    pub(crate) fn evict_files(
-        &self,
-        partition: u32,
-        epoch: u64,
-        bytes: u64,
-        files: &[u64],
-        deadline: Instant,
-    ) -> io::Result<RetirementResult> {
-        if bytes == 0 {
-            return Err(invalid("live file size is zero"));
-        }
-        // A controller serves every namespace of its subsystem, so a victim
-        // file matches the controller of its subsystem. Busy controllers defer.
-        let subsystems: Vec<u64> = files
-            .iter()
-            .map(|start| start / bytes / FILES_PER_SUBSYSTEM)
-            .collect();
-        let matches = |identity: &Identity| {
-            identity.file.is_some_and(|(owner, source, subsystem)| {
-                owner == partition && source == epoch && subsystems.contains(&subsystem)
-            })
-        };
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(timeout());
-            }
-            // Check all matching users before disconnecting any idle sibling.
-            if state.entries.values().any(|entry| match entry {
-                Entry::Pending(identity) | Entry::Closing { identity, .. } => matches(identity),
-                Entry::Ready {
-                    identity, lease, ..
-                } => matches(identity) && !idle(lease),
-                Entry::Quarantined { .. } => false,
-            }) {
-                return Ok(RetirementResult::Busy);
-            }
-            let Some(key) = state.entries.iter().find_map(|(key, entry)| match entry {
-                Entry::Ready { identity, .. } if matches(identity) => Some(key.clone()),
-                _ => None,
-            }) else {
-                return Ok(RetirementResult::Completed);
-            };
-            let (next, result) = self.delete_entry(state, &key, deadline)?;
-            state = next;
-            result?;
-        }
-    }
-
     /// Evict the cached controller of one subsystem after its data path broke.
     ///
     /// Retires the entry only when its lease is verifiably not live: a healthy

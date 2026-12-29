@@ -317,22 +317,14 @@ impl OwnerPins {
                 .as_mut()
                 .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
             self.ensure_dedicated_session_locked(client, deadline)?;
-            let locations = {
-                let _timing =
-                    LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
-                client.resolve_live_records(authority, &[address])?
-            };
+            let locations = client.resolve_live_records(authority, &[address])?;
             (
                 locations.epoch_pin_token,
                 client.read_session(),
                 locations.entries.into_iter().next(),
             )
         } else {
-            let locations = {
-                let _timing =
-                    LiveReadTiming::start(&lane_client.live_counters, LiveTimingStage::Control);
-                lane_client.resolve_live_records(authority, &[address])?
-            };
+            let locations = lane_client.resolve_live_records(authority, &[address])?;
             (
                 locations.epoch_pin_token,
                 lane_client.read_session(),
@@ -532,20 +524,16 @@ impl OwnerPins {
                         }
                     }
                 }
-                if let Some(counters) = &client.live_counters {
-                    counters.record_metadata_request();
-                }
-                let _control =
-                    LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
+                #[cfg(test)]
+                observe(&client.live_counters, |c| &c.metadata_requests, 1);
                 client.release_live_epoch_pin(pin.authority, pin.token)
             } else {
                 if lane_client.broken || pin.session != lane_client.read_session() {
                     self.count.fetch_sub(1, Ordering::AcqRel);
                     continue;
                 }
-                if let Some(counters) = &lane_client.live_counters {
-                    counters.record_metadata_request();
-                }
+                #[cfg(test)]
+                observe(&lane_client.live_counters, |c| &c.metadata_requests, 1);
                 lane_client.release_live_epoch_pin(pin.authority, pin.token)
             };
             match result {
@@ -626,18 +614,14 @@ impl OwnerPins {
                 if entry.session != client.read_session() {
                     return Ok(());
                 }
-                if let Some(counters) = &client.live_counters {
-                    counters.record_metadata_request();
-                }
-                let _control =
-                    LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
+                #[cfg(test)]
+                observe(&client.live_counters, |c| &c.metadata_requests, 1);
                 client.release_live_epoch_pin(key.0, entry.token)
             } else if lane_client.broken || entry.session != lane_client.read_session() {
                 Ok(())
             } else {
-                if let Some(counters) = &lane_client.live_counters {
-                    counters.record_metadata_request();
-                }
+                #[cfg(test)]
+                observe(&lane_client.live_counters, |c| &c.metadata_requests, 1);
                 lane_client.release_live_epoch_pin(key.0, entry.token)
             }
         })();

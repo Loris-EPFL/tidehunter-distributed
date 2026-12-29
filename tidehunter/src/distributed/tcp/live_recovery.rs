@@ -1,10 +1,10 @@
 //! Recovery replay: whole WAL groups from the owner, without their values.
 
 use super::live_control::ReplayAssembly;
-use super::live_read::LiveReadTiming;
 use super::live_wire::ReplayCursor;
 use super::{Client, RecoveryPage, TcpError};
-use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -164,10 +164,8 @@ impl Client {
             {
                 break Err(error);
             }
-            if let Some(counters) = &self.live_counters {
-                counters.record_metadata_request();
-            }
-            let _control = LiveReadTiming::start(&self.live_counters, LiveTimingStage::Control);
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.metadata_requests, 1);
             let next = self
                 .request(super::Request::ReplayLiveWal {
                     authority_epoch,

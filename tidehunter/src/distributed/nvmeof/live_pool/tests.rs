@@ -78,7 +78,6 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
             access: LiveNamespaceAccess::ReadWrite,
         },
         pin: Arc::new(()),
-        instance: 0,
         resolver: local_resolver(dir),
         namespaces: Mutex::new(HashMap::new()),
         fixture: Default::default(),
@@ -89,8 +88,6 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        serving: false,
-        file: None,
     };
     identity.target.nsid = 0;
     identity.target.uuid = [0; 16];
@@ -135,15 +132,14 @@ fn acquire_local_sealed(
     std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
     pool.register_local_target(target, LiveNamespaceAccess::ReadOnly, path)
         .unwrap();
-    let (lease, how, _) = pool
-        .acquire_file(
+    let (lease, how) = pool
+        .acquire_shared(
             target,
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
             None,
             Instant::now() + PROGRESS_CAP,
-            (0, 1, 0),
         )
         .unwrap();
     assert_eq!(how, LivePoolAcquisition::Connected);

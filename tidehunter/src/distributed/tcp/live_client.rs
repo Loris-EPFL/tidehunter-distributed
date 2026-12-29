@@ -34,17 +34,13 @@ mod write_accounting;
 pub(crate) use resume::BreakKind;
 pub(crate) use resume_reaper::ResumeReaper;
 #[cfg(test)]
-use test_access::record_write_io;
-#[cfg(test)]
 pub(crate) use test_holds::{CompletionHold, HeldWrite};
 pub(crate) use write_accounting::LiveGroupBudget;
-use write_accounting::record_write_timing;
 
 use super::{
     CONTROLLER_LOSS_REPROBE, Client, LiveAdopted, LiveLeased, PartitionConfig, Receipt, TcpError,
-    elapsed_ns, is_lost_io_errno, namespace_open_error,
+    is_lost_io_errno, namespace_open_error,
 };
-use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use extent::extent_mut;
 #[cfg(any(test, feature = "test-utils"))]
@@ -148,13 +144,6 @@ struct Slot {
     /// The ring keeps the slot until the contiguous front passes it.
     released: bool,
     frame_len: usize,
-    /// Exact encoded length before block rounding, for the padding evidence of
-    /// this frame's release. Zero on a skip slot.
-    encoded_len: usize,
-    /// User key and value bytes the frame's members carry.
-    payload_bytes: u64,
-    /// Mutations the frame carries.
-    frame_members: u64,
 }
 
 /// The frames in reservation order, bounded by the number of slots.
@@ -286,10 +275,6 @@ struct PackedPages {
     written_end: u64,
     /// Page writes the device has not completed yet, in issue order.
     inflight: Vec<PackedPendingWrite>,
-    /// Highest appended byte included in a submitted page write with no
-    /// unsubmitted hole below it. Used only to attribute a deferred frame's
-    /// wait when a page write finally submits its bytes.
-    flushed_through: u64,
     /// Completed byte intervals above `written_end`, union-merged and sorted.
     /// Each one waits for an in-flight write below it, so the vector is bounded
     /// by the in-flight bound: at most one interval per unmerged hole.
@@ -304,26 +289,6 @@ struct HeldFrame {
     frame: crate::distributed::group::LiveFrame,
     /// The frame CRC at `at`.
     crc: u32,
-}
-
-/// Why a packed frame's page write was not issued at its submission.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PackedWaitKind {
-    /// The flush policy deferred the frame because the owner queue was
-    /// non-empty and fewer than one page of bytes was unwritten.
-    Accumulation,
-    /// A flush was due, but an in-flight page write of the extent blocked
-    /// it (page overlap or the in-flight page-write bound).
-    Overlap,
-}
-
-/// One packed frame waiting for the page write that submits its last byte.
-struct PackedWait {
-    /// Absolute end of the frame; the wait ends once a submitted page write
-    /// advances the content frontier to this byte.
-    end: u64,
-    started: Instant,
-    kind: PackedWaitKind,
 }
 
 /// The helper that opens the next WAL file's namespace ahead of the switch. At
@@ -347,15 +312,10 @@ pub(super) struct LeasedWriter {
     attacher: Attacher,
     receipt_config: Option<super::PartitionConfig>,
     pending: Option<PendingAdoption>,
-    pending_started: Option<Instant>,
     /// The close whose reply this client has not validated. A resume re-issues
     /// it instead of probing, because the owner answers a closed extent only
     /// with the stored summary.
     pending_close: Option<PendingClose>,
-    /// First asynchronous adoption submission that found the control slot
-    /// busy. Cleared by the successful submit that records the wait, and by a
-    /// synchronous settle that closes the extent itself.
-    pending_intent: Option<Instant>,
     /// Deadline of the close currently running. A close that must rebind a
     /// released queue retries connect rejection up to this deadline.
     close_deadline: Option<Instant>,
@@ -383,10 +343,6 @@ pub(super) struct LeasedWriter {
     granted_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Packed frame assembly.
     packed: PackedPages,
-    /// Packed frames whose covering page write has not been submitted yet,
-    /// with the gate that deferred them, for the counters. Bounded by the
-    /// leased flight window; cleared when an extent is installed.
-    packed_waits: Vec<PackedWait>,
     /// A detached queue the reaper could not take. It is never dropped on the
     /// worker thread: `take_failed_writer` hands it to the shutdown drain.
     undrained: Option<LiveWriteQueue>,

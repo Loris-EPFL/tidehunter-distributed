@@ -36,34 +36,6 @@ impl PackedPages {
         self.written_end = start;
         self.inflight.clear();
         self.done.clear();
-        self.flushed_through = start;
-    }
-
-    /// Highest appended byte covered by submitted page writes with no
-    /// unsubmitted hole below it. A submitted write copies its bytes at
-    /// submission, so an in-flight write closes a wait before its CQE. A write
-    /// above an uncovered hole does not advance the frontier past it.
-    pub(super) fn submitted_frontier(&self) -> u64 {
-        let mut frontier = self.written_end;
-        for _ in 0..=self.done.len() + self.inflight.len() {
-            let mut advanced = false;
-            for &(start, end) in &self.done {
-                if start <= frontier && end > frontier {
-                    frontier = end;
-                    advanced = true;
-                }
-            }
-            for write in &self.inflight {
-                if write.start <= frontier && write.through > frontier {
-                    frontier = write.through;
-                    advanced = true;
-                }
-            }
-            if !advanced {
-                break;
-            }
-        }
-        frontier.min(self.appended_end)
     }
 
     /// Absolute offset at which the next frame starts.

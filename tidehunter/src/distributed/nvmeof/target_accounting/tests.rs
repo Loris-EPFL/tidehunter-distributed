@@ -23,9 +23,7 @@ fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
     // irdma on the z4m hosts.
     let budget = ArchiveBudget {
         max_mr: 16383,
-        max_qp: 2044,
-        reserve_mr: 0,
-        reserve_qp: 1,
+        max_qp: 2043,
     };
     let write = LiveQueueGeometry {
         io_queues: 4,
@@ -42,18 +40,13 @@ fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
         .expect("the worked example fits the irdma0 budget");
     let tight = ArchiveBudget {
         max_mr: 1000,
-        max_qp: 10,
-        reserve_mr: 0,
-        reserve_qp: 1,
+        max_qp: 9,
     };
     let error = tight
         .validate_archive(1, write, 1, archive)
         .expect_err("a tight budget must refuse the archive");
     assert_eq!(error.geometry, archive);
-    assert_eq!(
-        error.max_qp, 9,
-        "the QP reserve is subtracted from the limit"
-    );
+    assert_eq!(error.max_qp, 9, "the refusal names the limit");
     assert!(
         error.to_string().contains("controller budget exhausted"),
         "{error}"
@@ -75,9 +68,7 @@ fn archive_budget_refuses_a_third_current_shard_before_archive_creation() {
     // extra reserve exceed it.
     let tight = ArchiveBudget {
         max_mr: 3000,
-        max_qp: 100,
-        reserve_mr: 0,
-        reserve_qp: 1,
+        max_qp: 99,
     };
     tight
         .validate_archive(2, write, 1, archive)

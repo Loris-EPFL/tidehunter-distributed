@@ -1,15 +1,6 @@
 use super::*;
 
 impl LiveIo {
-    /// Plan one read whose ranges name namespaces by plain descriptor.
-    pub(crate) fn plan_read_request_direct(
-        &self,
-        ranges: &[(RawFd, u64, u64, usize)],
-    ) -> Result<ReadPlan, LiveIoError> {
-        let reads = self.plan_reads_direct(ranges)?;
-        Ok(ReadPlan { reads })
-    }
-
     pub(super) fn plan_charge(&self, reads: &[PlannedRead]) -> Result<usize, LiveIoError> {
         let slack = (self.block_size as usize).max(4096) - 1;
         reads
@@ -27,10 +18,10 @@ impl LiveIo {
     /// Plan one read across namespaces named by plain descriptors. Each range
     /// is `(fd, namespace_bytes, offset, len)`. Ranges on the same descriptor
     /// may merge; different descriptors never merge.
-    fn plan_reads_direct(
+    pub(crate) fn plan_read_request_direct(
         &self,
         ranges: &[(RawFd, u64, u64, usize)],
-    ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
+    ) -> Result<ReadPlan, LiveIoError> {
         if ranges.is_empty() || ranges.len() > self.slots * MAX_MERGE_MEMBERS {
             return Err(LiveIoError::Invalid("request exceeds member limit"));
         }
@@ -51,7 +42,8 @@ impl LiveIo {
                 index,
             });
         }
-        self.plan_aligned(&mut aligned, ranges.len())
+        let reads = self.plan_aligned(&mut aligned, ranges.len())?;
+        Ok(ReadPlan { reads })
     }
 
     /// Sorts and merges `aligned` in place: the array is too large to move.

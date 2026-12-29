@@ -44,7 +44,7 @@ fn write_puts(value_bytes: usize, callers: usize) -> (u64, u64, u64) {
     let fixture = fixture();
     let database = fixture.open();
     let metrics = database.core.live_metrics.as_ref().expect("live metrics");
-    let before = metrics.snapshot().counts;
+    let before = metrics.counts();
     thread::scope(|scope| {
         for caller in 0..callers {
             let database = &database;
@@ -63,7 +63,7 @@ fn write_puts(value_bytes: usize, callers: usize) -> (u64, u64, u64) {
         }
     });
     // Every put is confirmed, so its page write was counted.
-    let after = metrics.snapshot().counts;
+    let after = metrics.counts();
     (
         after.leased_page_bytes - before.leased_page_bytes,
         after.leased_bytes - before.leased_bytes,

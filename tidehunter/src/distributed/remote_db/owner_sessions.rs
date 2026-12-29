@@ -134,10 +134,8 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
             &self.core.shape,
         )
         .map_err(failed)?;
-        // A retirement request first disconnects the coordinator's own idle
-        // read controllers of the victim files (`evict_retirement_files`). A
-        // session without the pool skips that step and the owner then finds
-        // the lanes' cached connection pins on the victims.
+        // After a sealed retirement the session closes the pool's cached
+        // namespace handles of the retired files.
         if let Some(pool) = &self.core.live_pool {
             client.set_live_pool(pool.clone());
         }

@@ -155,6 +155,7 @@ fn wal_name(directory: &Path, id: u64) -> PathBuf {
 /// Injected crash points of the lookahead deletion; all off in production.
 #[derive(Clone, Copy, Default)]
 pub(super) struct TrimCrashCuts {
+    #[cfg(test)]
     pub(super) before_marker_sync: bool,
     pub(super) after_marker: bool,
     pub(super) after_unlink: bool,
@@ -275,8 +276,12 @@ fn delete_one_file(
         return Ok(());
     };
     if lookahead {
+        #[cfg(test)]
+        {
+            target.hooks.crash_before_trim_marker_sync = cuts.before_marker_sync;
+        }
         target
-            .release_trim_lookahead(file, cuts.before_marker_sync)
+            .release_trim_lookahead(file)
             .map_err(TcpError::component)?;
         if cuts.after_marker {
             return Err(TcpError::new("injected owner crash after lookahead marker"));

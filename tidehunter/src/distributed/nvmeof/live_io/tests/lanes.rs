@@ -14,7 +14,7 @@ fn blocks_and_buffers_dropped_on_other_threads_return_within_their_bounds() {
         queued_bytes: AtomicUsize::new(0),
         max_bytes: 2 * len,
     };
-    let mut pool = WritePool::new(THREADS, 64, 0);
+    let mut pool = WritePool::new(64);
     pool.configure(THREADS, 64).unwrap();
     let drain = || {
         while let Ok(buffer) = returns.try_recv() {

@@ -94,7 +94,7 @@ fn extent_bytes(path: &std::path::Path, start: u64, end: u64, segment_bytes: u64
 }
 
 fn counters(fixture: &Fixture) -> crate::distributed::nvmeof::live_metrics::LiveNvmeCounts {
-    fixture.metrics.snapshot().counts
+    fixture.metrics.counts()
 }
 
 /// Frames release on their own completion, so pair each released receipt with
@@ -841,10 +841,7 @@ fn timeout_probe_escalates_to_a_fail_stop_when_the_queue_stalls() {
         );
         let writer = client.live_writer.as_mut().expect("a bound queue");
         let mut completions = Vec::new();
-        writer
-            .io
-            .progress_into(&mut completions)
-            .expect("the queue reaps the write");
+        writer.io.progress_into(&mut completions);
     }
     assert_eq!(
         client.leased_test_slots_len(),
@@ -1373,7 +1370,7 @@ fn resumed_control_close_closes_the_harvested_successor_and_admits() {
     );
     client.fail_connection_for_test();
     client
-        .close_leased_extent_for_control(&mut released)
+        .close_leased_extent(&mut released)
         .expect("the control close resumes and finishes");
     assert!(
         client.live_leased.current.is_none() && client.live_leased.next.is_none(),

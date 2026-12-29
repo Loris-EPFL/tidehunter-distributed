@@ -300,7 +300,6 @@ impl<'a> OwnerLoop<'a> {
             client,
             self.shared.queue,
             control.unwrap_or(bound),
-            control.is_some(),
             self.shared.policy,
             self.shared.accounting,
             self.shared.completion,
@@ -523,9 +522,8 @@ impl<'a> OwnerLoop<'a> {
         let result = match self.queued.front() {
             Some(WorkerItem::Control(Command::Seal(..) | Command::Control(_))) => {
                 // A checkpoint or lifecycle exchange settles the leased route
-                // first and records what it waited for a pending asynchronous
-                // adoption.
-                client.close_leased_extent_for_control(&mut self.released)
+                // first.
+                client.close_leased_extent(&mut self.released)
             }
             // A save's drain needs only the reservations this worker recorded
             // at each submission: the frames in flight and their adoption need

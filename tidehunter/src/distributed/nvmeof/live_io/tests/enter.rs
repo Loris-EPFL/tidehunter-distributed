@@ -12,7 +12,7 @@ fn an_abandoned_queue_never_enters_the_kernel_again() {
     assert!(io.abandon_unsubmitted());
     assert!(!io.submit_pending_write().unwrap());
     assert!(io.wait(Duration::from_millis(1)).is_err());
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
     assert_eq!(io.ring.queued(), 1, "the entry stays in the queue");
 }
 
@@ -77,7 +77,7 @@ fn deferred_read_wait_carries_its_submission_in_one_enter() {
     );
     assert_eq!(io.stats().submissions - before.submissions, 1);
     assert_eq!(io.stats().submit_calls - before.submit_calls, 1);
-    let mut completions = io.progress().unwrap();
+    let mut completions = io.progress();
     assert_eq!(completions.len(), 1, "the read retires exactly once");
     let LiveIoResult::Reads(records) = completions.remove(0).result.unwrap() else {
         panic!("expected a read completion")
@@ -88,7 +88,7 @@ fn deferred_read_wait_carries_its_submission_in_one_enter() {
         1,
         "harvesting a posted CQE enters nothing"
     );
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 /// A zero-timeout wait that carries a submission reports a timeout as
@@ -107,7 +107,7 @@ fn deferred_read_wait_timeout_is_not_a_submission_error() {
     assert_eq!(io.stats().submissions - before.submissions, 1);
     assert_eq!(io.stats().errors, before.errors);
     assert_eq!(io.stats().timeouts, before.timeouts);
-    let drained = io.shutdown().unwrap();
+    let drained = io.shutdown();
     assert_eq!(
         drained
             .iter()
@@ -151,7 +151,7 @@ fn refused_merged_enter_is_a_submission_error() {
     );
     // The next progress call still submits the queued SQE, and the request
     // reports the submission error it was marked with.
-    let drained = io.shutdown().unwrap();
+    let drained = io.shutdown();
     assert_eq!(drained.len(), 1, "the queued read still retires");
     assert!(
         matches!(&drained[0].result, Err(LiveIoError::Io(_))),

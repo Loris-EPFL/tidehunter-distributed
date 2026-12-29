@@ -214,7 +214,7 @@ fn shutdown_drains_an_accepted_adoption_reply_before_sealing() {
     let metrics = database.core.live_metrics.as_ref().unwrap().clone();
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {
-        if metrics.snapshot().counts.adoption_async_exchanges >= 1
+        if metrics.counts().adoption_async_exchanges >= 1
             && !client.lock().leased_adoption_pending()
         {
             break;
@@ -222,7 +222,7 @@ fn shutdown_drains_an_accepted_adoption_reply_before_sealing() {
         assert!(
             Instant::now() < deadline,
             "initial adoption did not settle: exchanges={} pending={}",
-            metrics.snapshot().counts.adoption_async_exchanges,
+            metrics.counts().adoption_async_exchanges,
             client.lock().leased_adoption_pending()
         );
         std::thread::sleep(Duration::from_millis(1));
