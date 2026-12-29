@@ -1884,7 +1884,7 @@ impl DirectReads {
                     release?;
                     return Ok(output);
                 }
-                Ok(LiveIoResult::Written | LiveIoResult::Flushed) => {
+                Ok(LiveIoResult::Written) => {
                     let error = self.protocol_error("unexpected live write completion");
                     let _ = call.finish();
                     return Err(error);

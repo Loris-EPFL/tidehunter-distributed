@@ -128,13 +128,6 @@ impl Ring {
         self.ring.submitter().register_files(files)
     }
 
-    /// Register an empty sparse fixed-file table of `nr` slots once. The
-    /// caller fills and clears individual slots with
-    /// `register_files_update` while the ring stays active.
-    pub(crate) fn register_files_sparse(&self, nr: u32) -> io::Result<()> {
-        self.ring.submitter().register_files_sparse(nr)
-    }
-
     /// Replace fixed-file slots starting at `offset`. A `-1` entry clears the
     /// slot; the kernel keeps an old file referenced until requests already
     /// using it complete.
@@ -186,12 +179,6 @@ impl Ring {
                     } => with_fixed_file(
                         opcode::Write::new(types::Fd(fd), buf, len)
                             .offset(offset)
-                            .build(),
-                        fixed_file,
-                    ),
-                    Sqe::DataSync { fd, fixed_file } => with_fixed_file(
-                        opcode::Fsync::new(types::Fd(fd))
-                            .flags(types::FsyncFlags::DATASYNC)
                             .build(),
                         fixed_file,
                     ),

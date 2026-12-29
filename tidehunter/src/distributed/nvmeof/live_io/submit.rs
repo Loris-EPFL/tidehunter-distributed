@@ -221,7 +221,6 @@ impl LiveIo {
         self.submit(
             id,
             smallvec::smallvec![PlannedRead {
-                file_index: 0,
                 direct_fd: None,
                 offset: start,
                 len: size,
@@ -237,14 +236,16 @@ impl LiveIo {
         )
     }
 
-    pub(super) fn submit(
+    /// Checks a request against the queue's state and limits. Returns its byte
+    /// charge, or `None` when the queue has no room for it now.
+    fn admit(
         &mut self,
         id: u64,
-        ranges: SmallVec<[PlannedRead; 1]>,
-        mut data: Option<WriteData<'_>>,
+        ranges: &[PlannedRead],
+        write: bool,
         deadline: Instant,
         now: Instant,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+    ) -> Result<Option<usize>, LiveIoError> {
         if self.closed || self.fatal_at.is_some() {
             return Err(LiveIoError::Invalid("queue closed"));
         }
@@ -258,12 +259,12 @@ impl LiveIo {
             self.stats.timeouts += 1;
             return Err(LiveIoError::Timeout);
         }
-        let charge = self.plan_charge(&ranges)?;
+        let charge = self.plan_charge(ranges)?;
         if ranges.len() > self.slots || charge > self.max_bytes {
-            return if data.is_some() {
+            return if write {
                 Err(LiveIoError::Invalid("request exceeds queue limit"))
             } else {
-                Ok(LiveSubmitOutcome::Full)
+                Ok(None)
             };
         }
         if self.operations.len() + ranges.len() > self.slots
@@ -272,8 +273,96 @@ impl LiveIo {
                 .checked_add(charge)
                 .is_none_or(|n| n > self.max_bytes)
         {
-            return Ok(LiveSubmitOutcome::Full);
+            return Ok(None);
         }
+        Ok(Some(charge))
+    }
+
+    /// Takes the buffer of one planned range of `request` and records its
+    /// operation under `token`. Returns the entry to push for it.
+    fn stage(
+        &mut self,
+        request: u64,
+        read: PlannedRead,
+        data: &mut Option<WriteData<'_>>,
+        token: u64,
+        now: Instant,
+    ) -> Result<(Sqe, u64), LiveIoError> {
+        let PlannedRead {
+            direct_fd,
+            offset,
+            len,
+            members,
+        } = read;
+        let target = match direct_fd {
+            Some(fd) => FileTarget {
+                file: fd,
+                fixed_file: false,
+            },
+            None => self.own_target()?,
+        };
+        let mut buffer = match data {
+            Some(WriteData::Owned(buffer)) => buffer
+                .take()
+                .ok_or(LiveIoError::Invalid("write buffer missing"))?,
+            _ => self.buffer(len)?,
+        };
+        self.hooks.fill(data.as_ref(), &mut buffer);
+        let write = data.is_some();
+        let entry = if write {
+            Sqe::Write {
+                fd: target.file,
+                buf: buffer.ptr(),
+                len: len as u32,
+                offset,
+                fixed_file: target.fixed_file,
+            }
+        } else {
+            Sqe::Read {
+                fd: target.file,
+                buf: buffer.ptr(),
+                len: len as u32,
+                offset,
+                fixed_file: target.fixed_file,
+            }
+        };
+        if write {
+            self.hooks.write_accepted(offset, len);
+        }
+        // Built in place: no second copy moves every operation.
+        self.operations.insert(
+            token,
+            Operation {
+                request,
+                members,
+                buffer,
+                write,
+                owned: matches!(data, Some(WriteData::Owned(_))),
+                queued: now,
+                submitted: None,
+                retry: Retry {
+                    target,
+                    offset,
+                    len: len as u32,
+                    paged: None,
+                },
+            },
+        );
+        Ok((entry, token))
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        id: u64,
+        ranges: SmallVec<[PlannedRead; 1]>,
+        mut data: Option<WriteData<'_>>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        let write = data.is_some();
+        let Some(charge) = self.admit(id, &ranges, write, deadline, now)? else {
+            return Ok(LiveSubmitOutcome::Full);
+        };
         let end = self
             .next_token
             .checked_add(ranges.len() as u64)
@@ -281,114 +370,24 @@ impl LiveIo {
         let members: usize = ranges.iter().map(|read| read.members.len()).sum();
         let read_bytes: u64 = ranges.iter().map(|read| read.len as u64).sum();
         let operations = ranges.len();
-        let flush = data.is_some() && read_bytes == 0;
-        let owned = matches!(data, Some(WriteData::Owned(_)));
         // Scalar reads and writes keep all transient SQE metadata inline.
         let mut entries = SmallVec::<[(Sqe, u64); 1]>::with_capacity(ranges.len());
-        for (index, read) in ranges.into_iter().enumerate() {
-            let PlannedRead {
-                file_index,
-                direct_fd,
-                offset,
-                len,
-                members,
-            } = read;
-            let target = match direct_fd {
-                Some(fd) => FileTarget {
-                    file: fd,
-                    fixed_file: false,
-                },
-                None => match self.target_for(file_index) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        self.unstage(&entries);
-                        return Err(error);
-                    }
-                },
-            };
-            let buffer = if flush {
-                Ok(Buffer {
-                    data: Vec::new(),
-                    start: 0,
-                    len: 0,
-                })
-            } else {
-                match data.as_mut() {
-                    Some(WriteData::Owned(buffer)) => buffer
-                        .take()
-                        .ok_or(LiveIoError::Invalid("write buffer missing")),
-                    _ => self.buffer(len),
-                }
-            };
-            let mut buffer = match buffer {
-                Ok(buffer) => buffer,
+        for (token, read) in (self.next_token..end).zip(ranges) {
+            match self.stage(id, read, &mut data, token, now) {
+                Ok(entry) => entries.push(entry),
                 Err(error) => {
                     self.unstage(&entries);
                     return Err(error);
                 }
-            };
-            self.hooks.fill(data.as_ref(), &mut buffer);
-            let token = self.next_token + index as u64;
-            let entry = if flush {
-                Sqe::DataSync {
-                    fd: target.file,
-                    fixed_file: target.fixed_file,
-                }
-            } else if data.is_some() {
-                Sqe::Write {
-                    fd: target.file,
-                    buf: buffer.ptr(),
-                    len: len as u32,
-                    offset,
-                    fixed_file: target.fixed_file,
-                }
-            } else {
-                Sqe::Read {
-                    fd: target.file,
-                    buf: buffer.ptr(),
-                    len: len as u32,
-                    offset,
-                    fixed_file: target.fixed_file,
-                }
-            };
-            entries.push((entry, token));
-            if data.is_some() && !flush {
-                self.hooks.write_accepted(offset, len);
             }
-            // Built in place: no second copy moves every operation.
-            self.operations.insert(
-                token,
-                Operation {
-                    request: id,
-                    members,
-                    buffer,
-                    write: data.is_some(),
-                    owned,
-                    queued: now,
-                    submitted: None,
-                    retry: (!flush).then_some(Retry {
-                        target,
-                        offset,
-                        len: len as u32,
-                        paged: None,
-                    }),
-                },
-            );
         }
-        // SAFETY: SQEs reference buffers moved into `operations` above and those
-        // allocations remain alive until every terminal CQE. A fixed-file SQE
-        // names a slot whose kernel file reference is held for this request's
-        // lifetime: a fixed-file update replaces the slot under the ring lock and
-        // defers release of the old file until in-flight requests release the old
-        // resource node (both register_files_sparse and the pre-5.19 dense
-        // register_files fallback use that same fixed-file update path; verified
-        // in Linux v5.14 fs/io_uring.c __io_sqe_files_update/io_rsrc_node_switch).
-        // A direct-fd SQE names an open descriptor whose lifetime is held
-        // outside this ring: the lane path keeps its namespace Arc in
-        // `attached` and detaches only after `grant_idle`, while the direct
-        // path keeps the FileSlot active reference (and its LiveNamespace)
-        // in ActiveCall or QuarantineJob until the terminal CQE. Neither path
-        // may drop or retire the slot while this operation is outstanding.
+        // SAFETY: SQEs reference buffers moved into `operations` above, and those
+        // allocations live until every terminal CQE, or the queue is abandoned
+        // and never enters the kernel again. A fixed-file SQE names the slot of
+        // the queue's own namespace, which `replace_namespace` changes only with
+        // no operation queued. A direct-fd SQE names a descriptor that the
+        // caller keeps open until the terminal CQE (`ActiveCall` or
+        // `QuarantineJob` holds the file slot).
         if !unsafe { self.ring.push(&entries) } {
             self.unstage(&entries);
             return Ok(LiveSubmitOutcome::Full);
@@ -398,13 +397,12 @@ impl LiveIo {
             id,
             Request {
                 remaining: operations,
-                records: if data.is_some() {
+                records: if write {
                     Vec::new()
                 } else {
                     (0..members).map(|_| None).collect()
                 },
-                write: data.is_some(),
-                flush,
+                write,
                 deadline,
                 cancelled_at: None,
                 error: None,
@@ -415,9 +413,7 @@ impl LiveIo {
         self.used_bytes += charge;
         self.queued.extend(self.next_token..end);
         self.next_token = end;
-        if flush {
-            self.stats.barrier_count += 1;
-        } else if data.is_some() {
+        if write {
             self.stats.write_requests += 1;
             self.stats.write_operations += operations as u64;
             self.stats.requested_write_bytes += read_bytes;

@@ -58,7 +58,7 @@ impl Hooks {
 
     /// The kernel consumed the SQE of an operation.
     #[inline]
-    pub(super) fn sqe_submitted(&self, _write: bool, _flush: impl FnOnce() -> bool) {}
+    pub(super) fn sqe_submitted(&self, _write: bool) {}
 
     /// Runs at the start of a progress pass.
     #[inline]

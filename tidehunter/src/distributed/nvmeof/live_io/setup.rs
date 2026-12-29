@@ -13,11 +13,10 @@ impl LiveIo {
             block_size,
             max_inflight_slots,
             max_inflight_bytes,
-            true,
         )
     }
 
-    /// A private read ring with no own namespace and no fixed-file table.
+    /// A private read ring with no own namespace.
     /// Every read names its namespace descriptor in the SQE. The ring keeps a
     /// small idle block cache so one reading thread does not allocate on every
     /// call; the pending-read byte budget bounds the blocks of active calls.
@@ -26,7 +25,7 @@ impl LiveIo {
         entries: usize,
         max_bytes: usize,
     ) -> Result<Self, LiveIoError> {
-        let mut io = Self::create(None, block_size, entries, max_bytes, false)?;
+        let mut io = Self::create(None, block_size, entries, max_bytes)?;
         io.max_retain_bytes = READ_RING_RETAIN_BYTES;
         // Returned blocks wait in this channel while the ring sits idle in the
         // pool. Bound that idle memory by the same retain cap as the block
@@ -46,7 +45,6 @@ impl LiveIo {
         block_size: u32,
         max_inflight_slots: usize,
         max_inflight_bytes: usize,
-        sparse_table: bool,
     ) -> Result<Self, LiveIoError> {
         if max_inflight_slots == 0 || max_inflight_slots > 32768 || max_inflight_bytes == 0 {
             return Err(LiveIoError::Invalid("invalid queue limits"));
@@ -70,10 +68,7 @@ impl LiveIo {
             ring,
             namespace,
             block_size,
-            attached: Vec::new(),
-            slot_registered: Vec::new(),
             own_registered: false,
-            fixed_table: false,
             slots: max_inflight_slots,
             max_bytes: max_inflight_bytes,
             allocated_bytes: 0,
@@ -105,92 +100,37 @@ impl LiveIo {
             last_write_errno: None,
             hooks: Default::default(),
         };
-        io.init_fixed_files(sparse_table);
+        io.register_own_namespace();
         Ok(io)
     }
 
-    /// Register the fixed-file table once and fill the own-namespace slot if
-    /// this queue has one. Attach-capable rings use the sparse table while a
-    /// single-namespace production ring registers only its own dense slot.
-    ///
-    /// `io_uring_register_files_sparse` (`IORING_REGISTER_FILES2` with
-    /// `IORING_RSRC_REGISTER_SPARSE`) is available since Linux 5.19. A kernel
-    /// without it still accepts `IORING_REGISTER_FILES` with `-1` entries,
-    /// which produces the same empty table and the same slot updates; that
-    /// fallback keeps an older backport kernel (RHEL 9's 5.14) working
-    /// without ever re-registering the whole table.
-    fn init_fixed_files(&mut self, sparse_table: bool) {
-        if sparse_table {
-            if self.ring.register_files_sparse(FIXED_FILE_TABLE).is_err() {
-                let empty = vec![-1 as RawFd; FIXED_FILE_TABLE as usize];
-                if self.ring.register_files(&empty).is_err() {
-                    // Plain descriptor submits remain valid, just without the
-                    // per-I/O fixed-file saving.
-                    return;
-                }
-            }
-            self.fixed_table = true;
-            if let Some(namespace) = &self.namespace {
-                let fd = namespace.file.as_raw_fd();
-                if self
-                    .ring
-                    .register_files_update(0, &[fd])
-                    .is_ok_and(|updated| updated == 1)
-                {
-                    self.own_registered = true;
-                }
-            }
-            self.stats.file_ring_registered = true;
-            return;
-        }
+    /// Register the queue's own namespace, if it has one, as slot 0 of the
+    /// ring's file table. A refusal leaves plain descriptor submissions.
+    fn register_own_namespace(&mut self) {
         let Some(namespace) = &self.namespace else {
             return;
         };
         let fd = namespace.file.as_raw_fd();
         if self.ring.register_files(&[fd]).is_ok() {
-            self.fixed_table = true;
             self.own_registered = true;
             self.stats.file_ring_registered = true;
         }
     }
 
-    /// Submission target of the namespace at `index`: `0` is this queue's own
-    /// namespace, `i + 1` is `attached[i]`.
-    pub(super) fn target_for(&self, index: usize) -> Result<FileTarget, LiveIoError> {
-        if index == 0 {
-            let namespace = self
-                .namespace
-                .as_ref()
-                .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
-            return Ok(self.target(self.own_registered.then_some(0usize), &namespace.file));
-        }
-        let slot = index - 1;
-        let namespace = self
-            .attached
-            .get(slot)
-            .and_then(Option::as_ref)
-            .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
-        let fixed = self
-            .slot_registered
-            .get(slot)
-            .copied()
-            .unwrap_or(false)
-            .then_some(index);
-        Ok(self.target(fixed, &namespace.file))
-    }
-
-    pub(super) fn target(&self, fixed: Option<usize>, file: &std::fs::File) -> FileTarget {
-        if let Some(index) = fixed {
+    /// Submission target of the queue's own namespace.
+    pub(super) fn own_target(&self) -> Result<FileTarget, LiveIoError> {
+        let namespace = self.own_namespace()?;
+        Ok(if self.own_registered {
             FileTarget {
-                file: index as RawFd,
+                file: 0,
                 fixed_file: true,
             }
         } else {
             FileTarget {
-                file: file.as_raw_fd(),
+                file: namespace.file.as_raw_fd(),
                 fixed_file: false,
             }
-        }
+        })
     }
 
     /// Point this queue's own namespace at `namespace`, keeping the ring and

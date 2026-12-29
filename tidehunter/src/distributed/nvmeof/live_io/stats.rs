@@ -1,4 +1,4 @@
-/// Times are cumulative nanoseconds. Namespace flushes use barrier counters.
+/// Times are cumulative nanoseconds.
 ///
 /// `Copy` because a read folds the whole block into its lane totals at every
 /// progress call; a copy is one `memcpy` and needs no clone path.
@@ -22,8 +22,6 @@ pub struct LiveIoStats {
     pub queue_ns: u128,
     pub submit_ns: u128,
     pub submit_to_cq_ns: u128,
-    pub barrier_count: u64,
-    pub barrier_ns: u128,
     /// Member bytes delivered as slices of the I/O block instead of a copy.
     #[serde(default)]
     pub copy_bytes_avoided: u64,

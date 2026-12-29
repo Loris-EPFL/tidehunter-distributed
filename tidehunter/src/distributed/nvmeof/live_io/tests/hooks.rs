@@ -106,8 +106,9 @@ impl Hooks {
         }
     }
 
-    pub(super) fn sqe_submitted(&self, write: bool, flush: impl FnOnce() -> bool) {
-        crate::failpoints::write_model::submitted(write, flush());
+    pub(super) fn sqe_submitted(&self, write: bool) {
+        // The data plane issues no flush.
+        crate::failpoints::write_model::submitted(write, false);
     }
 
     pub(super) fn release_held(&mut self, on_completion: &mut impl FnMut(LiveCompletion)) {

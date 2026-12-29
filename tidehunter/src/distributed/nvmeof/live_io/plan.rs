@@ -43,7 +43,6 @@ impl LiveIo {
             }
             let (start, size, member) = self.range(bytes, offset, len)?;
             aligned.push(AlignedRange {
-                file_index: fd as usize,
                 direct_fd: Some(fd),
                 offset: start,
                 len: size,
@@ -61,14 +60,11 @@ impl LiveIo {
         aligned: &mut [AlignedRange],
         range_count: usize,
     ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
-        aligned.sort_unstable_by_key(|range| {
-            (range.direct_fd, range.file_index, range.offset, range.index)
-        });
+        aligned.sort_unstable_by_key(|range| (range.direct_fd, range.offset, range.index));
         let slack = (self.block_size as usize).max(4096) - 1;
         let max_read = self.max_bytes.saturating_sub(slack).min(u32::MAX as usize);
         let mut reads = SmallVec::<[PlannedRead; 1]>::with_capacity(range_count);
         for &mut AlignedRange {
-            file_index,
             direct_fd,
             offset,
             len,
@@ -81,8 +77,7 @@ impl LiveIo {
             if let Some(read) = reads.last_mut() {
                 let read_end = read.offset + read.len as u64;
                 let merged_len = end.max(read_end) - read.offset;
-                if read.file_index == file_index
-                    && read.direct_fd == direct_fd
+                if read.direct_fd == direct_fd
                     && offset <= read_end
                     && read.members.len() < MAX_MERGE_MEMBERS
                     && merged_len <= max_read as u64
@@ -97,7 +92,6 @@ impl LiveIo {
                 }
             }
             reads.push(PlannedRead {
-                file_index,
                 direct_fd,
                 offset,
                 len,

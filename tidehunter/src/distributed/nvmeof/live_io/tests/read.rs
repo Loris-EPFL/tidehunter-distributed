@@ -1,58 +1,14 @@
 use super::*;
 
 #[test]
-fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
-    let (dir, mut io) = fixture();
-    let mut slots = Vec::new();
-    for (index, value) in [11u8, 22].into_iter().enumerate() {
-        let path = dir.path().join(format!("attached-{index}"));
-        std::fs::write(&path, [value; 8192]).unwrap();
-        let namespace = Arc::new(
-            LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared)
-                .unwrap(),
-        );
-        slots.push(io.attach(namespace).unwrap());
-    }
-    // The ring's file table covers the base namespace and every attachment,
-    // in index order. On this host registration succeeds; a kernel that
-    // refuses it leaves the count zero and the reads below still pass on plain
-    // descriptors, so the assertion is on the index mapping, not on the probe.
-    if io.stats().file_ring_registered {
-        assert!(
-            io.fixed_table && io.own_registered,
-            "the fixed file table and own namespace slot are registered"
-        );
-        assert!(
-            io.slot_registered
-                .iter()
-                .take(slots.len())
-                .all(|&used| used),
-            "every attached descriptor fills its file table slot"
-        );
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for (index, value) in [11u8, 22].into_iter().enumerate() {
-        let plan = io.plan_read_request_at(slots[index], &[(17, 13)]).unwrap();
-        io.submit_planned_reads_at(index as u64, slots[index], plan, deadline)
-            .unwrap();
-        let LiveIoResult::Reads(records) = completion(&mut io).result.unwrap() else {
-            panic!("expected reads")
-        };
-        assert_eq!(&records[0][..], &[value; 13]);
-    }
-    let path = dir.path().join("attached-0");
-    let different = Arc::new(
-        LiveNamespace::open_local_file(&path, 8192, 512, LiveNamespaceAccess::ReadShared).unwrap(),
-    );
-    assert!(matches!(
-        io.attach(different),
-        Err(LiveIoError::Invalid(
-            "attached namespace block size differs"
-        ))
-    ));
+fn a_read_only_namespace_refuses_writes() {
+    let dir = tempdir::TempDir::new("read-only-queue").unwrap();
+    let path = dir.path().join("namespace");
+    std::fs::write(&path, [0; 8192]).unwrap();
     let namespace =
         LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared).unwrap();
     let mut readonly = LiveIo::new(namespace, 2, 16384).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
     assert!(matches!(
         readonly.submit_write(3, 0, &[0; 4096], deadline),
         Err(LiveIoError::Invalid("namespace is read only"))
@@ -60,15 +16,6 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
     assert!(matches!(
         readonly.write_buffer(4096),
         Err(LiveIoError::Invalid("namespace is read only"))
-    ));
-    assert_eq!(io.attached.len(), 2);
-    io.shutdown().unwrap();
-    assert!(matches!(
-        io.attach(Arc::new(
-            LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared)
-                .unwrap()
-        )),
-        Err(LiveIoError::Invalid("queue closed"))
     ));
 }
 
@@ -134,7 +81,6 @@ fn local_file_exact_write_and_ordered_ranged_reads() {
 
     assert_eq!(io.stats().merged_members, 2);
     assert_eq!(io.stats().read_sqes_saved, 2);
-    assert_eq!(io.stats().barrier_count, 0);
     assert!(io.shutdown().unwrap().is_empty());
 }
 
