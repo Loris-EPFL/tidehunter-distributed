@@ -103,8 +103,8 @@ impl ControlHandle {
 /// stores; the alias keeps the worker's signatures readable.
 pub(super) type LeasedMembers = crate::distributed::tcp::LeasedMembers;
 /// Releases leased receipts to their callers by frame id. Each released frame
-/// is one harvested completion: its receipts enter W3 (`HarvestToDurable`) here
-/// and leave it in `WriteCore::on_durable`, which runs on this worker inside
+/// is one harvested completion: its receipts leave this function for
+/// `WriteCore::on_durable`, which runs on this worker inside
 /// `reply.send`, so the handoff never needs a hint.
 pub(super) fn release_leased_replies(
     released: &mut Vec<(u64, Receipts)>,

@@ -15,14 +15,9 @@ pub struct RemoteEndpoint {
 /// `target_inflight` is absent. One reproduces the single-page-write sequence
 /// exactly.
 ///
-/// Measured with 4 KiB puts, three owners over NVMe/RDMA, 30 s cells and three
-/// rounds, as the geometric mean of 16 callers, 64 callers and 16 callers with
-/// batches of 16: relative to 2, a window of 4 gained 8%, 8 gained 11% and 15
-/// gained 10%. Eight is the smallest of them within 90% of the best, and its
-/// p99.9 latency stayed within 9% of that of 4.
-///
-/// A confirmed batch above an unfinished earlier one is lost by a coordinator
-/// crash, so a wider window puts more confirmed batches behind a stalled write.
+/// A wider window than this gained little write throughput. A confirmed batch
+/// above an unfinished earlier one is lost by a coordinator crash, so a wider
+/// window also puts more confirmed batches behind a stalled write.
 pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 8;
 
 /// The page writes a queue must hold without `target_inflight`. A wider default
@@ -34,9 +29,9 @@ pub(super) const PACKED_PAGE_WRITES_ROOM: usize = 2;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeasedSealMode {
-    /// The adaptive §5.5 policy: seal when the frame is full, nothing is in
-    /// flight, in-flight is below the adaptive `K_target`, or the wait
-    /// deadline expires. The explicit A/B control of the earlier default.
+    /// Seal when the frame is full, nothing is in flight, in-flight is below
+    /// the adaptive `K_target` (see [`LeasedSealPolicy::k_target`]), or the
+    /// wait deadline expires.
     Adaptive,
     /// Work-conserving, the default: seal every assembled frame on the turn
     /// that found it. `K_target` becomes the transport limit, so a lone write
@@ -63,17 +58,16 @@ impl LeasedSealMode {
     }
 }
 
-/// The seal policy an owner worker applies (design note §5.5-§5.6, §19). It
-/// holds only the configured knobs; the worker reads the observed in-flight
-/// count from the transport and computes `K_target` each turn.
+/// The seal policy an owner worker applies. It holds only the configured knobs;
+/// the worker reads the observed in-flight count from the transport and
+/// computes `K_target` each turn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LeasedSealPolicy {
-    /// `None` applies only the transport limit (the §5.5 clamp).
+    /// `None` applies only the transport limit.
     pub(crate) target_inflight: Option<usize>,
     pub(crate) max_wait_us: u64,
     pub(crate) min_batches_per_frame: f64,
-    /// Which seal rule applies; the default is `WorkConserving`, `Adaptive`
-    /// is the §5.5 policy above.
+    /// Which seal rule applies; the default is `WorkConserving`.
     pub(crate) mode: LeasedSealMode,
 }
 
@@ -170,7 +164,7 @@ pub struct RemoteDatabaseConfig {
     pub owner_append_occupancy: usize,
     /// Adaptive leased seal policy: the owner keeps at most this many frames
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
-    /// would allow. Absent means the transport flight window, the §5.5 clamp;
+    /// would allow. Absent means the transport flight window;
     /// packed pages use `PACKED_PAGE_INFLIGHT_DEFAULT`. A configured value
     /// must satisfy `page_writes * max_write_bytes <= page write budget` (two
     /// write windows, 64 MiB cap), where `max_write_bytes` is the largest page
@@ -178,9 +172,9 @@ pub struct RemoteDatabaseConfig {
     /// fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_inflight: Option<usize>,
-    /// Experiment knob: microseconds a ready group may wait at the in-flight
-    /// bound for a free flight before it seals anyway. Absent or zero never
-    /// adds a deadline, so the seal path keeps today's latency (default 0).
+    /// Microseconds a ready group may wait at the in-flight bound for a free
+    /// flight before it seals anyway. Absent or zero, the default, adds no
+    /// deadline.
     /// A packed frame whose end lies inside an in-flight page is withheld
     /// until that page write completes; its own I/O deadline bounds that wait,
     /// and this knob does not shorten it.
@@ -205,10 +199,8 @@ pub struct RemoteDatabaseConfig {
     /// packed native tier a ready frame ending inside an in-flight page write
     /// is withheld until that page's completion or I/O deadline, so it joins
     /// the next larger frame instead of waiting on the page overlap. `adaptive`
-    /// selects the §5.5 policy: seal when the frame is full, nothing is in
-    /// flight, in-flight is below the adaptive `K_target`, or the wait
-    /// deadline expires. The key is always serialized, so an executed
-    /// document names the mode it ran.
+    /// selects [`LeasedSealMode::Adaptive`]. The key is always serialized, so a
+    /// written configuration names the mode it ran.
     #[serde(default)]
     pub leased_seal_mode: LeasedSealMode,
     /// Parallel tracker linger window, in microseconds. After a tracker pass
@@ -230,8 +222,8 @@ pub struct RemoteDatabaseConfig {
     ///
     /// A value is cached only if it fits one shard of the budget: at most about
     /// 0.92 MiB at 8 and 64 MiB, 3.68 MiB at 256 MiB and 7.36 MiB at 512 MiB,
-    /// growing with the budget above that. Under the Sui policy the unprotected
-    /// keyspaces get three quarters of these.
+    /// growing with the budget above that. Where the adapter protects some
+    /// keyspaces, the others get three quarters of these.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
     /// Explicit host slice for cache ownership and bounded pending read buffers.
@@ -263,11 +255,10 @@ pub struct RemoteDatabaseConfig {
     #[serde(default = "coordinator_lease::default_ms")]
     pub coordinator_lease_ms: u32,
     /// Resume a leased write after a transient connection break to an owner
-    /// that kept running, instead of failing the whole database (W1). The
-    /// owner must have the same incarnation and a valid coordinator lease, so
-    /// a restart or a lapse still fails the database and the application
-    /// reopens it. Absent means `true`: the change adds no property and removes
-    /// an accidental fail-stop, and `false` restores the old determinism.
+    /// that kept running, instead of failing the whole database. The owner must
+    /// have the same incarnation and a valid coordinator lease, so a restart or
+    /// a lapse still fails the database and the application reopens it. Absent
+    /// means `true`; `false` fails the database on every connection break.
     #[serde(default = "default_resume_transient_writes")]
     pub resume_transient_writes: bool,
     /// The leased live owner-WAL NVMe-oF route; required. Remote databases have
@@ -275,10 +266,10 @@ pub struct RemoteDatabaseConfig {
     pub live_nvme: crate::distributed::tcp::LiveClientConfig,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
-    /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
-    /// resolved native values reach the engine only through this field, built by
-    /// [`RemoteDatabaseConfig::with_native_index`]. Absent means Sui's production
-    /// defaults; an unknown key fails at parse.
+    /// `relocation_max_reclaim_pct`, the one source of that value): the values
+    /// a caller resolved for a native database reach the engine only through
+    /// this field, built by [`RemoteDatabaseConfig::with_native_index`]. Absent
+    /// means [`HybridIndexConfig::default`]; an unknown key fails at parse.
     #[serde(default)]
     pub index: HybridIndexConfig,
 }
@@ -326,8 +317,8 @@ pub(super) fn default_owner_append_occupancy() -> usize {
 
 impl RemoteDatabaseConfig {
     /// Takes the index rows of the native [`crate::config::Config`] the caller
-    /// resolved for a native database (Sui's `thdb_config`), so a remote
-    /// database indexes with exactly the values a native one would.
+    /// resolved for a native database, so a remote database indexes with
+    /// exactly the values a native one would.
     #[must_use]
     pub fn with_native_index(mut self, native: &crate::config::Config) -> Self {
         self.index = HybridIndexConfig::from_native(native);

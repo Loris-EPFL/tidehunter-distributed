@@ -29,7 +29,7 @@
 //! A live iterator is native's `IterationSource::Db`: unfiltered, no latch.
 //! A held [`RemoteCheckpoint`] is native's `DbCheckpoint`: it pins the current
 //! publication cut and every read is filtered to versions below it, so a
-//! concurrent overwrite stays invisible to the view (plan invariant I6). The
+//! concurrent overwrite stays invisible to the view. The
 //! latch lives in the source, so it is released exactly when the iterator that
 //! reads the view is dropped; there is no separate snapshot lifetime to get
 //! wrong.
@@ -267,8 +267,8 @@ struct HybridIterSource {
     /// and not counted. Shared with the database's timing metrics; `None` for a
     /// live view, where a concurrent delete is an ordinary reason to skip.
     latched_skips: Option<Arc<AtomicU64>>,
-    /// Rows returned by iterators of this database: the `scan_records` counter
-    /// the Sui metrics sampler reads from the adapter.
+    /// Rows returned by iterators of this database: the adapter's
+    /// `scan_records` counter.
     scanned: Arc<AtomicU64>,
     /// Why the view could not be pinned, if the drain before the pin failed.
     /// The view then refuses every step instead of reading a cut that may
@@ -399,8 +399,8 @@ impl HybridIterSource {
         if let Some(failure) = &self.failure {
             return Err(LocalDbError::new(failure.clone()));
         }
-        // The fail-stop gate the old row-at-a-time scan applied: a failed
-        // authority must stop an open iterator, not keep serving its view.
+        // A failed authority must stop an open iterator, not keep serving its
+        // view.
         self.db.validate_cached_read()?;
         let step = Step {
             ks,

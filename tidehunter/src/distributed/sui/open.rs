@@ -18,7 +18,7 @@ impl Db {
     /// `metrics_enabled` row of the index section decides whether this open
     /// collects, and the handles go to a registry private to this database.
     ///
-    /// Callers that own a registry (Sui registers one per database) use
+    /// Callers that own a registry use
     /// [`Self::open_remote_with_metrics`] instead, so every index, read and
     /// flusher counter lands in their registry.
     pub fn open_remote(
@@ -67,7 +67,7 @@ impl Db {
         let relocator =
             relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(DbError::from)?;
         // The retained-generation table is at or above 75 % of its bound: ask
-        // relocation for a pass now instead of waiting for Sui's cadence, so old
+        // relocation for a pass now instead of waiting for the caller's, so old
         // generations retire (and the next open can trim them) long before the
         // hard bound refuses an open. Coalesces with a queued pass. `start` fails
         // only for a worker that already ended (a filter panic in an earlier

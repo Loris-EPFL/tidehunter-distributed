@@ -216,7 +216,7 @@ impl RemoteDatabase {
         self.get_many_with(ks, keys, cut, refill)
     }
 
-    /// The batch read of the Sui adapter at the live cut: the keys are resolved
+    /// The batch read of the adapter at the live cut: the keys are resolved
     /// at that one cut, a resident value answers inline, and
     /// every miss is fetched in one batched owner read per owner while one
     /// wave of members fits the read byte gate; a wave above it is split, so one

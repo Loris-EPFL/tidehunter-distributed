@@ -1,4 +1,5 @@
-//! Static RF1 database authority over authenticated TCP Value WAL partitions.
+//! A database whose values live in the value WALs of remote owners: one copy of
+//! each value, an authenticated TCP control plane and NVMe-oF for the values.
 //!
 //! One coordinator host holds the native directory lock and durable authority
 //! manifest. Every restart durably reserves a new epoch, fences ALL registered nodes,
@@ -6,8 +7,8 @@
 //! Copying the authority directory to another live host is unsupported; failover
 //! requires a separately established lease/consensus protocol.
 //!
-//! Paper §§3.1/3.3: logical allocation, complete WAL authority and publication are
-//! separate. An RPC timeout never authorizes skipping a batch or reusing its ID.
+//! Logical allocation, complete WAL authority and publication are separate. An
+//! RPC timeout never authorizes skipping a batch or reusing its ID.
 //! Values remain on the selected node's native WAL. The coordinator retains only
 //! native-routed index references and bounded in-flight complete batches.
 
@@ -43,7 +44,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-pub(crate) use std::collections::VecDeque;
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
@@ -123,7 +124,7 @@ pub struct RemoteDatabase {
     /// Coordinator lease renewers, one per owner. Dropped after
     /// `Drop::drop` stopped and joined them.
     lease: coordinator_lease::CoordinatorLease,
-    /// The one DMA reaper of detached live write queues (W1), joined by
+    /// The one DMA reaper of detached live write queues, joined by
     /// `Drop::drop`.
     resume_reaper: super::tcp::ResumeReaper,
     /// The sessions of the owner counter reads, opened at the first read and
@@ -208,7 +209,7 @@ impl RemoteDatabase {
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
     }
-    /// Enable private Sui checkpoint cache policy using live shape names.
+    /// Enable the adapter's cache policy, chosen by keyspace name.
     pub(super) fn configure_sui_read_cache(&mut self) {
         let policy = ReadCachePolicy::for_sui_shape(&self.core.shape);
         self.core.read_cache.configure_policy(policy);

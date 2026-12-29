@@ -19,7 +19,7 @@ pub(super) struct AuthorityManifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) live_nvme_owner_identities:
         BTreeMap<u32, crate::distributed::tcp::LiveInitiatorIdentity>,
-    /// Next fencing generation to allocate; never reused (L1).
+    /// Next fencing generation to allocate; never reused.
     pub(super) next_generation: u64,
     /// Retained generations, strictly ascending; see `fencing_generations`.
     pub(super) generations: Vec<AuthorityGeneration>,
@@ -136,7 +136,7 @@ pub(super) struct StreamPosition {
     pub(super) complete: bool,
 }
 
-/// R1 durable callback cursor of one stream: the next relocation scan of
+/// Durable callback cursor of one stream: the next relocation scan of
 /// `(partition, fencing_generation)` starts at file-aligned offset `from`.
 /// Monotone across adopted cursors; never an owner replay cursor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

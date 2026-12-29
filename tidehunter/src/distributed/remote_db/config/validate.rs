@@ -108,7 +108,7 @@ impl RemoteDatabaseConfig {
     }
 
     /// Validate bounded execution and recovery geometry without filesystem or
-    /// network access, so preparation can reject invalid campaigns locally.
+    /// network access, so a caller can reject a configuration before it opens.
     ///
     /// # Errors
     /// Rejects unsupported live mode, incompatible limits, a lane count whose

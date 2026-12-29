@@ -1,7 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Explicit Sui adapter. Committed reads do not borrow the write-progress owner.
+//! The adapter that gives a native or a remote database one interface, as Sui's
+//! typed store uses it. Committed reads do not borrow the write-progress owner.
 //! Remote writes take no gate, and no flush stops them.
 //!
 //! Remote pruning runs native `WalBased` relocation semantics asynchronously
@@ -91,11 +92,11 @@ pub struct Db {
     durable_native: AtomicBool,
     /// Remote commits; every writer adds, so it is split per thread.
     operations: ShardedCounter,
-    /// Read by the Sui metrics sampler. Every read adds to both, so each is
-    /// split per thread: readers share no counter line.
+    /// Read by the caller's metrics sampler. Every read adds to both, so each
+    /// is split per thread: readers share no counter line.
     pub read_calls: ShardedCounter,
     pub read_keys: ShardedCounter,
-    /// Rows returned by remote iterators; read by the Sui metrics sampler.
+    /// Rows returned by remote iterators; read by the caller's metrics sampler.
     pub scan_records: Arc<AtomicU64>,
 }
 // One adapter is allocated per database, not per read. Keeping remote state
@@ -120,7 +121,7 @@ struct Remote {
     iterator_metrics: Arc<iter::IteratorScanMetrics>,
 }
 impl Remote {
-    /// Count a failed commit and give its error Sui's type.
+    /// Count a failed commit and give its error the adapter's type.
     fn committed(
         &self,
         commit: std::result::Result<super::types::BatchVersion, super::storage::LocalDbError>,
@@ -167,8 +168,8 @@ impl Db {
         }
     }
 
-    /// Final benchmark/owner teardown. Unlike ordinary close this destroys the
-    /// live target's exported namespaces and is not a reopen operation.
+    /// Final teardown: unlike ordinary close it destroys the live targets'
+    /// exported namespaces, so the database is not reopened after it.
     pub fn shutdown_live_target_final(
         self: Arc<Self>,
     ) -> Result<super::remote_db::LiveFinalShutdownEvidence> {

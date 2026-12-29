@@ -1,9 +1,8 @@
 //! Independent committed reads and one bounded, pipelined write owner.
 //!
-//! eRPC §§3.1–3.2 and `ReFlex` §§3–4 separate admission from completion; the
-//! owner never waits for a single append before accepting another batch. Like
-//! `FoundationDB` §§2.3–2.6, read cuts and durable ordered publication remain
-//! separate from scheduling.
+//! Admission is separate from completion: the owner never waits for a single
+//! append before accepting another batch. Read cuts and durable ordered
+//! publication are separate from scheduling.
 use super::super::hybrid::read::ValueReader;
 use super::super::hybrid::table::HybridTable;
 use super::super::hybrid::{SnapshotConfig, StoredSnapshot, spawn_snapshot_thread};
@@ -63,7 +62,7 @@ pub struct ConcurrentRemoteDatabase {
 }
 
 impl ConcurrentRemoteDatabase {
-    /// Owner persistence counters summed over owners, for benchmark boundaries.
+    /// Owner persistence counters summed over owners.
     pub fn storage_stats(
         &self,
     ) -> Result<crate::distributed::storage::PartitionStats, LocalDbError> {
@@ -225,7 +224,7 @@ impl ConcurrentRemoteDatabase {
     /// # Errors
     /// A copy that cannot fit one batch, or any storage, publication or owner
     /// error; the copies already written stay unreferenced in the log.
-    pub(crate) fn write_relocated_batch(
+    pub(super) fn write_relocated_batch(
         &self,
         copies: &[(KeySpace, Bytes, Bytes, BatchVersion)],
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
@@ -430,7 +429,8 @@ impl ConcurrentRemoteDatabase {
         self.stop()
     }
 
-    /// Final campaign teardown, distinct from ordinary close/reopen.
+    /// Final teardown of the owners' live targets, distinct from ordinary
+    /// close and reopen.
     /// Returns only owner-reported target evidence after successful drain and seal.
     pub fn shutdown_live_target_final(mut self) -> Result<LiveFinalShutdownEvidence, LocalDbError> {
         let metrics = self
@@ -464,7 +464,7 @@ mod get_many_geometry_tests;
 /// Where one relocation copy landed: the member frame address and the CRC-32 of
 /// its payload, which the pass compares with the indexed CRC of the source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RelocatedMember {
-    pub(crate) address: super::super::types::PhysicalValueAddress,
-    pub(crate) payload_crc: u32,
+pub(super) struct RelocatedMember {
+    pub(super) address: super::super::types::PhysicalValueAddress,
+    pub(super) payload_crc: u32,
 }

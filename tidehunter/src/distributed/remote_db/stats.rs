@@ -91,8 +91,6 @@ impl RecoveryStats {
     }
 }
 
-// Own only reduced key bytes: a dependency must not pin an old value's batch.
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
     pub append_requests: u64,

@@ -10,7 +10,7 @@ use settings::write_effective_settings;
 /// current-generation NQN plus its new-epoch archive shard NQNs. Also returns
 /// the database/partition NQN scope prefixes used to keep other databases out
 /// of retirement.
-pub(crate) fn expected_controller_nqns(
+pub(super) fn expected_controller_nqns(
     database: [u8; 16],
     endpoints: &[RemoteEndpoint],
     reports: &[crate::distributed::tcp::FencePrepareReport],
@@ -416,7 +416,7 @@ impl RemoteDatabase {
             .collect();
         // Every open is a new fencing generation whose owner streams start
         // empty, so the cut fronts start at `{epoch, 0}`: above every batch of an
-        // earlier generation, below every batch of this one (A17).
+        // earlier generation, below every batch of this one.
         let cuts = CutSources::new(epoch);
         let mut retained_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
@@ -509,7 +509,7 @@ impl RemoteDatabase {
         );
         // The streams to replay are the retained generations each owner holds,
         // all strictly older than this open's fencing generation (Sealed or
-        // Abandoned). The serving generation is new (A17): its owner stream
+        // Abandoned). The serving generation is new: its owner stream
         // starts empty and is never replayed, and asking the owner for its pages
         // fails ("recovery requires sealed immutable epoch"). A stream with a
         // stored front resumes there; one without (a generation opened and not
@@ -653,8 +653,8 @@ impl RemoteDatabase {
         let cut_record_changed = recovery_result.changed;
         let mut cut_record = Some(recovery_result.record);
         recovery_stats.tail_replay_ns = elapsed(replay_started);
-        // W1: one thread per database retires a queue a resume detached. It
-        // starts before the workers so no resume can find the channel closed.
+        // One thread per database retires a queue a resume detached. It starts
+        // before the workers so no resume can find the channel closed.
         let resume_reaper = crate::distributed::tcp::ResumeReaper::start(config.endpoints.len())
             .map_err(LocalDbError::component)?;
         let resume_sender = resume_reaper.sender();
@@ -667,7 +667,7 @@ impl RemoteDatabase {
         let first_failure = Arc::new(std::sync::OnceLock::new());
         let owner_window = concurrent::WriteBounds::new(&config, clients.len()).share;
         let completion = Arc::new(write_core::completion::CoreCompletion::unbound());
-        // The per-stream extent queue spans one snapshot interval (A12): the
+        // The per-stream extent queue spans one snapshot interval: the
         // drain runs once per real store, so the queue must hold every extent
         // the interval can allocate. 4 KiB is the smallest owner frame.
         let allocation_queue_capacity = allocation_capacity(
@@ -933,7 +933,7 @@ impl RemoteDatabase {
             stats_sessions: Mutex::new(None),
             _lock: lock,
         };
-        // Offline fencing-generation maintenance (L1): no handle escaped, no
+        // Offline fencing-generation maintenance: no handle escaped, no
         // write was admitted and the durable-cut actor has not started.
         fencing_generations::maintain(
             &database.core,

@@ -55,9 +55,9 @@ macro_rules! visit_stages {
 }
 
 /// Engine `Db` operation metrics of the remote backend, resolved once per
-/// keyspace at open: a Sui call never looks up a label pair or allocates.
+/// keyspace at open: a call never looks up a label pair or allocates.
 ///
-/// The adapter records at the Sui API boundary, where native `Db` records for
+/// The adapter records at its API boundary, where native `Db` records for
 /// its backend, so each call is observed exactly once and internal work
 /// (relocation, snapshots, retries, audits) is not counted. The label values
 /// are native's: `get` per key of a `multi_get`, `exists` per key of a
@@ -159,7 +159,7 @@ impl EngineOpMetrics {
                 .write_batch_operations
                 .with_label_values(&["", "delete"]),
             // Native's batch op carries the batch tag in the `ks` label; the
-            // Sui adapter has no tags, so it uses native's default empty tag.
+            // adapter has no tags, so it uses native's default empty tag.
             write_batch: metrics.db_op_mcs.with_label_values(&["write_batch", ""]),
             write_batch_times: metrics.write_batch_times.with_label_values(&["", "write"]),
         }
@@ -244,7 +244,7 @@ impl Db {
     }
 
     /// Publish the cold index-memory snapshot and the process allocator state
-    /// into the caller's timing-metric visitor. The Sui metrics sampler is the
+    /// into the caller's timing-metric visitor. The caller's sampler is the
     /// single periodic reporter: the O(cells) walk and the `mallinfo2` sample
     /// run at most once per `memory_gauge_interval_secs` (0 disables both),
     /// and scrapes between walks emit the cached snapshot so gauge names and

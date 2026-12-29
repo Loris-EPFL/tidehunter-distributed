@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// The remote batch read of the Sui adapter: one batched owner fetch. The
+/// The remote batch read: one batched owner fetch. The
 /// caller records the engine op metric.
 fn remote_multi_get<K: AsRef<[u8]>>(
     remote: &Remote,
@@ -25,7 +25,7 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     }
 }
 
-/// Presence page of the Sui adapter without the value-cache refill of
+/// Presence page without the value-cache refill of
 /// `remote_multi_get`.
 fn remote_contains_many<K: AsRef<[u8]>>(
     remote: &Remote,
@@ -82,8 +82,8 @@ impl Db {
         ks: KeySpace,
         keys: &[K],
     ) -> Vec<Result<Option<Bytes>>> {
-        // Sui issues empty `multi_get` pages during catch-up. They are not a
-        // read: skip the counters and the vector of results.
+        // Callers issue empty pages during catch-up. They are not a read: skip
+        // the counters and the vector of results.
         if keys.is_empty() {
             return Vec::new();
         }
