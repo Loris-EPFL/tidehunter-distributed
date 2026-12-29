@@ -141,8 +141,7 @@ impl LiveIo {
         self.stats.submit_ns += elapsed.as_nanos();
         if requests != 0 {
             // An inline flight's I/O stage starts when the enter that posts it
-            // starts, so a merged submit-and-wait enter stays inside the stage
-            // exactly as the separate wait enter did before.
+            // starts, so a merged submit-and-wait enter stays inside the stage.
             self.last_submit_at = Some(started);
         }
         // Wake-poll entries are not data submissions: keep the per-frame

@@ -178,8 +178,7 @@ fn settle_returned(state: &mut State) {
 struct State {
     entries: HashMap<PoolKey, Entry>,
     clock: u64,
-    // One cold metadata connection per configured owner, independent of entry
-    // count. Entry creation/eviction never borrows a caller's Client lock.
+    /// A shutdown started: no entry is added.
     closing: bool,
     hooks: hooks::StateHooks,
 }

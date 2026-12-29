@@ -194,7 +194,7 @@ impl LiveController {
     /// the controller while the host removes its namespaces. A lost controller
     /// and an empty controller skip the raise; a failed namespace count uses
     /// the maximum KATO. A failed command is logged by the caller and the
-    /// delete proceeds as before.
+    /// delete still runs.
     fn raise_keep_alive_for_delete(
         &self,
         deadline: Instant,
