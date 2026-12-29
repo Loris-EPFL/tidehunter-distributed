@@ -332,6 +332,7 @@ pub struct Metrics {
     pub relocation_key_order_stripes: MetricIntCounter,
     /// Sealed WAL files of the distributed backend the owners accepted to
     /// delete once relocation moved their live records.
+    #[cfg(feature = "experimental-distributed")]
     pub wal_retired_files: MetricIntCounter,
     pub relocation_terminal_position: MetricIntGauge,
     /// Bytes of live records in each side WAL (`wal` label) below its tail
@@ -704,6 +705,7 @@ impl Metrics {
                 registry,
                 enabled
             ),
+            #[cfg(feature = "experimental-distributed")]
             wal_retired_files: counter!("wal_retired_files", registry, enabled),
             relocation_terminal_position: gauge!("relocation_terminal_position", registry, enabled),
             side_wal_live_bytes: gauge_vec!("side_wal_live_bytes", &["wal"], registry, enabled),
