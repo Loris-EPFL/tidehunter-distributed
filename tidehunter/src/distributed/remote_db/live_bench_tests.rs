@@ -935,8 +935,6 @@ fn small_put_multiowner_workstation() {
         let mut counters = json!({});
         db.visit_write_metrics(|metrics| {
             counters = json!({
-                "authority_prepare_ns": metrics.authority.authority_prepare_ns,
-                "authority_admit_ns": metrics.authority.authority_admit_ns,
                 "authority_windows": metrics.authority.authority_windows,
                 "authority_batches": metrics.authority.authority_batches,
                 "concurrent_pending_peak": metrics.pipeline.concurrent_pending_peak,

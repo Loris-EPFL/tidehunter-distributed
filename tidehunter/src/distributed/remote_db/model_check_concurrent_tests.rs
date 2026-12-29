@@ -456,11 +456,10 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
     // The lane opens its exports once when it starts. Wait for that exchange
     // to finish so this test does not read the counters while the prefetch is
     // still running; a failure is named by its counter.
-    let monitor = db.read_profile_monitor();
     let prefetch_deadline = Instant::now() + PROGRESS_CAP;
     let (prefetched, failures) = loop {
         let (mut prefetched, mut failures) = (0, 0);
-        monitor.visit(&mut |name, value| {
+        db.visit_read_counters(&mut |name, value| {
             if name == "read_profile_live_exports_prefetched" {
                 prefetched += value;
             } else if name == "read_profile_live_exports_prefetch_failures" {

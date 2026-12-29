@@ -37,12 +37,6 @@ pub mod metrics;
 pub mod parallelism;
 mod position_cache;
 mod primitives;
-// The distributed owner protocol carries the evidence structs in every build.
-#[cfg(any(
-    feature = "experimental-distributed",
-    all(target_os = "linux", feature = "test-utils")
-))]
-pub mod read_probe;
 mod relocation;
 mod replay_buffer;
 mod runtime;

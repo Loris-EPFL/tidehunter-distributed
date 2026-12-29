@@ -9,14 +9,13 @@ impl LiveTargetManager {
     /// the WAL parent, removes the matching tombstone if present, and syncs
     /// the sealed-marker directory even when the tombstone was already gone,
     /// so a crash after either sync repeats safely. A marker with another
-    /// identity is refused. Returns whether this call removed the tombstone
-    /// (`false`: it was already gone).
+    /// identity is refused.
     pub fn finish_retired_file(
         &mut self,
         wal_path: &Path,
         device: u64,
         inode: u64,
-    ) -> io::Result<bool> {
+    ) -> io::Result<()> {
         if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
@@ -53,16 +52,14 @@ impl LiveTargetManager {
             .open(parent)?
             .sync_all()?;
         let result = (|| {
-            let mut removed = false;
             if marker.is_some() {
                 match fs::remove_file(self.marker_path(wal_path)?) {
-                    Ok(()) => removed = true,
+                    Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
-            self.sealed_directory.sync_all()?;
-            Ok(removed)
+            self.sealed_directory.sync_all()
         })();
         if let Err(error) = &result {
             self.quarantine("finish retired file", wal_path.display(), error);

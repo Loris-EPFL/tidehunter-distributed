@@ -184,7 +184,6 @@ pub(super) struct HostCore {
     root: PathBuf,
     config: OwnerHostConfig,
     metrics: Arc<Metrics>,
-    r1_events: Option<crate::distributed::r1_events::R1EventConfig>,
     /// Routed (Ready and open) databases. Short lock: copy or replace one
     /// handle; never held across I/O or a wait.
     routes: RwLock<BTreeMap<[u8; 16], Arc<StorageNode>>>,
@@ -359,9 +358,6 @@ impl HostCore {
         node.set_durability(DurabilityConfig {
             max_pending_completions: self.config.durability.max_pending_completions,
         })?;
-        if let Some(config) = &self.r1_events {
-            node.enable_r1_events(config)?;
-        }
         Ok(node)
     }
 
@@ -466,20 +462,9 @@ impl OwnerHost {
     /// Open or create the host root, recover the catalogue and open every
     /// Ready database. Pending drops resume on the lifecycle actor.
     pub fn open(config: OwnerHostConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, TcpError> {
-        Self::open_with_r1_events(config, metrics, None)
-    }
-
-    /// Open a host with one independently identified R1 stream per database
-    /// incarnation, including databases provisioned after startup.
-    pub fn open_with_r1_events(
-        config: OwnerHostConfig,
-        metrics: Arc<Metrics>,
-        r1_events: Option<crate::distributed::r1_events::R1EventConfig>,
-    ) -> Result<Arc<Self>, TcpError> {
         Self::open_inner(
             config,
             metrics,
-            r1_events,
             #[cfg(any(test, feature = "test-utils"))]
             None,
         )
@@ -494,13 +479,12 @@ impl OwnerHost {
         metrics: Arc<Metrics>,
         configfs: PathBuf,
     ) -> Result<Arc<Self>, TcpError> {
-        Self::open_inner(config, metrics, None, Some(configfs))
+        Self::open_inner(config, metrics, Some(configfs))
     }
 
     fn open_inner(
         mut config: OwnerHostConfig,
         metrics: Arc<Metrics>,
-        r1_events: Option<crate::distributed::r1_events::R1EventConfig>,
         #[cfg(any(test, feature = "test-utils"))] fixture_configfs: Option<PathBuf>,
     ) -> Result<Arc<Self>, TcpError> {
         if let Some(error) = super::super::sys::route_unavailable() {
@@ -522,7 +506,6 @@ impl OwnerHost {
             root,
             config,
             metrics,
-            r1_events,
             routes: RwLock::new(BTreeMap::new()),
             legacy_synchronous: RwLock::new(legacy_synchronous),
             session_counts: Mutex::new(HashMap::new()),
@@ -608,20 +591,6 @@ impl OwnerHost {
     /// IDs of the routed databases, sorted.
     pub fn databases(&self) -> Vec<[u8; 16]> {
         self.core.routes.read().keys().copied().collect()
-    }
-
-    /// Finalize every routed stream after the server has joined its sessions.
-    pub fn finish_r1_events(&self) -> Result<(), TcpError> {
-        if self.core.r1_events.is_none() {
-            return Ok(());
-        }
-        let nodes: Vec<_> = self.core.routes.read().values().cloned().collect();
-        let mut result = Ok(());
-        for node in nodes {
-            let finished = node.finish_r1_events();
-            result = result.and(finished);
-        }
-        result
     }
 
     /// Final owner-process shutdown of every routed database's live target,

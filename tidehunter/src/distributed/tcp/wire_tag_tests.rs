@@ -53,8 +53,8 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 }
 
 #[test]
-fn protocol_44_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 61);
+fn request_tags_are_frozen() {
+    assert_eq!(PROTOCOL, 62);
     assert_eq!(
         variants::<Request>(),
         [
@@ -62,87 +62,77 @@ fn protocol_44_request_tags_are_frozen() {
             "Status",                          // 1
             "Fence",                           // 2
             "Seal",                            // 3
-            "Stats",                           // 4
-            "StatsDetailed",                   // 5
-            "ConnectionProfile",               // 6
-            "OwnerTimelineArm",                // 7
-            "OwnerTimelineFetch",              // 8
-            "RetiredCheckpointPosition",       // 9
-            "RetireWalFiles",                  // 10
-            "DurableProgress",                 // 11
-            "PartitionStats",                  // 12
-            "ReleaseLiveEpochPin",             // 13
-            "ResolveLiveRecords",              // 14
-            "LiveTargetStats",                 // 15
-            "ShutdownLiveTarget",              // 16
-            "LeaseLiveExtent",                 // 17
-            "AdoptLiveExtent",                 // 18
-            "OpenLiveExports",                 // 19
-            "PreleaseLiveExtent",              // 20
-            "ReplayLiveWal",                   // 21
-            "ReadEvidence",                    // 22
-            "ProcessResources",                // 23
-            "InventoryPage",                   // 24
-            "CheckTrimGeneration",             // 25
-            "TrimGeneration",                  // 26
-            "FileInventoryPage",               // 27
-            "RelocationPage",                  // 28
-            "ProvisionDatabase",               // 29
-            "DropDatabase",                    // 30
-            "RenewCoordinatorLease",           // 31
-            "SessionProbe",                    // 32
-            "OpenLiveArchive",                 // 33
-            "LiveArchiveMapPage",              // 34
-            "RetireArchiveFiles",              // 35
-            "LiveArchiveRetirementStatus",     // 36
-            "AckArchiveRetirement",            // 37
-            "DeleteArchiveShard",              // 38
-            "WaitLiveArchiveRetirementStatus", // 39
+            "ConnectionProfile",               // 4
+            "OwnerTimelineArm",                // 5
+            "OwnerTimelineFetch",              // 6
+            "RetireWalFiles",                  // 7
+            "DurableProgress",                 // 8
+            "PartitionStats",                  // 9
+            "ReleaseLiveEpochPin",             // 10
+            "ResolveLiveRecords",              // 11
+            "LiveTargetStats",                 // 12
+            "ShutdownLiveTarget",              // 13
+            "LeaseLiveExtent",                 // 14
+            "AdoptLiveExtent",                 // 15
+            "OpenLiveExports",                 // 16
+            "PreleaseLiveExtent",              // 17
+            "ReplayLiveWal",                   // 18
+            "InventoryPage",                   // 19
+            "CheckTrimGeneration",             // 20
+            "TrimGeneration",                  // 21
+            "FileInventoryPage",               // 22
+            "RelocationPage",                  // 23
+            "ProvisionDatabase",               // 24
+            "DropDatabase",                    // 25
+            "RenewCoordinatorLease",           // 26
+            "SessionProbe",                    // 27
+            "OpenLiveArchive",                 // 28
+            "LiveArchiveMapPage",              // 29
+            "RetireArchiveFiles",              // 30
+            "LiveArchiveRetirementStatus",     // 31
+            "AckArchiveRetirement",            // 32
+            "DeleteArchiveShard",              // 33
+            "WaitLiveArchiveRetirementStatus", // 34
         ]
     );
 }
 
 #[test]
-fn protocol_44_response_tags_are_frozen() {
+fn response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [
-            "RetiredCheckpointPosition",   // 0
-            "RetirementFiles",             // 1
-            "Retired",                     // 2
-            "Status",                      // 3
-            "Sealed",                      // 4
-            "Stats",                       // 5
-            "Error",                       // 6
-            "StatsDetailed",               // 7
-            "ConnectionProfile",           // 8
-            "OwnerTimelineArmed",          // 9
-            "OwnerTimelinePage",           // 10
-            "DurableProgress",             // 11
-            "PartitionStats",              // 12
-            "NvmeofEpochReleased",         // 13
-            "LiveRecords",                 // 14
-            "LiveRecovery",                // 15
-            "LiveTargetStats",             // 16
-            "LiveLeased",                  // 17
-            "LiveAdopted",                 // 18
-            "LiveExports",                 // 19
-            "ReadEvidence",                // 20
-            "ProcessResources",            // 21
-            "InventoryPage",               // 22
-            "CheckTrimGeneration",         // 23
-            "TrimGeneration",              // 24
-            "FileInventoryPage",           // 25
-            "RelocationPage",              // 26
-            "ProvisionDatabase",           // 27
-            "DropDatabase",                // 28
-            "CoordinatorLease",            // 29
-            "LiveArchiveReady",            // 30
-            "LiveArchiveMap",              // 31
-            "RetireArchiveFilesAccepted",  // 32
-            "LiveArchiveRetirementStatus", // 33
-            "ArchiveRetirementAcked",      // 34
-            "ArchiveShardDeleted",         // 35
+            "RetirementFiles",             // 0
+            "Retired",                     // 1
+            "Status",                      // 2
+            "Sealed",                      // 3
+            "Error",                       // 4
+            "ConnectionProfile",           // 5
+            "OwnerTimelineArmed",          // 6
+            "OwnerTimelinePage",           // 7
+            "DurableProgress",             // 8
+            "PartitionStats",              // 9
+            "NvmeofEpochReleased",         // 10
+            "LiveRecords",                 // 11
+            "LiveRecovery",                // 12
+            "LiveTargetStats",             // 13
+            "LiveLeased",                  // 14
+            "LiveAdopted",                 // 15
+            "LiveExports",                 // 16
+            "InventoryPage",               // 17
+            "CheckTrimGeneration",         // 18
+            "TrimGeneration",              // 19
+            "FileInventoryPage",           // 20
+            "RelocationPage",              // 21
+            "ProvisionDatabase",           // 22
+            "DropDatabase",                // 23
+            "CoordinatorLease",            // 24
+            "LiveArchiveReady",            // 25
+            "LiveArchiveMap",              // 26
+            "RetireArchiveFilesAccepted",  // 27
+            "LiveArchiveRetirementStatus", // 28
+            "ArchiveRetirementAcked",      // 29
+            "ArchiveShardDeleted",         // 30
         ]
     );
 }
@@ -164,23 +154,22 @@ fn bincode_tag_is_the_declaration_index() {
             },
             1u32,
         ),
-        (Request::PartitionStats, 12),
-        (Request::LiveTargetStats, 15),
-        (Request::ProcessResources { epoch: 3 }, 23),
+        (Request::PartitionStats, 9),
+        (Request::LiveTargetStats, 12),
         (
             Request::RenewCoordinatorLease {
                 authority_epoch: 4,
                 holder: [7; 16],
                 duration_ms: 5_000,
             },
-            31,
+            26,
         ),
         (
             Request::SessionProbe {
                 protocol: PROTOCOL,
                 database: Some([9; 16]),
             },
-            32,
+            27,
         ),
     ] {
         assert_eq!(encode(&request)[..4], tag.to_le_bytes());
@@ -190,43 +179,17 @@ fn bincode_tag_is_the_declaration_index() {
             crate::distributed::storage::RetirementOutcome::Completed,
         ))
         .expect("encode response");
-    assert_eq!(reply[..4], 2u32.to_le_bytes());
+    assert_eq!(reply[..4], 1u32.to_le_bytes());
     let reply = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&Response::CoordinatorLease { granted_ms: 5_000 })
         .expect("encode response");
-    assert_eq!(reply[..4], 29u32.to_le_bytes());
+    assert_eq!(reply[..4], 24u32.to_le_bytes());
 }
 
-/// The retired CheckpointPosition tags stay reserved: request tag 9 and
-/// response tag 0 keep their old payload shapes and are never reassigned.
-#[test]
-fn retired_checkpoint_position_tags_stay_reserved() {
-    let request = Request::RetiredCheckpointPosition {
-        authority_epoch: 1,
-        epoch: 1,
-        through: 4096,
-    };
-    let bytes = wire_codec(HARD_FRAME_LIMIT)
-        .serialize(&request)
-        .expect("encode retired request");
-    assert_eq!(bytes[..4], 9u32.to_le_bytes());
-    let reply = Response::RetiredCheckpointPosition {
-        database: [0; 16],
-        partition: 0,
-        epoch: 1,
-        durable_end: 4096,
-    };
-    let bytes = wire_codec(HARD_FRAME_LIMIT)
-        .serialize(&reply)
-        .expect("encode retired reply");
-    assert_eq!(bytes[..4], 0u32.to_le_bytes());
-}
-
-/// `ResolveLiveRecords` is keyed by member address alone: tag 14, the authority
+/// `ResolveLiveRecords` is keyed by member address alone: the tag, the authority
 /// epoch, then the addresses (`u32` partition, `u64` generation, `u64` offset,
-/// `u32` length, fixed width). The tag did not change, so the table above and
-/// `PROTOCOL` stay; this pins the payload so a reference-keyed request can never
-/// decode as an address list by accident.
+/// `u32` length, fixed width). This pins the payload so a reference-keyed request
+/// can never decode as an address list by accident.
 #[test]
 fn resolve_live_records_carries_member_addresses() {
     use crate::distributed::types::PhysicalValueAddress;
@@ -251,7 +214,7 @@ fn resolve_live_records_carries_member_addresses() {
     let bytes = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&request)
         .expect("encode request");
-    assert_eq!(bytes[..4], 14u32.to_le_bytes());
+    assert_eq!(bytes[..4], 11u32.to_le_bytes());
     assert_eq!(bytes[4..12], 5u64.to_le_bytes());
     assert_eq!(bytes[12..20], 2u64.to_le_bytes());
     assert_eq!(bytes.len(), 4 + 8 + 8 + 24 * members.len());
@@ -392,7 +355,7 @@ fn live_adopted_bytes_are_frozen() {
     let bytes = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&reply)
         .expect("encode adoption reply");
-    let mut golden = vec![18, 0, 0, 0];
+    let mut golden = vec![15, 0, 0, 0];
     golden.extend_from_slice(&[7; 16]);
     golden.extend_from_slice(&[2, 1, 0, 0, 0, 0, 0, 0]);
     golden.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
@@ -415,7 +378,7 @@ fn session_probe_tag_round_trips() {
     let bytes = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&probe)
         .expect("encode session probe");
-    assert_eq!(bytes[..4], 32u32.to_le_bytes(), "the probe appends tag 32");
+    assert_eq!(bytes[..4], 27u32.to_le_bytes());
     let decoded: Request = wire_codec(HARD_FRAME_LIMIT)
         .deserialize(&bytes)
         .expect("decode session probe");

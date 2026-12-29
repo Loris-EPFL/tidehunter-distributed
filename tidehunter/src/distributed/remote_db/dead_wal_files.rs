@@ -392,20 +392,12 @@ fn retire_proofs(
         core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
         return Ok(false);
     }
-    let file_bytes = core.config.partition_config(1, partition).wal_file_bytes;
-    let claim = core
-        .r1_events
-        .claimed(core, partition, file_bytes, proofs, &witness);
     let outcome = client
         .retire_sealed_files(core.epoch, proofs.to_vec(), witness)
         .map_err(|error| {
             let what = format!("retirement request to partition {partition}");
             owner_error(what, Some(client), &error)
         })?;
-    if let Some((attempt, after)) = claim {
-        core.r1_events
-            .replied(partition, core.epoch, attempt, &after, &files, outcome);
-    }
     if outcome == RetirementResult::Busy {
         core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
         return Ok(false);

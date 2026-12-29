@@ -454,7 +454,6 @@ fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
                 &timeline,
                 2,
                 true,
-                false
             )
             .expect("submit"),
         LeasedSubmit::Submitted(_)
@@ -504,7 +503,7 @@ fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
         for (batch, queue_empty) in [(large.clone(), true), (small.clone(), false)] {
             assert!(matches!(
                 client
-                    .submit_leased_group(1, vec![batch], &timeline, 2, queue_empty, false)
+                    .submit_leased_group(1, vec![batch], &timeline, 2, queue_empty)
                     .expect("submit"),
                 LeasedSubmit::Submitted(_)
             ));
@@ -1345,8 +1344,7 @@ fn pack_mode_measures_file_and_submitted_write_amplification() {
             std::slice::from_ref(&batch),
         )
         .expect("exact frame length");
-        match client
-            .submit_leased_group(1, vec![batch], &timeline, 2, true, false)
+        match client.submit_leased_group(1, vec![batch], &timeline, 2, true)
             .expect("packed submission")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -1431,8 +1429,7 @@ fn seal_shape_samples_each_frame_once() {
         expected_members += members;
         expected_batches += u64::try_from(batch_count).expect("batch count fits");
         expected_buckets[LiveNvmeCounters::frame_member_bucket(members)] += 1;
-        match client
-            .submit_leased_group(1, batches, &timeline, 2, true, false)
+        match client.submit_leased_group(1, batches, &timeline, 2, true)
             .expect("sealed frame")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -1533,15 +1530,7 @@ fn submit_packed(
     sequence: u64,
     queue_empty: bool,
 ) -> LeasedSubmit {
-    client
-        .submit_leased_group(
-            1,
-            vec![fixture.batch(sequence)],
-            &WriteTimeline::default(),
-            2,
-            queue_empty,
-            false,
-        )
+    client.submit_leased_group(1, vec![fixture.batch(sequence)], &WriteTimeline::default(), 2, queue_empty)
         .expect("packed submission")
 }
 
@@ -1914,15 +1903,7 @@ fn submit_packed_batch(
     batch: crate::distributed::codec::CompleteBatch,
     queue_empty: bool,
 ) -> LeasedSubmit {
-    client
-        .submit_leased_group(
-            1,
-            vec![batch],
-            &WriteTimeline::default(),
-            2,
-            queue_empty,
-            false,
-        )
+    client.submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, queue_empty)
         .expect("packed submission")
 }
 
@@ -2233,8 +2214,7 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
     for sequence in 0..8u64 {
         let mut batch = fixture.big_batch(sequence);
         loop {
-            match client
-                .submit_leased_group(1, vec![batch], &timeline, 2, true, false)
+            match client.submit_leased_group(1, vec![batch], &timeline, 2, true)
                 .expect("packed submission")
             {
                 LeasedSubmit::Submitted(_) => break,
@@ -2360,15 +2340,7 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     let mut released = Vec::new();
     let mut deferred_once = false;
     for sequence in 0..8u64 {
-        match client
-            .submit_leased_group(
-                1,
-                vec![fixture.big_batch(sequence)],
-                &timeline,
-                2,
-                true,
-                false,
-            )
+        match client.submit_leased_group(1, vec![fixture.big_batch(sequence)], &timeline, 2, true)
             .expect("packed submission")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -2390,15 +2362,7 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
                     "the deferred turn decided the rollover"
                 );
                 // A frame of one 32-byte value is small and would still fit.
-                match client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.batch(1000 + sequence)],
-                        &timeline,
-                        2,
-                        true,
-                        false,
-                    )
+                match client.submit_leased_group(1, vec![fixture.batch(1000 + sequence)], &timeline, 2, true)
                     .expect("small packed submission")
                 {
                     LeasedSubmit::Deferred(_) => {
@@ -2458,8 +2422,7 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
                 turns < 64,
                 "the rollover did not settle within bounded turns"
             );
-            match client
-                .submit_leased_group(1, vec![batch], &timeline, 2, false, false)
+            match client.submit_leased_group(1, vec![batch], &timeline, 2, false)
                 .expect("packed submission")
             {
                 LeasedSubmit::Submitted(_) => break,

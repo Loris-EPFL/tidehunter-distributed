@@ -86,14 +86,10 @@ fn spec(database: [u8; 16]) -> DatabaseProvisionSpec {
 }
 
 fn open_fixture(temp: &Path, max_databases: usize) -> Arc<OwnerHost> {
-    try_open_fixture(temp, max_databases, None).unwrap()
+    try_open_fixture(temp, max_databases).unwrap()
 }
 
-fn try_open_fixture(
-    temp: &Path,
-    max_databases: usize,
-    events: Option<crate::distributed::r1_events::R1EventConfig>,
-) -> Result<Arc<OwnerHost>, TcpError> {
+fn try_open_fixture(temp: &Path, max_databases: usize) -> Result<Arc<OwnerHost>, TcpError> {
     let root = temp.join("owner");
     let configfs = temp.join("configfs");
     for name in ["hosts", "ports", "subsystems"] {
@@ -102,7 +98,6 @@ fn try_open_fixture(
     OwnerHost::open_inner(
         host_config(&root, max_databases),
         metrics(),
-        events,
         Some(configfs),
     )
 }
@@ -654,7 +649,7 @@ fn ready_owner_refuses_missing_inventory_or_target_marker() {
         } else {
             fs::remove_file(&path).unwrap();
         }
-        let error = try_open_fixture(temp.path(), 1, None)
+        let error = try_open_fixture(temp.path(), 1)
             .err()
             .expect("Ready state must not be recreated");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{label}: {error}");
@@ -812,69 +807,6 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
         1
     );
     served.crash();
-}
-
-#[test]
-fn owner_events_are_separate_at_provision_restart_drop_and_shutdown() {
-    use crate::distributed::r1_events::{R1EventConfig, SCHEMA_VERSION};
-
-    let temp = tempdir::TempDir::new("host-r1-events").unwrap();
-    let config = R1EventConfig {
-        case_output: temp.path().join("evidence"),
-        run_id: "run".into(),
-        case_id: "case".into(),
-        tier: "native".into(),
-        policy: "r1".into(),
-        retention_sha256: "0".repeat(64),
-        max_events: 16,
-        max_payload_bytes: 1024,
-        queue: 4,
-    };
-    let streams = config.case_output.join("capacity/r1-events/owner_O0");
-    let open = || Served::serve(try_open_fixture(temp.path(), 2, Some(config.clone())).unwrap());
-    let mut served = open();
-    let mut client = served.client();
-    client.provision(database(1), &spec(database(1))).unwrap();
-    client.provision(database(2), &spec(database(2))).unwrap();
-    assert_eq!(fs::read_dir(&streams).unwrap().count(), 2);
-    client.drop_database(database(1), COORDINATOR, 0).unwrap();
-    assert_eq!(
-        fs::read_dir(&streams)
-            .unwrap()
-            .filter(|entry| { entry.as_ref().unwrap().path().extension().unwrap() == "jsonl" })
-            .count(),
-        1
-    );
-    served.stop_serving();
-    served.host.finish_r1_events().unwrap();
-    drop(served);
-
-    let mut served = open();
-    assert_eq!(served.host.databases(), vec![database(2)]);
-    served.stop_serving();
-    served.host.finish_r1_events().unwrap();
-    let mut databases = Vec::new();
-    for entry in fs::read_dir(streams).unwrap() {
-        let path = entry.unwrap().path();
-        assert_eq!(path.extension().unwrap(), "jsonl");
-        let stream = fs::read_to_string(path).unwrap();
-        let header: serde_json::Value =
-            serde_json::from_str(stream.lines().next().unwrap()).unwrap();
-        let terminal: serde_json::Value =
-            serde_json::from_str(stream.lines().last().unwrap()).unwrap();
-        assert_eq!(header["schema_version"], SCHEMA_VERSION);
-        assert_eq!(terminal["terminal"]["complete"], true);
-        databases.push(header["database_id"].as_str().unwrap().to_owned());
-    }
-    databases.sort_unstable();
-    assert_eq!(
-        databases,
-        [
-            identity::database_hex(&database(1)),
-            identity::database_hex(&database(2)),
-            identity::database_hex(&database(2))
-        ]
-    );
 }
 
 #[test]

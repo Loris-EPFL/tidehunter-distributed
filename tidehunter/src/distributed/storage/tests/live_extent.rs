@@ -274,35 +274,6 @@ fn cold_frontiers(log: &PartitionLog) -> (u64, u64, u64, u64, usize) {
 }
 
 #[test]
-fn owner_events_trace_preparation_in_order() {
-    use crate::distributed::owner_events::{self, OwnerEventKind::*};
-    let _capture = owner_events::OWNER_EVENTS_TEST_LOCK.lock();
-    owner_events::enable(65_536);
-    let (temp, config, log) = fixture_in_partition(u32::MAX - 1);
-    owner_events::drain_json(&temp.path().join("prior-owner-events.json")).unwrap();
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
-    log.lease_live_extent(authority(&config)).unwrap();
-    let (before, dropped) = owner_events::snapshot();
-    assert_eq!(dropped, 0);
-    let before = before.len();
-    assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
-    let (events, dropped) = owner_events::snapshot();
-    assert_eq!(dropped, 0);
-    let actual: Vec<_> = events[before..]
-        .iter()
-        .filter(|event| event.partition == config.partition)
-        .map(|event| (event.kind, event.a, event.b))
-        .collect();
-    let expected = [
-        (PrepareEnsureStart, 1),
-        (PrepareEnsureEnd, 1),
-        (PreparePublished, 1),
-    ]
-    .map(|(kind, a)| (kind, a, 0));
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     let (_temp, config, log, current) = prepared_boundary();
     let end = log.appended_frontier();
@@ -871,15 +842,15 @@ fn a_repeated_plain_lease_never_grants_a_second_extent() {
     let (_temp, config, log) = fixture();
     let position = || log.state.lock().writer.as_ref().unwrap().position();
     let request = [7; 16];
-    let (first, _, granted) = log
+    let idle_position = position();
+    let (first, _) = log
         .lease_live_extent_or_repeated(authority(&config), request)
         .unwrap();
-    assert!(granted);
     let granted_position = position();
-    let (repeat, _, granted) = log
+    assert!(granted_position > idle_position);
+    let (repeat, _) = log
         .lease_live_extent_or_repeated(authority(&config), request)
         .unwrap();
-    assert!(!granted);
     assert_eq!(repeat, first);
     assert_eq!(position(), granted_position);
     assert!(matches!(

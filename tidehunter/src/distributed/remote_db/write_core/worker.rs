@@ -107,8 +107,6 @@ impl ClientWorker {
     ) -> std::io::Result<Self> {
         let WorkerDiagnostics {
             timeout,
-            write_profile_limit,
-            write_profile,
             write_timeline,
             first_failure,
             partition,
@@ -160,12 +158,6 @@ impl ClientWorker {
                     allocation_generation,
                     allocation_capacity,
                 );
-                let mut write_profile_limit = write_profile_limit;
-                let mut profile_enabled = false;
-                let mut profile_requests = 0usize;
-                // The configured limit arms the profile before the first frame;
-                // ArmProfile replaces that attempt.
-                let mut profile_attempted = false;
                 let mut queued = VecDeque::new();
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
@@ -199,9 +191,7 @@ impl ClientWorker {
                                     Some(&write_timeline),
                                 )
                             }
-                            WorkerItem::Control(Command::ArmProfile(..))
-                            | WorkerItem::Control(Command::OwnerTimelineArm(..))
-                            | WorkerItem::Control(Command::FinishProfile(_)) => {
+                            WorkerItem::Control(Command::OwnerTimelineArm(..)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
                             }
                             // A save's drain needs only the reservations this
@@ -376,9 +366,6 @@ impl ClientWorker {
                         let mut submitted_frame = false;
                         if deferred.is_none()
                             && client.leased_flights_in_flight() < client.leased_write_window()
-                            // A sampled profile stops dispatch at its limit until
-                            // the capture below has closed it.
-                            && (!profile_enabled || profile_requests < write_profile_limit)
                             && let Some(WorkerItem::Append(batches, _)) = queued.front()
                         {
                             let epoch = batches[0].version().epoch;
@@ -390,29 +377,6 @@ impl ClientWorker {
                                 // re-drain below and before any submission, which
                                 // is the window that re-drain exists for.
                                 action();
-                            }
-                            if write_profile_limit > 0 && !profile_attempted {
-                                profile_attempted = true;
-                                if let Err(error) = settle_leased_for_control(
-                                    &mut client,
-                                    &mut released,
-                                    &write_timeline,
-                                ) {
-                                    client.record_live_write_error();
-                                    record_first_failure(
-                                        &first_failure,
-                                        Some(partition),
-                                        first_unresolved_leased(&client, None),
-                                        "leased_profile",
-                                        &error,
-                                    );
-                                    failure.store(true, std::sync::atomic::Ordering::Release);
-                                    break;
-                                }
-                                match client.connection_profile(true, false) {
-                                    Ok(_) => profile_enabled = true,
-                                    Err(_) => record_write_profile_error(&write_profile, true),
-                                }
                             }
                             if policy.leased_submit_redrain
                                 && !crate::distributed::storage::baseline_write_path()
@@ -578,12 +542,6 @@ impl ClientWorker {
                                     }
                                 }
                                 let first = members[0].0;
-                                // The cohort token of every put in this frame
-                                // rides its group completion, so a merge cannot
-                                // lose it.
-                                let sampled = members
-                                    .iter()
-                                    .any(|(_, _, completion)| completion.sampled());
                                 // READY entries before the first ordered control.
                                 let left = write_core::worker_group::ready_left(
                                     &worker_queue,
@@ -599,7 +557,6 @@ impl ClientWorker {
                                     &write_timeline,
                                     partition,
                                     queued.is_empty(),
-                                    sampled,
                                 ) {
                                     Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
                                         record_lease_reservations(
@@ -609,12 +566,6 @@ impl ClientWorker {
                                         );
                                         if let Some(counters) = client.live_counters() {
                                             counters.record_submit_ready_left(left, frame_full);
-                                        }
-                                        // One sampled request per frame, as one owner
-                                        // append request was before R3.
-                                        if profile_enabled {
-                                            profile_requests += 1;
-                                            write_profile.lock().sampled_requests += 1;
                                         }
                                         // The frame's caller handles live in its
                                         // slot from here until the release walk
@@ -861,16 +812,12 @@ impl ClientWorker {
                         continue;
                     }
                     if let Some((epoch, batches, mut members)) = deferred.take() {
-                        let sampled = members
-                            .iter()
-                            .any(|(_, _, completion)| completion.sampled());
                         match client.submit_leased_group(
                             epoch,
                             batches,
                             &write_timeline,
                             partition,
                             queued.is_empty(),
-                            sampled,
                         ) {
                             Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
                                 record_lease_reservations(
@@ -880,10 +827,6 @@ impl ClientWorker {
                                 );
                                 if let Some(counters) = client.live_counters() {
                                     counters.record_deferred_submit();
-                                }
-                                if profile_enabled {
-                                    profile_requests += 1;
-                                    write_profile.lock().sampled_requests += 1;
                                 }
                                 if let Err(error) = client.attach_leased_members(id, &mut members) {
                                     let message = error.to_string();
@@ -972,10 +915,8 @@ impl ClientWorker {
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
                                     unsent.push(batches);
                                 }
-                                WorkerItem::Control(Command::ArmProfile(_, reply))
-                                | WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
-                                | WorkerItem::Control(Command::Seal(_, reply))
-                                | WorkerItem::Control(Command::FinishProfile(reply)) => {
+                                WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
+                                | WorkerItem::Control(Command::Seal(_, reply)) => {
                                     let _ = reply.send(Err(LocalDbError::new(&message)));
                                 }
                                 WorkerItem::Control(Command::Control(_)) => {}
@@ -990,7 +931,7 @@ impl ClientWorker {
                         break;
                     }
                     // Acquire observes an authority failure in this pass before
-                    // profile control, queued commands or close.
+                    // queued commands or close.
                     if client.live_nvme_configured()
                         && failure.load(std::sync::atomic::Ordering::Acquire)
                     {
@@ -998,36 +939,9 @@ impl ClientWorker {
                         break;
                     }
 
-                    if profile_enabled && profile_requests >= write_profile_limit {
-                        // The capture is a control exchange: settle the sampled
-                        // frames and their adoption first, as for FinishProfile.
-                        if let Err(error) =
-                            settle_leased_for_control(&mut client, &mut released, &write_timeline)
-                        {
-                            client.record_live_write_error();
-                            record_first_failure(
-                                &first_failure,
-                                Some(partition),
-                                first_unresolved_leased(&client, None),
-                                "leased_profile",
-                                &error,
-                            );
-                            failure.store(true, std::sync::atomic::Ordering::Release);
-                            break;
-                        }
-                        match client.connection_profile(false, false) {
-                            Ok(profile) => capture_write_profile(&write_profile, profile),
-                            Err(_) => record_write_profile_error(&write_profile, false),
-                        }
-                        profile_enabled = false;
-                        progressed = true;
-                    }
-
                     match queued.front() {
                         Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
                         | Some(WorkerItem::Control(Command::Seal(_, _)))
-                        | Some(WorkerItem::Control(Command::ArmProfile(_, _)))
-                        | Some(WorkerItem::Control(Command::FinishProfile(_)))
                         | Some(WorkerItem::Control(Command::DrainTo(..)))
                         | Some(WorkerItem::Control(Command::Control(_))) => {
                             if let Some(command) = queued.front()
@@ -1065,40 +979,6 @@ impl ClientWorker {
                                 Command::Seal(epoch, reply) => {
                                     let _ = reply
                                         .send(client.seal(epoch).map_err(LocalDbError::component));
-                                }
-                                Command::ArmProfile(limit, reply) => {
-                                    write_profile_limit = limit;
-                                    profile_requests = 0;
-                                    profile_attempted = limit != 0;
-                                    let enabled = limit != 0;
-                                    let result = client
-                                        .connection_profile(enabled, true)
-                                        .map(|_| profile_enabled = enabled)
-                                        .map_err(LocalDbError::component);
-                                    if result.is_err() {
-                                        record_write_profile_error(&write_profile, true);
-                                        profile_enabled = false;
-                                    }
-                                    let _ = reply.send(result);
-                                }
-                                Command::FinishProfile(reply) => {
-                                    let result = if profile_enabled {
-                                        match client.connection_profile(false, false) {
-                                            Ok(profile) => {
-                                                capture_write_profile(&write_profile, profile);
-                                                profile_enabled = false;
-                                                Ok(())
-                                            }
-                                            Err(error) => {
-                                                record_write_profile_error(&write_profile, false);
-                                                profile_enabled = false;
-                                                Err(LocalDbError::component(error))
-                                            }
-                                        }
-                                    } else {
-                                        Ok(())
-                                    };
-                                    let _ = reply.send(result);
                                 }
                                 Command::QueueReady => {}
                             }
@@ -1193,14 +1073,6 @@ impl ClientWorker {
                         // Release publishes drain failure without returning DMA.
                         failure.store(true, std::sync::atomic::Ordering::Release);
                         completion.failed(partition, &[], LocalDbError::new(error.to_string()));
-                    }
-                }
-                // Acquire keeps profile control off a failed authority.
-                if profile_enabled && !failure.load(std::sync::atomic::Ordering::Acquire) {
-                    let mut client = worker_client.lock();
-                    match client.connection_profile(false, false) {
-                        Ok(profile) => capture_write_profile(&write_profile, profile),
-                        Err(_) => record_write_profile_error(&write_profile, false),
                     }
                 }
             })?;
