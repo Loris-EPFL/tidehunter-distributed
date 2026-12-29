@@ -356,41 +356,28 @@ impl NodeInventory {
             );
             items.push((name, live_file(segment)));
         }
-        let reused = inventory.released(|| target.reuse_archive_shard(&nqn, &items));
-        match reused {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                let exported =
-                    inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
-                if let Err(error) = exported {
-                    if let Err(cleanup) =
-                        inventory.released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
-                    {
-                        return Err(TcpError::new(format!(
-                            "archive staging export failed: {error}; cleanup failed: {cleanup}"
-                        )));
-                    }
-                    return Err(TcpError::component(error));
-                }
-            }
+        let export = match inventory.released(|| target.reuse_archive_shard(&nqn, &items)) {
+            Ok(reused) => reused.is_none(),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 inventory
                     .released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                     .map_err(TcpError::component)?;
-                let exported =
-                    inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
-                if let Err(error) = exported {
-                    if let Err(cleanup) =
-                        inventory.released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
-                    {
-                        return Err(TcpError::new(format!(
-                            "archive staging export failed: {error}; cleanup failed: {cleanup}"
-                        )));
-                    }
-                    return Err(TcpError::component(error));
-                }
+                true
             }
             Err(error) => return Err(TcpError::component(error)),
+        };
+        if export
+            && let Err(error) =
+                inventory.released(|| target.export_archive_shard_staged(&nqn, &items))
+        {
+            if let Err(cleanup) =
+                inventory.released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
+            {
+                return Err(TcpError::new(format!(
+                    "archive staging export failed: {error}; cleanup failed: {cleanup}"
+                )));
+            }
+            return Err(TcpError::component(error));
         }
         inventory
             .released(|| target.unpublish_subsystems(std::slice::from_ref(&nqn)))
