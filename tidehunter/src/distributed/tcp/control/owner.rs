@@ -369,54 +369,32 @@ impl ControlOwner {
                     fail_queued_flush(&receiver);
                 }
             })?;
-        let mut threads = Vec::with_capacity(CONTROL_WORKERS);
+        // From here a failed spawn drops `owner`, which stops and joins what
+        // has started.
+        let mut owner = Self {
+            shared,
+            threads: Vec::with_capacity(CONTROL_WORKERS),
+            flush_thread: Some(flush_thread),
+            lease_thread: None,
+            _progress: progress,
+            _archive_retirement_wait: archive_retirement_wait,
+        };
         for index in 0..CONTROL_WORKERS {
-            let owner = shared.clone();
-            match thread::Builder::new()
+            let worker = owner.shared.clone();
+            let thread = thread::Builder::new()
                 .name(format!("value-wal-control-{index}"))
-                .spawn(move || run(&owner))
-            {
-                Ok(thread) => threads.push(thread),
-                Err(error) => {
-                    shared.stop_workers();
-                    for thread in threads {
-                        let _ = thread.join();
-                    }
-                    let _ = shared.flush.send(FlushCommand::Stop);
-                    let _ = flush_thread.join();
-                    return Err(TcpError::from(error));
-                }
-            }
+                .spawn(move || run(&worker))?;
+            owner.threads.push(thread);
         }
         // One watchdog per database: it write-protects the epoch whose lease
         // lapsed. It takes no control slot, so a renewal can never wait for it.
-        let lease_thread = {
-            let watchdog = shared.clone();
-            match thread::Builder::new()
+        let watched = owner.shared.clone();
+        owner.lease_thread = Some(
+            thread::Builder::new()
                 .name("coordinator-lease-watch".into())
-                .spawn(move || coordinator_lease::lease_watch(&watchdog.context))
-            {
-                Ok(thread) => thread,
-                Err(error) => {
-                    shared.stop_workers();
-                    for thread in threads {
-                        let _ = thread.join();
-                    }
-                    shared.context.coordinator_lease.stop_waiting();
-                    let _ = shared.flush.send(FlushCommand::Stop);
-                    let _ = flush_thread.join();
-                    return Err(TcpError::from(error));
-                }
-            }
-        };
-        Ok(Self {
-            shared,
-            threads,
-            flush_thread: Some(flush_thread),
-            lease_thread: Some(lease_thread),
-            _progress: progress,
-            _archive_retirement_wait: archive_retirement_wait,
-        })
+                .spawn(move || coordinator_lease::lease_watch(&watched.context))?,
+        );
+        Ok(owner)
     }
 
     /// Select policy before the first append or lease starts a stream frontier.
@@ -538,7 +516,9 @@ impl Drop for ControlOwner {
                 self.shared.context.poison_readers();
             }
         }
-        let _ = self.shared.context.join_archive_revoker();
+        if let Err(error) = self.shared.context.join_archive_revoker() {
+            eprintln!("superseded archive shards are still exported at shutdown: {error}");
+        }
         self.shared.context.join_archive_stager();
         {
             let slots = std::mem::take(&mut *self.shared.preparers.lock());
