@@ -136,23 +136,24 @@ fn only_the_distributed_index_mappings_are_advised_random() {
             ReadType::Mapped,
             "lookups read the mapping either way"
         );
-        // `rr` in `VmFlags` is the kernel's random-read advice.
+        // `rr` in `VmFlags` is the kernel's random-read advice. The mapper
+        // thread maps the next fragment meanwhile and advises it after the
+        // `mmap`, so read again while such a mapping is seen in between.
         let name = dir.path().file_name().unwrap().to_str().unwrap();
-        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-        let flags: Vec<&str> = smaps
-            .split_inclusive('\n')
-            .skip_while(|line| !line.contains(name))
-            .find(|line| line.starts_with("VmFlags:"))
-            .into_iter()
-            .collect();
-        let [flags] = flags[..] else {
-            panic!("no mapping of the index WAL in smaps");
-        };
-        assert_eq!(
-            flags.split_whitespace().any(|flag| flag == "rr"),
-            random,
-            "{flags}"
-        );
+        let deadline = std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
+        loop {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let flags = smaps
+                .split_inclusive('\n')
+                .skip_while(|line| !line.contains(name))
+                .find(|line| line.starts_with("VmFlags:"))
+                .expect("a mapping of the index WAL in smaps");
+            if flags.split_whitespace().any(|flag| flag == "rr") == random {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{flags}");
+            std::thread::yield_now();
+        }
     }
 }
 
