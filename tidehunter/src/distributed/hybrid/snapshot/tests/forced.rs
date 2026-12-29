@@ -7,7 +7,7 @@ fn a_forced_store_defers_when_a_checkpoint_latch_holds_head_below_promotion() {
     let fixture = Fixture::eager("hybrid-snapshot-forced-head-defer");
     fixture.put(4);
     fixture.advance(5);
-    let first = rebuild_control_region(&fixture.table, false, None, &[], &[], |_| Ok(true))
+    let first = rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true))
         .expect("initial cadence pass");
     assert!(first.stored, "the initial cut must store a region");
     assert_eq!(fixture.table.stored_cut(), version(5));
@@ -15,7 +15,7 @@ fn a_forced_store_defers_when_a_checkpoint_latch_holds_head_below_promotion() {
     fixture.cuts.set_published(version(8));
     fixture.cuts.set_applied(version(8));
     let latch = fixture.cuts.pin_cut(version(6));
-    let deferred = rebuild_control_region(&fixture.table, true, Some(version(8)), &[], &[], |_| {
+    let deferred = rebuild_control_region(&fixture.table, Some((version(8), version(8))), &[], &[], |_| {
         Ok(true)
     })
     .expect("a lower held latch must defer the forced pass, not fail it");
@@ -33,7 +33,7 @@ fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
     let mut fixture = Fixture::eager("hybrid-snapshot-drop-cells-forced");
     fixture.put(4);
     fixture.advance(5);
-    let first = rebuild_control_region(&fixture.table, false, None, &[], &[], |_| Ok(true))
+    let first = rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true))
         .expect("initial cadence pass");
     assert!(first.stored, "the initial cut must store a region");
     assert_eq!(fixture.table.stored_cut(), version(5));
@@ -46,7 +46,7 @@ fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
         .table
         .drop_cells(keyspace, cell.clone(), cell.clone(), version(7))
         .expect("drop cells");
-    let deferred = rebuild_control_region(&fixture.table, true, Some(version(6)), &[], &[], |_| {
+    let deferred = rebuild_control_region(&fixture.table, Some((version(6), version(6))), &[], &[], |_| {
         Ok(false)
     })
     .expect("the forced pass defers instead of failing");
@@ -69,7 +69,7 @@ fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
         .table
         .drop_cells(keyspace, cell.clone(), cell, version(7))
         .expect("drop cells");
-    let stored = rebuild_control_region(&fixture.table, true, Some(version(6)), &[], &[], |_| {
+    let stored = rebuild_control_region(&fixture.table, Some((version(6), version(6))), &[], &[], |_| {
         Ok(true)
     })
     .expect("the durable clear must store");
@@ -89,7 +89,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     let mut fixture = Fixture::new("hybrid-snapshot-forced");
     fixture.put(2);
     fixture.advance(3);
-    let first = rebuild_control_region(&fixture.table, true, Some(version(3)), &[], &[], |_| {
+    let first = rebuild_control_region(&fixture.table, Some((version(3), version(3))), &[], &[], |_| {
         Ok(true)
     })
     .expect("first");
@@ -104,7 +104,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     // leaves behind. Its byte age is zero, so only a real force-flush promotes
     // it. Nothing advanced, so the forced store lands at the same cut.
     fixture.put_key(2, 9, 300);
-    let forced = rebuild_control_region(&fixture.table, true, Some(first.cut), &[], &[], |_| {
+    let forced = rebuild_control_region(&fixture.table, Some((first.cut, first.cut)), &[], &[], |_| {
         Ok(true)
     })
     .expect("forced snapshot");
@@ -130,7 +130,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     // A forced pass whose cut did advance is an ordinary store.
     fixture.put(4);
     fixture.advance(5);
-    let advanced = rebuild_control_region(&fixture.table, true, Some(version(5)), &[], &[], |_| {
+    let advanced = rebuild_control_region(&fixture.table, Some((version(5), version(5))), &[], &[], |_| {
         Ok(true)
     })
     .expect("advanced store");
@@ -139,7 +139,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     assert_eq!(advanced.promotion_cut, version(5));
 
     // A frontier above the published waterline is a caller defect.
-    let error = rebuild_control_region(&fixture.table, true, Some(version(9)), &[], &[], |_| {
+    let error = rebuild_control_region(&fixture.table, Some((version(9), version(9))), &[], &[], |_| {
         Ok(true)
     })
     .expect_err("a clamp above the head must fail");
@@ -148,10 +148,6 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
             .to_string()
             .contains("forced promotion cut above the stored target")
     );
-    // A forced pass without a frontier is a caller bug, refused the same way.
-    let error = rebuild_control_region(&fixture.table, true, None, &[], &[], |_| Ok(true))
-        .expect_err("a forced store needs a frontier");
-    assert!(error.to_string().contains("requires a promotion frontier"));
 }
 
 #[test]
@@ -159,7 +155,7 @@ fn a_none_latch_before_the_head_read_defers_a_forced_store() {
     let fixture = Fixture::new("hybrid-snapshot-none-before-head");
     fixture.put(2);
     fixture.advance(3);
-    let baseline = rebuild_control_region(&fixture.table, true, Some(version(3)), &[], &[], |_| {
+    let baseline = rebuild_control_region(&fixture.table, Some((version(3), version(3))), &[], &[], |_| {
         Ok(true)
     })
     .expect("baseline");
@@ -168,7 +164,7 @@ fn a_none_latch_before_the_head_read_defers_a_forced_store() {
     fixture.put(4);
     fixture.advance(5);
     let latch = fixture.cuts.pin_cut(<BatchVersion as IndexCut>::NONE);
-    let deferred = rebuild_control_region(&fixture.table, true, Some(version(5)), &[], &[], |_| {
+    let deferred = rebuild_control_region(&fixture.table, Some((version(5), version(5))), &[], &[], |_| {
         Ok(true)
     })
     .expect("a NONE latch defers the forced store");
@@ -179,7 +175,7 @@ fn a_none_latch_before_the_head_read_defers_a_forced_store() {
         "the previous region stays authoritative"
     );
     drop(latch);
-    let retry = rebuild_control_region(&fixture.table, true, Some(version(5)), &[], &[], |_| {
+    let retry = rebuild_control_region(&fixture.table, Some((version(5), version(5))), &[], &[], |_| {
         Ok(true)
     })
     .expect("the next pass stores");
@@ -192,7 +188,7 @@ fn a_none_latch_between_the_head_read_and_flush_defers_a_forced_store() {
     let fixture = Fixture::new("hybrid-snapshot-none-after-head");
     fixture.put(2);
     fixture.advance(3);
-    let baseline = rebuild_control_region(&fixture.table, true, Some(version(3)), &[], &[], |_| {
+    let baseline = rebuild_control_region(&fixture.table, Some((version(3), version(3))), &[], &[], |_| {
         Ok(true)
     })
     .expect("baseline");
@@ -206,7 +202,7 @@ fn a_none_latch_between_the_head_read_and_flush_defers_a_forced_store() {
     let (entered, resume) = fixture.table.pause_next_pass();
     std::thread::scope(|scope| {
         let pass = scope.spawn(|| {
-            rebuild_control_region(&fixture.table, true, Some(version(5)), &[], &[], |_| {
+            rebuild_control_region(&fixture.table, Some((version(5), version(5))), &[], &[], |_| {
                 Ok(true)
             })
         });
@@ -227,7 +223,7 @@ fn a_none_latch_between_the_head_read_and_flush_defers_a_forced_store() {
         );
         drop(latch);
     });
-    let retry = rebuild_control_region(&fixture.table, true, Some(version(5)), &[], &[], |_| {
+    let retry = rebuild_control_region(&fixture.table, Some((version(5), version(5))), &[], &[], |_| {
         Ok(true)
     })
     .expect("the next pass stores");

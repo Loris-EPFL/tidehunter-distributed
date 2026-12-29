@@ -71,7 +71,7 @@ fn the_native_shard_threshold_controls_the_promoted_cell_and_no_key_is_lost() {
         }
         fixture.advance(41);
         let first =
-            rebuild_control_region(&fixture.table, true, Some(version(41)), &[], &[], |_| {
+            rebuild_control_region(&fixture.table, Some((version(41), version(41))), &[], &[], |_| {
                 Ok(true)
             })
             .expect("first promotion");
@@ -101,7 +101,7 @@ fn the_native_shard_threshold_controls_the_promoted_cell_and_no_key_is_lost() {
             fixture.put_key(seed, seed as u8, offset(seed));
         }
         fixture.advance(56);
-        rebuild_control_region(&fixture.table, true, Some(version(56)), &[], &[], |_| {
+        rebuild_control_region(&fixture.table, Some((version(56), version(56))), &[], &[], |_| {
             Ok(true)
         })
         .expect("re-promotion");
@@ -135,7 +135,7 @@ fn stored_replay_from_matches_the_serving_rows_and_starts_a_new_generation_at_ze
     }
     fixture.put(3);
     fixture.advance(4);
-    let pass = rebuild_control_region(&fixture.table, false, None, &[], &[], |_| Ok(true))
+    let pass = rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true))
         .expect("cadence pass");
     assert!(pass.stored, "the first store writes a region");
     assert_eq!(
@@ -214,7 +214,7 @@ fn reopened_value_byte_seed_does_not_trigger_the_cadence() {
     fixture.cuts.add_bytes(1 << 20);
     fixture.put(3);
     fixture.advance(4);
-    let pass = rebuild_control_region(&fixture.table, false, None, &[], &[], |_| Ok(true))
+    let pass = rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true))
         .expect("first store");
     assert!(pass.stored, "the first store writes a region");
     assert!(
