@@ -121,11 +121,6 @@ impl InlineGate {
                         let full = bytes >= INLINE_BYTES;
                         let counter = if full { &PROVEN_16K } else { &BELOW_16K };
                         counter.fetch_add(1, Ordering::Relaxed);
-                        eprintln!(
-                            "nvmeof {nqn}: in-capsule writes of {bytes} bytes proven \
-                             (16 KiB: {})",
-                            if full { "yes" } else { "no" }
-                        );
                         *proof = Proof::Held { capped };
                         capped
                     }

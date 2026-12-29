@@ -229,11 +229,6 @@ impl LiveIo {
                 self.stats.errors += 1;
                 if write && !req.flush {
                     if result < 0 {
-                        eprintln!(
-                            "live namespace write CQE failed: errno={}, error={}",
-                            -result,
-                            io::Error::from_raw_os_error(-result)
-                        );
                         self.stats.failed_write_ops += 1;
                     } else if usize::try_from(result).is_ok_and(|n| n < buffer.len) {
                         self.stats.short_write_ops += 1;
@@ -382,8 +377,10 @@ impl LiveIo {
         let mut completed = Vec::new();
         while !self.operations.is_empty() {
             completed.extend(self.progress()?);
-            if !self.operations.is_empty() {
-                std::thread::sleep(Duration::from_micros(50));
+            // Sleep until the next CQE. A failed enter returns at once, so
+            // pause then instead of spinning until the drain bound.
+            if !self.operations.is_empty() && self.wait(Duration::from_millis(10)).is_err() {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         Ok(completed)
