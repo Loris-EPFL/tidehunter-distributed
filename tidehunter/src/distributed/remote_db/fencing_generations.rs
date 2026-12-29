@@ -190,6 +190,14 @@ pub(super) fn mark_served(
     }
 }
 
+/// Undo [`reserve`] of `generation`, which no owner accepted from this open.
+pub(super) fn give_back(manifest: &mut AuthorityManifest, generation: u64) {
+    manifest
+        .generations
+        .retain(|entry| entry.generation != generation);
+    manifest.next_generation = generation;
+}
+
 /// Generations below `current` that may have served, ascending: the retained
 /// ones. A reservation that never served gets no recovery entry.
 pub(super) fn served_below(manifest: &AuthorityManifest, current: u64) -> Vec<u64> {

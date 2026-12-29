@@ -12,6 +12,7 @@ use super::super::super::pipeline_tests::Fixture;
 use super::super::super::write_core::write::owner_pin::on_owner;
 use super::super::super::{RemoteDatabase, authority_lifecycle};
 use super::{Proxy, put, wait_until};
+use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
@@ -83,11 +84,25 @@ fn highest_fenced(fixture: &Fixture, node: usize, address: &str) -> u64 {
         .highest_fenced_generation
 }
 
+/// What the original does between the copy's reservation and the copy's fence.
+#[derive(Clone, Copy, PartialEq)]
+enum Original {
+    Serves,
+    ServesAndCloses,
+}
+
+/// How the serving original stops before it opens again.
+#[derive(Clone, Copy)]
+enum Stop {
+    Clean,
+    Crash,
+}
+
 /// The copy checks the owners and reserves; then the original opens and serves;
-/// only then does the copy fence. It is refused, and the original keeps every
-/// confirmed write.
-#[test]
-fn a_copy_opened_at_the_same_time_is_refused_and_the_original_keeps_writing() {
+/// only then does the copy fence. It is refused, and so is every later open of
+/// it, before it can take the database: the original keeps every confirmed
+/// write and opens again.
+fn a_refused_copy_never_harms_the_original(original_does: Original, stop: Stop) {
     let fixture = fixture("holder-copy", 2);
     let original = fixture.temp.path().join("authority");
     let copy = fixture.temp.path().join("authority-copy");
@@ -104,7 +119,13 @@ fn a_copy_opened_at_the_same_time_is_refused_and_the_original_keeps_writing() {
     hooks.on_reservation = Some(Box::new(move || {
         let db = RemoteDatabase::open_local_live_fixture(&path, &shape, config.clone())
             .expect("the original opens");
-        on_owner(0, || db.write_batch(vec![put(10, 2)])).expect("a confirmed write");
+        for owner in 0..2 {
+            on_owner(owner, || db.write_batch(vec![put(10 + owner, 2)]))
+                .expect("a confirmed write");
+        }
+        if original_does == Original::ServesAndCloses {
+            db.shutdown().expect("a clean close");
+        }
         opened.send(db).expect("the test listens");
     }));
     let error = RemoteDatabase::open_inner_with(
@@ -115,22 +136,63 @@ fn a_copy_opened_at_the_same_time_is_refused_and_the_original_keeps_writing() {
         hooks,
     )
     .map(drop)
-    .expect_err("a copy must not open the generation the original holds");
-    assert!(error.to_string().contains(ELSEWHERE), "{error}");
+    .expect_err("a copy must not take the generation of the original");
+    let refusal = match original_does {
+        Original::Serves => ELSEWHERE,
+        Original::ServesAndCloses => "already fenced or sealed",
+    };
+    assert!(error.to_string().contains(refusal), "{error}");
 
     let db = original_db.recv().expect("the original opened");
-    for owner in 0..2 {
-        on_owner(owner, || db.write_batch(vec![put(11 + owner, 3)]))
-            .expect("the original still writes after the refused copy");
+    for _ in 0..3 {
+        let error =
+            RemoteDatabase::open_local_live_fixture(&copy, &fixture.shape, fixture.config.clone())
+                .map(drop)
+                .expect_err("the copy started again is behind the owners");
+        assert!(
+            error
+                .to_string()
+                .contains("exceeds the allocated generation"),
+            "{error}"
+        );
     }
-    db.shutdown().expect("a clean close");
+    if original_does == Original::Serves {
+        for owner in 0..2 {
+            on_owner(owner, || db.write_batch(vec![put(12 + owner, 3)]))
+                .expect("the original still writes");
+        }
+        match stop {
+            Stop::Clean => db.shutdown().expect("a clean close"),
+            Stop::Crash => db.poison(&LocalDbError::new("injected crash")),
+        }
+    }
     drop(db);
     let mut reopened =
         RemoteDatabase::open_local_live_fixture(&original, &fixture.shape, fixture.config.clone())
             .expect("the original reopens");
-    for (key, expected) in [(0, 1), (1, 1), (10, 2), (11, 3), (12, 3)] {
+    for (key, expected) in [(0, 1), (1, 1), (10, 2), (11, 2)] {
         assert_eq!(value(&mut reopened, key), Some(expected), "key {key}");
     }
+    if original_does == Original::Serves {
+        for key in [12, 13] {
+            assert_eq!(value(&mut reopened, key), Some(3), "key {key}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_copy_leaves_the_original_writing_and_closing() {
+    a_refused_copy_never_harms_the_original(Original::Serves, Stop::Clean);
+}
+
+#[test]
+fn a_refused_copy_leaves_the_original_writing_and_crashing() {
+    a_refused_copy_never_harms_the_original(Original::Serves, Stop::Crash);
+}
+
+#[test]
+fn a_copy_that_fences_after_the_original_closed_never_harms_it() {
+    a_refused_copy_never_harms_the_original(Original::ServesAndCloses, Stop::Clean);
 }
 
 /// Each copy fences one owner first. Both opens are refused by the other owner,

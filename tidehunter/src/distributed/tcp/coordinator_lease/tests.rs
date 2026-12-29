@@ -81,7 +81,7 @@ fn a_fence_by_another_holder_is_refused_and_a_repeated_one_changes_nothing() {
     let error = cell
         .check_holder(3, HOLDER_B)
         .expect_err("a copy of the directory must not fence the same epoch");
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     assert!(
         error
             .to_string()

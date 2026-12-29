@@ -113,7 +113,8 @@ impl CoordinatorLeaseCell {
     }
 
     /// Refuse a fence of the active `epoch` by another holder than the one
-    /// that fenced it. A fence of any other epoch is judged by the inventory.
+    /// that fenced it, with `AlreadyExists`: another open took the generation.
+    /// A fence of any other epoch is judged by the inventory.
     ///
     /// The caller holds the gates that serialize fences until it has activated
     /// the epoch.
@@ -121,7 +122,7 @@ impl CoordinatorLeaseCell {
         let state = self.state.lock();
         if epoch == state.active_epoch && state.holder.is_some_and(|other| other != holder) {
             return Err(TcpError::with_kind(
-                std::io::ErrorKind::PermissionDenied,
+                std::io::ErrorKind::AlreadyExists,
                 format!(
                     "this database is open elsewhere, from a copy of its directory \
                      (fencing generation {epoch} is held by another open)"

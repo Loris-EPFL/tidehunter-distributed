@@ -106,9 +106,13 @@ impl NodeInventory {
             return inventory.status();
         }
         if epoch == 0 || epoch <= highest {
-            return Err(TcpError::new(format!(
-                "fencing generation {epoch} already fenced or sealed (owner high-water {highest})"
-            )));
+            // `AlreadyExists` says another open took the generation.
+            return Err(TcpError::with_kind(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "fencing generation {epoch} already fenced or sealed (owner high-water {highest})"
+                ),
+            ));
         }
         let target = live_target(inventory, slot)?;
         let live = target.is_some();

@@ -60,8 +60,8 @@ pub(super) fn reserve_and_fence(
     // Normal opens fence all endpoints concurrently, after the inactive durable
     // reservation.
     let fence_count = hooks.fence_count(clients.len());
-    let manifest = &*manifest;
-    let fenced = endpoint_map(&mut clients[..fence_count], |node, client| {
+    let owners = &*manifest;
+    let answers = endpoint_map(&mut clients[..fence_count], |node, client| {
         let partition = config.endpoints[node].partition;
         let starts = region
             .iter()
@@ -76,9 +76,16 @@ pub(super) fn reserve_and_fence(
             })
             .collect();
         hooks.before_fence(client, epoch, holder);
-        let status = client
-            .fence_or_repeat(epoch, holder, starts)
-            .map_err(|error| LocalDbError::with_kind(error.kind(), format!("fence: {error}")))?;
+        let status = match client.fence_or_repeat(epoch, holder, starts) {
+            Ok(status) => status,
+            Err(error) => {
+                let taken = error.kind() == std::io::ErrorKind::AlreadyExists;
+                let error = LocalDbError::with_kind(error.kind(), format!("fence: {error}"));
+                // A generation another open took is an answer, so that every
+                // owner is heard; any other failure ends the open.
+                return if taken { Ok(Err(error)) } else { Err(error) };
+            }
+        };
         if !status.healthy
             || status.active_epoch != Some(epoch)
             || status.highest_fenced_generation != epoch
@@ -94,7 +101,7 @@ pub(super) fn reserve_and_fence(
                 LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
             })?;
         let (history, unused) =
-            fencing_generations::owner_history(partition, &entries, manifest, epoch)?;
+            fencing_generations::owner_history(partition, &entries, owners, epoch)?;
         // The tail of each retained older stream is what its owner reports;
         // nothing is derived from replay (see `seed_positions`).
         let tails: Vec<OwnerTail> = entries
@@ -120,8 +127,17 @@ pub(super) fn reserve_and_fence(
                 .map_err(LocalDbError::component)?,
         });
         let report = status.fence_prepare.clone();
-        Ok((history, unused, tails, (report, status)))
+        Ok(Ok((history, unused, tails, (report, status))))
     })?;
+    if answers.len() == config.endpoints.len() && answers.iter().all(Result::is_err) {
+        // Another open holds the generation on every owner: this open changed
+        // nothing there. Without its reservation this directory stays behind
+        // the owners, so a later open of it is refused before it fences and
+        // takes the database from the open that serves.
+        fencing_generations::give_back(manifest, epoch);
+        persist_manifest(path, manifest, CoordinatorIoCategory::Open)?;
+    }
+    let fenced = answers.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut histories = Vec::with_capacity(fenced.len());
     let mut unused_generations = Vec::with_capacity(fenced.len());
     let mut owner_tails = Vec::new();
