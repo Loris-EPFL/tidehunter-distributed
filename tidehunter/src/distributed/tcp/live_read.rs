@@ -93,8 +93,7 @@ pub(crate) fn record_read_io_delta(
 /// unreleased owner pins.
 ///
 /// Every mutation runs on the owner's control actor. A read only loads the
-/// published slot snapshot; this cache never creates a lane ring or a lane
-/// worker.
+/// published slot snapshot.
 pub(crate) struct LiveReadCache {
     grants: Vec<Grant>,
     files: HashMap<(u64, usize), Arc<FileSlot>>,
@@ -142,8 +141,7 @@ impl LiveReadCache {
         self.owner_pins = pins;
     }
 
-    /// Build the owner-wide control cache for direct reads. It publishes
-    /// immutable grant snapshots and never creates a lane ring.
+    /// The empty cache of one owner's control actor.
     pub(crate) fn for_control() -> Self {
         Self {
             grants: Vec::with_capacity(LIVE_READ_CACHE_CAPACITY),
@@ -258,13 +256,7 @@ impl LiveReadCache {
         self.grants[index].broken = true;
     }
 
-    /// The cached grant that serves `position` under the current authority. A
-    /// grant opened under an older authority is never reused: its owner pin
-    /// belongs to a generation this database no longer serves.
-    ///
-    /// Lookup is direct through `grant_lookup`. The linear fallback is only
-    /// for unit fixtures that push grants into `grants` themselves; every
-    /// production mutation keeps the map in step.
+    /// Whether the slot of a grant has a namespace attached.
     fn slot_attached(&self, grant_index: usize, slot_index: usize) -> bool {
         let Some(grant) = self.grants.get(grant_index) else {
             return false;
@@ -289,7 +281,7 @@ impl LiveReadCache {
 
     /// The direct file slot for one position, if its grant and namespace are
     /// attached and the slot is not retiring.
-    pub(crate) fn direct_file(&self, position: &PhysicalValueAddress) -> Option<Arc<FileSlot>> {
+    fn direct_file(&self, position: &PhysicalValueAddress) -> Option<Arc<FileSlot>> {
         let (grant_index, slot_index) = self.find_grant(position)?;
         let grant = self.grants.get(grant_index)?;
         let file = self.files.get(&(grant.id, slot_index))?.clone();
@@ -349,6 +341,9 @@ impl LiveReadCache {
         })
     }
 
+    /// The grant and slot index serving `position` under the current authority.
+    /// A grant opened under an older authority is never reused: its owner pin
+    /// belongs to a generation this database no longer serves.
     fn find_grant(&self, position: &PhysicalValueAddress) -> Option<(usize, usize)> {
         let authority = self.authority();
         let session = self.client_session;
@@ -389,8 +384,9 @@ impl LiveReadCache {
                 }
             }
         }
-        // A cache built without an authority handle or a client session (unit
-        // tests) accepts every grant; production sets both at lane build.
+        // Unit fixtures push grants without the lookup maps: search them all.
+        // A cache without an authority handle or a client session accepts every
+        // grant.
         self.grants.iter().enumerate().find_map(|(index, grant)| {
             if !self.grant_usable(grant, authority, session) || !grant.scope.covers(position) {
                 return None;
@@ -415,7 +411,8 @@ mod retire;
 
 use grant::*;
 pub(crate) use grant::{FileSlot, WalFileOffsets};
-pub(crate) use pins::{OWNER_PIN_CAPACITY, OwnerPins, PinAcquire, PinKey, PinLease, PinLocation};
+pub(crate) use pins::{OWNER_PIN_CAPACITY, OwnerPins};
+use pins::{PinAcquire, PinKey, PinLease, PinLocation};
 
 #[cfg(test)]
 pub(crate) mod tests;

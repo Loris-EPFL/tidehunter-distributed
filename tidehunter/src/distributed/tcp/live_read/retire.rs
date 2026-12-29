@@ -39,7 +39,6 @@ impl LiveReadCache {
         }
     }
 
-    /// Whether this grant holds no I/O, so it can be retired or made room for.
     /// Whether any direct reader holds or is retiring a file slot of this
     /// grant. A grant with an active direct read cannot be retired or evicted.
     fn direct_grant_busy(&self, index: usize) -> bool {
@@ -51,9 +50,8 @@ impl LiveReadCache {
         })
     }
 
-    /// Whether a cached grant can be evicted for capacity: no legacy request
-    /// outstanding and no active direct file slot. A broken idle grant is a
-    /// preferred eviction candidate.
+    /// Whether a cached grant can be evicted for capacity: no read outstanding
+    /// and no active file slot.
     pub(super) fn grant_evictable(&self, index: usize) -> bool {
         let Some(grant) = self.grants.get(index) else {
             return false;
@@ -114,8 +112,8 @@ impl LiveReadCache {
     /// `file`. A hit updates its LRU stamp with no owner exchange; a miss
     /// resolves one token through the owner pin set.
     ///
-    /// Safety invariant: a shared pin entry is evicted only with zero lane
-    /// slot references, so no read can be admitted against a released pin.
+    /// Invariant: a shared pin entry is evicted only with zero slot
+    /// references, so no read can be admitted against a released pin.
     #[allow(
         clippy::too_many_arguments,
         reason = "the shared pin lookup carries the owner, file identity and request deadline"
@@ -155,10 +153,9 @@ impl LiveReadCache {
     }
 
     /// Detach exactly one idle namespace slot, leaving its grant and the other
-    /// slots intact. This is the lane-local half of owner pin-set fullness: a
-    /// full set wakes every lane to release one slot with zero in-flight
-    /// operations, never retiring a whole subsystem grant. A file read since
-    /// the last pass is passed over once (second chance).
+    /// slots intact. A full owner pin set is relieved this way, one slot with
+    /// no read in flight at a time, never by retiring a whole subsystem grant.
+    /// A file read since the last pass is passed over once (second chance).
     pub(crate) fn release_one_idle_slot(&mut self, keep: Option<PinKey>) -> bool {
         // The first pass clears the flags it passes over. The second takes any
         // idle slot, so files that are all in use cannot block a new one.

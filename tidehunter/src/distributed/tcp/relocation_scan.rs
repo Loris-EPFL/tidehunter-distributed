@@ -1,4 +1,4 @@
-//! Coordinator side of the R1 `RelocationPage` request.
+//! Coordinator side of the `RelocationPage` request.
 use super::*;
 use crate::distributed::storage::{RelocationCursor, RelocationPage};
 

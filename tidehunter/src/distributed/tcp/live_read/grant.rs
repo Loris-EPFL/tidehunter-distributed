@@ -12,11 +12,10 @@ pub(super) struct Grant {
     /// session's pins when that session closes, so a grant of an older session
     /// is never reused.
     pub(super) session: u64,
-    /// Lane flights admitted through this grant and not yet harvested. The
-    /// ring is shared by every grant of the lane; this per-grant count keeps
-    /// retirement from detaching a namespace that still has I/O.
+    /// Reads admitted through this grant and not yet harvested; retirement
+    /// keeps a grant with any.
     pub(super) active: usize,
-    /// Lane clock value at the last use; the smallest is evicted first.
+    /// Cache clock value at the last use; the smallest is evicted first.
     pub(super) last_used: u64,
     /// Its namespace failed: never submit again, retire when drained.
     pub(super) broken: bool,
@@ -137,13 +136,13 @@ impl Grant {
 /// with the session, so a queued release is discarded without an exchange once
 /// the client advances its session or breaks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct UnreleasedPin {
-    pub(crate) authority: u64,
-    pub(crate) session: u64,
-    pub(crate) token: [u8; 16],
+pub(super) struct UnreleasedPin {
+    pub(super) authority: u64,
+    pub(super) session: u64,
+    pub(super) token: [u8; 16],
 }
 
-/// Whether the lane holds a referenced pin for the file a read needs.
+/// Whether a referenced pin is held for the file a read needs.
 #[derive(Debug)]
 pub(super) enum PinReady {
     /// The shared pin exists and this lease owns one reference for the slot
@@ -243,7 +242,7 @@ impl FileSlot {
         self.lease.as_ref()
     }
 
-    pub(crate) fn mark_controller_lost(&self) {
+    pub(super) fn mark_controller_lost(&self) {
         self.controller_lost.store(true, Ordering::Release);
     }
 
@@ -259,7 +258,7 @@ impl FileSlot {
         self.namespace.bytes
     }
 
-    pub(crate) fn pin_key(&self) -> PinKey {
+    pub(super) fn pin_key(&self) -> PinKey {
         self.key
     }
 
@@ -289,14 +288,14 @@ impl FileSlot {
 
     /// Start retirement. True means no active reference remains and the pin
     /// may be released now; false means the last release will notify.
-    pub(crate) fn begin_retire(&self) -> bool {
+    pub(super) fn begin_retire(&self) -> bool {
         match self.gate.begin_retire() {
             Retire::Retired => true,
             Retire::Deferred => false,
         }
     }
 
-    pub(crate) fn active(&self) -> usize {
+    pub(super) fn active(&self) -> usize {
         self.gate.active()
     }
 

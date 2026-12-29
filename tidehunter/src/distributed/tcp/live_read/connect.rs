@@ -1,8 +1,4 @@
-//! The connect budget, the typed errors of a live read grant, and the member
-//! geometry check.
-//!
-//! Split out of `live_read.rs` to hold that file under its length ratchet; the
-//! items stay private to that module through `pub(super)`.
+//! The connect budget and the typed errors of a grant.
 
 use super::TcpError;
 use crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection;

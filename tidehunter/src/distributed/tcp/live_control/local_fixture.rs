@@ -1,4 +1,4 @@
-//! Local files in the place of kernel controllers, for tests.
+//! Local files in the place of kernel controllers, for tests (`test-utils`).
 
 use super::{Client, TcpError};
 use std::path::PathBuf;

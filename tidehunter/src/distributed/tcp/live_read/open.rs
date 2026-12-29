@@ -18,8 +18,8 @@ impl LiveReadCache {
         // A member whose address names the generation the write core currently
         // serves is read through the permanent per-owner export; every other
         // generation resolves its pinned subsystem. Selection is by the
-        // address and the current authority, never the batch epoch nor a lane
-        // epoch fixed when the read service was built.
+        // address and the current authority, never the batch epoch nor an epoch
+        // fixed when the read service was built.
         if client.live_config.is_some() && state.positions[position].segment_generation == authority
         {
             return self.open_permanent(client, authority, state, position, connect_timeout);
@@ -305,8 +305,7 @@ impl LiveReadCache {
     }
 
     /// Attach one resolved namespace handle to a cached grant and create its
-    /// direct file slot. The lane path also attaches the handle to its shared
-    /// ring; the owner control cache has no ring and skips that step.
+    /// direct file slot.
     fn attach_handle_to_grant(
         &mut self,
         index: usize,

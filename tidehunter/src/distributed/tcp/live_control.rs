@@ -480,8 +480,9 @@ impl Client {
         }
     }
 
-    /// Replace an aborted session before the next control RPC: the read lane
-    /// calls it before its next read. A healthy client is left unchanged.
+    /// Replace an aborted session before the next control RPC: the control
+    /// actor calls it before its next resolve. A healthy client is left
+    /// unchanged.
     ///
     /// The aborted session leaves no session behind, so the next control RPC
     /// would otherwise find none. The fresh session reuses the client's
@@ -496,8 +497,8 @@ impl Client {
     /// Refused while a live writer or an outstanding exchange exists: an
     /// outcome that is unknown must fail stop, not continue on another session.
     /// The aborted session cleared its input and output buffers (`abort`), and
-    /// live NVMe buffers belong to the lane's grants, so no buffer is reused
-    /// while DMA or a late reply could still arrive.
+    /// live NVMe buffers belong to the read rings, so no buffer is reused while
+    /// DMA or a late reply could still arrive.
     pub(crate) fn replace_read_session(&mut self, deadline: Instant) -> Result<(), TcpError> {
         if !self.broken {
             return Ok(());

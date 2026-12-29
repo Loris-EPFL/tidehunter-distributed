@@ -7,7 +7,7 @@ impl LiveReadCache {
     /// Warm connected grant skeletons for the current generation's exported
     /// WAL files: controller and namespace are opened, but no slot is marked
     /// ready until a real member pins its file, so no read can run unpinned.
-    /// Called only at lane start, off the read admission path.
+    /// Called only at open, off the read path.
     pub(crate) fn prefetch_current_grants(
         &mut self,
         client: &mut Client,
@@ -101,7 +101,7 @@ impl LiveReadCache {
     /// Warm one connected grant skeleton per archive shard: the controller and
     /// every namespace of the shard are opened, but no slot is marked ready
     /// until a real member pins its file, so no read can run unpinned. Called
-    /// only at lane start, off the read admission path.
+    /// only at open, off the read path.
     pub(crate) fn prefetch_archive_grants(
         &mut self,
         client: &mut Client,
