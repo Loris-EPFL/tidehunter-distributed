@@ -5,7 +5,7 @@
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
     MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
-    WriteTimeline, concurrent, failure_context, record_first_failure,
+    concurrent, failure_context, record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
@@ -144,7 +144,6 @@ pub(in crate::distributed::remote_db) struct OpenState {
     pub read_cache: Arc<ReadCache>,
     /// Stream bytes per owner that the RDMA controller budget can serve.
     pub controller_end: u64,
-    pub write_timeline: Arc<WriteTimeline>,
     pub clients: Vec<super::super::ClientWorker>,
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
@@ -295,7 +294,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
-    pub write_timeline: Arc<WriteTimeline>,
     /// The publication actor's owner side: receipt inboxes, the control
     /// channel and the thread handle. The actor thread owns the publisher
     /// state.
@@ -430,7 +428,6 @@ impl WriteCore {
             partition_indexes: open.partition_indexes,
             reads: open.reads,
             read_cache: open.read_cache,
-            write_timeline: open.write_timeline,
             floor,
             range,
             retirement: Default::default(),

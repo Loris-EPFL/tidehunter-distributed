@@ -12,7 +12,6 @@ use crate::distributed::remote_db::RemoteEndpoint;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::tcp::leased_tests::Fixture;
 use crate::distributed::types::PhysicalValueAddress;
-use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::{KeyShape, KeySpace};
 use std::io;
 use std::sync::{Arc, Barrier};
@@ -106,12 +105,7 @@ impl Case {
         let mut positions = Vec::with_capacity(written.len());
         for batch in &written {
             let receipts = client
-                .submit_and_drain_leased_group(
-                    1,
-                    vec![batch.clone()],
-                    &WriteTimeline::default(),
-                    partition,
-                )
+                .submit_and_drain_leased_group(1, vec![batch.clone()])
                 .expect("leased write");
             positions.push(position(batch, receipts[0].appended().address()));
         }
@@ -123,7 +117,7 @@ impl Case {
         let values = written.iter().map(put_value).collect();
         let key = put_key(&written[0]);
         client
-            .wait_leased_control(&mut Vec::new(), None)
+            .wait_leased_control(&mut Vec::new())
             .expect("control settled");
 
         let mut config = crate::distributed::remote_db::pipeline_tests::coordinator_config(
@@ -321,7 +315,8 @@ fn direct_thread_reuses_its_ring_across_sequential_reads() {
         .expect("position resolves");
     for index in 0..4 {
         let frames = case
-            .reads.read_member_before(0, &address, Instant::now() + WAIT)
+            .reads
+            .read_member_before(0, &address, Instant::now() + WAIT)
             .expect("direct read");
         assert_eq!(frames.len(), 1, "read {index} returns one member");
     }
@@ -366,7 +361,8 @@ fn direct_read_records_completed_read_metrics() {
         .resolve_address(&case.locations)
         .expect("position resolves");
     let frames = case
-        .reads.read_member_before(0, &address, Instant::now() + WAIT)
+        .reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("direct read");
     assert_eq!(frames.len(), 1, "one member returns");
     assert_eq!(frames[0], case.frames[0], "the read returns the member");
@@ -391,7 +387,8 @@ fn direct_read_resumes_after_controller_loss_single_key() {
         .expect("position resolves");
     // Populate the grant snapshot before the loss.
     let first = case
-        .reads.read_member_before(0, &address, Instant::now() + WAIT)
+        .reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("first direct read");
     assert_eq!(first[0], case.frames[0], "first read returns the member");
     let file = address.offset / case._fixture.config.partition.wal_file_bytes;
@@ -402,7 +399,8 @@ fn direct_read_resumes_after_controller_loss_single_key() {
         .force_next_controller_loss_for_test()
         .expect("inject lost controller");
     let resumed = case
-        .reads.read_member_before(0, &address, Instant::now() + WAIT)
+        .reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("direct read resumes after controller loss");
     assert_eq!(resumed[0], case.frames[0], "resumed read returns the value");
     let counts = case._fixture.metrics.snapshot().counts;
@@ -488,12 +486,7 @@ impl MultiOwnerCase {
             );
             for batch in batches(&fixture, owner) {
                 let receipts = control
-                    .submit_and_drain_leased_group(
-                        1,
-                        vec![batch.clone()],
-                        &WriteTimeline::default(),
-                        partition,
-                    )
+                    .submit_and_drain_leased_group(1, vec![batch.clone()])
                     .expect("leased write");
                 let version_position = position(&batch, receipts[0].appended().address());
                 let address = version_position
@@ -503,7 +496,7 @@ impl MultiOwnerCase {
                 frames.push(member_frame(&batch, &version_position));
             }
             control
-                .wait_leased_control(&mut Vec::new(), None)
+                .wait_leased_control(&mut Vec::new())
                 .expect("control settled");
             if config.is_none() {
                 let mut coordinator =
@@ -576,7 +569,8 @@ fn a_read_deadline_blames_only_the_owner_that_did_not_answer() {
     let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
     let stalled = case.reads.direct.stall_control_for_test(0);
     let error = case
-        .reads.read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
         .expect_err("the stalled owner misses the deadline");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert_eq!(
@@ -595,7 +589,8 @@ fn a_cold_page_asks_every_owner_at_once() {
         case.reads.direct.stall_control_for_test(1),
     ];
     let error = case
-        .reads.read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
         .expect_err("no owner answers");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert_eq!(error.late_owners(), [0, 1], "both owners were asked");
@@ -605,7 +600,8 @@ fn a_cold_page_asks_every_owner_at_once() {
 #[test]
 fn a_cold_page_asks_once_per_file() {
     let case = MultiOwnerCase::new(2, 3);
-    case.reads.read_members_before(&case.positions, Instant::now() + WAIT)
+    case.reads
+        .read_members_before(&case.positions, Instant::now() + WAIT)
         .expect("the page reads");
     assert_eq!(
         case.reads.direct.resolves_sent_for_test(),
@@ -626,7 +622,8 @@ fn a_wake_after_a_blocked_resolve_is_not_lost() {
     case.reads.direct.wake_before_next_blocked_wait_for_test();
     let generation = case.reads.direct.wake_generation_for_test(0);
     let resolves = case.reads.direct.resolves_sent_for_test();
-    case.reads.read_members_before(&case.positions[..1], Instant::now() + WAIT)
+    case.reads
+        .read_members_before(&case.positions[..1], Instant::now() + WAIT)
         .expect("the second resolve attaches the file");
     assert_eq!(case.reads.direct.resolves_sent_for_test(), resolves + 2);
     assert_eq!(case.reads.direct.slept_blocked_waits_for_test(), 0);
@@ -643,14 +640,16 @@ fn a_full_mailbox_is_blamed_and_holds_no_other_owner_back() {
     let stalled = case.reads.direct.stall_control_for_test(0);
     case.reads.direct.fill_mailbox_for_test(0);
     let error = case
-        .reads.read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
         .expect_err("the first owner takes no question");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert_eq!(error.late_owners(), [0], "the full owner is named");
     drop(stalled);
     // The second owner was asked: its file is attached and needs no actor.
     let _second = case.reads.direct.stall_control_for_test(1);
-    case.reads.read_members_before(&case.positions[1..], Instant::now() + BLAME_TIMEOUT)
+    case.reads
+        .read_members_before(&case.positions[1..], Instant::now() + BLAME_TIMEOUT)
         .expect("the second owner's file was attached");
 }
 
@@ -663,7 +662,8 @@ fn a_full_mailbox_behind_a_silent_owner_is_blamed_too() {
     ];
     case.reads.direct.fill_mailbox_for_test(1);
     let error = case
-        .reads.read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT)
         .expect_err("no owner answers");
     assert_eq!(error.late_owners(), [0, 1], "both owners are silent");
     drop(stalled);
@@ -675,7 +675,8 @@ fn an_owner_asked_with_little_time_left_is_not_blamed() {
     let stalled = case.reads.direct.stall_control_for_test(0);
     // Less than half of the read timeout is left when the owner is asked.
     let error = case
-        .reads.read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT * 3 / 8)
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT * 3 / 8)
         .expect_err("the owner gets too little time");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert!(
@@ -690,7 +691,8 @@ fn an_owner_asked_with_little_time_left_is_not_blamed() {
 fn direct_read_resumes_after_controller_loss_across_owners() {
     let case = MultiOwnerCase::new(2, 2);
     let first = case
-        .reads.read_members_before(&case.positions, Instant::now() + WAIT)
+        .reads
+        .read_members_before(&case.positions, Instant::now() + WAIT)
         .expect("initial multi-owner read");
     assert_eq!(first, case.frames, "initial multi-owner frames match");
     for (owner, address) in &case.positions {
@@ -704,7 +706,8 @@ fn direct_read_resumes_after_controller_loss_across_owners() {
         .force_next_controller_loss_for_test()
         .expect("inject lost controllers");
     let resumed = case
-        .reads.read_members_before(&case.positions, Instant::now() + WAIT)
+        .reads
+        .read_members_before(&case.positions, Instant::now() + WAIT)
         .expect("multi-owner read resumes after controller loss");
     assert_eq!(resumed, case.frames, "resumed multi-owner frames match");
     let resumes: u64 = case
@@ -740,7 +743,8 @@ fn two_hundred_fifty_six_callers_complete_with_bounded_lazy_rings() {
         let expected = expected.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
-            let frames = reads.read_member_before(0, &address, Instant::now() + WAIT)
+            let frames = reads
+                .read_member_before(0, &address, Instant::now() + WAIT)
                 .expect("caller read completes");
             assert_eq!(frames.len(), 1, "one member returns");
             assert_eq!(frames[0], expected, "the caller reads the exact frame");
@@ -769,7 +773,8 @@ fn a_resolve_deadline_names_its_owner_only_while_time_was_left() {
         .resolve_address(&case.locations)
         .expect("position resolves");
     let error = case
-        .reads.read_member_before(0, &address, Instant::now())
+        .reads
+        .read_member_before(0, &address, Instant::now())
         .expect_err("the deadline is already spent");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert!(
@@ -797,7 +802,8 @@ fn read_first(case: &Case) -> Result<super::Frames, LocalDbError> {
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
-    case.reads.read_member_before(0, &address, Instant::now() + WAIT)
+    case.reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
 }
 
 /// After a failed read the authority still serves every member of the same
@@ -812,7 +818,8 @@ fn assert_next_reads_serve(case: &Case) {
             .resolve_address(&case.locations)
             .expect("position resolves");
         let frames = case
-            .reads.read_member_before(0, &address, Instant::now() + WAIT)
+            .reads
+            .read_member_before(0, &address, Instant::now() + WAIT)
             .expect("the next read tries the device again");
         assert_eq!(&frames[0], expected, "the next read returns the member");
     }
@@ -907,7 +914,8 @@ fn a_deadline_with_nothing_sent_blames_no_owner() {
         .expect("position resolves");
     let deadline = Instant::now() + Duration::from_millis(500);
     let error = case
-        .reads.read_member_before(0, &address, deadline)
+        .reads
+        .read_member_before(0, &address, deadline)
         .expect_err("the refused submission misses the deadline");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert!(
@@ -930,7 +938,8 @@ fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
     // Two owners: one ring holds one entry for each.
     let case = MultiOwnerCase::new(2, 1);
     let read = || {
-        case.reads.read_members_before(&case.positions, Instant::now() + WAIT)
+        case.reads
+            .read_members_before(&case.positions, Instant::now() + WAIT)
     };
     read().expect("warm the grants");
     // A ring holds 4 KiB of this budget: the page takes the rest from the gate.
@@ -974,7 +983,8 @@ fn entries_never_sent_leave_the_reaper_with_the_sent_ones() {
     // Two owners: one entry is taken, the other is refused for good.
     let case = MultiOwnerCase::new(2, 1);
     let read = || {
-        case.reads.read_members_before(&case.positions, Instant::now() + WAIT)
+        case.reads
+            .read_members_before(&case.positions, Instant::now() + WAIT)
     };
     read().expect("warm the grants");
     case.reads.direct.arm_next_ring_for_test(|ring| {
@@ -1019,7 +1029,8 @@ fn direct_short_read_on_a_lost_controller_recovers() {
         .resolve_address(&case.locations)
         .expect("position resolves");
     let first = case
-        .reads.read_member_before(0, &address, Instant::now() + WAIT)
+        .reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("first direct read");
     assert_eq!(first[0], case.frames[0], "first read returns the member");
     let file = address.offset / case._fixture.config.partition.wal_file_bytes;
@@ -1036,7 +1047,8 @@ fn direct_short_read_on_a_lost_controller_recovers() {
         .counts
         .read_controller_resumes;
     let resumed = case
-        .reads.read_member_before(0, &address, Instant::now() + WAIT)
+        .reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("a short read on a lost controller recovers");
     assert_eq!(resumed[0], case.frames[0], "resumed read returns the value");
     assert!(
@@ -1066,7 +1078,8 @@ fn direct_eio_is_retried_by_the_ring_without_poisoning() {
         .as_ref()
         .arm_next_completion_result_for_test(-libc::EIO);
     let frames = case
-        .reads.read_member_before(0, &address, Instant::now() + WAIT)
+        .reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("the ring re-reads the failed page");
     assert_eq!(
         frames[0], case.frames[0],
@@ -1093,7 +1106,8 @@ fn direct_eagain_enter_is_retried_without_poisoning() {
         .as_ref()
         .arm_next_enter_result_for_test(libc::EAGAIN);
     let frames = case
-        .reads.read_member_before(0, &address, Instant::now() + WAIT)
+        .reads
+        .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("an EAGAIN enter is retried");
     assert_eq!(
         frames[0], case.frames[0],
@@ -1119,7 +1133,8 @@ fn a_wait_for_gate_bytes_is_bounded_by_the_read_deadline() {
     let held = case.reads.hold_gate_for_test().expect("hold the gate");
     let started = Instant::now();
     let error = case
-        .reads.read_member_before(0, &address, started + Duration::from_millis(50))
+        .reads
+        .read_member_before(0, &address, started + Duration::from_millis(50))
         .expect_err("a read waiting for bytes observes its deadline");
     assert_eq!(
         error.kind(),
@@ -1276,7 +1291,8 @@ fn adjacent_members_of_a_page_share_their_blocks_in_one_wave() {
         .collect();
     let before = case.reads.live_read_submissions_for_test();
     let frames = case
-        .reads.read_members_before(&members, Instant::now() + WAIT)
+        .reads
+        .read_members_before(&members, Instant::now() + WAIT)
         .expect("the page reads");
     assert_eq!(frames, case.frames, "every member in input order");
     assert_eq!(
@@ -1339,7 +1355,11 @@ fn concurrent_reads_hold_at_most_the_budget_or_one_oversized_read() {
                         }
                     };
                     let frames = case
-                        .reads.read_members_before(&case.positions[range.clone()], Instant::now() + 6 * WAIT)
+                        .reads
+                        .read_members_before(
+                            &case.positions[range.clone()],
+                            Instant::now() + 6 * WAIT,
+                        )
                         .expect("every read is admitted in time");
                     assert!(frames == case.frames[range.clone()], "members {range:?}");
                 }
@@ -1361,7 +1381,8 @@ fn concurrent_reads_hold_at_most_the_budget_or_one_oversized_read() {
 fn reads_of_one_owner_leave_the_reserves_of_the_others() {
     let case = MultiOwnerCase::new(3, 1);
     let read = |members: &[(usize, PhysicalValueAddress)], deadline: Duration| {
-        case.reads.read_members_before(members, Instant::now() + deadline)
+        case.reads
+            .read_members_before(members, Instant::now() + deadline)
     };
     read(&case.positions, WAIT).expect("warm the grants");
     let owner0 = case.reads.direct.hold_rings_for_test(Some(0));
@@ -1393,7 +1414,8 @@ fn direct_oversized_requests_fail_before_device_io() {
     let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
     let too_many = vec![(0usize, address); 257];
     let error = case
-        .reads.read_members_before(&too_many, Instant::now() + WAIT)
+        .reads
+        .read_members_before(&too_many, Instant::now() + WAIT)
         .expect_err("a request above the page bound fails");
     assert!(
         error.message().contains("page bound"),
@@ -1418,9 +1440,8 @@ fn stop_waits_for_a_read_that_holds_no_ring() {
         .expect("position resolves");
     let (parked, resume) = case.reads.direct_pause_next_read_entry();
     let reads = Arc::clone(&case.reads);
-    let reader = std::thread::spawn(move || {
-        reads.read_member_before(0, &address, Instant::now() + WAIT)
-    });
+    let reader =
+        std::thread::spawn(move || reads.read_member_before(0, &address, Instant::now() + WAIT));
     parked.recv_timeout(WAIT).expect("reader parks");
     assert_eq!(case.reads.direct_checked_out_rings_for_test(), 0);
     let stopped = Arc::clone(&case.reads);
@@ -1458,9 +1479,8 @@ fn stop_wakes_a_read_waiting_for_bytes() {
         .expect("position resolves");
     let held = case.reads.hold_gate_for_test().expect("hold the gate");
     let reads = Arc::clone(&case.reads);
-    let reader = std::thread::spawn(move || {
-        reads.read_member_before(0, &address, Instant::now() + WAIT)
-    });
+    let reader =
+        std::thread::spawn(move || reads.read_member_before(0, &address, Instant::now() + WAIT));
     let deadline = Instant::now() + WAIT;
     while case.reads.state.gate.waiting() == 0 {
         assert!(Instant::now() < deadline, "the read waits for bytes");
@@ -1529,7 +1549,8 @@ fn more_callers_than_rings_each_read_their_own_member() {
             std::thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..32 {
-                    let frames = reads.read_member_before(0, &address, Instant::now() + WAIT)
+                    let frames = reads
+                        .read_member_before(0, &address, Instant::now() + WAIT)
                         .expect("a caller waits for a ring and reads");
                     assert_eq!(frames[0], expected, "each caller gets its own member");
                 }

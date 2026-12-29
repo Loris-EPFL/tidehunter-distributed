@@ -757,11 +757,6 @@ pub(super) struct ClientState {
     control_result: Option<Response>,
     control_decode_ns: u64,
     control_profiled: bool,
-    control_timeline: Option<(
-        std::sync::Arc<super::super::write_timeline::WriteTimeline>,
-        u32,
-    )>,
-    control_target: Option<super::super::write_timeline::ControlTimelineTarget>,
     /// Stable request-kind name of the slot occupant, so a spent deadline
     /// error names the request that spent it. Set with the slot and cleared
     /// when the slot retires or the connection fails.
@@ -779,70 +774,6 @@ impl ClientState {
 }
 
 impl Client {
-    pub(crate) fn trace_controls(
-        &mut self,
-        timeline: std::sync::Arc<super::super::write_timeline::WriteTimeline>,
-        owner: u32,
-    ) {
-        self.reactor.control_timeline = Some((timeline, owner));
-    }
-
-    fn trace_control_submit(&mut self, id: u64, request: &Request) {
-        use super::super::write_timeline::ControlTimelineTarget;
-        let Some((timeline, owner)) = self.reactor.control_timeline.as_ref() else {
-            return;
-        };
-        if !timeline.enabled() {
-            return;
-        }
-        let mut target = ControlTimelineTarget {
-            kind: "",
-            epoch: 0,
-            extent: None,
-            through: None,
-            prefix: None,
-        };
-        match request {
-            Request::AdoptLiveExtent {
-                epoch,
-                token,
-                through,
-                close,
-                ..
-            } => {
-                target.kind = if *close {
-                    "closing_adoption"
-                } else {
-                    "adoption"
-                };
-                target.epoch = *epoch;
-                target.extent = Some(*token);
-                target.through = Some(*through);
-            }
-            Request::PreleaseLiveExtent { epoch, after } => {
-                target.kind = "prelease";
-                target.epoch = *epoch;
-                target.extent = Some(*after);
-            }
-            Request::LeaseLiveExtent { epoch, .. } => {
-                target.kind = "lease";
-                target.epoch = *epoch;
-            }
-            _ => return,
-        }
-        timeline.control_event("submit", *owner, id, target, None);
-        self.reactor.control_target = Some(target);
-    }
-
-    fn trace_control_complete(&mut self, id: u64, success: bool) {
-        let target = self.reactor.control_target.take();
-        if let Some(target) = target
-            && let Some((timeline, owner)) = self.reactor.control_timeline.as_ref()
-        {
-            timeline.control_event("complete", *owner, id, target, Some(success));
-        }
-    }
-
     /// Local connection transport counters; no RPC or progress is performed.
     /// Server output/reply ownership is in `ConnectionProfile::transport`.
     #[must_use]
@@ -858,9 +789,6 @@ impl Client {
         }
     }
     fn fail_connection(&mut self) {
-        if let Some((id, _)) = self.reactor.control {
-            self.trace_control_complete(id, false);
-        }
         self.broken = true;
         self.stream.abort();
         self.reactor.control = None;
@@ -993,7 +921,6 @@ impl Client {
         self.reactor.control_request = Some(request_kind_name(request));
         self.reactor.control_decode_ns = 0;
         self.reactor.control_profiled = false;
-        self.trace_control_submit(id, request);
         Ok(true)
     }
 
@@ -1003,7 +930,6 @@ impl Client {
             return None;
         }
         let response = self.reactor.control_result.take()?;
-        self.trace_control_complete(id, !matches!(&response, Response::Error(_)));
         self.reactor.control = None;
         self.reactor.control_request = None;
         self.reactor.control_profiled = false;
@@ -1092,7 +1018,6 @@ impl Client {
         self.reactor.control_request = Some(request_kind_name(request));
         self.reactor.control_decode_ns = 0;
         self.reactor.control_profiled = profile.is_some();
-        self.trace_control_submit(id, request);
         let began = profile.as_ref().map(|_| Instant::now());
         loop {
             if let Err(error) = self.progress_correlated() {
@@ -1103,7 +1028,6 @@ impl Client {
                 && !self.stream.output_pending(id)
                 && let Some(response) = self.reactor.control_result.take()
             {
-                self.trace_control_complete(id, !matches!(&response, Response::Error(_)));
                 self.reactor.control = None;
                 self.reactor.control_request = None;
                 self.reactor.control_profiled = false;
@@ -1138,7 +1062,6 @@ struct ServerPending {
     output_started: Option<Instant>,
     control_queued: Option<Instant>,
     is_append: bool,
-    owner_trace: bool,
 }
 
 impl ServerPending {
@@ -1178,58 +1101,6 @@ pub(super) struct WorkCompletion {
     pub(super) profile: ConnectionProfile,
 }
 
-struct OwnerTimeline {
-    limit: usize,
-    active: bool,
-    selected: usize,
-    dropped: u64,
-    records: Vec<super::super::write_timeline::OwnerTimelineRecord>,
-}
-
-impl OwnerTimeline {
-    #[cold]
-    fn page(&self, id: u64, offset: usize, frame_limit: usize) -> Result<Response, TcpError> {
-        if offset > self.records.len() {
-            return Ok(Response::Error("invalid owner timeline offset".into()));
-        }
-        let empty = Envelope {
-            protocol: PROTOCOL,
-            id,
-            body: Response::OwnerTimelinePage {
-                records: Vec::new(),
-                dropped: self.dropped,
-                incomplete: self.selected.saturating_sub(self.records.len()) as u64,
-                more: true,
-            },
-        };
-        let mut bytes = wire_codec(HARD_FRAME_LIMIT)
-            .serialized_size(&empty)
-            .map_err(TcpError::component)?;
-        let mut end = offset;
-        for record in self.records[offset..].iter().take(512) {
-            let size = wire_codec(HARD_FRAME_LIMIT)
-                .serialized_size(record)
-                .map_err(TcpError::component)?;
-            if bytes.saturating_add(size) > frame_limit as u64 {
-                break;
-            }
-            bytes += size;
-            end += 1;
-        }
-        if end == offset && offset < self.records.len() {
-            Ok(Response::Error(
-                "owner timeline record exceeds frame bound".into(),
-            ))
-        } else {
-            Ok(Response::OwnerTimelinePage {
-                records: self.records[offset..end].to_vec(),
-                dropped: self.dropped,
-                incomplete: self.selected.saturating_sub(self.records.len()) as u64,
-                more: end < self.records.len(),
-            })
-        }
-    }
-}
 fn revalidate_client_peer(
     server: Option<&rustls::Connection>,
     verifier: Option<&dyn rustls::server::danger::ClientCertVerifier>,
@@ -1309,7 +1180,6 @@ pub(super) fn serve_session(
     let mut initialized = false;
     let mut last_id = 0;
     let mut diagnostics = None::<ConnectionProfile>;
-    let mut owner_timeline = None::<OwnerTimeline>;
     let mut idle_since = Instant::now();
     let mut previous_sweep = None::<Instant>;
     let mut progress = wait::OwnerProgress::new(node, shutdown);
@@ -1403,51 +1273,6 @@ pub(super) fn serve_session(
                     })?;
                 } else {
                     barrier_active = false;
-                }
-                if let Some(request) = pending.get(&completion.id)
-                    && request.owner_trace
-                    && let Some(timeline) = owner_timeline.as_mut()
-                {
-                    let profile = completion.profile;
-                    let storage = profile.storage_write;
-                    let mut error_truncated = false;
-                    let error = completion.response.as_ref().err().map(|error| {
-                        let mut message = error.to_string();
-                        if message.len() > 128 {
-                            let mut end = 128;
-                            while !message.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            message.truncate(end);
-                            error_truncated = true;
-                        }
-                        message
-                    });
-                    timeline
-                        .records
-                        .push(super::super::write_timeline::OwnerTimelineRecord {
-                            owner: 0,
-                            envelope_id: completion.id,
-                            epoch: None,
-                            success: completion.response.is_ok(),
-                            error,
-                            error_truncated,
-                            control_queue_ns: (profile.control_queue_samples != 0)
-                                .then_some(profile.control_queue_ns),
-                            session_admission_wait_ns: (profile.control_queue_samples != 0)
-                                .then_some(profile.session_admission_wait_ns),
-                            appender_queue_ns: (profile.control_queue_samples != 0)
-                                .then_some(profile.appender_queue_ns),
-                            wal_file_persist_ns: (storage.file_persist_calls != 0)
-                                .then_some(storage.persist_wal_file_ns),
-                            handler_ns: Some(profile.handler_ns),
-                            response_ready_ns: request.control_queued.map(elapsed_ns),
-                            namespace_persist_ns: (storage.namespace_persist_calls != 0)
-                                .then_some(storage.persist_namespace_ns),
-                            file_persist_calls: storage.file_persist_calls,
-                            namespace_persist_calls: storage.namespace_persist_calls,
-                            persistence_capture: storage.persistence_capture,
-                        });
                 }
                 if let Some(profile) = diagnostics.as_mut() {
                     profile.add(completion.profile);
@@ -1563,27 +1388,7 @@ pub(super) fn serve_session(
                 last_id = envelope.id;
                 initialized = true;
                 retained_bytes += charge;
-                let trace_control = matches!(
-                    &envelope.body,
-                    Request::AdoptLiveExtent { .. }
-                        | Request::PreleaseLiveExtent { .. }
-                        | Request::LeaseLiveExtent { .. }
-                );
-                let owner_trace = trace_control
-                    && owner_timeline
-                        .as_mut()
-                        .filter(|timeline| timeline.active)
-                        .is_some_and(|timeline| {
-                            if timeline.selected < timeline.limit {
-                                timeline.selected += 1;
-                                true
-                            } else {
-                                timeline.dropped += 1;
-                                false
-                            }
-                        });
-                let measured = (diagnostics.is_some() && !envelope.body.is_measurement_control())
-                    || owner_trace;
+                let measured = diagnostics.is_some() && !envelope.body.is_measurement_control();
                 if let Some(profile) = diagnostics.as_mut() {
                     profile.requests += u64::from(measured);
                 }
@@ -1597,7 +1402,6 @@ pub(super) fn serve_session(
                         response_queued: false,
                         ready_response: None,
                         measured,
-                        owner_trace,
                         is_append: control::is_stream_request(&envelope.body),
                         control_queued: measured.then(Instant::now),
                         output_started: None,
@@ -1646,29 +1450,7 @@ pub(super) fn serve_session(
                     blocked_control = true;
                     continue;
                 }
-                if let Request::OwnerTimelineArm { limit } = request {
-                    let response = if limit > 65_536 {
-                        Response::Error("owner timeline limit exceeds 65536".into())
-                    } else {
-                        owner_timeline = (limit != 0).then(|| OwnerTimeline {
-                            limit,
-                            selected: 0,
-                            dropped: 0,
-                            active: true,
-                            records: Vec::with_capacity(limit),
-                        });
-                        Response::OwnerTimelineArmed
-                    };
-                    queue_response(&mut pending, id, response)?;
-                } else if let Request::OwnerTimelineFetch { offset } = request {
-                    let response = if let Some(timeline) = owner_timeline.as_mut() {
-                        timeline.active = false;
-                        timeline.page(id, offset, limits.max_frame_bytes)?
-                    } else {
-                        Response::Error("owner timeline is not armed".into())
-                    };
-                    queue_response(&mut pending, id, response)?;
-                } else if let Request::ConnectionProfile { enabled, reset } = request {
+                if let Request::ConnectionProfile { enabled, reset } = request {
                     let mut previous = diagnostics.unwrap_or_default();
                     previous.socket = stream.sock.profile.take().unwrap_or_default();
                     previous.transport = stream.transport_stats();

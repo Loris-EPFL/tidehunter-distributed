@@ -99,7 +99,7 @@ fn a_live_read_never_returns_half_of_an_inserted_batch() {
     // A pre-batch value for key 2, so the fenced batch's delete member has
     // a cached put to hide (the fence must cover a tombstone too: it has
     // no position to compare).
-    on_owner(0, || core.write(vec![put(2, 9)], None)).expect("the pre-batch value publishes");
+    on_owner(0, || core.write(vec![put(2, 9)])).expect("the pre-batch value publishes");
     let (entered, resume) = table.pause_after_member(0);
     let write = spawn_write(
         &core,
