@@ -188,7 +188,7 @@ pub(super) struct ClientWorker {
     pub(super) client: Arc<Mutex<Client>>,
     /// End of the highest extent granted to this owner's writer.
     pub(super) granted_end: Arc<std::sync::atomic::AtomicU64>,
-    pub(super) sender: Option<Arc<OwnerSender>>,
+    pub(super) sender: Arc<OwnerSender>,
     /// The worker owns this fd. Command senders and CQEs add to its counter.
     /// The worker reads it after poll; drop closes it after the queue stops.
     pub(super) worker_wake: Arc<std::os::fd::OwnedFd>,
@@ -209,16 +209,13 @@ pub(super) struct WorkerDiagnostics {
 impl ClientWorker {
     pub(super) fn control_handle(&self) -> ControlHandle {
         ControlHandle {
-            sender: self.sender.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            sender: Arc::downgrade(&self.sender),
             worker_wake: Arc::downgrade(&self.worker_wake),
         }
     }
 
     pub(super) fn send(&self, command: Command) -> Result<(), LocalDbError> {
-        self.sender
-            .as_ref()
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-            .send(command)?;
+        self.sender.send(command)?;
         signal_worker_wake(&self.worker_wake)?;
         Ok(())
     }
@@ -230,9 +227,7 @@ impl ClientWorker {
 }
 impl ClientWorker {
     pub(super) fn stop(&self) -> Result<(), LocalDbError> {
-        if let Some(sender) = &self.sender {
-            sender.close();
-        }
+        self.sender.close();
         let worker = self.thread.lock().take();
         if let Some(worker) = worker {
             // The join handle is owned locally; no mutex or allocation-order

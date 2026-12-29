@@ -148,7 +148,7 @@ impl ClientWorker {
         Ok(Self {
             client,
             granted_end,
-            sender: Some(Arc::new(sender)),
+            sender: Arc::new(sender),
             worker_wake,
             thread: Mutex::new(Some(thread)),
             queue,

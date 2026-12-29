@@ -3,7 +3,7 @@
 //! publication state. Checkpoint persistence owns no foreground lock.
 
 use super::super::{
-    AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
+    AuthorityManifest, AuthorityWriteStats, LocalDbError, LocalDbStats,
     ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
     concurrent, failure_context, record_first_failure,
 };
@@ -204,7 +204,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub test_hooks: CoreHooks,
-    owner_controls: Vec<(u32, ControlHandle)>,
     pub(super) sequencer: Sequencer,
 }
 
@@ -232,12 +231,6 @@ impl WriteCore {
         let bounds = admission.bounds();
         let range = Arc::new(RangeGate::new(bounds.unfinished));
         let capacity = bounds.ring;
-        let owner_controls = open
-            .clients
-            .iter()
-            .zip(&open.config.endpoints)
-            .map(|(worker, endpoint)| (endpoint.partition, worker.control_handle()))
-            .collect();
         // The publication actor's evidence counters, registered once so both
         // the evidence JSON and the Prometheus forwarder carry them. A refused
         // producer leaves them absent and never fails the open.
@@ -284,7 +277,6 @@ impl WriteCore {
             stopped: AtomicBool::new(false),
             confirmed_marked: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            owner_controls,
             clients: open.clients,
             durable_cut: OnceLock::new(),
             live_pool: open.live_pool,
@@ -352,22 +344,19 @@ impl WriteCore {
     /// wake is an unpark for a thread park or an eventfd write for an I/O wait;
     /// both keep a wake that arrives before the wait.
     pub(super) fn wake_owner(&self, owner: usize, at: WaitAt) -> Result<(), LocalDbError> {
-        let handle = &self
-            .owner_controls
+        let worker = self
+            .clients
             .get(owner)
-            .ok_or_else(|| LocalDbError::new("unknown write owner"))?
-            .1;
-        let sender = handle
-            .sender
-            .upgrade()
-            .filter(|sender| !sender.stopped())
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
+            .ok_or_else(|| LocalDbError::new("unknown write owner"))?;
+        if worker.sender.stopped() {
+            return Err(LocalDbError::new("TCP worker stopped"));
+        }
         match at {
             WaitAt::Thread => {
-                sender.unpark_worker();
+                worker.sender.unpark_worker();
                 Ok(())
             }
-            WaitAt::Io => handle.wake_worker(),
+            WaitAt::Io => super::super::signal_worker_wake(&worker.worker_wake),
         }
     }
 
@@ -500,10 +489,10 @@ impl WriteCore {
         + Send
         + 'static,
     ) -> Result<super::super::Pending<T>, LocalDbError> {
-        self.owner_controls
+        self.clients
             .get(owner)
             .ok_or_else(|| LocalDbError::new("unknown checkpoint owner"))?
-            .1
+            .control_handle()
             .start_control(operation)
     }
 
@@ -617,11 +606,9 @@ impl WriteCore {
         self.floor.fail();
         // Best effort: a worker whose channel is full or closed has work or is
         // gone.
-        for (_, owner) in &self.owner_controls {
-            if let Some(sender) = owner.sender.upgrade() {
-                let _ = sender.try_send(super::super::Command::QueueReady);
-                let _ = owner.wake_worker();
-            }
+        for worker in &self.clients {
+            let _ = worker.sender.try_send(super::super::Command::QueueReady);
+            let _ = super::super::signal_worker_wake(&worker.worker_wake);
         }
     }
 
