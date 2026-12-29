@@ -89,7 +89,6 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        file: None,
     };
     identity.target.nsid = 0;
     identity.target.uuid = [0; 16];
@@ -135,14 +134,13 @@ fn acquire_local_sealed(
     pool.register_local_target(target, LiveNamespaceAccess::ReadOnly, path)
         .unwrap();
     let (lease, how, _) = pool
-        .acquire_file(
+        .acquire_shared(
             target,
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
             None,
             Instant::now() + PROGRESS_CAP,
-            (0, 1, 0),
         )
         .unwrap();
     assert_eq!(how, LivePoolAcquisition::Connected);

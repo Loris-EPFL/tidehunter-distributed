@@ -74,34 +74,8 @@ impl LiveControllerPool {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<(Arc<LiveControllerLease>, LivePoolAcquisition)> {
-        self.acquire_inner(target, host_nqn, host_id, access, None, deadline, None)
+        self.acquire_shared(target, host_nqn, host_id, access, None, deadline)
             .map(|(lease, acquisition, _)| (lease, acquisition))
-    }
-
-    /// `get_or_connect` that also reports the blocking connect and eviction
-    /// durations.
-    pub(crate) fn acquire(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        access: LiveNamespaceAccess,
-        owner_incarnation: Option<[u8; 16]>,
-        deadline: Instant,
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            owner_incarnation,
-            deadline,
-            None,
-        )
     }
 
     pub(crate) fn entry_keys(&self) -> Vec<String> {
@@ -121,7 +95,6 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
-            file: None,
         };
         identity.target.nsid = 0;
         identity.target.uuid = [0; 16];

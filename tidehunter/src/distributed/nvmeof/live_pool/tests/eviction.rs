@@ -87,63 +87,6 @@ fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
 }
 
 #[test]
-fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
-    let dir = tempdir::TempDir::new("live-pool-exact-evict").unwrap();
-    let registry =
-        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
-    let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
-    let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:evict");
-    let deadline = Instant::now() + PROGRESS_CAP;
-    let (held, how, _) = pool
-        .acquire(
-            &target,
-            "nqn.2026-01.test:host",
-            [2; 16],
-            LiveNamespaceAccess::ReadWrite,
-            None,
-            deadline,
-        )
-        .unwrap();
-    assert_eq!(how, LivePoolAcquisition::Reused);
-    {
-        let mut state = pool.state.lock().unwrap();
-        if let Some(Entry::Ready { identity, .. }) = state.entries.get_mut(&target.nqn) {
-            // This controller serves subsystem 0.
-            identity.file = Some((0, 1, 0));
-        }
-    }
-    // A victim in another subsystem leaves the controller cached.
-    assert_eq!(
-        pool.evict_files(0, 1, 4096, &[1024 * 4096], deadline)
-            .unwrap(),
-        RetirementResult::Completed
-    );
-    assert!(
-        pool.state.lock().unwrap().entries.contains_key(&target.nqn),
-        "an unrelated subsystem keeps its controller"
-    );
-    // Its own victim defers while an external lease keeps it busy.
-    assert_eq!(
-        pool.evict_files(0, 1, 4096, &[0], deadline).unwrap(),
-        RetirementResult::Busy
-    );
-    assert!(
-        pool.state.lock().unwrap().entries.contains_key(&target.nqn),
-        "a busy controller stays cached"
-    );
-    drop(held);
-    assert_eq!(
-        pool.evict_files(0, 1, 4096, &[0], deadline).unwrap(),
-        RetirementResult::Completed
-    );
-    assert!(
-        !pool.state.lock().unwrap().entries.contains_key(&target.nqn),
-        "an idle controller of the victim subsystem is retired"
-    );
-    pool.shutdown(deadline).unwrap();
-}
-
-#[test]
 fn delete_runs_without_the_pool_lock_and_a_failed_delete_is_retried() {
     let dir = tempdir::TempDir::new("live-pool-close").unwrap();
     let registry =
@@ -487,14 +430,13 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
     );
     // A Fresh retry reaches the connect path instead of reusing the lease.
     let (fresh, how, _) = pool
-        .acquire_file(
+        .acquire_shared(
             &target,
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
             Some([5; 16]),
             deadline,
-            (0, 1, 0),
         )
         .expect("the retry connects a fresh controller");
     assert_eq!(how, LivePoolAcquisition::Connected);

@@ -172,7 +172,6 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
             host_nqn: "nqn.2026-01.test:host".into(),
             host_id: [2; 16],
             access: LiveNamespaceAccess::ReadWrite,
-            file: None,
         };
         identity.target.nsid = 0;
         identity.target.uuid = [0; 16];

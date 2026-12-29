@@ -937,14 +937,13 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
     pool.register_local_target(&healthy_target, LiveNamespaceAccess::ReadOnly, healthy_path)
         .unwrap();
     let (healthy_lease, _, _) = pool
-        .acquire_file(
+        .acquire_shared(
             &healthy_target,
             LIVE_HOST_NQN,
             [1; 16],
             LiveNamespaceAccess::ReadOnly,
             None,
             deadline,
-            (0, 1, 0),
         )
         .unwrap();
     drop(healthy_lease);

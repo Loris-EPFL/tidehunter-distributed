@@ -479,35 +479,14 @@ impl LiveReadCache {
         let owner_incarnation = Some(client.connected_status().incarnation);
         let access = LiveNamespaceAccess::ReadShared;
         let acquire = || {
-            if scope.generation == authority_epoch || scope.archive_slots.is_some() {
-                // The serving generation uses the permanent per-owner export
-                // and an archive shard is a read-only shared controller;
-                // neither is a per-generation retirement-eviction target here.
-                pool.acquire_shared(
-                    &target,
-                    &config.host_nqn,
-                    config.host_id,
-                    access,
-                    owner_incarnation,
-                    connect_deadline,
-                )
-            } else {
-                // Older generations are tagged with their WAL subsystem so the
-                // owner's retirement eviction (`evict_files`) disconnects them.
-                pool.acquire_file(
-                    &target,
-                    &config.host_nqn,
-                    config.host_id,
-                    access,
-                    owner_incarnation,
-                    connect_deadline,
-                    (
-                        scope.partition,
-                        scope.generation,
-                        scope.subsystem * scope.files_per_subsystem,
-                    ),
-                )
-            }
+            pool.acquire_shared(
+                &target,
+                &config.host_nqn,
+                config.host_id,
+                access,
+                owner_incarnation,
+                connect_deadline,
+            )
         };
         // Only the connects of the open retry: the retry sleeps on this thread,
         // which during operation is the owner's resolver.

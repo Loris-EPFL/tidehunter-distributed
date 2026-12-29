@@ -129,60 +129,6 @@ impl LiveControllerPool {
         )
     }
 
-    /// File grant: tag the subsystem controller with the WAL subsystem it
-    /// serves, so a retirement evicts the controller of its victims.
-    /// `adoption` is explicit at each call: a recovery acquisition adopts only
-    /// a controller whose intent records the owner incarnation this reopen sees.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn acquire_file(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        access: LiveNamespaceAccess,
-        owner_incarnation: Option<[u8; 16]>,
-        deadline: Instant,
-        file: (u32, u64, u64),
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            owner_incarnation,
-            deadline,
-            Some(file),
-        )
-    }
-
-    pub(crate) fn acquire_shared(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        access: LiveNamespaceAccess,
-        owner_incarnation: Option<[u8; 16]>,
-        deadline: Instant,
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            owner_incarnation,
-            deadline,
-            None,
-        )
-    }
-
     /// The initiator device budget for `transport`, or `None` when the
     /// transport has no MR/QP limit (TCP). The archive open uses the same
     /// budget and accounting as the live controller pool. The device is the
@@ -241,8 +187,11 @@ impl LiveControllerPool {
         Ok(())
     }
 
+    /// The cached lease of the target's subsystem, or a new controller for it.
+    /// A recovery acquisition adopts only a controller whose intent records the
+    /// owner incarnation this reopen sees.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn acquire_inner(
+    pub(crate) fn acquire_shared(
         &self,
         target: &LiveConnectTarget,
         host_nqn: &str,
@@ -250,7 +199,6 @@ impl LiveControllerPool {
         access: LiveNamespaceAccess,
         owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
-        file: Option<(u32, u64, u64)>,
     ) -> io::Result<(
         Arc<LiveControllerLease>,
         LivePoolAcquisition,
@@ -259,7 +207,7 @@ impl LiveControllerPool {
         let resource_budget =
             self.resolve_resource_budget(target.transport, (&target.address, target.service))?;
         self.enforce_adopt_budget(resource_budget)?;
-        let identity = Identity::of_subsystem(target, host_nqn, host_id, file);
+        let identity = Identity::of_subsystem(target, host_nqn, host_id);
         let mut timings = LivePoolTimings::default();
         if let Some(lease) =
             self.reserve_entry(target, &identity, resource_budget, deadline, &mut timings)?

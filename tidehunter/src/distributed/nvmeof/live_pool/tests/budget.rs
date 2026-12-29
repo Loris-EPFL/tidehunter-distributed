@@ -209,7 +209,6 @@ fn quarantined_entry_counts_against_the_resource_budget() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        file: None,
     };
     identity.target.nsid = 0;
     identity.target.uuid = [0; 16];

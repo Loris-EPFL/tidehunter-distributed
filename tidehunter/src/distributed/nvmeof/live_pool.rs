@@ -6,9 +6,7 @@ use super::live_connect::{
 };
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
-use super::live_storage::FILES_PER_SUBSYSTEM;
 use super::{LiveQueueGeometry, NvmeofTransport};
-use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,54 +48,29 @@ fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "live controller pool deadline")
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct Identity {
     target: LiveConnectTarget,
     host_nqn: String,
     host_id: [u8; 16],
     access: LiveNamespaceAccess,
-    /// Whether this controller serves the current serving generation's full
-    /// geometry. Non-serving (sealed/read-only) generations are evictable
-    /// first when the RDMA MR/QP budget is tight.
-    serving: bool,
-    // Retirement routing only, not part of the controller's transport identity:
-    // partition, source epoch and WAL subsystem of the files it serves.
-    file: Option<(u32, u64, u64)>,
 }
 impl Identity {
     /// One controller serves every namespace of a subsystem, so the identity
     /// names the subsystem, not the member that triggered an acquisition; the
-    /// member resolves through `LiveControllerLease::namespace`. `file` is the
-    /// partition, source epoch and file index of a file grant.
-    fn of_subsystem(
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        file: Option<(u32, u64, u64)>,
-    ) -> Self {
+    /// member resolves through `LiveControllerLease::namespace`.
+    fn of_subsystem(target: &LiveConnectTarget, host_nqn: &str, host_id: [u8; 16]) -> Self {
         let mut identity = Self {
             target: target.clone(),
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
-            serving: file.is_none(),
-            file: file
-                .map(|(partition, epoch, file)| (partition, epoch, file / FILES_PER_SUBSYSTEM)),
         };
         identity.target.nsid = 0;
         identity.target.uuid = [0; 16];
         identity
     }
 }
-impl PartialEq for Identity {
-    fn eq(&self, other: &Self) -> bool {
-        self.target == other.target
-            && self.host_nqn == other.host_nqn
-            && self.host_id == other.host_id
-            && self.access == other.access
-    }
-}
-impl Eq for Identity {}
 
 /// Members opened through one shared controller, keyed by NSID and write
 /// access. Each handle keeps the binding it was resolved and verified from.

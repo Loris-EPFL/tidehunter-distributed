@@ -15,14 +15,13 @@ fn the_next_connect_clears_a_completed_quarantine() {
     // The hook fires after `reserve`, exactly as a `create` verify loss does:
     // the intent stays and the pool cannot prove the controller absent.
     registry.fail_next_after_reserve_loss();
-    let error = match pool.acquire_file(
+    let error = match pool.acquire_shared(
         &target,
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
         Some([1; 16]),
         deadline,
-        (0, 1, 0),
     ) {
         Ok(_) => panic!("the after-reserve loss must fail the first connect"),
         Err(error) => error,
@@ -50,14 +49,13 @@ fn the_next_connect_clears_a_completed_quarantine() {
     pool.register_local_target(&target, LiveNamespaceAccess::ReadOnly, path)
         .unwrap();
     let (lease, how, _) = pool
-        .acquire_file(
+        .acquire_shared(
             &target,
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
             Some([2; 16]),
             deadline,
-            (0, 1, 0),
         )
         .expect("a fresh retry clears the quarantine and reconnects");
     assert_eq!(
@@ -327,14 +325,13 @@ fn late_connect_ends_the_quarantine(late_success: bool) {
     }));
     // Reads and writes connect with `Adopt`.
     let acquire = |deadline| {
-        pool.acquire_file(
+        pool.acquire_shared(
             &target,
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
             None,
             deadline,
-            (0, 1, 0),
         )
         .map(drop)
     };
@@ -413,14 +410,13 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
         }
     }));
     let (entered, release) = registry.block_next_connect_worker();
-    let error = match pool.acquire_file(
+    let error = match pool.acquire_shared(
         &target,
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
         Some([3; 16]),
         deadline,
-        (0, 1, 0),
     ) {
         Ok(_) => panic!("a worker held past the deadline must time out"),
         Err(error) => error,
@@ -454,14 +450,13 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
     release_again
         .try_send(())
         .expect("the second pause is buffered for release");
-    let error = match pool.acquire_file(
+    let error = match pool.acquire_shared(
         &target,
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
         Some([4; 16]),
         Instant::now() + PROGRESS_CAP,
-        (0, 1, 0),
     ) {
         Ok(_) => panic!("a worker-uncertain quarantine must fail-stop a Fresh retry"),
         Err(error) => error,
