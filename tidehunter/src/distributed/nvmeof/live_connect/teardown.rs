@@ -81,6 +81,47 @@ pub(super) fn delete_deadline_for(
     deadline.max(now + needed)
 }
 
+/// Runs `run` on every item, on at most `threads` threads called `name`, the
+/// calling one included, and returns the results in the order they finished.
+/// Every thread has ended on return. The caller takes part, so every item runs
+/// even if no thread can be spawned.
+pub(in crate::distributed::nvmeof) fn run_side_by_side<T: Send, R: Send>(
+    name: &str,
+    threads: usize,
+    items: Vec<T>,
+    run: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    let workers = items.len().min(threads);
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    let queue = Mutex::new(items.into_iter());
+    let work = || {
+        loop {
+            // A `let` statement: the queue is unlocked while `run` works.
+            let item = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some(item) = item else {
+                break;
+            };
+            let result = run(item);
+            results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(result);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let spawned = std::thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, work);
+            if spawned.is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    results.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl LiveController {
     /// The caller must first close and drain all namespace users. A live
     /// controller with exported namespaces raises KATO and extends the delete
@@ -255,7 +296,12 @@ impl LiveController {
         self.retire_with_udev_settle(deadline, false)
     }
 
-    fn retire_with_udev_settle(&mut self, deadline: Instant, udev_settled: bool) -> io::Result<()> {
+    /// With `udev_settled` the caller already waited for the udev queue.
+    pub(super) fn retire_with_udev_settle(
+        &mut self,
+        deadline: Instant,
+        udev_settled: bool,
+    ) -> io::Result<()> {
         let resolver = self.resolver.clone();
         let lost = self.resolver.lost();
         let namespaces = if self.deletion == DeletionState::Gone || lost {

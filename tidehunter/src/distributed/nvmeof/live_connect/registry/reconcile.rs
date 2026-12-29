@@ -27,21 +27,14 @@ impl LiveConnectionRegistry {
         let mut counts = RecoveryRetirements::default();
         for controller in self.matching_controllers(intent)? {
             remaining(deadline)?;
-            let live = controller.state == "live";
-            let mut owned = self.controller_from_match(
-                intent.target.clone(),
-                &intent.host_nqn,
-                intent.host_id,
+            let adoptable = self.retire_match(
+                intent_path,
+                intent,
                 controller,
-                intent_path.to_owned(),
-            );
-            owned.verify()?;
-            let adoptable = classify && compatible && live && owned.verify_queue_geometry().is_ok();
-            let state = attr(&owned.pinned().join("state"))?;
-            if matches!(state.as_str(), "deleting" | "deleting (no IO)" | "dead") {
-                owned.deletion = DeletionState::Initiated;
-            }
-            owned.retire(deadline)?;
+                classify && compatible,
+                deadline,
+                false,
+            )?;
             counts.retired += 1;
             if adoptable {
                 counts.adoptable += 1;
@@ -51,22 +44,58 @@ impl LiveConnectionRegistry {
         Ok(counts)
     }
 
+    /// Verifies and retires one controller of `intent`; an error names it. With
+    /// `classify`, returns whether the pool could have adopted it. With
+    /// `udev_settled` the caller waited for udev for its whole batch.
+    pub(super) fn retire_match(
+        &self,
+        intent_path: &Path,
+        intent: &Intent,
+        controller: ControllerMatch,
+        classify: bool,
+        deadline: Instant,
+        udev_settled: bool,
+    ) -> io::Result<bool> {
+        let may_adopt = classify && controller.state == "live";
+        let mut owned = self.controller_from_match(
+            intent.target.clone(),
+            &intent.host_nqn,
+            intent.host_id,
+            controller,
+            intent_path.to_owned(),
+        );
+        let retire = |owned: &mut LiveController| {
+            owned.verify()?;
+            let adoptable = may_adopt && owned.verify_queue_geometry().is_ok();
+            let state = attr(&owned.pinned().join("state"))?;
+            if matches!(state.as_str(), "deleting" | "deleting (no IO)" | "dead") {
+                owned.deletion = DeletionState::Initiated;
+            }
+            owned.retire_with_udev_settle(deadline, udev_settled)?;
+            Ok(adoptable)
+        };
+        retire(&mut owned).or_else(|error| {
+            let resolver = &owned.resolver;
+            let path = self.inner.controller_root.join(&resolver.name);
+            // The kernel also removes controllers on its own; one that is gone
+            // needs nothing.
+            if original_removed(&path, resolver.device, resolver.inode)? {
+                return Ok(false);
+            }
+            let operation = format!("remove the controller of {}", intent.target.nqn);
+            Err(with_context(&operation, &path, error))
+        })
+    }
+
     fn reconcile_retire(&self) -> io::Result<()> {
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
-        for (path, intent) in self.intents()? {
-            remaining(deadline)?;
-            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
-        }
-        Ok(())
+        self.retire_side_by_side(self.intents()?)
     }
 
     /// Keep one live controller per intent and retire every other match. The
     /// kept controller is left untouched and its intent stays durable.
     fn reconcile_adopt(&self) -> io::Result<()> {
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
         for (path, intent) in self.intents()? {
-            remaining(deadline)?;
-            let _ = self.keep_one_matching_controller(&path, &intent, deadline)?;
+            let _ = self.keep_one_matching_controller(&path, &intent, self.removal_deadline())?;
         }
         Ok(())
     }
@@ -76,15 +105,9 @@ impl LiveConnectionRegistry {
     /// or adopted the intent. Used at open to disconnect previous-epoch
     /// archive controllers that the owner has already removed.
     pub(crate) fn retire_intents_where(&self, predicate: impl Fn(&str) -> bool) -> io::Result<()> {
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
-        for (path, intent) in self.intents()? {
-            if !predicate(&intent.target.nqn) {
-                continue;
-            }
-            remaining(deadline)?;
-            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
-        }
-        Ok(())
+        let mut intents = self.intents()?;
+        intents.retain(|(_, intent)| predicate(&intent.target.nqn));
+        self.retire_side_by_side(intents)
     }
 
     /// Clean-close cleanup: retire durable intents and controllers left by
@@ -106,15 +129,9 @@ impl LiveConnectionRegistry {
             .lock()
             .map_err(|_| invalid("registry lock poisoned"))?
             .clone();
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
-        for (path, intent) in self.intents()? {
-            if own.contains(&path) || adopted.contains(&path) {
-                continue;
-            }
-            remaining(deadline)?;
-            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
-        }
-        Ok(())
+        let mut intents = self.intents()?;
+        intents.retain(|(path, _)| !own.contains(path) && !adopted.contains(path));
+        self.retire_side_by_side(intents)
     }
 
     pub(super) fn keep_one_matching_controller(

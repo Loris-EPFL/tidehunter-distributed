@@ -3,6 +3,7 @@ use super::*;
 mod adopt;
 mod intents;
 mod reconcile;
+mod removal;
 
 /// Whether opening or reconciling the registry retires recorded controllers
 /// or keeps one live controller per intent for the client pool to adopt.

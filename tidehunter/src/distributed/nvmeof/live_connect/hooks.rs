@@ -62,6 +62,12 @@ impl RegistryHooks {
         Instant::now()
     }
 
+    /// How long the removal of one controller a previous run left may take.
+    #[inline]
+    pub(super) fn removal_limit(&self) -> Duration {
+        CLEANUP_TIMEOUT
+    }
+
     /// Runs after the intent is durable and before the connect worker starts.
     #[inline]
     pub(super) fn after_reserve(&self) -> io::Result<()> {

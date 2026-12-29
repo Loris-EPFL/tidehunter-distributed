@@ -2,14 +2,14 @@
 //! must run outside the reactor. A cached lease needs no pool lock to open I/O.
 use super::live_connect::{
     DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget, LiveConnectionRegistry,
-    LiveController, LiveNamespaceResolver,
+    LiveController, LiveNamespaceResolver, run_side_by_side,
 };
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
 use super::live_storage::FILES_PER_SUBSYSTEM;
 use super::{LiveQueueGeometry, NvmeofTransport};
 use crate::distributed::tcp::checkpoint::RetirementResult;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};

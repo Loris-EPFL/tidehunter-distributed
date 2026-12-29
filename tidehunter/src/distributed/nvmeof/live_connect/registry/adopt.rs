@@ -32,7 +32,6 @@ impl LiveConnectionRegistry {
         if self.inner.mode != RegistryMode::Adopt {
             return Ok(());
         }
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
         let own = self
             .inner
             .own_intents
@@ -46,10 +45,10 @@ impl LiveConnectionRegistry {
             .map_err(|_| invalid("registry lock poisoned"))?
             .clone();
         let mut kept = std::collections::HashMap::new();
+        let mut excess = Vec::new();
         let mut used = (0u64, 0u64);
         let mut kept_count = 0usize;
         for (path, intent) in self.intents()? {
-            remaining(deadline)?;
             // Intents this process published or adopted are already accounted
             // by the pool's own entries; never retire or double-count them.
             if own.contains(&path) || adopted.contains(&path) {
@@ -63,10 +62,10 @@ impl LiveConnectionRegistry {
                         && used.1.saturating_add(resources.1) <= budget.max_qp
                 });
             if !fits {
-                self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
+                excess.push((path, intent));
                 continue;
             }
-            if self.keep_one_matching_controller(&path, &intent, deadline)? {
+            if self.keep_one_matching_controller(&path, &intent, self.removal_deadline())? {
                 kept_count += 1;
                 used = (
                     used.0.saturating_add(resources.0),
@@ -75,6 +74,7 @@ impl LiveConnectionRegistry {
                 kept.insert(path, KeptAdoptIntent { intent, resources });
             }
         }
+        self.retire_side_by_side(excess)?;
         let mut current = self
             .inner
             .kept_adopt_intents
