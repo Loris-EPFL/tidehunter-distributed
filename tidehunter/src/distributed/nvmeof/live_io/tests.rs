@@ -946,8 +946,7 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
         .plan_reads(io.namespace.as_ref().unwrap().bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
-        io.submit(0, reads, None, deadline, Instant::now())
-            .unwrap(),
+        io.submit(0, reads, None, deadline, Instant::now()).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(io.stats().submissions, 0);
@@ -979,8 +978,7 @@ fn deferred_read_wait_carries_its_submission_in_one_enter() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(20, 16)]).unwrap();
     assert_eq!(
-        io.submit_planned_reads_deferred(1, plan, deadline)
-            .unwrap(),
+        io.submit_planned_reads_deferred(1, plan, deadline).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(
@@ -1020,8 +1018,7 @@ fn deferred_read_wait_timeout_is_not_a_submission_error() {
     let before = io.stats();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(0, 8)]).unwrap();
-    io.submit_planned_reads_deferred(1, plan, deadline)
-        .unwrap();
+    io.submit_planned_reads_deferred(1, plan, deadline).unwrap();
     assert!(io.wait(Duration::ZERO).is_ok());
     assert_eq!(io.stats().enters - before.enters, 1);
     assert_eq!(io.stats().submissions - before.submissions, 1);
@@ -1048,8 +1045,7 @@ fn refused_merged_enter_is_a_submission_error() {
     let before = io.stats();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(0, 8)]).unwrap();
-    io.submit_planned_reads_deferred(7, plan, deadline)
-        .unwrap();
+    io.submit_planned_reads_deferred(7, plan, deadline).unwrap();
     io.override_enter_result(libc::EIO);
     let error = io
         .wait(Duration::from_secs(10))

@@ -4,7 +4,6 @@ use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
-use crate::distributed::tcp::HeldWrite;
 use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::get_histogram_sum_count;
 use std::time::{Duration, Instant};
@@ -21,9 +20,6 @@ fn put(key: u32, value: u8) -> Mutation {
         value: vec![value; 32].into(),
     }
 }
-/// The value length that makes a one-put frame exactly one 4 KiB page: 8 frame
-/// header, 12 batch header, 8 record header and 8 entry bytes before the value.
-const PAGE_FRAME_VALUE_BYTES: usize = 4096 - 8 - 12 - 8 - 8;
 fn get(db: &ConcurrentRemoteDatabase, key: u32) -> Option<Vec<u8>> {
     db.get(KeySpace(0), &key.to_be_bytes())
         .unwrap()
@@ -372,7 +368,8 @@ fn sui_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
         .unwrap();
     let retained = db
         .remote_for_test()
-        .database.get_many_at_cut(ks, &keys, cut, false)
+        .database
+        .get_many_at_cut(ks, &keys, cut, false)
         .unwrap();
     assert_eq!(
         retained[0].as_ref().unwrap().as_deref(),
@@ -426,7 +423,8 @@ fn bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cu
         .collect();
     for (cut, first, second) in [(old_cut, Some(1), Some(2)), (latest, Some(9), None)] {
         let values = db
-            .database.get_many_at_cut(KeySpace(0), &keys, cut, false)
+            .database
+            .get_many_at_cut(KeySpace(0), &keys, cut, false)
             .unwrap();
         assert_eq!(values.len(), keys.len());
         for (slot, value) in values.iter().enumerate() {
@@ -471,7 +469,8 @@ fn competing_grouped_readers_share_one_credit_without_losing_members() {
                 ready.wait();
                 for _ in 0..8 {
                     let values = db
-                        .database.get_many_at_cut(KeySpace(0), keys, cut, false)
+                        .database
+                        .get_many_at_cut(KeySpace(0), keys, cut, false)
                         .unwrap();
                     assert_eq!(values.len(), keys.len());
                     for (slot, expected) in [1u8, 4, 2, 3, 1].into_iter().enumerate() {
@@ -546,13 +545,16 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
     let deleted_cut = db.published_cut().unwrap();
     let before_reads = db.live_read_submission_count();
     let old = db
-        .database.get_many_at_cut(KeySpace(0), &keys, old_cut, false)
+        .database
+        .get_many_at_cut(KeySpace(0), &keys, old_cut, false)
         .unwrap();
     let updated = db
-        .database.get_many_at_cut(KeySpace(0), &keys, updated_cut, false)
+        .database
+        .get_many_at_cut(KeySpace(0), &keys, updated_cut, false)
         .unwrap();
     let deleted = db
-        .database.get_many_at_cut(KeySpace(0), &keys, deleted_cut, false)
+        .database
+        .get_many_at_cut(KeySpace(0), &keys, deleted_cut, false)
         .unwrap();
     assert_eq!(
         old[0].as_ref().unwrap().as_deref(),
@@ -612,179 +614,6 @@ fn one_put_is_one_coordinator_written_leased_frame() {
 }
 
 #[test]
-fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
-    let fixture = Fixture::new();
-    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    db.arm_write_timeline(1, 1).unwrap();
-    let gate = std::sync::Barrier::new(4);
-    std::thread::scope(|scope| {
-        for worker in 0..4 {
-            let db = &db;
-            let gate = &gate;
-            scope.spawn(move || {
-                gate.wait();
-                for offset in 0..8 {
-                    let key = 10_000 + worker * 8 + offset;
-                    on_owner(worker, || db.write_batch(vec![put(key, 7)])).unwrap();
-                }
-            });
-        }
-    });
-    let export = db
-        .finish_write_timeline_until(Instant::now() + HANG_GUARD)
-        .unwrap();
-    let metrics = &export.write_wait_metrics;
-    assert!(metrics.enabled);
-    assert!(metrics.complete);
-    assert!(!metrics.saturated);
-    assert!(export.records.is_empty());
-    for (index, row) in metrics.windows.iter().enumerate() {
-        assert_eq!(row.observations, 32);
-        assert!(row.depth_sum >= row.observations);
-        assert!((1..=4).contains(&row.depth_max));
-        assert!(row.wake_coalesced <= row.wake_attempts);
-        match index {
-            0 => assert_eq!(row.wake_attempts, 32),
-            1 => assert_eq!(row.wake_attempts, 0),
-            2 => assert!((1..=32).contains(&row.wake_attempts)),
-            _ => unreachable!(),
-        }
-    }
-    let json = serde_json::to_value(&export).unwrap();
-    assert_eq!(json["write_wait_metrics"]["windows"][0]["observations"], 32);
-    for key in 10_000..10_032 {
-        assert_eq!(get(&db, key), Some(vec![7; 32]));
-    }
-    db.shutdown().unwrap();
-}
-
-#[test]
-fn confirmed_frame_behind_held_frame_reads_through_public_api() {
-    let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
-    let fixture = Fixture::new_with_config(128, shape, 2, |config| {
-        config.storage.fragment_bytes = 64 * 1024;
-        config.storage.wal_file_bytes = 128 * 1024;
-        config.storage.batch_limits.max_encoded_bytes = 4088;
-        config.read_cache_bytes = 0;
-    });
-    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    let (_hold, reaped) = {
-        let mut client = db.core_for_test().clients[0].client.lock();
-        let hold = client.leased_test_hold(HeldWrite::Frame(0));
-        (hold, client.leased_test_reaped_writes())
-    };
-    // The held frame fills its page exactly, so the next frame starts in a
-    // page of its own and its write does not wait for the held one.
-    on_owner(0, || {
-        db.database.submit(vec![Mutation::Put {
-            keyspace: KeySpace(0),
-            key: 10u32.to_be_bytes().to_vec().into(),
-            value: vec![1; PAGE_FRAME_VALUE_BYTES].into(),
-        }])
-    })
-    .unwrap();
-    let deadline = Instant::now() + WAIT;
-    while db.core_for_test().clients[0]
-        .client
-        .lock()
-        .leased_test_reaped_writes()
-        < reaped + 1
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the held frame did not reach the owner WAL"
-        );
-        std::thread::yield_now();
-    }
-    // B is in the same extent, confirmed while A stays held.
-    on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
-    let (current_start, _cursor, written, adopted) = db.core_for_test().clients[0]
-        .client
-        .lock()
-        .leased_test_extent_ends()
-        .expect("a leased extent");
-    assert_eq!(
-        adopted, current_start,
-        "the owner must not have adopted the confirmed extent yet"
-    );
-    assert_eq!(
-        written, current_start,
-        "the held front keeps the client written frontier at the extent start"
-    );
-    let read = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                db.get(KeySpace(0), &11u32.to_be_bytes())
-                    .unwrap()
-                    .map(|value| value.to_vec())
-            })
-            .join()
-            .expect("the public reader thread does not panic")
-    });
-    assert_eq!(
-        read,
-        Some(vec![2; 32]),
-        "a confirmed frame behind the held frame must read at once"
-    );
-    assert_eq!(
-        db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap(),
-        None,
-        "the held frame is not confirmed and stays unreadable"
-    );
-    db.core_for_test().clients[0]
-        .client
-        .lock()
-        .leased_test_release_held();
-    let deadline = Instant::now() + WAIT;
-    while db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the released frame did not become readable"
-        );
-        std::thread::yield_now();
-    }
-    db.shutdown().unwrap();
-}
-
-#[test]
-fn armed_write_timeline_exports_the_leased_tail_histogram() {
-    let fixture = Fixture::new();
-    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    db.arm_write_timeline(64, 1).unwrap();
-    on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
-    let export = db.finish_write_timeline().unwrap();
-    let tail = export
-        .leased_tail
-        .expect("an armed timeline exports its tail histogram");
-    assert!(tail.count >= 1, "the released frame is recorded");
-    assert_eq!(tail.buckets.iter().sum::<u64>(), tail.count);
-    assert_eq!(tail.pre_arm_frames_skipped, 0);
-    assert_eq!(tail.collected_before_front_pass, 0);
-    db.shutdown().unwrap();
-}
-
-#[test]
-fn timeline_preserves_validation_error_without_inventing_batch() {
-    let fixture = Fixture::new();
-    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    let trace = &db.write_timeline;
-    db.arm_write_timeline(1, 1).unwrap();
-    let sample = trace.begin(19).unwrap();
-    let invalid = Mutation::Put {
-        keyspace: KeySpace(0),
-        key: vec![0u8; 3].into(),
-        value: vec![0u8; 4].into(),
-    };
-    let result = db.write_batch_traced(vec![invalid], Some(sample));
-    assert!(result.is_err());
-    trace.complete(sample, result.err().map(|e| e.to_string()));
-    let export = db.finish_write_timeline().unwrap();
-    assert!(export.records[0].error.is_some());
-    assert!(export.records[0].batch.is_none());
-    db.shutdown().unwrap();
-}
-
-#[test]
 fn empty_write_batch_is_ok_without_a_write() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
@@ -802,29 +631,6 @@ fn empty_write_batch_is_ok_without_a_write() {
         "an empty batch allocated no version before the next write"
     );
     db.shutdown().unwrap();
-}
-
-#[test]
-fn sui_timeline_finish_deadline_does_not_wait_for_shared_gate() {
-    use crate::distributed::sui::Db;
-    let fixture = Fixture::new();
-    let db = Db::open_remote_local_fixture(
-        &fixture.temp.path().join("authority"),
-        fixture.shape.clone(),
-        fixture.config.clone(),
-    )
-    .unwrap();
-    db.arm_write_timeline(1, 1).unwrap();
-    let guard = db.shared_write_gate_for_test();
-    assert!(
-        db.finish_write_timeline_until(Instant::now() + Duration::from_millis(20))
-            .is_err()
-    );
-    drop(guard);
-    db.arm_write_timeline(1, 1).unwrap();
-    db.finish_write_timeline_until(Instant::now() + HANG_GUARD)
-        .unwrap();
-    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 fn scalar_window_fixture() -> Fixture {
@@ -1039,7 +845,7 @@ fn sui_timing_visitors_export_authority_counters() {
     for key in [1u32, 2] {
         let mut batch = db.write_batch();
         batch.write(db.ks("root"), key.to_be_bytes().to_vec(), vec![3u8; 32]);
-        batch.commit_traced(u64::from(key)).unwrap();
+        batch.commit().unwrap();
     }
     let mut counters = HashMap::new();
     db.visit_timing_metrics(|name, value| {

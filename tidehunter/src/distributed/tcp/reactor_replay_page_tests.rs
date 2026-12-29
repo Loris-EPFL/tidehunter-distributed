@@ -15,7 +15,6 @@ fn page_entry(now: Instant) -> ServerPending {
         output_started: None,
         control_queued: None,
         is_append: false,
-        owner_trace: false,
     }
 }
 

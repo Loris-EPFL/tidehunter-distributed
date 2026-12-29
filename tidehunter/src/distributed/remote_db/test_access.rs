@@ -26,7 +26,7 @@ impl RemoteDatabase {
         &self,
         mutations: Vec<Mutation>,
     ) -> Result<BatchVersion, LocalDbError> {
-        self.core.write(mutations, None)
+        self.core.write(mutations)
     }
 
     /// The live read: a scalar lookup at the live cut (every inserted entry
@@ -81,13 +81,5 @@ impl ConcurrentRemoteDatabase {
         let cut = self.table.current();
         self.ensure_healthy()?;
         Ok(cut)
-    }
-
-    /// Submit one complete batch and wait for synced, ordered publication.
-    pub(crate) fn write_batch(
-        &self,
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.write_batch_traced(mutations, None)
     }
 }

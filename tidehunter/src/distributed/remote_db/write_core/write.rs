@@ -1,6 +1,4 @@
-use super::super::{
-    CompleteBatch, LocalDbError, Mutation, WriteTimelineSample, WriteTimelineStage, WriteWait,
-};
+use super::super::{CompleteBatch, LocalDbError, Mutation};
 use super::core::WriteCore;
 use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
@@ -10,7 +8,6 @@ use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::distributed::write_timeline::WriteBlockStage;
 use crate::wal::position::IndexCut;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -143,13 +140,12 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn write(
         self: &Arc<Self>,
         mutations: Vec<Mutation>,
-        sample: Option<WriteTimelineSample>,
     ) -> Result<BatchVersion, LocalDbError> {
         if mutations.is_empty() {
             self.ensure_writable()?;
             return Ok(BatchVersion::NONE);
         }
-        let mut queued = self.enqueue_window(&mutations, true, true, sample, WindowKind::Point)?;
+        let mut queued = self.enqueue_window(&mutations, true, true, WindowKind::Point)?;
         // The outcome deadline starts when the frame is submitted (the READY
         // handoff inside enqueue_window), not at call start: admission time
         // cannot eat the outcome budget. It is the effective outcome timeout,
@@ -220,8 +216,7 @@ impl WriteCore {
                 "write_drop_cells requires a DropCells member",
             ));
         }
-        let queued =
-            self.enqueue_window(&[mutation], true, false, None, WindowKind::DropCells)?;
+        let queued = self.enqueue_window(&[mutation], true, false, WindowKind::DropCells)?;
         let version = queued.version()?;
         let deadline = queued.submitted + self.outcome_timeout;
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
@@ -244,7 +239,7 @@ impl WriteCore {
         mutations: Vec<Mutation>,
         block: bool,
     ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
-        match self.enqueue_window(&mutations, block, false, None, WindowKind::Relocated) {
+        match self.enqueue_window(&mutations, block, false, WindowKind::Relocated) {
             Ok(queued) => Ok(Some(queued)),
             Err(error) if !block && error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
@@ -293,7 +288,7 @@ impl WriteCore {
             self.ensure_writable()?;
             return Ok(BatchVersion::NONE);
         }
-        self.enqueue_window(&mutations, false, false, None, WindowKind::Point)?
+        self.enqueue_window(&mutations, false, false, WindowKind::Point)?
             .version()
     }
 
@@ -303,19 +298,11 @@ impl WriteCore {
         mutations: &[Mutation],
         block: bool,
         caller_applies: bool,
-        sample: Option<WriteTimelineSample>,
         kind: WindowKind,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let allocated_version = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.enqueue_window_inner(
-                mutations,
-                block,
-                caller_applies,
-                sample,
-                kind,
-                &allocated_version,
-            )
+            self.enqueue_window_inner(mutations, block, caller_applies, kind, &allocated_version)
         })) {
             Ok(result) => result,
             Err(_) => {
@@ -337,7 +324,6 @@ impl WriteCore {
         mutations: &[Mutation],
         block: bool,
         caller_applies: bool,
-        sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         allocated_version: &Cell<Option<BatchVersion>>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
@@ -353,10 +339,6 @@ impl WriteCore {
             return Err(LocalDbError::new(
                 "DropCells must be the only member in a batch",
             ));
-        }
-        if let Some(sample) = sample {
-            self.write_timeline
-                .event(sample, WriteTimelineStage::ValidationStart);
         }
         let validated = if kind == WindowKind::Relocated {
             CompleteBatch::validated_relocated(
@@ -399,7 +381,6 @@ impl WriteCore {
         let queued = self.enqueue_planned(
             &mut plan,
             block,
-            sample,
             allocated_version,
             drop_cells,
             kind != WindowKind::Point,
@@ -467,7 +448,6 @@ impl WriteCore {
         self: &'a Arc<Self>,
         plan: &mut Planned<'_>,
         block: bool,
-        sample: Option<WriteTimelineSample>,
         allocated_version: &Cell<Option<BatchVersion>>,
         drop_cells: bool,
         cold: bool,
@@ -483,10 +463,6 @@ impl WriteCore {
             self.ensure_writable()?;
             // The new version charges its owner until its terminal state.
             let grant = plan.charge();
-            if let Some(sample) = sample {
-                self.write_timeline
-                    .event(sample, WriteTimelineStage::AdmissionWaitStarted);
-            }
             // The admission slot budget returns only through the tracker's
             // cursor crossings (return_slots). When the ring nears capacity,
             // wake the tracker before the reserve can block: a writer at the
@@ -498,16 +474,9 @@ impl WriteCore {
             if live + self.publisher.cursor_wake_k() as u64 >= self.sequencer.capacity() as u64 {
                 self.publisher.wake();
             }
-            let block_started = self.write_timeline.block_started();
             let credit = self
                 .admission
                 .reserve_grant(grant, block, || self.ensure_writable())?;
-            self.write_timeline
-                .block_finished(WriteBlockStage::AdmissionCredit, block_started, 1);
-            if let Some(sample) = sample {
-                self.write_timeline
-                    .event(sample, WriteTimelineStage::AdmissionAcquired);
-            }
             let mut queued = QueuedWindow {
                 core: self,
                 owned: None,
@@ -540,11 +509,6 @@ impl WriteCore {
             let owners = [(plan.owner, self.clients[plan.owner].queue.as_ref())];
             // Option D: the owner-ordering stage is the caller's own allocation
             // in the owner-order critical section.
-            if let Some(sample) = sample {
-                self.write_timeline
-                    .event(sample, WriteTimelineStage::OwnerEnqueueStarted);
-            }
-            let block_started = self.write_timeline.block_started();
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
             // releases, so no higher batch with a row in the dropped cells can
@@ -637,8 +601,6 @@ impl WriteCore {
                 !std::mem::take(&mut self.test_hooks.lock().panic_in_allocation),
                 "injected allocation panic"
             );
-            self.write_timeline
-                .block_finished(WriteBlockStage::Allocate, block_started, 1);
             match allocated {
                 Ok(AllocationResult::RangeBusy) => {
                     drop(queued);
@@ -648,12 +610,7 @@ impl WriteCore {
                     }
                     continue;
                 }
-                Ok(AllocationResult::Allocated) => {
-                    if let Some(sample) = sample {
-                        self.write_timeline
-                            .event(sample, WriteTimelineStage::OwnerDequeued);
-                    }
-                }
+                Ok(AllocationResult::Allocated) => {}
                 Ok(AllocationResult::Closed(error)) => return Err(error),
                 Err(error) => {
                     self.fail(copy_error(&error));
@@ -667,8 +624,6 @@ impl WriteCore {
                 allocation.ok_or_else(|| LocalDbError::new("write window lost its version"))?;
             let version = queued.version()?;
             self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
-            self.write_timeline
-                .wait_enter(WriteWait::AdmittedToAppendEnqueue, 1);
             #[cfg(test)]
             self.report_progress();
             #[cfg(test)]
@@ -692,7 +647,6 @@ impl WriteCore {
                     panic!("injected caller allocation panic");
                 }
             }
-            let block_started = self.write_timeline.block_started();
             let encoding = (|| {
                 // Every caller-caused encoding rejection (operation count,
                 // encoded size, unknown or destroyed keyspace, key length,
@@ -718,12 +672,6 @@ impl WriteCore {
                         .encode(self.config.storage.database, version)
                         .map_err(LocalDbError::component)?,
                 );
-                if let Some(sample) = sample {
-                    self.write_timeline
-                        .batch(sample, batch.id().operation, version);
-                }
-                self.write_timeline
-                    .batch_event(version, WriteTimelineStage::Prepared, None, None);
                 let last_mutation = batch
                     .mutation_version(batch.mutations().len() - 1)
                     .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;
@@ -732,20 +680,15 @@ impl WriteCore {
                     last_mutation,
                 })
             })();
-            self.write_timeline
-                .block_finished(WriteBlockStage::Encode, block_started, 1);
             // The encoded batch is queued for its owner from here.
             queued.submitted = Instant::now();
             let publication = match encoding {
                 Ok(publication) => publication,
                 Err(error) => {
-                    self.write_timeline
-                        .wait_leave(WriteWait::AdmittedToAppendEnqueue, 1);
                     self.fail(copy_error(&error));
                     return Err(LocalDbError::unknown(version, error));
                 }
             };
-            let block_started = self.write_timeline.block_started();
             let batch = Arc::clone(&publication.batch);
             let admitted = (|| {
                 self.ensure_healthy()?;
@@ -768,22 +711,6 @@ impl WriteCore {
                     )?;
                     slot.done.notify_all();
                 }
-                self.write_timeline.batch_event(
-                    batch.version(),
-                    WriteTimelineStage::Admitted,
-                    None,
-                    None,
-                );
-                // The owner-queue READY handoff replaces the authority's append enqueue.
-                self.write_timeline.batch_event(
-                    batch.version(),
-                    WriteTimelineStage::AppendEnqueueStarted,
-                    Some(self.config.endpoints[plan.owner].partition),
-                    None,
-                );
-                // Enter before READY: the worker's dequeue leave cannot precede it.
-                self.write_timeline
-                    .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
                 Ok::<(), LocalDbError>(())
             })();
             // Before the handoff: a worker that takes a refused batch then
@@ -803,25 +730,14 @@ impl WriteCore {
                 batch,
             );
             let woken = woke.map_or(Ok(()), |at| self.wake_owner(plan.owner, at));
-            let enqueue = admitted.and_then(|()| {
-                woken?;
-                self.write_timeline
-                    .wait_wake(WriteWait::OwnerEnqueueToDequeue, woke.is_none());
-                Ok::<(), LocalDbError>(())
-            });
-            self.write_timeline
-                .wait_leave(WriteWait::AdmittedToAppendEnqueue, 1);
-            if let Err(error) = enqueue {
+            if let Err(error) = admitted.and(woken) {
                 self.fail(copy_error(&error));
                 return Err(LocalDbError::unknown(version, error));
             }
-            self.write_timeline
-                .block_finished(WriteBlockStage::OwnerQueue, block_started, 1);
             return Ok(queued);
         }
     }
 }
-
 
 /// Preserve the exact message and uncertain version of a fail-stop cause.
 pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> LocalDbError {

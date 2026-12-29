@@ -76,7 +76,7 @@ fn a_frame_slower_than_the_configured_timeout_resolves_before_the_frame_deadline
     let caller = {
         let core = Arc::clone(&core);
         thread::spawn(move || {
-            let result = on_owner(0, || core.write(vec![put(1, 1)], None));
+            let result = on_owner(0, || core.write(vec![put(1, 1)]));
             drop(core);
             let _ = sender.send(result);
         })

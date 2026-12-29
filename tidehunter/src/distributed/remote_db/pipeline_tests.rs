@@ -2103,4 +2103,3 @@ fn acknowledged_writes_are_visible_to_reads() {
     );
     db.shutdown().unwrap();
 }
-

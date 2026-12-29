@@ -13,18 +13,13 @@ fn acquisition_span_completes_before_guard_is_released() {
 }
 
 #[test]
-fn failed_and_unwinding_stage_spans_are_not_lost() {
+fn an_unwinding_stage_span_is_counted_as_failed() {
     let stage = Stage::default();
-    assert_eq!(stage.run(|| Err::<(), _>("rejected")), Err("rejected"));
-    assert_eq!(stage.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(stage.errors.load(Ordering::Relaxed), 1);
     let unwind = std::panic::catch_unwind(|| stage.measure(|| panic!("failed operation")));
     assert!(unwind.is_err());
+    assert_eq!(stage.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(stage.errors.load(Ordering::Relaxed), 1);
+    stage.measure(|| ());
     assert_eq!(stage.calls.load(Ordering::Relaxed), 2);
-    assert_eq!(stage.errors.load(Ordering::Relaxed), 2);
-    stage.run(|| Ok::<_, ()>(())).unwrap();
-    assert_eq!(stage.calls.load(Ordering::Relaxed), 3);
-    assert_eq!(stage.errors.load(Ordering::Relaxed), 2);
+    assert_eq!(stage.errors.load(Ordering::Relaxed), 1);
 }
-
-

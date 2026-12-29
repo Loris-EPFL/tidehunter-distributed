@@ -73,7 +73,8 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
         .resolve_address(core.table.locations())
         .expect("the position resolves");
     let before = core
-        .reads.read_member_before(node, &address, std::time::Instant::now() + WAIT)
+        .reads
+        .read_member_before(node, &address, std::time::Instant::now() + WAIT)
         .expect("the owner read before the failure completes");
     assert!(
         !before.is_empty(),
