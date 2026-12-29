@@ -102,12 +102,6 @@ impl DirtyFlag {
         self.mark_with(Ordering::Release)
     }
 
-    /// Model-only weakened mark: the negative control of the Loom model.
-    #[cfg(all(test, feature = "loom"))]
-    fn mark_relaxed(&self) -> bool {
-        self.mark_with(Ordering::Relaxed)
-    }
-
     fn mark_with(&self, order: Ordering) -> bool {
         !self.dirty.swap(true, order)
     }

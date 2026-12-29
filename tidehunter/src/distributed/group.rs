@@ -1,17 +1,13 @@
 //! The whole application batches of one log frame (`super::frame`).
 //!
 //! Only an accepted frame whose batches all decode makes any of them
-//! authority-eligible. A record read alone NEVER authorizes recovery. The
-//! caller must authenticate and fence all members before emitting a frame.
+//! authority-eligible. A record read alone never authorizes recovery. The
+//! caller authenticates and fences all members before it emits a frame.
 //!
-//! Storage must fail closed on uncertain I/O and discover recovery frames only
-//! at registered fragment boundaries. A frame occupies one fragment; splitting a
-//! native-sized batch across frames is deliberately unsupported, not silently
-//! substituted for atomicity. Native `Db`'s accepted batch API remains unchanged.
-//!
-//! Tidehunter §§3.1/3.3 and `wal_replay.rs` supply the complete atomic replay rule.
-//! TiKV Raft Engine's caller grouping motivates barrier amortization only:
-//! https://github.com/tikv/raft-engine/blob/master/src/write_barrier.rs
+//! As native replay treats an atomic batch, replay applies a frame completely
+//! or not at all, so a batch is never split across frames. Storage fails closed
+//! on uncertain I/O and looks for recovery frames only at registered fragment
+//! boundaries.
 //!
 //! Frames lie back to back at their exact 8-aligned length; the 4 KiB page is
 //! only the unit a writer writes ([`packed`]).
@@ -83,13 +79,6 @@ impl IntoFrameBatches for Vec<Arc<CompleteBatch>> {
     }
 }
 
-#[cfg(test)]
-impl IntoFrameBatches for Vec<CompleteBatch> {
-    fn into_frame_batches(self) -> FrameBatches {
-        self.into_iter().map(Arc::new).collect()
-    }
-}
-
 /// The record bytes, headers and order key of each batch, as the frame writer
 /// takes them.
 fn sources<B: Borrow<CompleteBatch>>(batches: &[B]) -> SmallVec<[BatchSource<'_>; 1]> {
@@ -144,14 +133,6 @@ impl LiveFrame {
         Ok(Self { batches, len })
     }
 
-    /// Bytes of the frame of `batches`, header included.
-    #[cfg(test)]
-    pub(crate) fn frame_len_for_batches<B: Borrow<CompleteBatch>>(
-        batches: &[B],
-    ) -> Result<usize, GroupError> {
-        Ok(FRAME_HEADER_LEN + CompleteGroup::encoded_len_for_batches(batches)?)
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -202,21 +183,6 @@ impl LiveFrame {
     ) -> Result<(), GroupError> {
         frame::encode_range(offset, &sources(&self.batches), crc, from, out)?;
         Ok(())
-    }
-
-    /// Encode this frame at `at` inside a larger page buffer whose first byte is
-    /// at log offset `base`. Bytes outside the frame are untouched.
-    #[cfg(test)]
-    pub(crate) fn encode_into_at(
-        &self,
-        stream: &Stream,
-        base: u64,
-        page: &mut [u8],
-        at: usize,
-    ) -> Result<(), GroupError> {
-        let end = at.checked_add(self.len).ok_or(GroupError::TooLarge)?;
-        let frame = page.get_mut(at..end).ok_or(GroupError::InvalidFormat)?;
-        self.encode_into(stream, base + at as u64, frame)
     }
 }
 

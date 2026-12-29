@@ -6,6 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+impl RingPool {
+    /// Waiters registered under the gate now.
+    fn waiters(&self) -> usize {
+        // Relaxed: a test polls this as progress evidence.
+        self.waiters.load(Ordering::Relaxed)
+    }
+}
+
 /// Liveness guard: far past any scheduling delay of the awaited event.
 const WAIT: Duration = Duration::from_secs(120);
 

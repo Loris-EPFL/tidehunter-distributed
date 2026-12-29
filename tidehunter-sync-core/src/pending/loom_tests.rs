@@ -5,6 +5,13 @@ use crate::sync::{Arc, AtomicU64, Ordering};
 use loom::model::Builder;
 use loom::thread;
 
+impl DirtyFlag {
+    /// The weakened mark: the negative control of the model.
+    fn mark_relaxed(&self) -> bool {
+        self.mark_with(Ordering::Relaxed)
+    }
+}
+
 const PREEMPTIONS: usize = 3;
 
 /// A producer stages, then marks; a `take` that sees the mark sees the staging.

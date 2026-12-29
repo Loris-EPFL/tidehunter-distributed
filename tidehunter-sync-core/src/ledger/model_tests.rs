@@ -8,6 +8,16 @@ use super::{Charge, Ledger, Limits};
 use crate::sync::{Arc, AtomicUsize, Condvar, Mutex, Ordering, PoisonError};
 use shuttle::thread;
 
+impl Ledger {
+    /// [`Self::release`] with the gate read before the subtraction, the lost
+    /// wake-up that the model detects.
+    fn release_reading_the_gate_first(&self, part: &Charge) -> bool {
+        let serve = !self.open();
+        assert!(self.subtract(part), "the model releases what it holds");
+        serve
+    }
+}
+
 const ITERATIONS: usize = 200_000;
 const SEED: u64 = 0x1ed9_e400;
 

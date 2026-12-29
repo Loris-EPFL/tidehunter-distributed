@@ -28,7 +28,3 @@ pub(crate) use shuttle::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 pub(crate) use std::sync::PoisonError;
 #[cfg(not(any(feature = "shuttle", feature = "loom")))]
 pub(crate) use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-
-/// Used by the pending-queue shuttle model only.
-#[cfg(all(feature = "shuttle", test))]
-pub(crate) use shuttle::sync::mpsc::sync_channel;

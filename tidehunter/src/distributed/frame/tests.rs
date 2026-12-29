@@ -401,7 +401,7 @@ fn check_accepted(frame: &Frame<'_>, seed: u64) {
 fn random_changes_are_rejected_unless_the_frame_crc_is_forged() {
     let bytes = encoded(&sources(), &stream(), OFFSET);
     let mut forged_accepts = 0;
-    for seed in 0..20_000 {
+    for seed in 0..if cfg!(miri) { 500 } else { 20_000 } {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut changed = bytes.clone();
         for _ in 0..rng.gen_range(1..=4) {
@@ -428,7 +428,8 @@ fn random_changes_are_rejected_unless_the_frame_crc_is_forged() {
 
 #[test]
 fn random_bytes_never_panic() {
-    for seed in 0..20_000 {
+    // Miri runs a few hundred times slower than native code.
+    for seed in 0..if cfg!(miri) { 200 } else { 20_000 } {
         let mut rng = StdRng::seed_from_u64(seed);
         let len = rng.gen_range(0..256);
         let mut bytes: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();

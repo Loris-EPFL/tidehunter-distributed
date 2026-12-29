@@ -300,15 +300,6 @@ impl Ledger {
         Ok(!self.open())
     }
 
-    /// [`Self::release`] with the gate read before the subtraction, the lost
-    /// wake-up that the model detects.
-    #[cfg(all(test, feature = "shuttle"))]
-    fn release_reading_the_gate_first(&self, part: &Charge) -> bool {
-        let serve = !self.open();
-        assert!(self.subtract(part), "the model releases what it holds");
-        serve
-    }
-
     /// The owner whose share, byte share or `fits_owner` rule `charge` would
     /// overflow now.
     #[must_use]

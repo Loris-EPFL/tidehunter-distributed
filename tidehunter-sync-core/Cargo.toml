@@ -4,15 +4,13 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
-description = "Lock-free synchronisation cores of the distributed read path, with shuttle models."
+description = "Synchronisation cores of TideHunter's distributed engine, with Shuttle and Loom models."
 
 [dependencies]
 # Optional because Cargo cannot make a dev-dependency optional: the `shuttle`
 # feature is enabled only by this crate's model tests, never by tidehunter.
-# Apache-2.0; shuttle 0.9.10 is the tested release (survey §6.2).
 shuttle = { version = "=0.9.10", optional = true }
-# MIT, tokio-rs; 0.7.3 (November 2026). Model tests only: checks orderings that
-# shuttle runs as SeqCst.
+# Model tests only: checks orderings that shuttle runs as SeqCst.
 loom = { version = "=0.7.3", optional = true }
 
 [features]

@@ -1,7 +1,7 @@
 //! Relocated-copy batches: round trip, byte identity of members, and the
 //! members a relocated batch refuses.
 
-use super::super::MEMBER_HEADER_LEN;
+use super::super::{BatchId, BatchVersion, MEMBER_HEADER_LEN};
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::frame::{Stream, batch_header, parse_batch_header};

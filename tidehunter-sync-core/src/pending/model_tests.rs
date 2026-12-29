@@ -7,8 +7,9 @@
 //! flag and the post-commit payload is never promoted.
 
 use super::{CommitFlag, CommitState, DirtyFlag, DirtyQueue};
-use crate::sync::{Mutex, MutexGuard, PoisonError, sync_channel};
+use crate::sync::{Mutex, MutexGuard, PoisonError};
 use shuttle::sync::Arc;
+use shuttle::sync::mpsc::sync_channel;
 use shuttle::thread;
 
 const CI_ITERATIONS: usize = 100;

@@ -1,8 +1,37 @@
-//! The group constructor that only tests use.
+//! Constructors and encoders that only tests use.
 
 use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::key_shape::KeyShape;
+
+impl IntoFrameBatches for Vec<CompleteBatch> {
+    fn into_frame_batches(self) -> FrameBatches {
+        self.into_iter().map(Arc::new).collect()
+    }
+}
+
+impl LiveFrame {
+    /// Bytes of the frame of `batches`, header included.
+    pub(crate) fn frame_len_for_batches<B: Borrow<CompleteBatch>>(
+        batches: &[B],
+    ) -> Result<usize, GroupError> {
+        Ok(FRAME_HEADER_LEN + CompleteGroup::encoded_len_for_batches(batches)?)
+    }
+
+    /// Encode this frame at `at` inside a larger page buffer whose first byte is
+    /// at log offset `base`. Bytes outside the frame are untouched.
+    pub(crate) fn encode_into_at(
+        &self,
+        stream: &Stream,
+        base: u64,
+        page: &mut [u8],
+        at: usize,
+    ) -> Result<(), GroupError> {
+        let end = at.checked_add(self.len).ok_or(GroupError::TooLarge)?;
+        let frame = page.get_mut(at..end).ok_or(GroupError::InvalidFormat)?;
+        self.encode_into(stream, base + at as u64, frame)
+    }
+}
 
 impl CompleteGroup {
     /// Validates every batch against the storage schema before producing an

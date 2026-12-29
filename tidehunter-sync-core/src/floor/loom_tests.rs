@@ -9,6 +9,14 @@ use loom::model::Builder;
 use loom::thread;
 use std::time::{Duration, Instant};
 
+impl PublishedFloor {
+    /// The weakened advance: the negative control that shows the cover's
+    /// `Release` store carries the publication.
+    fn advance_relaxed(&self, from: u64, to: u64) {
+        self.advance_with(from, to, Ordering::Relaxed);
+    }
+}
+
 const PREEMPTIONS: usize = 3;
 
 /// A waiter for sequence 2 and the publisher that crosses it. The waiter must

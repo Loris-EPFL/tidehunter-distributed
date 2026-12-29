@@ -6,6 +6,13 @@ use crate::sync::{Arc, AtomicU64, Mutex, Ordering, PoisonError};
 use loom::model::Builder;
 use loom::thread;
 
+impl RangeFlag {
+    /// The weakened lower: the negative control of the model.
+    fn lower_relaxed(&self) {
+        self.lower_with(Ordering::Relaxed);
+    }
+}
+
 const PREEMPTIONS: usize = 3;
 
 struct Barrier {
