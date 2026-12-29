@@ -26,15 +26,13 @@ loom = ["dep:loom"]
 observation = []
 
 [lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
+unsafe_code = "forbid"
 
 [lints.clippy]
 all = "deny"
 pedantic = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
-undocumented_unsafe_blocks = "deny"
-multiple_unsafe_ops_per_block = "deny"
 mutex_atomic = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
