@@ -331,61 +331,71 @@ fn retire_serving_stream(
         (last.file_start / file_bytes + 1).saturating_sub(rows.len() as u64)
     });
     for chunk in proofs.chunks(MAX_PROOFS_PER_REQUEST) {
-        if retire_proofs(core, client, node, partition, chunk, witness)? {
-            left = left.saturating_sub(chunk.len());
-            retired += chunk.len() as u64;
-        } else if chunk.len() > 1 {
-            // One pinned file refuses the whole request: retire the others.
-            for proof in chunk {
-                let proof = std::slice::from_ref(proof);
-                if retire_proofs(core, client, node, partition, proof, witness)? {
-                    left = left.saturating_sub(1);
-                    retired += 1;
-                }
-            }
-        }
+        let taken = retire_files(
+            core,
+            node,
+            core.epoch,
+            chunk,
+            |proof: &RetireProof| proof.file_start,
+            |proofs: &[RetireProof]| {
+                client
+                    .retire_sealed_files(core.epoch, proofs.to_vec(), witness)
+                    .map_err(|error| {
+                        let what = format!("retirement request to partition {partition}");
+                        owner_error(what, Some(client), &error)
+                    })
+            },
+        )?;
+        left = left.saturating_sub(taken);
+        retired += taken as u64;
     }
     core.room.retired(node, retired);
     Ok(u64::try_from(left).unwrap_or(u64::MAX))
 }
 
-/// One retirement request of sealed serving files. `false` when the
-/// coordinator's own read grants or the owner refused it (`Busy`): no durable
-/// decision was made for any of them.
-fn retire_proofs(
+/// Retires `files` of `generation` on one owner with `send`, in one request
+/// if that is taken and else one by one: one pinned file refuses a whole
+/// request. Returns how many were retired. A request that the coordinator's own
+/// read grants or the owner refused (`Busy`) made no durable decision.
+fn retire_files<F>(
     core: &WriteCore,
-    client: &mut Client,
     node: usize,
-    partition: u32,
-    proofs: &[RetireProof],
-    witness: RetirementWitness,
-) -> Result<bool, LocalDbError> {
-    let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(
-        proofs.iter().map(|proof| proof.file_start).collect(),
-    );
-    if !core
-        .reads
-        .evict_retirement_grants(node, core.epoch, &offsets)
-    {
-        // Relaxed: a diagnostic count; nothing is ordered against it.
-        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-        return Ok(false);
+    generation: u64,
+    files: &[F],
+    file_start: impl Fn(&F) -> u64,
+    mut send: impl FnMut(&[F]) -> Result<RetirementResult, LocalDbError>,
+) -> Result<usize, LocalDbError> {
+    let mut retire = |files: &[F]| -> Result<bool, LocalDbError> {
+        let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(
+            files.iter().map(&file_start).collect(),
+        );
+        if !core
+            .reads
+            .evict_retirement_grants(node, generation, &offsets)
+            || send(files)? == RetirementResult::Busy
+        {
+            // Relaxed: a diagnostic count; nothing is ordered against it.
+            core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        core.table
+            .metrics()
+            .wal_retired_files
+            .inc_by(files.len() as u64);
+        Ok(true)
+    };
+    if retire(files)? {
+        return Ok(files.len());
     }
-    let outcome = client
-        .retire_sealed_files(core.epoch, proofs.to_vec(), witness)
-        .map_err(|error| {
-            let what = format!("retirement request to partition {partition}");
-            owner_error(what, Some(client), &error)
-        })?;
-    if outcome == RetirementResult::Busy {
-        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-        return Ok(false);
+    let mut retired = 0;
+    if files.len() > 1 {
+        for file in files {
+            if retire(std::slice::from_ref(file))? {
+                retired += 1;
+            }
+        }
     }
-    core.table
-        .metrics()
-        .wal_retired_files
-        .inc_by(proofs.len() as u64);
-    Ok(true)
+    Ok(retired)
 }
 
 /// Older retained generation: push the same watermark as a bare proof. The
@@ -432,54 +442,25 @@ fn retire_sealed_stream(
         if dead.is_empty() {
             continue;
         }
-        if retire_dead(core, client, node, partition, generation, &dead)? {
-            left = left.saturating_sub(dead.len());
-        } else if dead.len() > 1 {
-            // One pinned file refuses the whole request: retire the others.
-            for &start in &dead {
-                if retire_dead(core, client, node, partition, generation, &[start])? {
-                    left = left.saturating_sub(1);
-                }
-            }
-        }
+        let taken = retire_files(
+            core,
+            node,
+            generation,
+            &dead,
+            |&start| start,
+            |files: &[u64]| {
+                client
+                    .retire_files_if_idle(core.epoch, generation, files.to_vec())
+                    .map_err(|error| {
+                        let what = format!(
+                            "sealed retirement of partition {partition} generation {generation}"
+                        );
+                        owner_error(what, Some(client), &error)
+                    })
+            },
+        )?;
+        left = left.saturating_sub(taken);
     }
-}
-
-/// One retirement request of dead files of an older generation; `false` when
-/// refused, as [`retire_proofs`].
-fn retire_dead(
-    core: &WriteCore,
-    client: &mut Client,
-    node: usize,
-    partition: u32,
-    generation: u64,
-    files: &[u64],
-) -> Result<bool, LocalDbError> {
-    let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(files.to_vec());
-    if !core
-        .reads
-        .evict_retirement_grants(node, generation, &offsets)
-    {
-        // Relaxed: a diagnostic count; nothing is ordered against it.
-        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-        return Ok(false);
-    }
-    let outcome = client
-        .retire_files_if_idle(core.epoch, generation, files.to_vec())
-        .map_err(|error| {
-            let what =
-                format!("sealed retirement of partition {partition} generation {generation}");
-            owner_error(what, Some(client), &error)
-        })?;
-    if outcome == RetirementResult::Busy {
-        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-        return Ok(false);
-    }
-    core.table
-        .metrics()
-        .wal_retired_files
-        .inc_by(files.len() as u64);
-    Ok(true)
 }
 
 /// Whether the file starting at `start` of a sealed stream ending at
