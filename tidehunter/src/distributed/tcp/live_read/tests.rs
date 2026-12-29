@@ -12,6 +12,8 @@ use crate::distributed::tcp::Transport;
 use crate::distributed::tcp::live_client::LiveClientConfig;
 use crate::distributed::tcp::tests::multiplexed::Running;
 
+mod access;
+
 struct DirectFixture {
     client: Client,
     _running: Running,
@@ -86,8 +88,7 @@ fn direct_control_cache_with_grant(
         active: 0,
         last_used: 0,
         broken: false,
-        #[cfg(test)]
-        controller_lost: None,
+        hooks: Default::default(),
         lease: None,
     });
     cache.files.insert((1, 0), Arc::clone(slot));
@@ -385,7 +386,7 @@ fn evict_retirement_releases_a_cached_unreferenced_pin() {
             address: String::new(),
             service: 0,
             transport: NvmeofTransport::Tcp,
-            path: None,
+            path: Default::default(),
         },
     );
     drop(lease);
@@ -463,7 +464,7 @@ fn a_full_grant_cache_goes_over_its_capacity_rather_than_refuse() {
             active: 0,
             last_used: 0,
             broken: false,
-            controller_lost: None,
+            hooks: Default::default(),
             lease: None,
         };
         cache.grants.push(grant);
@@ -533,7 +534,7 @@ fn a_broken_pin_session_with_a_referenced_pin_is_replaced() {
             address: String::new(),
             service: 0,
             transport: NvmeofTransport::Tcp,
-            path: None,
+            path: Default::default(),
         },
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

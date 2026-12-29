@@ -67,11 +67,6 @@ impl RecoveryControl {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn deadline(&self) -> Instant {
-        self.state.lock().deadline
-    }
-
     pub(crate) fn cancelled(&self) -> bool {
         self.state.lock().cancelled
     }
