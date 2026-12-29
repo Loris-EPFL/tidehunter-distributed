@@ -262,11 +262,35 @@ impl<S: Store, B: HostBuffer> Shared<S, B> {
             }
         }
         commit(&mut members, &mut records, &mut failures);
+        let mut error = failures.finish(results.len());
+        if let Some(error) = &mut error {
+            self.remove_stored(&entries, &mut results, error);
+        }
         Completion {
             id,
-            error: failures.finish(results.len()),
+            error,
             results,
             buffers: entries.into_iter().map(|(_, buffer)| buffer).collect(),
+        }
+    }
+
+    /// Removes the keys a failed set did store. LMCache records the keys of a
+    /// set only when the whole request succeeded, so it would never evict
+    /// them. A key that an earlier set stored goes with them: a later miss,
+    /// never a wrong value.
+    fn remove_stored(&self, entries: &[(String, B)], results: &mut [bool], error: &mut String) {
+        let stored: Vec<usize> = (0..results.len()).filter(|&at| results[at]).collect();
+        for chunk in stored.chunks(self.options.batch_operations) {
+            let hashes: Vec<Key> = chunk.iter().map(|&at| hash_key(&entries[at].0)).collect();
+            match self.store.delete(&hashes) {
+                Ok(()) => chunk.iter().for_each(|&at| results[at] = false),
+                Err(cause) => {
+                    *error = format!(
+                        "{error}; {} stored keys could not be removed: {cause}",
+                        chunk.len()
+                    );
+                }
+            }
         }
     }
 

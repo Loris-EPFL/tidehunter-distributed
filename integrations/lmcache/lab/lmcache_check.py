@@ -9,7 +9,9 @@ load byte for byte, the deleted ones must be gone.
 """
 
 import argparse
+import logging
 import sys
+import tempfile
 
 import torch
 from lmcache.cli.commands.bench.l2_adapter_bench.data import (
@@ -98,6 +100,31 @@ def check_load(adapter, keys, objs, present, label):
     expect(not wrong, f"{label}: bytes of {sum(present)} values, differing: {wrong}")
 
 
+def fail_to_log(record):
+    raise RuntimeError("injected logging failure")
+
+
+def dropped_without_close():
+    """A connector that goes away with work queued still stores it and closes."""
+    from tidehunter_lmcache import TideHunterConnector
+
+    with tempfile.TemporaryDirectory() as directory:
+        data = bytearray(content(99, 8 << 20).numpy().tobytes())
+        connector = TideHunterConnector(native_path=directory)
+        connector.submit_batch_set(["kept"], [memoryview(data)])
+        del connector
+        # Opens only if the drop closed the database.
+        connector = TideHunterConnector(native_path=directory)
+        out = bytearray(len(data))
+        connector.submit_batch_get(["kept"], [memoryview(out)])
+        done = []
+        while not done:
+            assert wait_eventfd(connector.event_fd(), timeout=60), "no completion"
+            done = connector.drain_completions()
+        connector.close()
+    expect(done[0][1] and done[0][3] == [True] and out == data, "stored by a drop")
+
+
 def main():
     phase, spec = sys.argv[1], sys.argv[2]
     buffer = torch.empty(2 * TOTAL, dtype=torch.uint8)
@@ -120,11 +147,17 @@ def main():
             expect(lookup(adapter, absent) == [False, False], "absent keys are not found")
             expect(load(adapter, absent, target[:2]) == [False, False], "absent keys do not load")
             # A 1 MiB key into a 64 KiB buffer: refused, buffer untouched.
+            # The connector logs it; a failing log call must not eat the
+            # completion.
+            logger = logging.getLogger("tidehunter_lmcache")
+            logger.addFilter(fail_to_log)
             expect(
                 load(adapter, [keys[PER_SIZE]], [target[0]]) == [False]
                 and bool((target[0].raw_data == 0xEE).all()),
                 "a buffer of the wrong size is refused and left alone",
             )
+            logger.removeFilter(fail_to_log)
+            dropped_without_close()
             adapter.delete([key for key, gone in zip(keys, deleted) if gone])
             check_load(adapter, keys, target, kept, "after delete")
         elif phase == "reload":

@@ -68,7 +68,11 @@ The process needs root (NVMe-oF connect) and `ulimit -n` of 4096 or more.
   and compared on every load. A lookup compares the hash only.
 - A load succeeds only into a buffer of exactly the stored size.
 - A request is split into engine batches of `chunk_bytes`. Each batch is
-  atomic; a whole LMCache request is not.
+  atomic; a whole LMCache request is not. A store with a failed key removes
+  the keys it did store, because LMCache records none of them then and would
+  never evict them.
+- A request must finish within LMCache's lock times (`write_ttl_seconds` 600,
+  `read_ttl_seconds` 300): after that LMCache may reuse the buffer.
 - Every failed key is reported in the completion, and logged by the module
   (logger `tidehunter_lmcache`), because LMCache reads only the flags.
 - An engine error stops the database. Every later request fails until LMCache

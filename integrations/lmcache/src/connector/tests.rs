@@ -64,6 +64,7 @@ struct Faulty {
     values: Arc<Mutex<HashMap<Key, Bytes>>>,
     /// Calls that touch this key fail.
     fail: Option<Key>,
+    fail_delete: bool,
     /// Each put waits for one message.
     gate: Option<Mutex<mpsc::Receiver<()>>>,
     puts: Arc<AtomicUsize>,
@@ -88,6 +89,9 @@ impl Store for Faulty {
     }
 
     fn delete(&self, keys: &[Key]) -> Result<(), String> {
+        if self.fail_delete {
+            return Err("injected delete failure".to_owned());
+        }
         let mut values = self.values.lock().unwrap();
         keys.iter().for_each(|key| {
             values.remove(key);
@@ -218,22 +222,27 @@ fn a_failed_chunk_and_a_failed_key_are_reported_per_key() {
         fail: Some(hash_key("bad")),
         ..Faulty::default()
     };
-    // Chunks of 1 MiB: two values of 600 KiB never share one, so one failing
-    // commit leaves the other keys stored.
+    // Chunks of 1 MiB: two values of 600 KiB never share one, so the failing
+    // commit comes between two that succeed.
     let connector = Connector::new(store, options()).unwrap();
     let len = 600 * 1024;
+    set(&connector, &[("a", 1, len), ("c", 3, len)], &drops);
+    assert!(wait(&connector, 1)[0].error.is_none());
     set(
         &connector,
-        &[("a", 1, len), ("bad", 2, len), ("c", 3, len)],
+        &[("d", 4, len), ("bad", 2, len), ("e", 5, len)],
         &drops,
     );
     let done = wait(&connector, 1);
-    assert_eq!(done[0].results, [true, false, true]);
     let error = done[0].error.as_deref().unwrap();
     assert!(
         error.contains("1 of 3") && error.contains("injected put failure"),
         "{error}"
     );
+    // LMCache forgets the keys of a failed request, so none of them may stay.
+    assert_eq!(done[0].results, [false, false, false]);
+    connector.submit(Op::Exists(["a", "c", "d", "e"].map(str::to_owned).to_vec()));
+    assert_eq!(wait(&connector, 1)[0].results, [true, true, false, false]);
 
     get(
         &connector,
@@ -253,16 +262,34 @@ fn a_failed_chunk_and_a_failed_key_are_reported_per_key() {
 }
 
 #[test]
+fn stored_keys_that_cannot_be_removed_are_reported() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let store = Faulty {
+        fail: Some(hash_key("bad")),
+        fail_delete: true,
+        ..Faulty::default()
+    };
+    let connector = Connector::new(store, options()).unwrap();
+    let len = 600 * 1024;
+    set(&connector, &[("a", 1, len), ("bad", 2, len)], &drops);
+    let done = wait(&connector, 1);
+    assert_eq!(done[0].results, [true, false]);
+    let error = done[0].error.as_deref().unwrap();
+    assert!(
+        error.contains("1 stored keys could not be removed: injected delete failure"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_buffer_of_the_wrong_size_or_kind_is_refused_and_left_alone() {
     let drops = Arc::new(AtomicUsize::new(0));
     let connector = Connector::new(Faulty::default(), options()).unwrap();
-    set(
-        &connector,
-        &[("a", 1, 100), ("too-big", 2, 4 << 20), ("empty", 3, 0)],
-        &drops,
-    );
+    set(&connector, &[("a", 1, 100), ("empty", 3, 0)], &drops);
+    assert!(wait(&connector, 1)[0].error.is_none());
+    set(&connector, &[("f", 4, 10), ("too-big", 2, 4 << 20)], &drops);
     let done = wait(&connector, 1);
-    assert_eq!(done[0].results, [true, false, true]);
+    assert_eq!(done[0].results, [false, false]);
     assert!(
         done[0]
             .error

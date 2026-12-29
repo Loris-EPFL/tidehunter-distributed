@@ -1,8 +1,9 @@
 //! The Python class LMCache's `native_plugin` adapter loads.
 //!
 //! Buffers are taken and released with the interpreter attached: a submit
-//! exports them, they travel with their job, and `drain_completions` or `close`
-//! gets them back and drops them. Worker threads never touch Python.
+//! exports them, they travel with their job, and `drain_completions`, `close`
+//! or the drop of the connector gets them back and drops them. Worker threads
+//! never touch Python.
 
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -16,11 +17,14 @@ use crate::engine::EngineStore;
 
 struct Buffer(PyUntypedBuffer);
 
-// SAFETY: a held buffer export keeps the exporter's memory allocated and in
-// place, and only C-contiguous buffers are accepted, so `buf_ptr` covers
-// `len_bytes` contiguous bytes. That nobody else touches them until the
-// completion is LMCache's contract for its L1 objects (`connector_types.h`,
-// "LIFETIME GUARANTEE").
+// SAFETY: only C-contiguous buffers are accepted, so `buf_ptr` covers
+// `len_bytes` contiguous bytes. The export keeps the Python object alive, but
+// that is not what keeps the memory: LMCache's views are ctypes overlays on its
+// L1 buffer, and the export holds only the overlay. LMCache keeps the memory
+// and keeps others off it: an L1 object stays locked until the completion (the
+// lock expires after `write_ttl_seconds`, 600, or `read_ttl_seconds`, 300, so a
+// job must end within that), and at shutdown it calls the adapter's `close`
+// first and leaves L1 allocated if that raises (`storage_manager.py`, `close`).
 unsafe impl HostBuffer for Buffer {
     fn ptr(&self) -> *mut u8 {
         self.0.buf_ptr().cast()
@@ -68,6 +72,23 @@ struct TideHunterConnector {
     inner: Mutex<Option<Connector<EngineStore, Buffer>>>,
 }
 
+impl Drop for TideHunterConnector {
+    /// A connector that was not closed: without this, the queued requests
+    /// would finish while every Python thread waits, and the database would
+    /// not be closed.
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let Some(connector) = inner.take() else {
+            return;
+        };
+        Python::attach(|py| {
+            if let Err(error) = shut_down(py, connector) {
+                PyRuntimeError::new_err(error).write_unraisable(py, None);
+            }
+        });
+    }
+}
+
 impl TideHunterConnector {
     fn with<T>(&self, call: impl FnOnce(&Connector<EngineStore, Buffer>) -> T) -> PyResult<T> {
         self.inner
@@ -80,19 +101,39 @@ impl TideHunterConnector {
 }
 
 /// LMCache's adapter reads only the flags, so the error text is logged here.
-fn report(py: Python<'_>, completion: &Completion<Buffer>) -> PyResult<()> {
-    if let Some(error) = &completion.error {
-        py.import(intern!(py, "logging"))?
-            .call_method1(
+/// A failing log call must not lose completions that are already taken from
+/// the connector: its error goes to `sys.unraisablehook`.
+fn report(py: Python<'_>, completion: &Completion<Buffer>) {
+    let Some(error) = &completion.error else {
+        return;
+    };
+    let logged = py
+        .import(intern!(py, "logging"))
+        .and_then(|logging| {
+            logging.call_method1(
                 intern!(py, "getLogger"),
                 (intern!(py, "tidehunter_lmcache"),),
-            )?
-            .call_method1(
+            )
+        })
+        .and_then(|logger| {
+            logger.call_method1(
                 intern!(py, "error"),
                 ("request %d: %s", completion.id, error),
-            )?;
+            )
+        });
+    if let Err(cause) = logged {
+        cause.write_unraisable(py, None);
     }
-    Ok(())
+}
+
+/// Finishes the queued requests and closes the database with the interpreter
+/// detached, then releases the buffers.
+fn shut_down(py: Python<'_>, connector: Connector<EngineStore, Buffer>) -> Result<(), String> {
+    let (done, closed) = py.detach(|| connector.close());
+    for completion in &done {
+        report(py, completion);
+    }
+    closed
 }
 
 #[pymethods]
@@ -165,17 +206,18 @@ impl TideHunterConnector {
     /// Every finished request. The buffers of those requests are released here.
     fn drain_completions(&self, py: Python<'_>) -> PyResult<Vec<Done>> {
         let done = self.with(Connector::drain)?;
-        done.into_iter()
+        Ok(done
+            .into_iter()
             .map(|completion| {
-                report(py, &completion)?;
-                Ok((
+                report(py, &completion);
+                (
                     completion.id,
                     completion.error.is_none(),
                     completion.error.unwrap_or_default(),
                     completion.results,
-                ))
+                )
             })
-            .collect()
+            .collect())
     }
 
     /// Finishes the queued requests and closes the database. A second call
@@ -189,11 +231,7 @@ impl TideHunterConnector {
         let Some(connector) = connector else {
             return Ok(());
         };
-        let (done, closed) = py.detach(|| connector.close());
-        for completion in &done {
-            report(py, completion)?;
-        }
-        closed.map_err(PyRuntimeError::new_err)
+        shut_down(py, connector).map_err(PyRuntimeError::new_err)
     }
 }
 
