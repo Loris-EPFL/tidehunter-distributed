@@ -606,7 +606,6 @@ impl WriteCore {
                         Resolution::Allocated,
                         Resolution::Ready,
                     )?;
-                    slot.done.notify_all();
                 }
                 Ok::<(), LocalDbError>(())
             })();
