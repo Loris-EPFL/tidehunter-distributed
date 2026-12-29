@@ -213,10 +213,6 @@ impl Retry {
         (done as usize, to_boundary.min(left) as u32)
     }
 }
-/// No value of this type exists: the queue has no slots for further namespaces.
-/// `tcp::live_read` declares its file slots with it and keeps every one `None`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NamespaceSlot {}
 
 struct Request {
     remaining: usize,
