@@ -819,25 +819,6 @@ impl WalMapperThread {
 }
 
 impl WalMaps {
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(super) fn discard_resident_pages_for_benchmark(&self) -> std::io::Result<()> {
-        for map in self.maps.values() {
-            // SAFETY: Map owns the complete, page-aligned MAP_SHARED mapping.
-            // Holding &self keeps it mapped. MADV_DONTNEED drops PTEs, not the
-            // shared file contents; callers sync files before advising eviction.
-            let status = unsafe {
-                libc::madvise(
-                    map.data.as_ptr().cast_mut().cast(),
-                    map.data.len(),
-                    libc::MADV_DONTNEED,
-                )
-            };
-            if status != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
     pub fn get(&self, map_id: MapId) -> Option<&Map> {
         self.maps.get(&map_id)
     }

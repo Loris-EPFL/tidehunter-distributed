@@ -195,22 +195,6 @@ impl Db {
         Self::open_locked(path, lock, key_shape, config, metrics)
     }
 
-    /// Open a benchmark database only when its persisted WAL geometry matches.
-    /// A path without a config witness must be empty apart from the lock file.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn open_for_benchmark(
-        path: &Path,
-        key_shape: KeyShape,
-        config: Arc<Config>,
-        metrics: Arc<Metrics>,
-    ) -> DbResult<Arc<Self>> {
-        config.validate();
-        let path = path.canonicalize()?;
-        let lock = DbLock::acquire(&path, config.open_lock_retry_timeout)?;
-        Self::check_benchmark_wal_geometry(&path, &config)?;
-        Self::open_locked(&path, lock, key_shape, config, metrics)
-    }
-
     /// [`Self::open`] with the database's lock already held: a state-snapshot
     /// restore keeps it from before it rewinds the database until the
     /// database is open.
@@ -627,37 +611,6 @@ impl Db {
 
     pub fn config_file_path(path: &Path) -> PathBuf {
         path.join("config.yaml")
-    }
-
-    /// Check the benchmark's persisted layout under the database lock.
-    #[cfg(feature = "experimental-distributed")]
-    fn check_benchmark_wal_geometry(path: &Path, config: &Config) -> DbResult<()> {
-        if Self::config_file_path(path).exists() {
-            let stored = Self::load_config(path)?;
-            if stored.frag_size != config.frag_size || stored.wal_file_size != config.wal_file_size
-            {
-                return Err(DbError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "WAL geometry mismatch: stored fragment/file sizes {}/{}, requested {}/{}",
-                        stored.frag_size,
-                        stored.wal_file_size,
-                        config.frag_size,
-                        config.wal_file_size
-                    ),
-                )));
-            }
-        } else {
-            for entry in std::fs::read_dir(path)? {
-                if entry?.file_name() != "LOCK" {
-                    return Err(DbError::Io(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "benchmark database has no WAL geometry witness and is not empty",
-                    )));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Create config file if it doesn't exist.
@@ -2432,81 +2385,6 @@ impl Db {
     pub fn persist_value_wal_for_benchmark(&self) -> DbResult<()> {
         self.wal.persist_registered_files()?;
         Ok(())
-    }
-
-    /// Observe the conservative benchmark barrier's current file inventory
-    /// outside timed operations, without inspecting or faulting WAL pages.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn registered_value_wal_files_for_benchmark(&self) -> usize {
-        self.wal.registered_file_count()
-    }
-
-    /// Observe the registered Value-WAL file count and total logical file length
-    /// at a benchmark boundary, without reading or faulting WAL contents.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn value_wal_inventory_for_benchmark(&self) -> std::io::Result<(usize, u64)> {
-        self.wal.registered_file_inventory()
-    }
-
-    /// Explicit Linux measurement hook. Use with completed writes and disabled
-    /// application caches. Eviction is advisory; verify physical I/O separately.
-    /// # Errors
-    /// Returns errors from file sync, cache advice or Linux process counters.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn read_evidence_for_benchmark(
-        &self,
-        evict: bool,
-    ) -> std::io::Result<crate::read_probe::ReadEvidence> {
-        self.wal.read_evidence_for_benchmark(evict)
-    }
-
-    /// Diagnostic only: the same native lookup/record helpers and cache refill
-    /// rules as get. Ordinary gets do not execute these extra clocks.
-    /// # Errors
-    /// Returns the same index and WAL errors as [`Self::get`].
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn get_profiled_for_benchmark(
-        &self,
-        ks: KeySpace,
-        k: &[u8],
-    ) -> DbResult<(Option<Bytes>, crate::read_probe::NativeReadProfile)> {
-        use std::time::Instant;
-        let context = self.ks_context(ks);
-        let _timer = context.db_op_timer(DbOpKind::Get);
-        let began = Instant::now();
-        let reduced_key = context.ks_config.reduce_key(k);
-        let found = self.large_table.get(context, reduced_key.as_ref(), self)?;
-        let mut profile = crate::read_probe::NativeReadProfile {
-            index_ns: u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            ..Default::default()
-        };
-        let value = match found {
-            GetResult::Value(full_key, value) => {
-                profile.value_cache_hit = true;
-                if context.ks_config.need_check_index_key() && full_key.as_ref() != k {
-                    None
-                } else {
-                    Some(value)
-                }
-            }
-            GetResult::WalPosition(position) => {
-                let began = Instant::now();
-                let value = self.read_record_check_key(context, k, position)?;
-                profile.wal_and_decode_ns =
-                    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                if let Some(value) = &value {
-                    self.large_table.update_lru(
-                        context,
-                        reduced_key.to_vec().into(),
-                        Bytes::from(k.to_vec()),
-                        value.clone(),
-                    );
-                }
-                value
-            }
-            GetResult::NotFound => None,
-        };
-        Ok((value, profile))
     }
 
     pub fn rebuild_control_region(&self) -> DbResult<u64> {

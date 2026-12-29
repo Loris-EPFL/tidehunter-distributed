@@ -2117,12 +2117,6 @@ impl DirectReads {
         held
     }
 
-    /// Whether no read call is in progress.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(super) fn idle(&self) -> bool {
-        self.active_reads.idle()
-    }
-
     #[cfg(test)]
     pub(super) fn rings_created_for_test(&self) -> usize {
         self.slab.created.load(Ordering::Relaxed)

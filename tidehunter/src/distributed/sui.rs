@@ -1251,21 +1251,6 @@ impl Db {
             payload_bytes: 0,
         }
     }
-    /// Advisory mapped-WAL eviction at a caller-enforced quiescent benchmark boundary.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn evict_mapped_wal_for_benchmark(
-        &self,
-    ) -> Result<Vec<(u32, crate::read_probe::ReadEvidence)>> {
-        let _guard = self.commits.arm();
-        match &self.backend {
-            Backend::Remote(remote) => remote
-                .db
-                .evict_mapped_wal_for_benchmark()
-                .map_err(remote_error),
-            Backend::Native(_) => Err(error("mapped-WAL owner eviction requires a remote backend")),
-        }
-    }
-
     /// Native: persist the value WAL. Remote: the owners' durability barrier
     /// (`flush_durable`). Neither stores an index root: the hybrid index is
     /// persisted by its own byte-driven snapshot cadence or by
