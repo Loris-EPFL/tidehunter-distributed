@@ -1071,7 +1071,8 @@ impl Wal {
     /// Resize to fit the map.
     fn extend_to_map_id(layout: &WalLayout, file: &File, map_id: MapId) -> io::Result<()> {
         let end = Self::map_end_in_file(layout, map_id);
-        if file.metadata()?.len() < end {
+        let len = file.metadata()?.len();
+        if len < end {
             file.set_len(end)?;
         }
         Ok(())

@@ -597,12 +597,12 @@ impl Db {
 
     /// Durably writes the canonical shape to `shape_v2.yaml`.
     fn write_shape_file(path: &Path, key_shape: &KeyShape) -> DbResult<()> {
+        let shape_file_path = Self::shape_v2_file_path(path);
         let yaml = key_shape.to_yaml().map_err(|e| {
             DbError::Io(io::Error::other(format!(
                 "Failed to serialize key shape: {e}"
             )))
         })?;
-        let shape_file_path = Self::shape_v2_file_path(path);
         let temp_file = shape_file_path.with_extension("yaml.tmp");
         {
             let mut file = File::create(&temp_file)?;
