@@ -25,7 +25,10 @@
 //! waiter that failed its check could register after that load and then park
 //! with no timestamp to invalidate the wait.
 
+mod observe;
+
 use crate::sync::{AtomicU64, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering, PoisonError};
+use observe::Counters;
 use std::time::Instant;
 
 /// Park shards. Power of two; a waiter picks the shard of the sequence it
@@ -83,14 +86,7 @@ pub enum FloorWait {
 pub struct PublishedFloor {
     next: Line,
     shards: [Shard; SHARDS],
-    /// Shards whose gate a waiter took. Test observation for "a covered caller
-    /// touches no lock on the publication path"; relaxed, nothing reads it
-    /// outside a test.
-    #[cfg(any(test, feature = "observation"))]
-    gate_acquisitions: AtomicU64,
-    /// Watermark loads. Test observation paired with `gate_acquisitions`.
-    #[cfg(any(test, feature = "observation"))]
-    checks: AtomicU64,
+    counters: Counters,
 }
 
 impl PublishedFloor {
@@ -104,10 +100,7 @@ impl PublishedFloor {
                 gate: Mutex::new(()),
                 changed: Condvar::new(),
             }),
-            #[cfg(any(test, feature = "observation"))]
-            gate_acquisitions: AtomicU64::new(0),
-            #[cfg(any(test, feature = "observation"))]
-            checks: AtomicU64::new(0),
+            counters: Counters::new(),
         }
     }
 
@@ -115,8 +108,7 @@ impl PublishedFloor {
     /// pairs with the actor's Release store, which follows `advance_applied`.
     #[must_use]
     pub fn covers(&self, next: u64) -> bool {
-        #[cfg(any(test, feature = "observation"))]
-        self.checks.fetch_add(1, Ordering::Relaxed);
+        self.counters.checked();
         self.next.0.load(Ordering::Acquire) >= next
     }
 
@@ -135,13 +127,6 @@ impl PublishedFloor {
     /// instructions.
     pub fn advance(&self, from: u64, to: u64) {
         self.advance_with(from, to, Ordering::Release);
-    }
-
-    /// Model-only weakened advance: the negative control of the Loom model
-    /// that shows the cover's `Release` store carries the publication.
-    #[cfg(all(test, feature = "loom"))]
-    fn advance_relaxed(&self, from: u64, to: u64) {
-        self.advance_with(from, to, Ordering::Relaxed);
     }
 
     fn advance_with(&self, from: u64, to: u64, order: Ordering) {
@@ -206,14 +191,12 @@ impl PublishedFloor {
         deadline: Instant,
         mut stop: impl FnMut() -> bool,
     ) -> (FloorWait, bool) {
-        #[cfg(any(test, feature = "observation"))]
-        self.checks.fetch_add(1, Ordering::Relaxed);
+        self.counters.checked();
         if self.next.0.load(Ordering::Acquire) >= next {
             return (FloorWait::Covered, false);
         }
         let shard = &self.shards[shard_index(next)];
-        #[cfg(any(test, feature = "observation"))]
-        self.gate_acquisitions.fetch_add(1, Ordering::Relaxed);
+        self.counters.gate_taken();
         let held = lock_gate(shard);
         // Under the gate: a crossing that stored the watermark before its own
         // gate section is visible here, and a notifier that runs its gate
@@ -247,31 +230,6 @@ impl PublishedFloor {
             return (FloorWait::TimedOut, true);
         }
         (FloorWait::Woken, true)
-    }
-
-    /// Shard gates taken by waiters (test observation).
-    #[cfg(any(test, feature = "observation"))]
-    #[must_use]
-    pub fn gate_acquisitions(&self) -> u64 {
-        self.gate_acquisitions.load(Ordering::Relaxed)
-    }
-
-    /// Watermark loads (test observation).
-    #[cfg(any(test, feature = "observation"))]
-    #[must_use]
-    pub fn checks(&self) -> u64 {
-        self.checks.load(Ordering::Relaxed)
-    }
-
-    /// Waiters currently parked, summed over the shards. Relaxed: a test polls
-    /// it until it moves; the park is what it waits for, not the exact count.
-    #[cfg(any(test, feature = "observation"))]
-    #[must_use]
-    pub fn parked_waiters(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| shard.waiters.load(Ordering::Relaxed))
-            .sum()
     }
 }
 

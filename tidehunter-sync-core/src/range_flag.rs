@@ -57,12 +57,6 @@ impl RangeFlag {
         self.lower_with(Ordering::Release);
     }
 
-    /// Model-only weakened lower: the negative control of the Loom model.
-    #[cfg(all(test, feature = "loom"))]
-    fn lower_relaxed(&self) {
-        self.lower_with(Ordering::Relaxed);
-    }
-
     fn lower_with(&self, order: Ordering) {
         self.0.store(false, order);
     }
