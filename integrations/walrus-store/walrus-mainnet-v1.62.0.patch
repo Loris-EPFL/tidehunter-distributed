@@ -1,9 +1,10 @@
 Apply to MystenLabs/walrus, tag mainnet-v1.62.0 (5c1f6473eefedeb7aa70dd6dccce4428bccf0690), in a checkout
 next to one of this repository named tidehunter-distributed: git apply walrus-mainnet-v1.62.0.patch
-Then build with --features tidehunter (tests: --features tidehunter-test, WALRUS_TEST_TIDEHUNTER=1).
+Then build with --features tidehunter (tests: --features tidehunter-test, WALRUS_TEST_TIDEHUNTER=1 for
+in-process servers, or the path of a StoreConfig file for running servers, see ../lab/run.sh).
 Walrus needs Rust 1.99; cargo adds the new packages to its lock file on the first build.
 
-From 6293a9f45b97f129c10a3db5b6ba9a69929f78d6 Mon Sep 17 00:00:00 2001
+From ac07af2eb407be335331cbc3773dd21c03ef96ff Mon Sep 17 00:00:00 2001
 From: Loris-EPFL <tran.loris@gmail.com>
 Date: Tue, 29 Dec 2026 05:07:53 +0100
 Subject: [PATCH] feat(storage): optionally keep slivers and metadata on
@@ -17,11 +18,11 @@ node:: tests: 520 passed on RocksDB and on TideHunter (in-process storage server
  crates/walrus-service/Cargo.toml              |   5 +
  crates/walrus-service/src/node.rs             |   2 +
  crates/walrus-service/src/node/storage.rs     | 218 ++++++++++++-
- .../src/node/storage/database_config.rs       |  38 +++
+ .../src/node/storage/database_config.rs       |  43 +++
  .../walrus-service/src/node/storage/shard.rs  |  17 +-
  .../src/node/storage/sliver_store.rs          | 236 +++++++++++++-
  .../src/node/storage/tidehunter_tables.rs     | 289 ++++++++++++++++++
- 7 files changed, 790 insertions(+), 15 deletions(-)
+ 7 files changed, 795 insertions(+), 15 deletions(-)
  create mode 100644 crates/walrus-service/src/node/storage/tidehunter_tables.rs
 
 diff --git a/crates/walrus-service/Cargo.toml b/crates/walrus-service/Cargo.toml
@@ -389,7 +390,7 @@ index 09bafc4..1ed7b9f 100644
      /// with the epoch and event of its `InvalidBlobID` event, and left out of a format-1 one; a
      /// blob that is not invalid adds no entry.
 diff --git a/crates/walrus-service/src/node/storage/database_config.rs b/crates/walrus-service/src/node/storage/database_config.rs
-index be3be26..23bfbb2 100644
+index be3be26..b354459 100644
 --- a/crates/walrus-service/src/node/storage/database_config.rs
 +++ b/crates/walrus-service/src/node/storage/database_config.rs
 @@ -390,6 +390,27 @@ pub struct DatabaseConfig {
@@ -409,7 +410,7 @@ index be3be26..23bfbb2 100644
 +#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 +#[serde(rename_all = "snake_case")]
 +pub enum TideHunterConfig {
-+    /// The storage servers named in this `RemoteDatabaseConfig` JSON file.
++    /// The storage servers and settings in this `walrus_store::StoreConfig` JSON file.
 +    ConfigFile(std::path::PathBuf),
 +    /// In-process storage servers below the database directory, for tests.
 +    #[cfg(feature = "tidehunter-test")]
@@ -420,21 +421,26 @@ index be3be26..23bfbb2 100644
  }
  
  impl DatabaseConfig {
-@@ -398,6 +419,21 @@ impl DatabaseConfig {
+@@ -398,6 +419,26 @@ impl DatabaseConfig {
          self.global.clone()
      }
  
 +    /// The TideHunter database of the sliver and metadata tables, if any.
 +    ///
-+    /// With the `tidehunter-test` feature, `WALRUS_TEST_TIDEHUNTER=1` puts every test storage
-+    /// on in-process servers.
++    /// With the `tidehunter-test` feature, `WALRUS_TEST_TIDEHUNTER` chooses for every test
++    /// storage that does not choose itself: `1` for in-process servers, else the path of a
++    /// `walrus_store::StoreConfig` file of running servers.
 +    #[cfg(feature = "tidehunter")]
 +    pub(super) fn tidehunter(&self) -> Option<TideHunterConfig> {
 +        #[cfg(feature = "tidehunter-test")]
 +        if self.tidehunter_slivers.is_none()
-+            && std::env::var_os("WALRUS_TEST_TIDEHUNTER").is_some_and(|value| value == "1")
++            && let Some(value) = std::env::var_os("WALRUS_TEST_TIDEHUNTER")
 +        {
-+            return Some(TideHunterConfig::LocalFixture { owners: 1 });
++            return Some(if value == "1" {
++                TideHunterConfig::LocalFixture { owners: 1 }
++            } else {
++                TideHunterConfig::ConfigFile(value.into())
++            });
 +        }
 +        self.tidehunter_slivers.clone()
 +    }
@@ -442,7 +448,7 @@ index be3be26..23bfbb2 100644
      /// Returns true if the storage node should use OptimisticTransactionDB.
      pub fn use_optimistic_transaction_db(&self) -> bool {
          self.global.use_optimistic_transaction_db
-@@ -585,6 +621,8 @@ impl Default for DatabaseConfig {
+@@ -585,6 +626,8 @@ impl Default for DatabaseConfig {
              event_store: None,
              init_state: None,
              shared_shard_storage_block_cache_config: None,
@@ -944,7 +950,7 @@ index e04b522..92d88c0 100644
  }
 diff --git a/crates/walrus-service/src/node/storage/tidehunter_tables.rs b/crates/walrus-service/src/node/storage/tidehunter_tables.rs
 new file mode 100644
-index 0000000..aee59a9
+index 0000000..e28e1cb
 --- /dev/null
 +++ b/crates/walrus-service/src/node/storage/tidehunter_tables.rs
 @@ -0,0 +1,289 @@
@@ -967,7 +973,7 @@ index 0000000..aee59a9
 +use serde::{Serialize, de::DeserializeOwned};
 +use typed_store::TypedStoreError;
 +use walrus_core::{BlobId, ShardIndex, SliverType};
-+use walrus_store::{Axis, RemoteDatabaseConfig, SliverKey, Store};
++use walrus_store::{Axis, SliverKey, Store, StoreConfig};
 +
 +use super::database_config::{DatabaseConfig, TideHunterConfig};
 +
@@ -1064,7 +1070,7 @@ index 0000000..aee59a9
 +        );
 +        let inner = match source {
 +            TideHunterConfig::ConfigFile(file) => {
-+                let config: RemoteDatabaseConfig = serde_json::from_slice(&std::fs::read(&file)?)?;
++                let config: StoreConfig = serde_json::from_slice(&std::fs::read(&file)?)?;
 +                Inner {
 +                    store: Some(Store::open(&coordinator, config)?),
 +                    #[cfg(feature = "tidehunter-test")]
