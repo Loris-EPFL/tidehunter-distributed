@@ -263,9 +263,10 @@ impl Db {
         }
     }
 
-    /// Local counter snapshots only; `None` when a lock is busy. Scalar/commit
-    /// totals include their nested engine stages; they are not additive CPU or
-    /// wall-clock fractions.
+    /// Visits local counter snapshots; no owner is asked. Scalar and commit
+    /// totals include their nested engine stages: they are not additive CPU or
+    /// wall-clock fractions. The return value is part of the adapter's
+    /// interface and is always `Some` here.
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
         self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
@@ -311,35 +312,34 @@ impl Db {
             set("value_cache_hits", reader.cache_hits());
             set("value_cache_misses", reader.cache_misses());
             set("value_decode_failures", reader.decode_failure_count());
-            remote.db.try_visit_write_metrics(|snapshot| {
-                coordinator_evidence::visit_coordinator_io(&mut set);
-                let authority = snapshot.authority;
-                set("write_authority_windows", authority.authority_windows);
-                set("write_authority_batches", authority.authority_batches);
-                let pipeline = snapshot.pipeline;
-                set("write_append_requests", pipeline.append_requests);
-                set("write_concurrent_admitted", pipeline.concurrent_admitted);
-                set(
-                    "write_concurrent_pending_peak",
-                    pipeline.concurrent_pending_peak as u64,
-                );
-                set(
-                    "write_concurrent_queued_peak",
-                    pipeline.concurrent_queued_peak as u64,
-                );
-                set(
-                    "write_concurrent_queue_bytes_peak",
-                    pipeline.concurrent_queue_bytes_peak as u64,
-                );
-                let cache = snapshot.read_cache;
-                set("cache_inserts", cache.inserts);
-                set("cache_bypass_admission", cache.bypass_admission);
-                set("cache_rejected_oversize", cache.rejected_oversize);
-                set("cache_bypass_disabled", cache.bypass_disabled);
-                set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
-                set("cache_admitted_bytes", cache.admitted_bytes);
-                set("cache_entries", cache.entries as u64);
-            })?;
+            let snapshot = remote.db.write_metrics();
+            coordinator_evidence::visit_coordinator_io(&mut set);
+            let authority = snapshot.authority;
+            set("write_authority_windows", authority.authority_windows);
+            set("write_authority_batches", authority.authority_batches);
+            let pipeline = snapshot.pipeline;
+            set("write_append_requests", pipeline.append_requests);
+            set("write_concurrent_admitted", pipeline.concurrent_admitted);
+            set(
+                "write_concurrent_pending_peak",
+                pipeline.concurrent_pending_peak as u64,
+            );
+            set(
+                "write_concurrent_queued_peak",
+                pipeline.concurrent_queued_peak as u64,
+            );
+            set(
+                "write_concurrent_queue_bytes_peak",
+                pipeline.concurrent_queue_bytes_peak as u64,
+            );
+            let cache = snapshot.read_cache;
+            set("cache_inserts", cache.inserts);
+            set("cache_bypass_admission", cache.bypass_admission);
+            set("cache_rejected_oversize", cache.rejected_oversize);
+            set("cache_bypass_disabled", cache.bypass_disabled);
+            set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
+            set("cache_admitted_bytes", cache.admitted_bytes);
+            set("cache_entries", cache.entries as u64);
         }
         Some(())
     }

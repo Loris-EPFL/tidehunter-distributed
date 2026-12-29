@@ -1,23 +1,26 @@
 //! Adapter access that only tests use.
 use super::{Backend, Checkpoint, Db, DbIterator, ScalarTestFault, iter};
-use crate::distributed::remote_db::ConcurrentRemoteDatabase;
+use crate::distributed::remote_db::{ConcurrentRemoteDatabase, ReadCacheStats};
+use crate::distributed::storage::LocalDbStats;
 use crate::key_shape::KeySpace;
 use std::sync::Arc;
 
 impl Db {
-    /// [`Db::try_visit_timing_metrics`], retried until no lock is busy, so a
-    /// test always sees one complete set of metrics.
-    pub(crate) fn visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) {
-        let mut seen = Vec::new();
-        while self
-            .try_visit_timing_metrics(|name, value| seen.push((name, value)))
-            .is_none()
-        {
-            seen.clear();
-            std::thread::yield_now();
-        }
-        for (name, value) in seen {
-            set(name, value);
+    /// [`Db::try_visit_timing_metrics`] with its answer checked.
+    pub(crate) fn visit_timing_metrics(&self, set: impl FnMut(&'static str, u64)) {
+        assert!(self.try_visit_timing_metrics(set).is_some());
+    }
+
+    /// The value cache and engine counters and the live reads submitted;
+    /// `None` for the native backend.
+    pub(crate) fn remote_counters(&self) -> Option<(ReadCacheStats, LocalDbStats, u64)> {
+        match &self.backend {
+            Backend::Remote(remote) => Some((
+                remote.db.read_cache_stats(),
+                remote.db.stats(),
+                remote.db.live_read_submission_count(),
+            )),
+            Backend::Native(_) => None,
         }
     }
 

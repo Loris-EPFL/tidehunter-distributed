@@ -587,9 +587,7 @@ fn one_put_is_one_coordinator_written_leased_frame() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     on_owner(1, || db.write_batch(vec![put(8, 3)])).unwrap();
-    let mut before = None;
-    db.visit_write_metrics(|metrics| before = Some(metrics));
-    let before = before.unwrap();
+    let before = db.write_metrics();
     let leased_frames = || {
         db.live_metrics
             .as_ref()
@@ -600,9 +598,7 @@ fn one_put_is_one_coordinator_written_leased_frame() {
     };
     let frames_before = leased_frames();
     on_owner(1, || db.write_batch(vec![put(10, 5)])).unwrap();
-    let mut after = None;
-    db.visit_write_metrics(|metrics| after = Some(metrics));
-    let after = after.unwrap();
+    let after = db.write_metrics();
     assert_eq!(
         after.pipeline.append_requests - before.pipeline.append_requests,
         1
@@ -877,24 +873,9 @@ fn authority_counters_count_each_write() {
     }
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.write_core().flush_index().unwrap();
-    db.visit_write_metrics(|snapshot| {
-        assert_eq!(snapshot.authority.authority_windows, 4);
-        assert_eq!(snapshot.authority.authority_batches, 4);
-    });
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        if db
-            .try_visit_write_metrics(|snapshot| {
-                assert_eq!(snapshot.authority.authority_windows, 4);
-                assert_eq!(snapshot.authority.authority_batches, 4);
-            })
-            .is_some()
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
+    let authority = db.write_metrics().authority;
+    assert_eq!(authority.authority_windows, 4);
+    assert_eq!(authority.authority_batches, 4);
     db.shutdown().unwrap();
 }
 
@@ -1397,7 +1378,7 @@ fn all_invalid_writes_release_budget_and_keep_owner_healthy() {
     for index in 0..4 {
         assert!(db.write_batch(invalid(index)).is_err());
     }
-    let charges = db.admission.charges();
+    let charges = db.core_for_test().admission.charges();
     assert_eq!((charges.requests, charges.bytes, charges.slots), (0, 0, 0));
     let version = on_owner(0, || db.write_batch(vec![large_put(5)])).unwrap();
     assert_eq!(version.sequence, next);

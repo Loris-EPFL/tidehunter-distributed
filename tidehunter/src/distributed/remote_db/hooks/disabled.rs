@@ -11,8 +11,6 @@ use std::sync::{Arc, OnceLock};
 pub(in crate::distributed::remote_db) struct OpenHooks {
     #[cfg(feature = "test-utils")]
     fixture: LiveFixture,
-    #[cfg(feature = "test-utils")]
-    fail_after_fences: Option<usize>,
 }
 
 #[cfg(feature = "test-utils")]
@@ -22,15 +20,6 @@ impl OpenHooks {
             fixture: LiveFixture {
                 buffered: Some(buffered),
             },
-            ..Self::default()
-        }
-    }
-
-    /// An open that stops after `owners` fences.
-    pub(in crate::distributed::remote_db) fn fail_after_fences(owners: usize) -> Self {
-        Self {
-            fail_after_fences: Some(owners),
-            ..Self::default()
         }
     }
 }
@@ -64,21 +53,11 @@ impl OpenHooks {
     /// How many of `owners` this open fences.
     #[inline]
     pub(in crate::distributed::remote_db) fn fence_count(&self, owners: usize) -> usize {
-        #[cfg(feature = "test-utils")]
-        if let Some(count) = self.fail_after_fences {
-            return count;
-        }
         owners
     }
 
     #[inline]
     pub(in crate::distributed::remote_db) fn after_fences(&self) -> Result<(), LocalDbError> {
-        #[cfg(feature = "test-utils")]
-        if self.fail_after_fences.is_some() {
-            return Err(LocalDbError::new(
-                "injected coordinator interruption during partial fencing",
-            ));
-        }
         Ok(())
     }
 

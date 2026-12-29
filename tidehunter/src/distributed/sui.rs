@@ -230,7 +230,7 @@ impl Db {
     pub fn set_native_durable(&self, enabled: bool) {
         assert!(
             !enabled || matches!(self.backend, Backend::Native(_)),
-            "TH_SYNC_WRITES=true: the distributed backend has only native durability. Unset TH_SYNC_WRITES or set it to false. Synchronous durability is on feat/nvmeof-extras."
+            "TH_SYNC_WRITES=true: the distributed backend has only native durability. Unset TH_SYNC_WRITES or set it to false."
         );
         self.durable_native.store(enabled, Ordering::Relaxed);
     }
@@ -322,25 +322,8 @@ impl Db {
             )),
         }
     }
-    pub fn remote_counters(
-        &self,
-    ) -> Option<(
-        super::remote_db::ReadCacheStats,
-        super::storage::LocalDbStats,
-        u64,
-    )> {
-        match &self.backend {
-            Backend::Remote(remote) => {
-                let db = &remote.db;
-                Some((
-                    db.read_cache_stats(),
-                    db.stats(),
-                    db.live_read_submission_count(),
-                ))
-            }
-            _ => None,
-        }
-    }
+    /// The value cache and engine counters and the live reads submitted:
+    /// `Some(None)` for the native backend. Never the outer `None`.
     pub fn try_remote_counters(
         &self,
     ) -> Option<
@@ -352,13 +335,15 @@ impl Db {
     > {
         match &self.backend {
             Backend::Remote(remote) => Some(Some((
-                remote.db.try_read_cache_stats()?,
-                remote.db.try_stats()?,
+                remote.db.read_cache_stats(),
+                remote.db.stats(),
                 remote.db.live_read_submission_count(),
             ))),
             Backend::Native(_) => Some(None),
         }
     }
+    /// The value cache counters per keyspace: `Some(None)` for the native
+    /// backend. Never the outer `None`.
     pub fn try_remote_keyspace_cache_counters(
         &self,
     ) -> Option<
@@ -367,7 +352,7 @@ impl Db {
         >,
     > {
         match &self.backend {
-            Backend::Remote(remote) => Some(Some(remote.db.try_per_keyspace_read_cache_stats()?)),
+            Backend::Remote(remote) => Some(Some(remote.db.per_keyspace_read_cache_stats())),
             Backend::Native(_) => Some(None),
         }
     }
