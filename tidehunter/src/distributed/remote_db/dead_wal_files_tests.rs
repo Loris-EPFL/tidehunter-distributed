@@ -239,8 +239,6 @@ impl Fixture {
             max_pending_batches: 64,
             fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
-            inbox_spin_us: 0,
-            ack_spin_us: 0,
             owner_append_occupancy: 16,
             target_inflight: None,
             max_wait_us: 0,

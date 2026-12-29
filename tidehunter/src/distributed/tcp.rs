@@ -199,7 +199,8 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// StatsDetailed and the retired CheckpointPosition tags; later tags shift.
 /// 63 removes OwnerTimelineArm and OwnerTimelineFetch; later tags shift.
 /// 64 removes ConnectionProfile; later tags shift.
-const PROTOCOL: u32 = 64;
+/// 65 removes the polling policy from the status (payload change in place).
+const PROTOCOL: u32 = 65;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -311,19 +312,6 @@ pub struct TlsFiles {
     pub server_name: String,
 }
 
-/// Network-owner scheduling only, not a whole-system lock-free guarantee.
-/// Adaptive waits for socket readiness only when a TCP owner is fully drained;
-/// arrivals wake it without an idle-sleep floor. Active TCP yields.
-/// Busy keeps bounded sweeps and all shutdown and deadline checks, but never
-/// explicitly sleeps/yields while driving the established connection.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PollingPolicy {
-    #[default]
-    Adaptive,
-    Busy,
-}
-
 /// The owner's refusal of a request whose authority epoch is no longer the
 /// active one: another coordinator fenced it.
 pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
@@ -367,6 +355,7 @@ fn fence_write_back(unsynced_bytes: u64) -> Duration {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcpLimits {
     pub max_frame_bytes: usize,
     pub max_connections: usize,
@@ -376,8 +365,6 @@ pub struct TcpLimits {
     /// requests use at least [`LIFECYCLE_TIMEOUT`]. Established authenticated
     /// sessions may remain idle without expiring.
     pub io_timeout: Duration,
-    #[serde(default)]
-    pub polling: PollingPolicy,
 }
 impl Default for TcpLimits {
     fn default() -> Self {
@@ -391,7 +378,6 @@ impl Default for TcpLimits {
             max_reads: 256,
             recovery_page_batches: 128,
             io_timeout: Duration::from_secs(10),
-            polling: PollingPolicy::Adaptive,
         }
     }
 }
@@ -467,7 +453,6 @@ pub struct NodeStatus {
     /// References per live record resolution.
     pub max_reads: usize,
     pub recovery_page_batches: usize,
-    pub polling: PollingPolicy,
     /// The owner is configured for direct live NVMe-oF WAL access.
     pub live_nvmeof: bool,
     /// Owner incarnation: random, created when the owner opened, never persisted.
@@ -1898,7 +1883,6 @@ pub struct Client {
     reactor: reactor::ClientState,
     connected_status: Option<NodeStatus>,
     connect_profile: ClientConnectProfile,
-    polling: PollingPolicy,
     /// The authenticated route of this session, kept so the read lane can
     /// rebuild an aborted session on the same owner. It carries no pin state:
     /// the lifetime-export model removed the export pins.
@@ -2309,7 +2293,6 @@ impl Client {
         self.frame_limit = status.max_frame_bytes;
         self.max_reads = status.max_reads;
         self.page_limit = status.recovery_page_batches;
-        self.polling = status.polling;
         // A status or fence reply is the latest authenticated owner state; the
         // live connect records its incarnation in the durable intent.
         self.connected_status = Some(status.clone());

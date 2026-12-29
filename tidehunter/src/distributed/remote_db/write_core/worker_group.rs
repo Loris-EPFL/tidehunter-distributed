@@ -18,9 +18,6 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub append_bytes: AppendByteBudget,
     /// Adaptive seal policy of the leased write path (S6).
     pub seal: LeasedSealPolicy,
-    /// Bounded spin before the worker blocks on its empty inbox; zero blocks
-    /// at once.
-    pub inbox_spin: std::time::Duration,
 }
 
 impl WorkerPolicy {
@@ -29,7 +26,6 @@ impl WorkerPolicy {
         window: usize,
         append_occupancy: usize,
         seal: LeasedSealPolicy,
-        inbox_spin: std::time::Duration,
     ) -> Result<Self, LocalDbError> {
         let largest_charge = storage
             .group_limits
@@ -48,7 +44,6 @@ impl WorkerPolicy {
             append_occupancy,
             append_bytes,
             seal,
-            inbox_spin,
         })
     }
 }
