@@ -240,7 +240,7 @@ impl Fixture {
             fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             owner_append_occupancy: 16,
-            target_inflight: None,
+            page_write_window: None,
             tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,

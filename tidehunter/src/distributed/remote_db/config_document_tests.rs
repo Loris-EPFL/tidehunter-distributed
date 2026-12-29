@@ -26,11 +26,12 @@ fn document() -> RemoteDatabaseConfig {
     config
 }
 
-/// A document that still names a key of the removed adaptive seal mode is
-/// refused by that name, never read with the key ignored.
+/// A document that still names a removed or renamed key is refused by that
+/// name, never read with the key ignored.
 #[test]
-fn keys_of_the_removed_seal_mode_fail_as_unknown_fields() {
+fn removed_and_renamed_keys_fail_as_unknown_fields() {
     for (key, value) in [
+        ("target_inflight", "8"),
         ("leased_seal_mode", "work_conserving"),
         ("max_wait_us", "0"),
         ("leased_min_batches_per_frame", "2.0"),

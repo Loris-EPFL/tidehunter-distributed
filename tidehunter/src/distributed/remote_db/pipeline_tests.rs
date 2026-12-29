@@ -93,7 +93,7 @@ pub(super) fn coordinator_config(
         fixed_window: false,
         max_pending_bytes: 1024 * 1024,
         owner_append_occupancy: DEFAULT_OWNER_APPEND_OCCUPANCY,
-        target_inflight: None,
+        page_write_window: None,
         tracker_linger_us: 200,
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
@@ -1504,7 +1504,7 @@ fn frame_room(config: &mut RemoteDatabaseConfig) {
     config.storage.fragment_bytes = 64 * 1024;
     config.storage.wal_file_bytes = 256 * 1024;
     // Page writes of distinct frames run side by side, past the held one.
-    config.target_inflight = Some(4);
+    config.page_write_window = Some(4);
 }
 
 /// The batch that fills a one-page frame behind its 8-byte header.
