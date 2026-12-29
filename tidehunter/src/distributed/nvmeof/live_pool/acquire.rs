@@ -246,22 +246,40 @@ impl LiveControllerPool {
         let resource_budget =
             self.resolve_resource_budget(target.transport, (&target.address, target.service))?;
         self.enforce_adopt_budget(resource_budget)?;
-        // One controller serves every namespace of a subsystem. Identity names
-        // the subsystem, not the member that triggered this acquisition; the
-        // member resolves through `LiveControllerLease::namespace`.
-        let mut identity = Identity {
-            target: target.clone(),
-            host_nqn: host_nqn.to_owned(),
-            host_id,
-            access: LiveNamespaceAccess::ReadWrite,
-            serving: file.is_none(),
-            file: file
-                .map(|(partition, epoch, file)| (partition, epoch, file / FILES_PER_SUBSYSTEM)),
-        };
-        identity.target.nsid = 0;
-        identity.target.uuid = [0; 16];
-        let key = identity.target.nqn.clone();
+        let identity = Identity::of_subsystem(target, host_nqn, host_id, file);
         let mut timings = LivePoolTimings::default();
+        if let Some(lease) =
+            self.reserve_entry(target, &identity, resource_budget, deadline, &mut timings)?
+        {
+            return Ok((lease, LivePoolAcquisition::Reused, timings));
+        }
+        let started = Instant::now();
+        let result = self.connect(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+        );
+        let connect_time = started.elapsed();
+        let lease = self.settle_connect(target, identity, result)?;
+        timings.connect = Some(connect_time);
+        Ok((lease, LivePoolAcquisition::Connected, timings))
+    }
+
+    /// Decide under the pool lock, waiting for and evicting other controllers
+    /// as needed: the cached lease of the subsystem, or `None` once a `Pending`
+    /// entry reserves its place for the caller's connect.
+    fn reserve_entry(
+        &self,
+        target: &LiveConnectTarget,
+        identity: &Identity,
+        resource_budget: Option<ControllerResourceBudget>,
+        deadline: Instant,
+        timings: &mut LivePoolTimings,
+    ) -> io::Result<Option<Arc<LiveControllerLease>>> {
+        let key = &identity.target.nqn;
         let mut state = self
             .state
             .lock()
@@ -274,65 +292,25 @@ impl LiveControllerPool {
                 return Err(timeout());
             }
             settle_returned(&mut state);
-            match state.entries.get(&key) {
+            match state.entries.get(key) {
                 Some(Entry::Ready {
                     lease,
                     usable: false,
                     ..
                 }) if idle(lease) => {
                     // A delete failed and kept the controller: try it again.
-                    let controller = Self::begin_close(&mut state, &key)?;
-                    let (next, result) =
-                        self.finish_close(state, &key, controller, |c| c.disconnect(deadline))?;
+                    let (next, result) = self.delete_entry(state, key, deadline)?;
                     state = next;
                     result?;
-                    continue;
                 }
-                Some(Entry::Ready {
-                    identity: current,
-                    lease,
-                    usable,
-                    ..
-                }) => {
-                    if !usable {
-                        return Err(invalid("controller is quarantined"));
-                    }
-                    if *current != identity {
-                        return Err(invalid("controller identity conflicts with cached target"));
-                    }
-                    let lease = lease.clone();
-                    let serving = identity.serving;
-                    state.clock = state.clock.wrapping_add(1);
-                    let now = state.clock;
-                    if let Some(Entry::Ready {
-                        identity,
-                        last_used,
-                        ..
-                    }) = state.entries.get_mut(&key)
-                    {
-                        identity.serving |= serving;
-                        *last_used = now;
-                    }
-                    return Ok((lease, LivePoolAcquisition::Reused, timings));
-                }
+                Some(Entry::Ready { .. }) => return Self::reuse(&mut state, identity).map(Some),
                 Some(entry @ (Entry::Pending(_) | Entry::Closing { .. })) => {
                     if let Entry::Pending(current) = entry
-                        && *current != identity
+                        && current != identity
                     {
                         return Err(invalid("controller identity conflicts with pending target"));
                     }
-                    let remaining = deadline
-                        .checked_duration_since(Instant::now())
-                        .ok_or_else(timeout)?;
-                    state.hooks.parked(&self.changed);
-                    let (next, wait) = self
-                        .changed
-                        .wait_timeout(state, remaining)
-                        .map_err(|_| invalid("controller pool poisoned"))?;
-                    state = next;
-                    if wait.timed_out() {
-                        return Err(timeout());
-                    }
+                    state = self.wait_for_change(state, deadline)?;
                 }
                 Some(Entry::Quarantined { cause, .. }) => {
                     // The next connect clears a completed outcome: it adopts
@@ -342,118 +320,164 @@ impl LiveControllerPool {
                     // be read is read again.
                     if *cause == QuarantineCause::WorkerUncertain
                         || (*cause == QuarantineCause::RegistryUnknown
-                            && self.registry.has_intent(&target.nqn, host_nqn).is_err())
+                            && self
+                                .registry
+                                .has_intent(&target.nqn, &identity.host_nqn)
+                                .is_err())
                     {
                         return Err(invalid("connection outcome remains quarantined"));
                     }
-                    state.entries.remove(&key);
-                    // The freed slot and pending count changed: decide again.
-                    continue;
+                    // The freed slot and pending count change: decide again.
+                    state.entries.remove(key);
                 }
                 None => {
-                    if state
-                        .entries
-                        .values()
-                        .filter(|e| matches!(e, Entry::Pending(_) | Entry::Quarantined { .. }))
-                        .count()
-                        >= self.max_pending
-                    {
-                        return Err(full());
-                    }
-                    let requested = controller_resources(identity.target.geometry);
-                    let exceeded = if let Some(budget) = resource_budget {
-                        // Kept pre-existing intents still own live kernel
-                        // controllers. Count them until this acquisition adopts
-                        // or retires the matching identity.
-                        let reserved = self.registry.adopt_reserved_resources()?;
-                        let matching = self
-                            .registry
-                            .adopt_reserved_for_identity(target, host_nqn, host_id)?;
-                        let state_used = state_resource_usage(&state);
-                        let used = (
-                            state_used
-                                .0
-                                .saturating_add(reserved.0.saturating_sub(matching.0)),
-                            state_used
-                                .1
-                                .saturating_add(reserved.1.saturating_sub(matching.1)),
-                        );
-                        (used.0.saturating_add(requested.0) > budget.max_mr
-                            || used.1.saturating_add(requested.1) > budget.max_qp)
-                            .then_some((budget, used))
-                    } else {
-                        None
-                    };
-                    if let Some((budget, used)) = exceeded {
-                        let victim = idle_non_serving_lru(&state);
-                        let Some(victim) = victim else {
-                            return Err(resource_bound_error(
-                                budget,
-                                used,
-                                requested,
-                                identity.target.geometry,
-                            ));
-                        };
-                        let controller = Self::begin_close(&mut state, &victim)?;
-                        let started = Instant::now();
-                        let (next, result) =
-                            self.finish_close(state, &victim, controller, |c| {
-                                c.disconnect(deadline)
-                            })?;
-                        state = next;
-                        timings.disconnect = Some(started.elapsed());
-                        result?;
-                        continue;
-                    }
-                    // Relaxed: see `raise_capacity`.
-                    if state.entries.len() >= self.capacity.load(Ordering::Relaxed) {
-                        let idle = state
+                    let Some(victim) =
+                        self.victim_for(&state, target, identity, resource_budget)?
+                    else {
+                        // The pool entry now accounts for this identity's
+                        // resources; release any kept pre-existing reservation.
+                        self.registry.take_adopt_reserved_for_identity(
+                            target,
+                            &identity.host_nqn,
+                            identity.host_id,
+                        )?;
+                        state.clock = state.clock.wrapping_add(1);
+                        state
                             .entries
-                            .iter()
-                            .find_map(|(name, entry)| match entry {
-                                Entry::Ready { lease, .. } if idle(lease) => Some(name.clone()),
-                                _ => None,
-                            })
-                            .ok_or_else(full)?;
-                        let controller = Self::begin_close(&mut state, &idle)?;
-                        let started = Instant::now();
-                        let (next, result) = self
-                            .finish_close(state, &idle, controller, |c| c.disconnect(deadline))?;
-                        state = next;
-                        timings.disconnect = Some(started.elapsed());
-                        result?;
-                        // The freed slot may have been taken, or the wanted key
-                        // created, while the lock was released: decide again.
-                        continue;
-                    }
-                    // The pool entry now accounts for this identity's
-                    // resources; release any kept pre-existing reservation.
-                    self.registry
-                        .take_adopt_reserved_for_identity(target, host_nqn, host_id)?;
-                    state.clock = state.clock.wrapping_add(1);
-                    state
-                        .entries
-                        .insert(key.clone(), Entry::Pending(identity.clone()));
-                    break;
+                            .insert(key.clone(), Entry::Pending(identity.clone()));
+                        return Ok(None);
+                    };
+                    let started = Instant::now();
+                    let (next, result) = self.delete_entry(state, &victim, deadline)?;
+                    state = next;
+                    timings.disconnect = Some(started.elapsed());
+                    result?;
+                    // The freed slot may have been taken, or the wanted key
+                    // created, while the lock was released: decide again.
                 }
             }
         }
-        drop(state);
-        let started = Instant::now();
-        let result = self.connect(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            owner_incarnation,
-            deadline,
-        );
-        let connect_time = started.elapsed();
+    }
+
+    /// The lease of the `Ready` entry of `identity`'s subsystem.
+    fn reuse(state: &mut State, identity: &Identity) -> io::Result<Arc<LiveControllerLease>> {
+        let now = state.clock.wrapping_add(1);
+        let Some(Entry::Ready {
+            identity: current,
+            lease,
+            usable,
+            last_used,
+            ..
+        }) = state.entries.get_mut(&identity.target.nqn)
+        else {
+            return Err(invalid("controller pool accounting changed"));
+        };
+        if !*usable {
+            return Err(invalid("controller is quarantined"));
+        }
+        if current != identity {
+            return Err(invalid("controller identity conflicts with cached target"));
+        }
+        current.serving |= identity.serving;
+        *last_used = now;
+        let lease = lease.clone();
+        state.clock = now;
+        Ok(lease)
+    }
+
+    /// Park until the pool changes.
+    fn wait_for_change<'a>(
+        &self,
+        mut state: MutexGuard<'a, State>,
+        deadline: Instant,
+    ) -> io::Result<MutexGuard<'a, State>> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(timeout)?;
+        state.hooks.parked(&self.changed);
+        let (state, wait) = self
+            .changed
+            .wait_timeout(state, remaining)
+            .map_err(|_| invalid("controller pool poisoned"))?;
+        if wait.timed_out() {
+            return Err(timeout());
+        }
+        Ok(state)
+    }
+
+    /// The idle controller to delete before a new one for `identity` fits the
+    /// pending, device and entry limits; `None` when it fits now.
+    fn victim_for(
+        &self,
+        state: &State,
+        target: &LiveConnectTarget,
+        identity: &Identity,
+        resource_budget: Option<ControllerResourceBudget>,
+    ) -> io::Result<Option<PoolKey>> {
+        let pending = state
+            .entries
+            .values()
+            .filter(|e| matches!(e, Entry::Pending(_) | Entry::Quarantined { .. }))
+            .count();
+        if pending >= self.max_pending {
+            return Err(full());
+        }
+        if let Some(budget) = resource_budget {
+            let requested = controller_resources(identity.target.geometry);
+            // Kept pre-existing intents still own live kernel controllers.
+            // Count them until this acquisition adopts or retires the matching
+            // identity.
+            let reserved = self.registry.adopt_reserved_resources()?;
+            let matching = self.registry.adopt_reserved_for_identity(
+                target,
+                &identity.host_nqn,
+                identity.host_id,
+            )?;
+            let state_used = state_resource_usage(state);
+            let used = (
+                state_used
+                    .0
+                    .saturating_add(reserved.0.saturating_sub(matching.0)),
+                state_used
+                    .1
+                    .saturating_add(reserved.1.saturating_sub(matching.1)),
+            );
+            if used.0.saturating_add(requested.0) > budget.max_mr
+                || used.1.saturating_add(requested.1) > budget.max_qp
+            {
+                return idle_non_serving_lru(state).map(Some).ok_or_else(|| {
+                    resource_bound_error(budget, used, requested, identity.target.geometry)
+                });
+            }
+        }
+        // Relaxed: see `raise_capacity`.
+        if state.entries.len() < self.capacity.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        state
+            .entries
+            .iter()
+            .find_map(|(name, entry)| match entry {
+                Entry::Ready { lease, .. } if idle(lease) => Some(name.clone()),
+                _ => None,
+            })
+            .map(Some)
+            .ok_or_else(full)
+    }
+
+    /// Replace the caller's `Pending` entry by the outcome of its connect.
+    fn settle_connect(
+        &self,
+        target: &LiveConnectTarget,
+        identity: Identity,
+        result: io::Result<(LiveController, LiveNamespaceBinding)>,
+    ) -> io::Result<Arc<LiveControllerLease>> {
+        let key = identity.target.nqn.clone();
         let mut state = self
             .state
             .lock()
             .map_err(|_| invalid("controller pool poisoned"))?;
-        match result {
+        let error = match result {
             Ok((controller, binding)) => {
                 let lease = Arc::new(LiveControllerLease {
                     binding,
@@ -476,47 +500,39 @@ impl LiveControllerPool {
                     },
                 );
                 self.notify_changed();
-                timings.connect = Some(connect_time);
-                Ok((lease, LivePoolAcquisition::Connected, timings))
+                return Ok(lease);
             }
-            Err(error) => {
-                // Every failure after intent publication can leave a controller
-                // or a late worker, not just timeouts. An unreadable registry
-                // is also unknown; release capacity only on confirmed absence.
-                let late = super::live_connect::connect_worker_uncertain(&error);
-                let cause = if late.is_some() {
-                    // A late worker can still create a controller even when
-                    // the intent currently reads absent.
-                    QuarantineCause::WorkerUncertain
-                } else {
-                    match self.registry.has_intent(&target.nqn, host_nqn) {
-                        Ok(false) => {
-                            drop(state);
-                            // No kernel intent exists: the failed connect left
-                            // no controller.
-                            self.state
-                                .lock()
-                                .map_err(|_| invalid("controller pool poisoned"))?
-                                .entries
-                                .remove(&key);
-                            self.notify_changed();
-                            return Err(error);
-                        }
-                        Ok(true) => QuarantineCause::Completed,
-                        Err(_) => QuarantineCause::RegistryUnknown,
-                    }
-                };
-                state.entries.insert(
-                    key,
-                    Entry::Quarantined {
-                        cause,
-                        late,
-                        identity,
-                    },
-                );
-                self.notify_changed();
-                Err(error)
+            Err(error) => error,
+        };
+        // Every failure after intent publication can leave a controller or a
+        // late worker, not just timeouts. An unreadable registry is also
+        // unknown; release capacity only on confirmed absence.
+        let late = super::live_connect::connect_worker_uncertain(&error);
+        let cause = if late.is_some() {
+            // A late worker can still create a controller even when the intent
+            // currently reads absent.
+            Some(QuarantineCause::WorkerUncertain)
+        } else {
+            match self.registry.has_intent(&target.nqn, &identity.host_nqn) {
+                // No kernel intent exists: the failed connect left no
+                // controller.
+                Ok(false) => None,
+                Ok(true) => Some(QuarantineCause::Completed),
+                Err(_) => Some(QuarantineCause::RegistryUnknown),
             }
-        }
+        };
+        match cause {
+            Some(cause) => state.entries.insert(
+                key,
+                Entry::Quarantined {
+                    cause,
+                    late,
+                    identity,
+                },
+            ),
+            None => state.entries.remove(&key),
+        };
+        self.notify_changed();
+        Err(error)
     }
 }

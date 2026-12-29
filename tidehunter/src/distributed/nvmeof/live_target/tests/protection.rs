@@ -421,3 +421,55 @@ fn write_protect_refuses_a_namespace_whose_identify_uuids_differ() {
         "Set Features must not be issued before the namespace identity is proven"
     );
 }
+
+/// A controller that refuses the write protection, after which every configfs
+/// change fails too.
+struct RefusingProtect(Arc<std::sync::atomic::AtomicBool>);
+
+impl super::CommissioningDouble for RefusingProtect {
+    fn connect(
+        &mut self,
+        _target: &crate::distributed::nvmeof::live_connect::LiveConnectTarget,
+        _host_nqn: &str,
+        _deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_read_only_member(
+        &mut self,
+        _nsid: u32,
+        _uuid: [u8; 16],
+        _deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        self.0.store(true, AtomicOrdering::Relaxed);
+        Err(io::Error::other("protection refused"))
+    }
+    fn disconnect(&mut self, _deadline: std::time::Instant) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The unlink that follows a failed commissioning can fail as well. The
+/// reported and quarantining error stays the commissioning's.
+#[test]
+fn a_failed_unlink_does_not_hide_why_write_protect_failed() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let binding = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail = broken.clone();
+    manager.set_configfs_hook(Box::new(move |_| {
+        if fail.load(AtomicOrdering::Relaxed) {
+            Err(io::Error::other("unlink failed"))
+        } else {
+            Ok(())
+        }
+    }));
+    manager.set_commissioning_double(Box::new(RefusingProtect(broken)));
+    let error = manager
+        .write_protect(std::slice::from_ref(&binding))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "protection refused");
+}

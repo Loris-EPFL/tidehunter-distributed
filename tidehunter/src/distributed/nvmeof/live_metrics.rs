@@ -947,7 +947,8 @@ impl LiveNvmeMetrics {
         registry
             .producers
             .iter()
-            .map(|producer| producer.snapshot().controller_connect_ns)
+            // Relaxed: an independent sum, published with no other data.
+            .map(|producer| producer.controller_connect_ns.load(Ordering::Relaxed))
             .fold(0u64, u64::saturating_add)
     }
 }

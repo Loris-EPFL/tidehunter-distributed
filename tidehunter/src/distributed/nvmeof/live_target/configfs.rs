@@ -1,6 +1,35 @@
 //! The configfs changes, each one step a test can cut.
 use super::*;
 
+pub(super) fn subsystem_path(nqn: &str) -> PathBuf {
+    PathBuf::from("subsystems").join(nqn)
+}
+
+impl LiveTargetManager {
+    pub(super) fn port_link(&self, port: u16, nqn: &str) -> PathBuf {
+        PathBuf::from("ports")
+            .join(port.to_string())
+            .join("subsystems")
+            .join(nqn)
+    }
+
+    /// Unlink one subsystem from the public and the commissioning port.
+    pub(super) fn remove_port_links(&self, nqn: &str) -> io::Result<()> {
+        for port in [self.config.port_id, self.config.commissioning_port_id] {
+            self.remove_link_if_present(&self.port_link(port, nqn))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_allowed_hosts(&self, sub: &Path) -> io::Result<()> {
+        let allowed = sub.join("allowed_hosts");
+        for entry in configfs_entries(&self.full(&allowed)?)? {
+            self.remove_link(&allowed.join(entry.file_name()))?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn attribute(p: &Path) -> io::Result<String> {
     Ok(fs::read_to_string(p)
         .map_err(|e| path_error("read target attribute", p, e))?

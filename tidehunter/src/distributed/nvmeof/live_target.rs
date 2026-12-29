@@ -22,7 +22,7 @@ use crate::distributed::tcp::host_identity::NQN_PREFIX;
 use crate::lock::DbLock;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -41,11 +41,12 @@ mod fixture;
 #[cfg_attr(test, path = "live_target/tests/hooks.rs")]
 mod hooks;
 use super::live_storage;
+use super::live_storage::uuid_text as uuid;
 mod config;
 pub(crate) use config::validate_config;
 use config::{check_configfs, check_path, owner_scope};
 mod configfs;
-use configfs::{attribute, optional_attribute, write_attribute};
+use configfs::{attribute, optional_attribute, subsystem_path, write_attribute};
 mod export;
 mod open;
 mod protect;
@@ -176,27 +177,6 @@ fn random_id() -> io::Result<[u8; 16]> {
     id[8] = (id[8] & 0x3f) | 0x80;
     Ok(id)
 }
-fn uuid(id: [u8; 16]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        id[0],
-        id[1],
-        id[2],
-        id[3],
-        id[4],
-        id[5],
-        id[6],
-        id[7],
-        id[8],
-        id[9],
-        id[10],
-        id[11],
-        id[12],
-        id[13],
-        id[14],
-        id[15]
-    )
-}
 
 impl LiveTargetManager {
     /// The transport and address the target exports over.
@@ -214,6 +194,28 @@ impl LiveTargetManager {
     }
     fn commissioning_host(&self) -> String {
         format!("{}commission", self.scope)
+    }
+
+    /// Refuse every change after the first failed one.
+    fn usable(&self) -> io::Result<()> {
+        match self.poisoned {
+            None => Ok(()),
+            Some(_) => Err(invalid("target manager is quarantined")),
+        }
+    }
+
+    /// Quarantine the manager and count the error when `result` is one.
+    fn quarantine_failed<T>(
+        &mut self,
+        operation: &str,
+        object: impl std::fmt::Display,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        if let Err(error) = &result {
+            self.quarantine(operation, object, error);
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
     }
 
     /// Stops all further changes. The first cause is logged, once: later calls

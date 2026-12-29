@@ -139,11 +139,10 @@ impl LiveTargetManager {
     }
 
     pub(super) fn write_protect_inner(&mut self, bindings: &[LiveTargetBinding]) -> io::Result<()> {
+        // Nothing below adds or removes an export, so the positions hold.
+        let selected = self.find_exports(bindings.iter())?;
         let mut by_subsystem: BTreeMap<&str, Vec<&LiveTargetBinding>> = BTreeMap::new();
         for binding in bindings {
-            if !self.exports.iter().any(|export| export.binding == *binding) {
-                return Err(invalid("unknown target binding"));
-            }
             by_subsystem
                 .entry(binding.nqn.as_str())
                 .or_default()
@@ -190,33 +189,21 @@ impl LiveTargetManager {
                     Err(error) => failure = Some(error),
                 }
             }
-            self.remove_link(&private_link)?;
-            self.remove_link(&private_host_link)?;
+            let unlinked = self
+                .remove_link(&private_link)
+                .and_then(|()| self.remove_link(&private_host_link));
+            // The unlink's own error must not hide why the protection failed.
             if let Some(error) = failure {
                 return Err(error);
             }
+            unlinked?;
         }
-        let files = bindings
-            .iter()
-            .map(|binding| {
-                self.exports
-                    .iter()
-                    .find(|export| export.binding == *binding)
-                    .map(|export| &export.file)
-                    .ok_or_else(|| invalid("unknown target binding"))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        self.write_sealed_all(files)?;
+        self.write_sealed_all(selected.iter().map(|&at| &self.exports[at].file))?;
         self.sealed_directory.sync_all()?;
-        for binding in bindings {
-            if let Some(export) = self
-                .exports
-                .iter_mut()
-                .find(|export| export.binding == *binding)
-            {
-                export.readonly = true;
-                export.binding.readonly = true;
-            }
+        for at in selected {
+            let export = &mut self.exports[at];
+            export.readonly = true;
+            export.binding.readonly = true;
         }
         self.stats.fence_count = self.stats.fence_count.saturating_add(1);
         Ok(())
@@ -233,24 +220,12 @@ impl LiveTargetManager {
         if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
-        let files: HashMap<(&str, u32), &Export> = self
-            .exports
-            .iter()
-            .map(|export| ((export.binding.nqn.as_str(), export.binding.nsid), export))
-            .collect();
-        let result = bindings
-            .iter()
-            .map(|binding| {
-                files
-                    .get(&(binding.nqn.as_str(), binding.nsid))
-                    .filter(|export| export.binding == *binding)
-                    .map(|export| &export.file)
-                    .ok_or_else(|| invalid("unknown target binding"))
+        let result = self
+            .find_exports(bindings.iter())
+            .and_then(|marked| {
+                self.write_sealed_all(marked.iter().map(|&at| &self.exports[at].file))
             })
-            .collect::<io::Result<Vec<_>>>()
-            .and_then(|marked| self.write_sealed_all(marked))
             .and_then(|()| self.sealed_directory.sync_all());
-        drop(files);
         if let Err(error) = &result {
             self.quarantine("mark sealed", &bindings[0].nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
