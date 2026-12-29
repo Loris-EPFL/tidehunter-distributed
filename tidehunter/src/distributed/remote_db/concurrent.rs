@@ -374,22 +374,9 @@ impl ConcurrentRemoteDatabase {
     pub fn try_visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) -> Option<()> {
         // Copy each domain separately; metrics must not introduce a reverse
         // stats/Admission→slot lock order.
-        let stored = self.database.core.stats.write();
-        let mut pipeline = self.database.core.stats.pipeline();
-        let (requests, bytes) = self.admission.pipeline_peaks();
-        pipeline.concurrent_pending_peak = requests;
-        pipeline.concurrent_queue_bytes_peak = bytes;
-        pipeline.concurrent_queued_peak = requests;
-        pipeline.append_requests = self
-            .database
-            .core
-            .clients
-            .iter()
-            .map(|worker| worker.accounting.formed.load(Ordering::Relaxed))
-            .sum();
         let snapshot = WriteMetricsSnapshot {
-            authority: stored,
-            pipeline,
+            authority: self.database.core.stats.write(),
+            pipeline: self.pipeline_stats(),
             read_cache: self.cache.stats(),
         };
         visit(snapshot);

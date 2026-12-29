@@ -49,6 +49,11 @@ fn capped_fixture() -> Fixture {
 fn assert_queue_was_full(db: &Db) {
     let hits = db.remote_for_test().pipeline_stats().allocation_cap_hits;
     assert!(hits > 0, "premise: the queue was full");
+    let mut exported = None;
+    db.remote_for_test().try_visit_write_metrics(|snapshot| {
+        exported = Some(snapshot.pipeline.allocation_cap_hits);
+    });
+    assert_eq!(exported, Some(hits), "the metrics snapshot drops the hits");
 }
 
 /// Two rounds from `from`, then a store under a checkpoint taken early in the
