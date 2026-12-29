@@ -140,19 +140,14 @@ fn read_grants_per_owner_defaults_and_validates_bounds() {
 }
 
 #[test]
-fn the_removed_inline_route_selector_fails_at_parse() {
+fn an_unknown_live_nvme_key_fails_at_parse_by_name() {
     let fixture = Fixture::new();
     let mut nested = serde_json::to_value(&fixture.config).unwrap();
     nested["live_nvme"]["inline_reads"] = serde_json::json!(true);
     let error = serde_json::from_value::<RemoteDatabaseConfig>(nested)
-        .expect_err("the removed inline route selector must fail at parse")
+        .expect_err("an unknown live NVMe-oF key must fail at parse")
         .to_string();
-    assert!(
-        error.contains("inline_reads") && error.contains("was removed"),
-        "{error}"
-    );
-    let serialized = serde_json::to_value(&fixture.config).unwrap();
-    assert!(serialized["live_nvme"].get("inline_reads").is_none());
+    assert!(error.contains("unknown field `inline_reads`"), "{error}");
 }
 
 #[test]

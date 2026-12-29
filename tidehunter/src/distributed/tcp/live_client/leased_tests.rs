@@ -928,21 +928,9 @@ fn omitted_optional_keys_default_and_removed_write_mode_is_rejected() {
         "connect_timeout_ms": 1000, "io_timeout_ms": 1000,
     });
     serde_json::from_value::<LiveClientConfig>(value.clone()).unwrap();
-    for (key, refused) in [
-        ("leased_durability", "synchronous"),
-        ("leased_sync", "native"),
-        ("leased_flush_min_frame_bytes", "native"),
-    ] {
-        let mut removed = value.clone();
-        removed[key] = serde_json::json!(refused);
-        let error = serde_json::from_value::<LiveClientConfig>(removed)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("was removed"), "{key}: {error}");
-    }
-    let mut removed = value;
-    removed["write_mode"] = serde_json::json!("leased");
-    let error = serde_json::from_value::<LiveClientConfig>(removed)
+    let mut unknown = value;
+    unknown["write_mode"] = serde_json::json!("leased");
+    let error = serde_json::from_value::<LiveClientConfig>(unknown)
         .unwrap_err()
         .to_string();
     assert!(error.contains("unknown field"), "{error}");

@@ -27,7 +27,8 @@ pub const MAX_ARCHIVE_QUEUE_SIZE: u32 = 128;
 
 /// Bounded initiator resources. The permanent per-owner export's namespace
 /// identity is computed from the WAL file index.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiveClientConfig {
     pub host_nqn: String,
     /// Stable initiator UUID; must remain the same across authority reopen.
@@ -44,7 +45,6 @@ pub struct LiveClientConfig {
     pub max_inflight_bytes: usize,
     pub connect_timeout_ms: u64,
     pub io_timeout_ms: u64,
-    /// No write sets FUA or DSYNC; the owner's sync makes it durable.
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
     /// Optional explicit archive I/O queue count. Absent uses
@@ -69,108 +69,6 @@ pub struct LiveClientConfig {
     /// value must be in `1..=48`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_read_io_cap: Option<u32>,
-}
-
-fn reject_removed_leased_sync<'de, D>(deserializer: D) -> Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
-    Err(serde::de::Error::custom(
-        "live_nvme.leased_sync was removed: a write is durable through the owner's sync; remove the key",
-    ))
-}
-
-fn reject_removed_leased_flush<'de, D>(deserializer: D) -> Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
-    Err(serde::de::Error::custom(
-        "live_nvme.leased_flush_min_frame_bytes was removed: a write is durable through the owner's sync; remove the key",
-    ))
-}
-
-fn reject_removed_inline_reads<'de, D>(deserializer: D) -> Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
-    Err(serde::de::Error::custom(
-        "live_nvme.inline_reads was removed: every read runs directly on the calling thread's private ring; remove the key",
-    ))
-}
-
-fn accept_only_native_leased_durability<'de, D>(deserializer: D) -> Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match <String as serde::Deserialize>::deserialize(deserializer) {
-        Ok(tier) if tier == "native" => Ok(()),
-        _ => Err(serde::de::Error::custom(
-            "live_nvme.leased_durability was removed: the only durability is native; remove the key",
-        )),
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LiveClientConfigInput {
-    host_nqn: String,
-    host_id: [u8; 16],
-    #[serde(default)]
-    owner_identities: std::collections::BTreeMap<u32, LiveInitiatorIdentity>,
-    max_inflight_requests: usize,
-    #[serde(default)]
-    leased_write_window: Option<usize>,
-    #[serde(default, deserialize_with = "reject_removed_leased_sync")]
-    leased_sync: (),
-    #[serde(default, deserialize_with = "reject_removed_leased_flush")]
-    leased_flush_min_frame_bytes: (),
-    max_inflight_bytes: usize,
-    connect_timeout_ms: u64,
-    io_timeout_ms: u64,
-    #[serde(default, deserialize_with = "accept_only_native_leased_durability")]
-    leased_durability: (),
-    #[serde(default, deserialize_with = "reject_removed_inline_reads")]
-    inline_reads: (),
-    #[serde(default)]
-    queue_geometry: LiveQueueGeometry,
-    #[serde(default)]
-    archive_io_queues: Option<u32>,
-    #[serde(default)]
-    archive_queue_size: Option<u32>,
-    #[serde(default)]
-    archive_read_io_cap: Option<u32>,
-}
-
-impl<'de> serde::Deserialize<'de> for LiveClientConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let input = LiveClientConfigInput::deserialize(deserializer)?;
-        let _ = (
-            input.leased_sync,
-            input.leased_flush_min_frame_bytes,
-            input.leased_durability,
-            input.inline_reads,
-        );
-        Ok(Self {
-            host_nqn: input.host_nqn,
-            host_id: input.host_id,
-            owner_identities: input.owner_identities,
-            max_inflight_requests: input.max_inflight_requests,
-            leased_write_window: input.leased_write_window,
-            max_inflight_bytes: input.max_inflight_bytes,
-            connect_timeout_ms: input.connect_timeout_ms,
-            io_timeout_ms: input.io_timeout_ms,
-            queue_geometry: input.queue_geometry,
-            archive_io_queues: input.archive_io_queues,
-            archive_queue_size: input.archive_queue_size,
-            archive_read_io_cap: input.archive_read_io_cap,
-        })
-    }
 }
 
 /// Bytes of page writes in flight per owner worker: two write windows.
