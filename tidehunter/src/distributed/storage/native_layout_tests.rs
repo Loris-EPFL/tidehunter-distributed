@@ -1,3 +1,4 @@
+use super::partition::{NATIVE_MAX_MAPS, RESEARCH_MAX_MAPS};
 use super::*;
 
 /// The original engine's WAL file size (`Config::default()`).

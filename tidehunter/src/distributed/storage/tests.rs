@@ -1,4 +1,5 @@
 use super::live_append::{append_frame, live_fixture_extent, write_live_fixture};
+use super::close::all_zero;
 use super::test_access::pending_persistence;
 use super::*;
 use crate::distributed::codec::Mutation;

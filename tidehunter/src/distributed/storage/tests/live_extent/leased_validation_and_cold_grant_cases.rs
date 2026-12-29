@@ -165,7 +165,7 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
-    assert!(end < ADOPTION_ROUND_BYTES);
+    assert!(end < crate::distributed::storage::adopt::ADOPTION_ROUND_BYTES);
     let adoption = log
         .adopt_live_extent(authority(&config), extent.token, end, false)
         .unwrap()
