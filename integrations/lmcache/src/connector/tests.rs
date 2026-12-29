@@ -190,6 +190,27 @@ fn get(
     ))
 }
 
+/// No thread and no descriptor, so Miri can check the raw pointer reads and
+/// writes: `cargo miri test --lib lent_buffers`.
+#[test]
+fn lent_buffers_are_read_and_written_within_their_bounds() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    for len in [0, 1, 4097] {
+        let source = TestBuffer::new(pattern(5, len), &drops);
+        let record = encode("key", readable(&source)).unwrap();
+        let target = TestBuffer::new(vec![0; len], &drops);
+        fill(&target, decode("key", &record).unwrap()).unwrap();
+        assert_eq!(target.bytes(), pattern(5, len));
+        assert!(fill(&target, &pattern(5, len + 1)).is_err());
+        assert_eq!(
+            decode("kez", &record),
+            Err("the stored value belongs to another key")
+        );
+    }
+    assert!(decode("key", b"TLC1\xff\xff\xff\xffkey").is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 6);
+}
+
 #[test]
 fn a_failed_chunk_and_a_failed_key_are_reported_per_key() {
     let drops = Arc::new(AtomicUsize::new(0));
