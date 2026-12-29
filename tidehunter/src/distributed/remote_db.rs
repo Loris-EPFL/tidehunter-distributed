@@ -98,6 +98,7 @@ mod fencing_generations;
 pub(crate) mod file_inventory;
 use fencing_generations::AuthorityGeneration;
 #[cfg(test)]
+#[path = "remote_db/test_access/checkpoint_read.rs"]
 mod checkpoint_read;
 pub(crate) mod pending_read;
 pub(crate) mod write_core;
