@@ -76,6 +76,46 @@ def last_line():
         return path, None
 
 
+GDB_DUMP = """
+import gdb
+wanted = {TIDS}
+shown = 0
+for thread in gdb.selected_inferior().threads():
+    if thread.ptid[1] in wanted and shown < 80:
+        thread.switch()
+        print("== thread", thread.ptid[1], thread.name)
+        gdb.execute("bt 25")
+        shown += 1
+"""
+
+
+def app_cpu(pid):
+    """(user ticks, system ticks) of a process."""
+    stat = read(f"/proc/{pid}/stat")
+    fields = stat[stat.rfind(")") + 2:].split()
+    return (int(fields[11]), int(fields[12])) if len(fields) > 12 else (0, 0)
+
+
+def profile(number, pid):
+    """Where the running threads of the application are, with symbols: the
+    threads that run now, then their stacks by gdb, which reads the container's
+    files through /proc."""
+    running = []
+    for task in glob.glob(f"/proc/{pid}/task/*"):
+        if ") R " in read(f"{task}/stat"):
+            running.append(int(os.path.basename(task)))
+    script = f"{OUT}/gdb-{number}.py"
+    with open(script, "w") as out:
+        out.write(GDB_DUMP.replace("{TIDS}", repr(set(running))))
+    with open(f"{OUT}/profile-{number}.txt", "w") as out:
+        out.write(f"{time.time():.2f} running threads {len(running)} user/system ticks {app_cpu(pid)}\n")
+        out.write(read(f"/proc/{pid}/maps")[:4000])
+        out.flush()
+        subprocess.run(["timeout", "90", "gdb", "-batch", "-ex", f"set sysroot /proc/{pid}/root",
+                        "-ex", f"attach {pid}", "-x", script, "-ex", "detach"],
+                       stdout=out, stderr=subprocess.STDOUT)
+
+
 def dump(number, row):
     with open(f"{OUT}/stack-{number}.txt", "w") as out:
         out.write(json.dumps(row) + "\n")
@@ -99,6 +139,7 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     seen = {}
     dumped, last_dump, last_t, started = 0, 0.0, None, {}
+    profiled, last_profile, spent = 0, 0.0, {}
     with open(f"{OUT}/samples.jsonl", "a", buffering=1) as out:
         while True:
             now = time.time()
@@ -126,7 +167,17 @@ def main():
                 fields = stat[stat.rfind(")") + 2:].split()
                 if len(fields) > 20:
                     row["processes"][pid] = {"role": role, "cpu_ticks": int(fields[11]) + int(fields[12]),
+                                             "system_ticks": int(fields[12]),
                                              "threads": int(fields[17]), "major_faults": int(fields[9])}
+                if role == "--restart-load":
+                    ticks, before = sum(app_cpu(pid)), spent.get(pid)
+                    spent.setdefault(pid, (now, ticks))
+                    if before and now - before[0] >= 5:
+                        cores = (ticks - before[1]) / 100 / (now - before[0])
+                        spent[pid] = (now, ticks)
+                        if cores > 8 and profiled < 4 and now - last_profile > 30:
+                            profile(profiled, pid)
+                            profiled, last_profile = profiled + 1, time.time()
             row["d_state"] = [[name, wchan] for _, name, wchan in waiting()][:40]
             out.write(json.dumps(row) + "\n")
             # A new application's first seconds have no load yet.
