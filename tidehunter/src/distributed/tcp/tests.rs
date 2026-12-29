@@ -7,6 +7,11 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 
+pub(super) mod client;
+mod frames;
+mod node;
+
+pub(super) use frames::*;
 #[path = "reactor_tests.rs"]
 pub(in crate::distributed::tcp) mod multiplexed;
 #[path = "wal_replay_tests.rs"]

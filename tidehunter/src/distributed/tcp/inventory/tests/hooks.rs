@@ -1,7 +1,7 @@
 use super::super::generations::{TrimCrashCuts, TrimTargetAccess};
 use super::super::*;
 use crate::distributed::storage::BusyCause;
-use crate::distributed::tcp::generation_control::OwnerTrimCrash;
+use crate::distributed::tcp::OwnerTrimCrash;
 use std::cell::Cell;
 use std::sync::mpsc::{Receiver, SyncSender};
 

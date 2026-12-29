@@ -57,18 +57,13 @@ pub(crate) struct DropAck {
 
 /// The session side of one actor reply: the channel and its completion wake.
 pub(crate) struct Reply<T> {
-    receiver: Receiver<Result<T, TcpError>>,
+    pub(super) receiver: Receiver<Result<T, TcpError>>,
     wake: Arc<WakeFd>,
 }
 
 impl<T> Reply<T> {
     pub(crate) fn try_recv(&self) -> Result<Result<T, TcpError>, mpsc::TryRecvError> {
         self.receiver.try_recv()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recv(self) -> Result<Result<T, TcpError>, mpsc::RecvError> {
-        self.receiver.recv()
     }
 
     pub(crate) fn wake(&self) -> &WakeFd {
@@ -399,7 +394,7 @@ impl Actor {
                     .then(|| self.catalog.least_free_slot(max))
                     .flatten()
                     .ok_or_else(|| invalid_input(format!("owner database limit {max} reached")))?;
-                self.core.step(HostStep::ProvisionBeforeReserve)?;
+                self.core.hooks.step(HostStep::ProvisionBeforeReserve)?;
                 let entry = HostEntry {
                     database: request.database,
                     principal,
@@ -411,7 +406,7 @@ impl Actor {
                 let mut next = self.catalog.clone();
                 next.insert(entry.clone());
                 self.persist(next)?;
-                self.core.step(HostStep::ProvisionAfterReserve)?;
+                self.core.hooks.step(HostStep::ProvisionAfterReserve)?;
                 entry
             }
         };
@@ -423,14 +418,14 @@ impl Actor {
     fn setup(&mut self, entry: &HostEntry) -> Result<ProvisionAck, TcpError> {
         let root = catalog::database_root(&self.core.root, &entry.database);
         super::create_private_directory(&root)?;
-        self.core.step(HostStep::ProvisionAfterDirectory)?;
+        self.core.hooks.step(HostStep::ProvisionAfterDirectory)?;
         // Creates and syncs the inventory, target journal and identity marker.
         let node = self.core.open_database(entry)?;
         let (limits, _) = self.core.serving()?;
         node.validate_limits(limits)?;
-        self.core.step(HostStep::ProvisionAfterSetup)?;
+        self.core.hooks.step(HostStep::ProvisionAfterSetup)?;
         self.set_state(&entry.database, HostState::Ready)?;
-        self.core.step(HostStep::ProvisionAfterReady)?;
+        self.core.hooks.step(HostStep::ProvisionAfterReady)?;
         self.core.routes.write().insert(entry.database, node);
         self.ack(entry)
     }
@@ -538,7 +533,7 @@ impl Actor {
                     }
                 }
                 self.close(&request.database)?;
-                self.core.step(HostStep::DropAfterClose)?;
+                self.core.hooks.step(HostStep::DropAfterClose)?;
                 let root = catalog::database_root(&self.core.root, &entry.database);
                 let present = match fs::symlink_metadata(&root) {
                     Ok(metadata) if metadata.file_type().is_dir() => true,
@@ -564,7 +559,7 @@ impl Actor {
                         phase,
                     },
                 )?;
-                self.core.step(HostStep::DropAfterIntent)?;
+                self.core.hooks.step(HostStep::DropAfterIntent)?;
                 self.finish_drop(&entry, request.generation, phase)
             }
         }
@@ -620,7 +615,7 @@ impl Actor {
         let root = catalog::database_root(&self.core.root, &entry.database);
         if phase == DropPhase::TargetCleanup {
             self.teardown_target(entry)?;
-            self.core.step(HostStep::DropAfterTargetCleanup)?;
+            self.core.hooks.step(HostStep::DropAfterTargetCleanup)?;
             self.set_state(
                 &entry.database,
                 HostState::Dropping {
@@ -628,7 +623,7 @@ impl Actor {
                     phase: DropPhase::FilesOnly,
                 },
             )?;
-            self.core.step(HostStep::DropAfterFilesOnly)?;
+            self.core.hooks.step(HostStep::DropAfterFilesOnly)?;
         }
         // FilesOnly never opens a target: absence is already proven.
         match fs::symlink_metadata(&root) {
@@ -646,9 +641,9 @@ impl Actor {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        self.core.step(HostStep::DropAfterUnlink)?;
+        self.core.hooks.step(HostStep::DropAfterUnlink)?;
         File::open(&self.core.root)?.sync_all()?;
-        self.core.step(HostStep::DropAfterRootSync)?;
+        self.core.hooks.step(HostStep::DropAfterRootSync)?;
         tombstone::ensure_directory(&self.core.root)?;
         tombstone::install(
             &self.core.root,
@@ -658,13 +653,13 @@ impl Actor {
                 final_generation,
             },
         )?;
-        self.core.step(HostStep::DropAfterTombstone)?;
+        self.core.hooks.step(HostStep::DropAfterTombstone)?;
         // Only now may the slot be reused.
         let mut next = self.catalog.clone();
         next.remove(&entry.database);
         self.persist(next)?;
         self.core.forget_legacy_synchronous(&entry.database);
-        self.core.step(HostStep::DropAfterCatalogClear)?;
+        self.core.hooks.step(HostStep::DropAfterCatalogClear)?;
         Ok(DropAck {
             database: entry.database,
             generation: final_generation,

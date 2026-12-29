@@ -5,7 +5,7 @@ use super::super::hooks::RevokeParkTest;
 use super::super::*;
 use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, LiveTargetBinding};
 use crate::distributed::nvmeof::target_accounting::ArchiveBudget;
-use crate::distributed::tcp::generation_control::OwnerTrimCrash;
+use crate::distributed::tcp::OwnerTrimCrash;
 use std::sync::mpsc::sync_channel;
 
 impl NodeInventory {

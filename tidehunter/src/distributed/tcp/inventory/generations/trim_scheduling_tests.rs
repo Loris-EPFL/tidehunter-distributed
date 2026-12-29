@@ -5,12 +5,11 @@
 //! The live-target tests use the journal-only target fixture: they are not
 //! evidence of kernel namespace I/O drain.
 
-use super::super::super::generation_control::{
-    CheckTrimRequest, OwnerTrimCrash, TrimReadiness, TrimRequest,
-};
+use super::super::super::generation_control::{CheckTrimRequest, TrimReadiness, TrimRequest};
 use super::*;
 use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::live_storage::LiveWalSegment;
+use crate::distributed::tcp::OwnerTrimCrash;
 use crate::distributed::tcp::tests::{config, metrics};
 
 fn trim_request(authority_generation: u64, generation: u64) -> Request {

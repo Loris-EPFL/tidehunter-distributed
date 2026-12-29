@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use super::TcpError;
 
+mod hooks;
+
 /// Shortest lease an owner grants. A caller that asks for less gets this.
 const MIN_LEASE_MS: u32 = 1_000;
 /// Longest lease an owner grants: a longer grant delays failure detection.
@@ -31,14 +33,7 @@ const OWNER_MARGIN: Duration = Duration::from_millis(1_000);
 pub(super) struct CoordinatorLeaseCell {
     state: Mutex<LeaseState>,
     changed: Condvar,
-    /// Grants this epoch granted. Test-only: a shutdown test observes renewals
-    /// continuing through a held Seal.
-    #[cfg(test)]
-    grants: std::sync::atomic::AtomicU64,
-    /// Test-only seam between the stop check and the park, where a notify that
-    /// does not take the cell lock is lost.
-    #[cfg(test)]
-    before_park: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    hooks: hooks::Hooks,
 }
 
 #[derive(Debug, Default)]
@@ -61,10 +56,7 @@ impl CoordinatorLeaseCell {
         Self {
             state: Mutex::new(LeaseState::default()),
             changed: Condvar::new(),
-            #[cfg(test)]
-            grants: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            before_park: Mutex::new(None),
+            hooks: hooks::Hooks::default(),
         }
     }
 
@@ -119,9 +111,7 @@ impl CoordinatorLeaseCell {
         }
         state.holder = Some(holder);
         state.expires = Some(now + Duration::from_millis(u64::from(duration_ms)));
-        #[cfg(test)]
-        self.grants
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.hooks.granted();
         // The watchdog recomputes its deadline from the granted expiry.
         self.changed.notify_all();
         Ok(duration_ms)
@@ -177,14 +167,7 @@ impl CoordinatorLeaseCell {
             if state.stopped {
                 return None;
             }
-            #[cfg(test)]
-            let hook = self.before_park.lock().take();
-            #[cfg(test)]
-            if let Some(hook) = hook {
-                // Runs under the cell lock, exactly between the stop check and
-                // the park that registers the waiter.
-                hook();
-            }
+            self.hooks.before_park();
             match (state.holder, state.expires) {
                 (Some(_), Some(expires)) if !state.lapsed => {
                     let deadline = expires + OWNER_MARGIN;
@@ -199,25 +182,6 @@ impl CoordinatorLeaseCell {
                 _ => self.changed.wait(&mut state),
             }
         }
-    }
-
-    /// Test-only: run `hook` under the cell lock between the stop check and the
-    /// next park.
-    #[cfg(test)]
-    pub(super) fn pause_before_next_park(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.before_park.lock() = Some(Box::new(hook));
-    }
-
-    /// Test-only: grants of the current epoch.
-    #[cfg(test)]
-    pub(super) fn grants(&self) -> u64 {
-        self.grants.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Test-only: whether the current epoch lapsed.
-    #[cfg(test)]
-    pub(super) fn is_lapsed(&self) -> bool {
-        self.state.lock().lapsed
     }
 
     /// Wake a parked [`Self::wait_lapse`] when the watchdog must stop.
@@ -235,8 +199,7 @@ impl CoordinatorLeaseCell {
 }
 
 #[cfg(test)]
-#[path = "coordinator_lease_tests.rs"]
-mod coordinator_lease_tests;
+mod tests;
 
 /// The coordinator's lease client methods. They live beside the cell that
 /// answers them, so the wire pair reads as one contract.

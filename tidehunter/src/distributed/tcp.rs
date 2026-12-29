@@ -28,7 +28,7 @@ pub use generation_control::{InventoryGeneration, OwnerGenerationState, TrimRead
 pub mod host;
 mod inventory;
 #[cfg(test)]
-pub(crate) use generation_control::OwnerTrimCrash;
+pub(crate) use generation_control::tests::OwnerTrimCrash;
 mod live_client;
 pub(crate) use live_client::{BreakKind, ResumeReaper};
 
@@ -77,6 +77,12 @@ mod connection_tests;
 mod probe;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use test_replies::TestRequestSummary;
+#[cfg(test)]
+pub(crate) use tests::client::OwnerFault;
+#[cfg(test)]
+use tests::{encode_frame, read_frame, write_frame};
 #[cfg(test)]
 mod transport_security_tests;
 
@@ -599,12 +605,6 @@ impl TcpError {
             ..Self::with_kind(io::ErrorKind::OutOfMemory, error.to_string())
         }
     }
-    /// True when the owner refused a current-generation file at the per-owner
-    /// cap. The request changed nothing.
-    #[cfg(test)]
-    pub(crate) fn is_current_file_cap_exhausted(&self) -> bool {
-        self.current_file_cap
-    }
     /// Wire class code. Owner-failed and current-file-cap have distinct codes
     /// so the client restores the typed marker without confusing it with the
     /// RDMA budget's `OutOfMemory` class.
@@ -1109,15 +1109,6 @@ enum Request {
     },
 }
 impl Request {
-    /// A plain lease of a new call.
-    #[cfg(test)]
-    pub(crate) fn lease(epoch: u64) -> Self {
-        Self::LeaseLiveExtent {
-            epoch,
-            request: rand::random(),
-        }
-    }
-
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
     /// live export creation have a different contract from data-path control
     /// messages. A data-path control must not extend its caller's data SLA.
@@ -1400,16 +1391,6 @@ impl StorageNode {
             live_nvme_selected,
         }))
     }
-
-    /// Rootless unit tests for one directly attached inventory (no host RPCs).
-    #[cfg(test)]
-    pub(crate) fn bench_open_live_fixture(
-        config: NodeConfig,
-        metrics: Arc<Metrics>,
-        configfs: PathBuf,
-    ) -> Result<Arc<Self>, TcpError> {
-        inventory::with_live_target_fixture(configfs, || Self::open(config, metrics))
-    }
     /// Extend the database's keyspace shape in place, without opening a new
     /// owner incarnation. The lifecycle gate excludes fencing while streams
     /// persist their registrations, and the inventory lock releases around the
@@ -1418,28 +1399,6 @@ impl StorageNode {
         let _lifecycle = self.control_context.lifecycle.lock();
         let mut guard = self.inventory.lock();
         inventory::NodeInventory::adopt_shape(&mut guard, shape)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_shape_adopt_after_for_test(&self, streams: usize) {
-        let inventory = self.inventory.lock();
-        inventory.hooks.shape_adopt_fail_after.set(streams);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_shape_adopt_fail_for_test(&self) {
-        self.inventory.lock().hooks.shape_adopt_fail_after.set(0);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_shape_adopt_install_for_test(&self) {
-        self.inventory.lock().hooks.shape_adopt_install_fail = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stream_count_for_test(&self) -> usize {
-        let _lifecycle = self.control_context.lifecycle.lock();
-        self.inventory.lock().stream_count()
     }
 
     pub fn status(&self) -> Result<NodeStatus, TcpError> {
@@ -1461,12 +1420,6 @@ impl StorageNode {
             return Ok(None);
         }
         self.control.finish_live_target_shutdown().map(Some)
-    }
-
-    /// The database this node serves (session binding in protocol tests).
-    #[cfg(test)]
-    pub(crate) fn database(&self) -> [u8; 16] {
-        self.control_context.partition.inventory.database
     }
 
     /// Database drop: stop routing, close every session and invalidate read
@@ -1491,14 +1444,6 @@ impl StorageNode {
         self.control_context.closed.load(Ordering::Acquire)
     }
 
-    /// Highest fencing generation this owner ever recorded for the database
-    /// (its fence high-water). Zero when never fenced.
-    #[cfg(test)]
-    pub(crate) fn fence_high_water(&self) -> Result<u64, TcpError> {
-        let _lifecycle = self.control_context.lifecycle.lock();
-        Ok(self.inventory.lock().highest_fenced_generation())
-    }
-
     /// Owner-process preparation totals (bytes, nanoseconds, completed files),
     /// including streams replaced by fencing. Not part of the wire protocol.
     pub fn wal_prewrite_stats(&self) -> (u64, u64, u64) {
@@ -1510,119 +1455,6 @@ impl StorageNode {
     /// wire protocol.
     pub fn live_inline_export_stats(&self) -> LiveInlineExportStats {
         self.inventory.lock().inline_exports
-    }
-
-    /// Owner-process R1 seal/retirement counters and the grant-path gate
-    /// waits they must not cause. Not part of the wire protocol.
-    #[cfg(test)]
-    pub(crate) fn file_maintenance_stats(&self) -> FileMaintenanceStats {
-        self.inventory.lock().file_maintenance
-    }
-
-    #[cfg(test)]
-    pub(crate) fn config_for_test(&self) -> NodeConfig {
-        self.inventory.lock().config.clone()
-    }
-
-    /// Test-only: stop the file preparers after their current step (see
-    /// `ControlOwner::stop_preparers_for_test`). No grant may follow.
-    #[cfg(test)]
-    pub(crate) fn stop_file_preparers_for_test(&self) {
-        self.control.stop_preparers_for_test();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bench_live_grant_profiles(&self) -> serde_json::Value {
-        self.control.grant_profiles()
-    }
-    /// Install a live target manager after open: the gate owns the manager and
-    /// the inventory records that one is installed.
-    #[cfg(test)]
-    pub(crate) fn install_live_target(
-        &self,
-        target: super::nvmeof::live_target::LiveTargetManager,
-    ) -> Result<(), TcpError> {
-        let mut slot = self.control_context.lifecycle.lock();
-        let mut inventory = self.inventory.lock();
-        if slot.is_some() || inventory.live_target_configured {
-            return Err(TcpError::new("live target fixture already installed"));
-        }
-        inventory.live_target_configured = true;
-        inventory.set_archive_budget(
-            super::nvmeof::target_accounting::ArchiveBudget::of_export(Some(target.export()))
-                .map_err(TcpError::component)?,
-        );
-        *slot = Some(target);
-        Ok(())
-    }
-    /// Test access to the installed live bindings, taken through the gate.
-    #[cfg(test)]
-    pub(crate) fn live_binding_snapshot_for_test(
-        &self,
-    ) -> Vec<(
-        (u64, u64),
-        super::nvmeof::live_storage::LiveTargetBinding,
-        bool,
-    )> {
-        self.inventory.lock().live_binding_snapshot()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_live_target<R>(
-        &self,
-        f: impl FnOnce(&mut super::nvmeof::live_target::LiveTargetManager) -> R,
-    ) -> R {
-        let mut slot = self.control_context.lifecycle.lock();
-        f(slot.as_mut().expect("live target installed"))
-    }
-    /// Test access to a gated lifecycle step: the gate, then the inventory.
-    #[cfg(test)]
-    pub(crate) fn with_lifecycle<R>(
-        &self,
-        f: impl FnOnce(
-            &mut parking_lot::MutexGuard<'_, NodeInventory>,
-            &mut inventory::LifecycleSlot,
-        ) -> R,
-    ) -> R {
-        let mut slot = self.control_context.lifecycle.lock();
-        let mut inventory = self.inventory.lock();
-        f(&mut inventory, &mut slot)
-    }
-    #[cfg(test)]
-    pub(crate) fn pause_next_persist(
-        &self,
-        epoch: u64,
-    ) -> Result<
-        (
-            std::sync::mpsc::Receiver<()>,
-            std::sync::mpsc::SyncSender<()>,
-        ),
-        TcpError,
-    > {
-        let log = self
-            .inventory
-            .lock()
-            .active(epoch)
-            .map_err(TcpError::component)?;
-        Ok(log.pause_next_persist())
-    }
-
-    /// Test-only: archive open requests this owner began serving.
-    #[cfg(test)]
-    pub(crate) fn live_archives_served(&self) -> usize {
-        // Relaxed, like the counter it reads: test evidence, not a barrier.
-        self.control_context
-            .live_archives_served
-            .load(Ordering::Relaxed)
-    }
-
-    /// Test-only: live export exchanges this owner began serving.
-    #[cfg(test)]
-    pub(crate) fn live_exports_served(&self) -> usize {
-        // Relaxed, like the counter it reads: test evidence, not a barrier.
-        self.control_context
-            .live_exports_served
-            .load(Ordering::Relaxed)
     }
 
     /// Release every live read pin the control session `session` owned. A
@@ -1651,214 +1483,6 @@ impl StorageNode {
         // The release can be what leaves a deferred poison quiescent; run it
         // without the gate, which its own `try_lock` needs.
         self.control_context.finish_poison_if_quiescent();
-    }
-
-    /// Test-only: whether `file_index`'s read-pin counter in `epoch` is closed.
-    #[cfg(test)]
-    pub(crate) fn file_pin_closed_for_test(&self, epoch: u64, file_index: u64) -> bool {
-        self.inventory
-            .lock()
-            .file_pin_closed_for_test(epoch, file_index)
-    }
-
-    /// Test-only: take one owner read pin on a file of `epoch` under `session`.
-    #[cfg(test)]
-    pub(crate) fn pin_file_for_test(
-        &self,
-        token: [u8; 16],
-        epoch: u64,
-        session: u64,
-        file_index: u64,
-    ) -> bool {
-        self.inventory
-            .lock()
-            .pin_file_for_test(token, epoch, session, file_index)
-    }
-
-    /// Test-only: `(token, authority epoch)` of every live owner read pin.
-    #[cfg(test)]
-    pub(crate) fn live_pin_tokens(&self) -> Vec<([u8; 16], u64)> {
-        self.inventory
-            .lock()
-            .live_pins
-            .iter()
-            .map(|(token, pin)| (*token, pin.epoch))
-            .collect()
-    }
-
-    /// Test-only: owner-wide flush barriers this owner enqueued so far.
-    #[cfg(test)]
-    pub(crate) fn flush_barriers_sent(&self) -> u64 {
-        self.control.flush_barriers_sent()
-    }
-
-    /// Test-only: an admitted fence is queued behind earlier work.
-    #[cfg(test)]
-    pub(crate) fn queued_fence_for_test(&self) -> bool {
-        self.control.queued_fence_for_test()
-    }
-
-    /// Test-only: an admitted live-export request is queued behind earlier work.
-    #[cfg(test)]
-    pub(crate) fn queued_live_exports_for_test(&self) -> bool {
-        self.control.queued_live_exports_for_test()
-    }
-
-    /// Test-only: park the next serving retirement between its revoke and its
-    /// root. Returns `(entered, resume)`.
-    #[cfg(test)]
-    pub(crate) fn pause_retirement_after_revoke(&self) -> inventory::hooks::RevokeParkTest {
-        self.inventory.lock().pause_after_revoke()
-    }
-
-    /// Test-only: park the next serving retirement after its proofs are
-    /// validated and before it closes the victims' counters. Returns
-    /// `(entered, resume)`.
-    #[cfg(test)]
-    pub(crate) fn pause_retirement_before_reserve(&self) -> inventory::hooks::RevokeParkTest {
-        self.inventory.lock().pause_before_serving_reserve()
-    }
-
-    /// Test-only: park the next serving retirement after it closes the
-    /// victims' counters and before it revokes their bindings. Returns
-    /// `(entered, resume)`.
-    #[cfg(test)]
-    pub(crate) fn pause_retirement_after_reserve(&self) -> inventory::hooks::RevokeParkTest {
-        self.inventory.lock().pause_after_serving_reserve()
-    }
-
-    /// Test-only: park the next `ResolveLiveRecords` after its file leases
-    /// exist (counters incremented) and before its token is published.
-    /// Returns `(entered, resume)`.
-    #[cfg(test)]
-    pub(crate) fn join_archive_revoker_for_test(&self) -> Result<(), TcpError> {
-        self.control_context.join_archive_revoker()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn join_archive_stager_for_test(&self) {
-        self.control_context.join_archive_stager();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_archive_revoker_for_test(&self, handle: control::ArchiveRevokerHandle) {
-        self.control_context.archive_revoker.lock().push(handle);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn archive_revoker_finished_for_test(&self) -> bool {
-        let handles = self.control_context.archive_revoker.lock();
-        handles.iter().all(|handle| handle.is_finished())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn archive_revoker_taken_for_test(&self) -> bool {
-        self.control_context.archive_revoker.lock().is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_open_live_archive.lock() = Some(hook);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_after_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.after_open_live_archive.lock() = Some(hook);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_replay_live_wal_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_replay_live_wal.lock() = Some(hook);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_open_live_exports_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_open_live_exports.lock() = Some(hook);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_live_exports_for_test(&self) {
-        // Relaxed: armed before the request that reads it is sent.
-        self.control_context
-            .fail_next_live_exports
-            .store(true, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn refuse_next_renewal_for_test(&self) {
-        // Relaxed: armed before the request that reads it is sent.
-        self.control_context
-            .refuse_next_renewal
-            .store(true, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_stage_shard_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.before_stage_shard.lock() = Some(hook);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_after_first_teardown_step_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        *self.control_context.after_first_teardown_step.lock() = Some(hook);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pause_before_publish_live_leases(
-        &self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
-        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
-        *self.control_context.before_publish_live_leases.lock() = Some(Box::new(move || {
-            // A dropped test receiver means "do not park".
-            if entered.send(()).is_ok() {
-                let _ = resume_rx.recv();
-            }
-        }));
-        (entered_rx, resume_tx)
-    }
-    #[cfg(test)]
-    pub(crate) fn contains_batch(&self, epoch: u64, id: BatchId) -> Result<bool, TcpError> {
-        let log = self
-            .inventory
-            .lock()
-            .active(epoch)
-            .map_err(TcpError::component)?;
-        log.lookup(id)
-            .map(|batch| batch.is_some())
-            .map_err(TcpError::component)
-    }
-
-    /// Test-only: file indexes with an installed live binding for `epoch`.
-    #[cfg(test)]
-    pub(crate) fn live_binding_files(&self, epoch: u64) -> Vec<u64> {
-        self.inventory.lock().live_binding_files(epoch)
-    }
-
-    /// Serve this one database directly: protocol tests only. Production
-    /// owners serve through [`OwnerHost::serve`], which routes by database.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn serve(
-        self: &Arc<Self>,
-        listener: TcpListener,
-        tls: TlsFiles,
-        limits: TcpLimits,
-        shutdown: Arc<ServeShutdown>,
-    ) -> Result<(), TcpError> {
-        limits.validate()?;
-        self.validate_limits(limits)?;
-        let node = self.clone();
-        listener::serve_listener(
-            listener,
-            tls,
-            limits,
-            shutdown,
-            Arc::new(move |session_id, session, verifier, shutdown| {
-                reactor::serve_session(&node, session_id, session, limits, shutdown, verifier, None)
-            }),
-        )
     }
 
     /// This database's geometry must fit the transport's frame bound and its
@@ -1898,39 +1522,12 @@ impl StorageNode {
             .map_err(TcpError::component)?;
         Ok(())
     }
-
-    #[cfg(test)]
-    fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
-        self.control_context.handle_profiled(request, limits)
-    }
 }
 
 #[derive(Clone)]
 struct ServerTlsConfig {
     config: Option<Arc<ServerConfig>>,
     verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
-}
-
-/// Test-only: fails one kind of exchange of the maintenance sessions.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct OwnerFault {
-    /// A request kind name, `connect` or `copy`.
-    pub(crate) exchange: &'static str,
-    pub(crate) kind: io::ErrorKind,
-    pub(crate) message: &'static str,
-    /// The transport fails and the session breaks; else the owner answers.
-    pub(crate) breaks: bool,
-    pub(crate) fired: AtomicU64,
-}
-
-#[cfg(test)]
-impl OwnerFault {
-    pub(crate) fn fire(&self) -> TcpError {
-        // Relaxed: the test reads it after the pass returned.
-        self.fired.fetch_add(1, Ordering::Relaxed);
-        TcpError::with_kind(self.kind, self.message)
-    }
 }
 
 /// Persistent multiplexed connection with explicit TLS or trusted-TCP mode.
@@ -2014,15 +1611,6 @@ pub struct Client {
     late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 impl Client {
-    /// Break the control session, as a failed exchange does. A test whose
-    /// control client also wrote drops the writer, which a control client of
-    /// the read service never has.
-    #[cfg(test)]
-    pub(crate) fn break_session_for_test(&mut self) {
-        self.live_writer = None;
-        self.broken = true;
-    }
-
     /// True once an exchange failed: the session carries no further request.
     pub(crate) fn is_broken(&self) -> bool {
         self.broken
@@ -2087,34 +1675,6 @@ impl Client {
             },
         )
     }
-    /// Connect with a `SessionProbe` as the session's first request.
-    ///
-    /// Test handle on the probe handshake: the probe is answered inline, so
-    /// this constructor succeeds while the owner's control queue or flusher is
-    /// parked. Production code reaches the same path through
-    /// `connect_shared::connect_probe`.
-    #[cfg(test)]
-    pub(crate) fn connect_probe(
-        endpoint: &str,
-        tls: &TlsFiles,
-        timeout: Duration,
-        expected: PartitionConfig,
-        shape: &KeyShape,
-    ) -> Result<Self, TcpError> {
-        let client_config = tls.client_config_with_identity()?;
-        connect_shared::connect_probe(
-            endpoint,
-            tls,
-            client_config,
-            expected,
-            shape,
-            connect_shared::SessionSetup {
-                deadline: Instant::now() + timeout,
-                timeout,
-                progress: None,
-            },
-        )
-    }
 
     /// The session of a lease renewer or a durable-cut poller. `setup_within`
     /// bounds the connect and the handshake apart from the session's request
@@ -2146,76 +1706,6 @@ impl Client {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn push_test_reply(&mut self, reply: TestReply) {
-        let reply = match reply {
-            TestReply::ArchiveRetirementStatus {
-                retired,
-                status_revision,
-            } => Ok(Response::LiveArchiveRetirementStatus(
-                live_wire::LiveArchiveRetirementStatusReply {
-                    status_revision,
-                    retired,
-                    shards: Vec::new(),
-                    next_status: None,
-                    next_retired: None,
-                    archive_map_revision: 1,
-                },
-            )),
-            TestReply::RetireArchiveFilesAccepted {
-                request_id,
-                pending_ids,
-                state,
-                durable_root,
-            } => Ok(Response::RetireArchiveFilesAccepted(
-                live_wire::RetireArchiveFilesAccepted {
-                    request_id,
-                    pending_ids,
-                    state,
-                    durable_root,
-                },
-            )),
-            TestReply::ArchiveRetirementAcked {
-                request_id,
-                identities,
-            } => Ok(Response::ArchiveRetirementAcked(
-                live_wire::ArchiveRetirementAcked {
-                    request_id,
-                    identities,
-                },
-            )),
-            TestReply::NotFound(message) => {
-                Err(TcpError::with_kind(std::io::ErrorKind::NotFound, message))
-            }
-        };
-        self.test_replies.push_back(reply);
-    }
-    #[cfg(test)]
-    pub(crate) fn take_test_request_summary(&mut self) -> Vec<TestRequestSummary> {
-        std::mem::take(&mut self.test_requests)
-            .into_iter()
-            .map(|request| match request {
-                Request::RetireArchiveFiles { victims, .. } => {
-                    TestRequestSummary::RetireArchiveFiles {
-                        victims: victims
-                            .into_iter()
-                            .map(|victim| (victim.generation, victim.file_index))
-                            .collect(),
-                    }
-                }
-                Request::AckArchiveRetirement { identities, .. } => {
-                    TestRequestSummary::AckArchiveRetirement { identities }
-                }
-                Request::WaitLiveArchiveRetirementStatus { .. } => {
-                    TestRequestSummary::WaitLiveArchiveRetirementStatus
-                }
-                Request::LiveArchiveRetirementStatus { .. } => {
-                    TestRequestSummary::LiveArchiveRetirementStatus
-                }
-                _ => TestRequestSummary::Other,
-            })
-            .collect()
-    }
     /// The control session generation this client currently holds.
     pub(crate) fn read_session(&self) -> u64 {
         self.read_session
@@ -2231,13 +1721,6 @@ impl Client {
         self.connected_status
             .as_ref()
             .expect("connected client status")
-    }
-    /// Whether this client retains a locally usable session, not a live peer
-    /// health probe. A broken client returns `None`: its underlying session may
-    /// have been aborted or merely marked unusable, so absence is not proven.
-    #[cfg(test)]
-    pub(crate) fn session_present(&self) -> Option<bool> {
-        (!self.broken).then_some(true)
     }
 
     pub(crate) fn connect_profile(&self) -> ClientConnectProfile {
@@ -2614,12 +2097,6 @@ impl TlsFiles {
             verifier: Some(verifier),
         })
     }
-    #[cfg(test)]
-    pub(crate) fn client_config(&self) -> Result<Arc<ClientConfig>, TcpError> {
-        self.client_config_with_identity()?
-            .config
-            .ok_or_else(|| TcpError::new("trusted-network transport has no TLS client config"))
-    }
     pub(crate) fn client_config_with_identity(&self) -> Result<ClientTlsConfig, TcpError> {
         if self.trusted_mode()? {
             return Ok(ClientTlsConfig { config: None });
@@ -2650,71 +2127,6 @@ fn wire_codec(limit: usize) -> impl Options {
         .with_fixint_encoding()
         .with_limit(limit as u64)
         .reject_trailing_bytes()
-}
-#[cfg(test)]
-fn read_frame<T: serde::de::DeserializeOwned>(
-    stream: &mut impl Read,
-    limit: usize,
-) -> Result<T, TcpError> {
-    let bytes = read_frame_bytes(stream, limit)?;
-    wire_codec(limit)
-        .deserialize(&bytes)
-        .map_err(TcpError::component)
-}
-#[cfg(test)]
-fn read_frame_bytes(stream: &mut impl Read, limit: usize) -> Result<Vec<u8>, TcpError> {
-    let mut bytes = Vec::new();
-    read_frame_into(stream, limit, &mut bytes)?;
-    Ok(bytes)
-}
-#[cfg(test)]
-fn read_frame_length(stream: &mut impl Read, limit: usize) -> Result<usize, TcpError> {
-    let mut header = [0; 4];
-    stream.read_exact(&mut header)?;
-    let len = u32::from_be_bytes(header) as usize;
-    if len == 0 || len > limit {
-        return Err(TcpError::new("frame length exceeds limit"));
-    }
-    Ok(len)
-}
-#[cfg(test)]
-fn read_frame_into(
-    stream: &mut impl Read,
-    limit: usize,
-    bytes: &mut Vec<u8>,
-) -> Result<(), TcpError> {
-    let len = read_frame_length(stream, limit)?;
-    bytes.resize(len, 0);
-    stream.read_exact(bytes)?;
-    Ok(())
-}
-#[cfg(test)]
-fn write_frame<T: Serialize>(
-    stream: &mut impl Write,
-    message: &T,
-    limit: usize,
-) -> Result<(), TcpError> {
-    let frame = encode_frame(message, limit)?;
-    stream.write_all(&frame)?;
-    stream.flush()?;
-    Ok(())
-}
-#[cfg(test)]
-fn encode_frame<T: Serialize>(message: &T, limit: usize) -> Result<Vec<u8>, TcpError> {
-    let mut frame = Vec::new();
-    encode_frame_into(message, limit, &mut frame)?;
-    Ok(frame)
-}
-#[cfg(test)]
-fn encode_frame_into<T: Serialize>(
-    message: &T,
-    limit: usize,
-    frame: &mut Vec<u8>,
-) -> Result<(), TcpError> {
-    let size = wire_codec(limit)
-        .serialized_size(message)
-        .map_err(TcpError::component)? as usize;
-    encode_sized_frame_into(message, limit, size, frame)
 }
 fn encode_sized_frame_into<T: Serialize>(
     message: &T,
@@ -2752,38 +2164,6 @@ pub(crate) fn wall_clock_ms() -> u64 {
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         })
-}
-
-/// Test-only summary of a control request answered by an injected reply.
-#[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum TestRequestSummary {
-    RetireArchiveFiles { victims: Vec<(u64, u64)> },
-    AckArchiveRetirement { identities: Vec<(u64, u64)> },
-    WaitLiveArchiveRetirementStatus,
-    LiveArchiveRetirementStatus,
-    Other,
-}
-
-/// Test-only injected control reply, converted to the private `Response` inside
-/// `Client::push_test_reply`.
-#[cfg(test)]
-pub(crate) enum TestReply {
-    ArchiveRetirementStatus {
-        retired: Vec<live_wire::ArchiveRetiredEntry>,
-        status_revision: u64,
-    },
-    RetireArchiveFilesAccepted {
-        request_id: u64,
-        pending_ids: Vec<(u64, u64)>,
-        state: live_wire::ArchiveRetirementPhase,
-        durable_root: bool,
-    },
-    ArchiveRetirementAcked {
-        request_id: u64,
-        identities: Vec<(u64, u64)>,
-    },
-    NotFound(String),
 }
 
 #[cfg(test)]

@@ -4,11 +4,11 @@
 //! because every ledger install and directory deletion syncs before it returns.
 
 use super::super::super::generation_control::{
-    InventoryGeneration, InventoryPageRequest, OwnerGenerationState, OwnerTrimCrash, TrimReadiness,
-    check_page,
+    InventoryGeneration, InventoryPageRequest, OwnerGenerationState, TrimReadiness, check_page,
 };
 use super::*;
 use crate::distributed::storage::live_append::append_frame;
+use crate::distributed::tcp::OwnerTrimCrash;
 use crate::distributed::tcp::progress_wait_tests::{live_fixture, open_live_node};
 use crate::distributed::tcp::tests::{batch, config, metrics};
 
