@@ -6,6 +6,14 @@ use super::*;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::AtomicU64;
 
+mod hooks;
+#[cfg(test)]
+mod tests;
+
+/// Pause after a failed accept or session spawn: an exhaustion that lasts must
+/// not spin, and it logs at most ten lines a second.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 /// Serves one accepted session to completion. Called on a bounded worker.
 pub(super) type SessionHandler = Arc<
     dyn Fn(
@@ -69,7 +77,7 @@ pub(super) fn serve_listener(
             accept_error = Some(io::Error::other("session worker exited unexpectedly"));
             break;
         }
-        match listener.accept() {
+        match hooks::accept(&listener) {
             Ok((socket, _)) => {
                 let active = connections.load(Ordering::Acquire);
                 if active >= limits.max_connections {
@@ -80,48 +88,49 @@ pub(super) fn serve_listener(
                     let handler = handler.clone();
                     let server = server.clone();
                     let sessions = Arc::clone(&sessions);
-                    let shutdown = shutdown.clone();
+                    let stopped = shutdown.clone();
                     let sockets = sockets.clone();
                     let transport = transport.clone();
-                    let exit = WorkerExit {
-                        exited: Arc::clone(&worker_exited),
-                        wake: Arc::clone(&worker_exit),
-                    };
-                    match thread::Builder::new()
-                        .name("wal-mtls-session".into())
-                        .spawn(move || {
-                            let _exit = exit;
-                            // The listener closes this bounded channel at
-                            // shutdown. A worker retains one session owner
-                            // at a time and is reused across disconnects.
-                            loop {
-                                let work = sockets.lock().recv();
-                                let Ok((socket, _permit)) = work else {
-                                    break;
-                                };
-                                if shutdown.is_stopped() {
-                                    continue;
-                                }
-                                let session_id = sessions.fetch_add(1, Ordering::Relaxed);
-                                let result =
-                                    accept_session(socket, server.clone(), limits, &transport)
-                                        .and_then(|(session, verifier)| {
-                                            handler(
-                                                session_id,
-                                                session,
-                                                verifier.as_deref(),
-                                                &shutdown,
-                                            )
-                                        });
-                                if let Err(error) = result {
-                                    eprintln!("storage control connection closed: {error}");
-                                }
+                    let exit = (Arc::clone(&worker_exited), Arc::clone(&worker_exit));
+                    let builder = thread::Builder::new().name("value-wal-session".into());
+                    let worker = move || {
+                        // Built in the thread: a closure that never starts is
+                        // dropped, and that is no worker exit.
+                        let (exited, wake) = exit;
+                        let _exit = WorkerExit { exited, wake };
+                        // The listener closes this bounded channel at
+                        // shutdown. A worker retains one session owner at a
+                        // time and is reused across disconnects.
+                        loop {
+                            let work = sockets.lock().recv();
+                            let Ok((socket, _permit)) = work else {
+                                break;
+                            };
+                            if stopped.is_stopped() {
+                                continue;
                             }
-                        }) {
+                            let session_id = sessions.fetch_add(1, Ordering::Relaxed);
+                            let result = accept_session(socket, &server, limits, &transport)
+                                .and_then(|(session, verifier)| {
+                                    handler(session_id, session, verifier.as_deref(), &stopped)
+                                });
+                            if let Err(error) = result {
+                                eprintln!("storage control connection closed: {error}");
+                            }
+                        }
+                    };
+                    match hooks::spawn(&listener, builder, worker) {
                         Ok(handle) => threads.push(handle),
                         Err(error) => {
-                            accept_error = Some(error);
-                            break;
+                            eprintln!(
+                                "storage control connection refused, no session thread: {error}"
+                            );
+                            drop(socket);
+                            if let Err(error) = pause_after_failure(&shutdown) {
+                                accept_error = Some(error);
+                                break;
+                            }
+                            continue;
                         }
                     }
                 }
@@ -143,9 +152,18 @@ pub(super) fn serve_listener(
                     break;
                 }
             }
-            Err(error) => {
+            Err(error) if listener_broken(&error) => {
                 accept_error = Some(error);
                 break;
+            }
+            // A pending network error of the new socket, or exhaustion that
+            // ends when other connections close (accept(2), "Error handling").
+            Err(error) => {
+                eprintln!("storage control accept failed, retrying: {error}");
+                if let Err(error) = pause_after_failure(&shutdown) {
+                    accept_error = Some(error);
+                    break;
+                }
             }
         }
     }
@@ -161,6 +179,24 @@ pub(super) fn serve_listener(
         Some(error) => Err(error.into()),
         None => Ok(()),
     }
+}
+
+/// Whether an accept error says that the listening socket itself is unusable.
+fn listener_broken(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::EFAULT | libc::EINVAL | libc::ENOTSOCK)
+    )
+}
+
+/// Wait `ACCEPT_RETRY_DELAY`, or less if the server stops.
+fn pause_after_failure(shutdown: &ServeShutdown) -> io::Result<()> {
+    let mut set = progress_wait::WaitSet::new(Instant::now() + ACCEPT_RETRY_DELAY);
+    set.stop(shutdown.wake())?;
+    if !shutdown.is_stopped() {
+        set.wait()?;
+    }
+    Ok(())
 }
 
 /// Wait for a connection, shutdown, or a worker exit. Arm the descriptors,
@@ -189,7 +225,7 @@ type Verifier = Arc<dyn rustls::server::danger::ClientCertVerifier>;
 /// transport, otherwise the TLS handshake with client authentication.
 fn accept_session(
     socket: TcpStream,
-    config: ServerTlsConfig,
+    config: &ServerTlsConfig,
     limits: TcpLimits,
     transport: &Transport,
 ) -> Result<(reactor::Session, Option<Verifier>), TcpError> {
@@ -200,11 +236,13 @@ fn accept_session(
     }
     let server_config = config
         .config
+        .as_ref()
         .ok_or_else(|| TcpError::new("TLS transport has no server credentials"))?;
     let verifier = config
         .verifier
+        .as_ref()
         .ok_or_else(|| TcpError::new("TLS transport has no peer verifier"))?;
-    let mut conn = ServerConnection::new(server_config).map_err(TcpError::component)?;
+    let mut conn = ServerConnection::new(Arc::clone(server_config)).map_err(TcpError::component)?;
     conn.set_buffer_limit(Some(reactor::TLS_BUFFER_BYTES));
     while conn.is_handshaking() {
         conn.complete_io(&mut io)?;
@@ -215,7 +253,7 @@ fn accept_session(
     let stream = StreamOwned::new(conn, io);
     Ok((
         reactor::Session::new(stream.conn.into(), stream.sock)?,
-        Some(verifier),
+        Some(Arc::clone(verifier)),
     ))
 }
 
