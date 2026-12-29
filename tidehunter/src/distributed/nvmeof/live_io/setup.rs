@@ -58,12 +58,7 @@ impl LiveIo {
             queued_bytes: AtomicUsize::new(0),
             max_bytes: max_inflight_bytes,
         });
-        let alignment = (block_size as usize).max(4096);
-        let write_pool = Arc::new(WritePool::new(
-            max_inflight_slots,
-            alignment,
-            max_inflight_bytes,
-        ));
+        let write_pool = Arc::new(WritePool::new((block_size as usize).max(4096)));
         let mut io = Self {
             ring,
             namespace,
@@ -174,9 +169,8 @@ impl LiveIo {
     /// The capacity is fixed here and never grows. A buffer is allocated on
     /// first use up to that capacity, so the pool holds at most
     /// `slots * (frame_bytes + alignment - 1)` bytes and the steady-state frame
-    /// path allocates nothing. Call this once, while the queue is idle and
-    /// before the first write buffer exists. A queue that never configures one
-    /// keeps the dynamic exact-length write budget of `max_inflight_bytes`.
+    /// path allocates nothing. Call this once, while the queue is idle: a queue
+    /// takes no write buffer before it.
     pub fn configure_write_pool(
         &mut self,
         slots: usize,

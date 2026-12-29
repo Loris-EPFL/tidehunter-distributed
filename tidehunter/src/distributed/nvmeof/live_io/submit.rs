@@ -141,10 +141,9 @@ impl LiveIo {
                 .is_some_and(|bytes| bytes <= self.max_bytes)
     }
 
-    /// Takes one owned aligned write buffer of at least `len` bytes, or returns
-    /// Full without waiting. On a queue with a configured pool the buffer holds
-    /// one maximum frame; otherwise it holds exactly `len` bytes under the
-    /// queue's byte budget. Bytes are initialized but may hold a prior write.
+    /// Takes one owned aligned write buffer for a frame of `len` bytes, or
+    /// returns Full without waiting. It holds one maximum frame of the
+    /// configured pool. Bytes are initialized but may hold a prior write.
     /// Callers must fill the whole frame, including padding, before submitting.
     ///
     /// The value owns its allocation and does not borrow this queue, so a filler

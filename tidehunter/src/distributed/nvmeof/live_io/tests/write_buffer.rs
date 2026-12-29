@@ -41,6 +41,7 @@ fn a_replaced_namespace_takes_the_next_writes() {
 #[test]
 fn owned_write_buffer_recycles_on_drop_success_and_failed_cqe() {
     let (_dir, mut io) = fixture_limits(8192, 2, 8191);
+    io.configure_write_pool(2, 4096).unwrap();
     let initial = io.credit();
     let pointer = {
         let mut buffer = io.write_buffer(4096).unwrap();
@@ -96,6 +97,11 @@ fn owned_write_buffer_recycles_on_drop_success_and_failed_cqe() {
 #[test]
 fn owned_write_buffer_rejects_unaligned_geometry_and_restores_credit() {
     let (_dir, mut io) = fixture();
+    assert!(
+        matches!(io.write_buffer(4096), Err(LiveIoError::Invalid(_))),
+        "a queue without a configured pool has no write buffers"
+    );
+    io.configure_write_pool(1, 4096).unwrap();
     let initial = io.credit();
     assert!(matches!(
         io.write_buffer(4095),
