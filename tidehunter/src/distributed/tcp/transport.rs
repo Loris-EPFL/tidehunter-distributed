@@ -1,5 +1,4 @@
-//! Transport selection and the per-connection progress counters of the control
-//! sessions.
+//! Transport selection of the control sessions.
 
 use serde::{Deserialize, Serialize};
 
@@ -7,8 +6,7 @@ use serde::{Deserialize, Serialize};
 /// and encrypts with mutual TLS; `TcpTrusted` is the explicit
 /// trusted-network/no-TLS mode. A no-TLS mode has no confidentiality or
 /// cryptographic peer authentication and is only for an isolated network;
-/// WAL integrity, fencing and durability checks remain. Never compare across
-/// the two security classes as an isolated network effect.
+/// WAL integrity, fencing and durability checks remain.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Transport {

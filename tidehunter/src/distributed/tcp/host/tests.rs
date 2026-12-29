@@ -351,6 +351,28 @@ fn tombstone_shape_change_is_refused_before_catalogue_persist() {
     restarted.crash();
 }
 
+/// A database whose target cannot be removed must not keep the targets of the
+/// other databases published.
+#[test]
+fn shutdown_removes_the_targets_after_a_failed_one() {
+    let temp = tempdir::TempDir::new("host-shutdown").unwrap();
+    let mut served = Served::open(temp.path(), 2);
+    let mut client = served.client();
+    client.provision(database(1), &spec(database(1))).unwrap();
+    client.provision(database(2), &spec(database(2))).unwrap();
+    drop(client);
+    served.stop_serving();
+    // The host visits its databases in the order of their ids.
+    let failing = served.host.database(&database(1)).unwrap();
+    failing.inventory.lock().set_healthy(false);
+    let other = served.host.database(&database(2)).unwrap();
+    assert!(other.status().unwrap().live_nvmeof);
+
+    served.host.finish_live_target_shutdown().unwrap_err();
+
+    assert!(!other.status().unwrap().live_nvmeof);
+}
+
 #[test]
 fn provision_is_idempotent_bounded_and_a_drop_frees_the_slot() {
     let temp = tempdir::TempDir::new("host-provision").unwrap();

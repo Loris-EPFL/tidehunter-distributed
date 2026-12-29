@@ -306,7 +306,7 @@ impl Actor {
             )));
         }
         let entry = match self.catalog.entry(&request.database).cloned() {
-            Some(entry) => {
+            Some(mut entry) => {
                 if entry.principal != principal {
                     return Err(TcpError::with_kind(
                         io::ErrorKind::PermissionDenied,
@@ -338,24 +338,13 @@ impl Actor {
                         ))
                     })?;
                 if changed {
+                    entry.spec = request.spec;
                     let mut next = self.catalog.clone();
-                    next.entry_mut(&request.database)
-                        .ok_or_else(|| {
-                            corrupt(format!("ProvisionDatabase {hex}: catalogue entry vanished"))
-                        })?
-                        .spec = request.spec.clone();
+                    *next.entry_mut(&request.database).ok_or_else(|| {
+                        corrupt(format!("ProvisionDatabase {hex}: catalogue entry vanished"))
+                    })? = entry.clone();
                     self.persist(next)?;
                 }
-                let entry = if changed {
-                    self.catalog
-                        .entry(&request.database)
-                        .cloned()
-                        .ok_or_else(|| {
-                            corrupt(format!("ProvisionDatabase {hex}: catalogue entry vanished"))
-                        })?
-                } else {
-                    entry
-                };
                 match entry.state {
                     HostState::Ready => {
                         let Some(node) = self.core.route(&request.database) else {
@@ -427,13 +416,12 @@ impl Actor {
     }
 
     fn ack(&self, entry: &HostEntry) -> Result<ProvisionAck, TcpError> {
-        let node = self.core.route(&entry.database).ok_or_else(|| {
-            corrupt(format!(
+        if self.core.route(&entry.database).is_none() {
+            return Err(corrupt(format!(
                 "Ready database {} is not routed",
                 identity::database_hex(&entry.database)
-            ))
-        })?;
-        let _ = node;
+            )));
+        }
         Ok(ProvisionAck {
             database: entry.database,
             partition: entry.spec.partition.partition,

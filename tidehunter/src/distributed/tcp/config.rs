@@ -238,10 +238,6 @@ impl TlsFiles {
         }
         Ok(trusted)
     }
-    #[allow(
-        clippy::expect_used,
-        reason = "the hasher is configured for a 32-byte digest just above"
-    )]
     pub(super) fn material(
         &self,
     ) -> Result<
@@ -249,7 +245,6 @@ impl TlsFiles {
             RootCertStore,
             Vec<CertificateDer<'static>>,
             PrivateKeyDer<'static>,
-            [u8; 32],
         ),
         TcpError,
     > {
@@ -268,12 +263,6 @@ impl TlsFiles {
         let ca = bounded(&self.ca)?;
         let cert = bounded(&self.cert)?;
         let key = bounded(&self.key)?;
-        let mut hash = blake2b_simd::Params::new().hash_length(32).to_state();
-        for bytes in [&ca, &cert, &key] {
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
-        }
-        let identity = hash.finalize().as_bytes().try_into().expect("32-byte hash");
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from(ca))
@@ -282,7 +271,6 @@ impl TlsFiles {
             roots,
             vec![CertificateDer::from(cert)],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-            identity,
         ))
     }
     pub(super) fn server_config(&self) -> Result<ServerTlsConfig, TcpError> {
@@ -292,7 +280,7 @@ impl TlsFiles {
                 verifier: None,
             });
         }
-        let (roots, cert, key, _) = self.material()?;
+        let (roots, cert, key) = self.material()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
@@ -316,7 +304,7 @@ impl TlsFiles {
         if self.trusted_mode()? {
             return Ok(ClientTlsConfig { config: None });
         }
-        let (roots, cert, key, _identity) = self.material()?;
+        let (roots, cert, key) = self.material()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),

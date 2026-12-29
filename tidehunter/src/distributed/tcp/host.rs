@@ -463,6 +463,10 @@ impl OwnerHost {
 
     /// Final owner-process shutdown of every routed database's live target,
     /// after serving sessions have stopped. Not a database drop.
+    ///
+    /// Every database is visited, so that one that fails does not leave the
+    /// targets of the others published. The first failure is returned; each
+    /// one is logged.
     pub fn finish_live_target_shutdown(&self) -> Result<Vec<DatabaseTargetShutdown>, TcpError> {
         let nodes: Vec<_> = self
             .core
@@ -471,10 +475,24 @@ impl OwnerHost {
             .iter()
             .map(|(id, node)| (*id, node.clone()))
             .collect();
-        nodes
-            .into_iter()
-            .map(|(id, node)| node.finish_live_target_shutdown().map(|stats| (id, stats)))
-            .collect()
+        let mut finished = Vec::with_capacity(nodes.len());
+        let mut failed = None;
+        for (id, node) in nodes {
+            match node.finish_live_target_shutdown() {
+                Ok(stats) => finished.push((id, stats)),
+                Err(error) => {
+                    eprintln!(
+                        "owner host: live target of database {} not removed: {error}",
+                        identity::database_hex(&id)
+                    );
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(finished),
+        }
     }
 
     /// Preparation totals summed over routed databases.

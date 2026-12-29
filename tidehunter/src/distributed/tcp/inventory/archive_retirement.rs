@@ -106,20 +106,15 @@ impl NodeInventory {
                     "archive retirement identity has no archive state left",
                 ));
             }
-            let entry = archive
-                .entries
-                .iter()
-                .find(|entry| (entry.generation, entry.file_index) == key)
-                .ok_or_else(|| {
-                    TcpError::with_kind(
-                        io::ErrorKind::NotFound,
-                        "archive retirement identity has no archive state left",
-                    )
-                })?;
+            if archive.entry(key).is_none() {
+                return Err(TcpError::with_kind(
+                    io::ErrorKind::NotFound,
+                    "archive retirement identity has no archive state left",
+                ));
+            }
             if proof.file_start != victim.file_index.saturating_mul(bytes) {
                 return Err(TcpError::new("archive retirement proof start differs"));
             }
-            let _ = entry;
             by_generation
                 .entry(victim.generation)
                 .or_default()
@@ -171,12 +166,7 @@ impl NodeInventory {
                 continue;
             }
             let key = (victim.generation, victim.file_index);
-            let nsid = archive
-                .entries
-                .iter()
-                .find(|entry| (entry.generation, entry.file_index) == key)
-                .map(|entry| entry.nsid)
-                .unwrap_or(0);
+            let nsid = archive.entry(key).map_or(0, |entry| entry.nsid);
             archive.status_revision = archive.status_revision.saturating_add(1);
             let revision = archive.status_revision;
             archive.retired.insert(
@@ -250,12 +240,7 @@ impl NodeInventory {
                     {
                         continue;
                     }
-                    let nsid = archive
-                        .entries
-                        .iter()
-                        .find(|entry| (entry.generation, entry.file_index) == key)
-                        .map(|entry| entry.nsid)
-                        .unwrap_or(0);
+                    let nsid = archive.entry(key).map_or(0, |entry| entry.nsid);
                     entries.push(ArchiveRetiredEntry {
                         generation: *generation,
                         file_index,
@@ -403,11 +388,7 @@ impl NodeInventory {
             if durable {
                 continue;
             }
-            let archived = archive
-                .entries
-                .iter()
-                .any(|entry| (entry.generation, entry.file_index) == *identity);
-            if archived {
+            if archive.entry(*identity).is_some() {
                 return Err(TcpError::new(
                     "archive retirement durable root is not installed",
                 ));
@@ -486,12 +467,7 @@ impl NodeInventory {
         for key in &removed {
             archive.status_revision = archive.status_revision.saturating_add(1);
             let revision = archive.status_revision;
-            let nsid = archive
-                .entries
-                .iter()
-                .find(|entry| (entry.generation, entry.file_index) == *key)
-                .map(|entry| entry.nsid)
-                .unwrap_or(0);
+            let nsid = archive.entry(*key).map_or(0, |entry| entry.nsid);
             archive
                 .retired
                 .entry(*key)
@@ -508,14 +484,8 @@ impl NodeInventory {
                     },
                     revision,
                 ));
-            if let Some(entry) = archive
-                .entries
-                .iter()
-                .find(|entry| (entry.generation, entry.file_index) == *key)
-                && let Some(shard) = archive
-                    .shards
-                    .iter_mut()
-                    .find(|shard| shard.shard == entry.shard)
+            if let Some(shard) = archive.entry(*key).map(|entry| entry.shard)
+                && let Some(shard) = archive.shards.iter_mut().find(|meta| meta.shard == shard)
             {
                 shard.live_namespaces = shard.live_namespaces.saturating_sub(1);
             }

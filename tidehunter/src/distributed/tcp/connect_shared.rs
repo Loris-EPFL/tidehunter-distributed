@@ -192,12 +192,13 @@ fn connect_session(
     }
     let began = Instant::now();
     client.reactor.control_cap = Some(budget);
+    // A checked reply stores itself in the client.
     let status = match handshake {
         Handshake::Status => client.status(),
         Handshake::SessionProbe => client.session_probe(),
     };
     client.reactor.control_cap = None;
-    client.connected_status = Some(status?);
+    status?;
     client.connect_profile.status_ns = elapsed_ns(began);
     Ok(client)
 }

@@ -35,6 +35,14 @@ pub(super) struct LiveArchiveState {
 }
 
 impl LiveArchiveState {
+    /// The archived file `(generation, file index)`; `entries` is sorted by it.
+    pub(super) fn entry(&self, key: (u64, u64)) -> Option<&LiveArchiveEntry> {
+        self.entries
+            .binary_search_by_key(&key, |entry| (entry.generation, entry.file_index))
+            .ok()
+            .map(|index| &self.entries[index])
+    }
+
     fn ready(&self) -> LiveArchiveReady {
         LiveArchiveReady {
             epoch: self.epoch,
@@ -185,7 +193,6 @@ impl NodeInventory {
                     segment.generation,
                     segment.file_index,
                 );
-                items.push((name.clone(), live_file(segment)));
                 entries.push(LiveArchiveEntry {
                     generation: segment.generation,
                     file_index: segment.file_index,
@@ -196,6 +203,7 @@ impl NodeInventory {
                     bytes: segment.bytes,
                     readonly: true,
                 });
+                items.push((name, live_file(segment)));
             }
             let (address, service, transport) = target.endpoint();
             let reused = inventory.released(|| target.reuse_archive_shard(&nqn, &items));
@@ -436,15 +444,8 @@ impl NodeInventory {
         generation: u64,
         file_index: u64,
     ) -> Option<crate::distributed::nvmeof::live_storage::LiveTargetBinding> {
-        let archive = self.live_archive.as_ref()?;
         let key = (generation, file_index);
-        if archive
-            .entries
-            .binary_search_by_key(&key, |entry| (entry.generation, entry.file_index))
-            .is_err()
-        {
-            return None;
-        }
+        self.live_archive.as_ref()?.entry(key)?;
         self.live_bindings
             .get(&key)
             .map(|(_, binding, _)| binding.clone())

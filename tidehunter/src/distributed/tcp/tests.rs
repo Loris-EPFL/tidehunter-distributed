@@ -447,7 +447,7 @@ fn mtls_roundtrip_authentication_and_fencing() {
     // latency while other tests and compilers share the same disk.
     let timeout = limits.io_timeout;
     let worker = thread::spawn(move || server.serve(listener, server_tls, limits, stop).unwrap());
-    let (roots, _, _, _) = tls.material().unwrap();
+    let (roots, _, _) = tls.material().unwrap();
     let anonymous =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()

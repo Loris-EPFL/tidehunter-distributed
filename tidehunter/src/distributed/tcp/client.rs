@@ -267,11 +267,11 @@ impl Client {
                 "partition differs from the client partition configuration",
             );
         }
-        let expected_shape = self.shape.to_yaml().map_err(TcpError::component)?;
         let owner_shape =
             crate::distributed::shape_compat::parse_shape(&status.shape_yaml, "owner status shape")
                 .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
         if crate::distributed::shape_compat::same_compatible(&owner_shape, &self.shape).is_err() {
+            let expected_shape = self.shape.to_yaml().map_err(TcpError::component)?;
             return self.wrong_response(
                 request,
                 format_args!(
