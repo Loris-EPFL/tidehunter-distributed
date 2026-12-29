@@ -376,11 +376,7 @@ fn evict_retirement_releases_a_cached_unreferenced_pin() {
     let lease = pins.acquire_synthetic(
         key,
         PinLocation {
-            bytes: 8192,
             block_size: 4096,
-            address: String::new(),
-            service: 0,
-            transport: NvmeofTransport::Tcp,
             path: Default::default(),
         },
     );
@@ -522,11 +518,7 @@ fn a_broken_pin_session_with_a_referenced_pin_is_replaced() {
     let _lease = pins.acquire_synthetic(
         referenced,
         PinLocation {
-            bytes: 8192,
             block_size: 4096,
-            address: String::new(),
-            service: 0,
-            transport: NvmeofTransport::Tcp,
             path: Default::default(),
         },
     );

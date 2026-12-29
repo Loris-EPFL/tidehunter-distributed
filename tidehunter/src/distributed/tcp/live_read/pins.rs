@@ -17,7 +17,6 @@
 
 use super::local_fixture::FixturePath;
 use super::*;
-use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_storage::{LIVE_PIN_CAPACITY, NON_LANE_LIVE_PIN_RESERVE};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,11 +32,7 @@ pub(crate) type PinKey = (u64, u32, u64, u64);
 
 #[derive(Clone, Debug)]
 pub(crate) struct PinLocation {
-    pub bytes: u64,
     pub block_size: u32,
-    pub address: String,
-    pub service: u16,
-    pub transport: NvmeofTransport,
     pub path: FixturePath,
 }
 
@@ -346,11 +341,7 @@ impl OwnerPins {
         };
         let (token, location, session) = if let Some(entry) = entry {
             let location = Arc::new(PinLocation {
-                bytes: entry.binding.bytes,
                 block_size: entry.binding.block_size,
-                address: entry.binding.address,
-                service: entry.binding.service,
-                transport: entry.binding.transport,
                 path: FixturePath::of(entry.segment.path),
             });
             (token, location, session)
