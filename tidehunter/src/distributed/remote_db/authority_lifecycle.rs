@@ -1,4 +1,4 @@
-//! Coordinator side of the database lifecycle (Phase 5 L2): provisioned
+//! Coordinator side of the database lifecycle: provisioned
 //! database identity, owner provisioning, the write-ahead drop intent and
 //! the recursive drop of nested authorities.
 //!
@@ -15,11 +15,11 @@
 //! paths; they are separate from, and taken before, the native `DbLock`.
 
 mod drop_tx;
+mod hooks;
 mod namespace;
 
 pub(crate) use drop_tx::drop_db;
-#[cfg(test)]
-pub(crate) use drop_tx::drop_remote;
+use hooks::step;
 pub(crate) use namespace::{NamespaceGuard, NamespaceMode};
 
 use super::coordinator_io::CoordinatorIoCategory;
@@ -50,7 +50,7 @@ pub enum AuthorityLifecycle {
     /// Identity and owner reconnect data are durable; provisioning may be
     /// incomplete and is retried with the same identity and spec.
     Provisioning,
-    /// Every owner holds the database; L1 fencing and recovery may run.
+    /// Every owner holds the database; fencing and recovery may run.
     Ready,
     /// Write-ahead drop intent: `generation` is the highest fencing
     /// reservation, sent to every owner. Never served again.
@@ -114,8 +114,7 @@ fn read_lifecycle(directory: &Path) -> io::Result<Option<ManifestLifecycle>> {
     )))
 }
 
-/// Persisted lifecycle boundaries; test hooks run at each. Returning an
-/// error abandons the operation exactly there (a crash with that image).
+/// Persisted lifecycle boundaries; test hooks run at each.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthorityStep {
     OpenAfterNamespace,
@@ -131,33 +130,6 @@ pub(crate) enum AuthorityStep {
     DropAfterRename,
     DropAfterParentSync,
     DropAfterQuarantine,
-}
-
-#[cfg(test)]
-pub(crate) type StepHook = std::sync::Arc<dyn Fn(AuthorityStep) -> io::Result<()> + Send + Sync>;
-
-#[cfg(test)]
-std::thread_local! {
-    /// Per-thread: open and drop run every step on the calling thread.
-    static STEP_HOOK: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Install (or clear) this thread's lifecycle step hook.
-#[cfg(test)]
-pub(crate) fn set_step_hook(hook: Option<StepHook>) {
-    STEP_HOOK.with(|slot| *slot.borrow_mut() = hook);
-}
-
-pub(crate) fn step(step: AuthorityStep) -> io::Result<()> {
-    #[cfg(test)]
-    {
-        let hook = STEP_HOOK.with(|slot| slot.borrow().clone());
-        if let Some(hook) = hook {
-            return hook(step);
-        }
-    }
-    let _ = step;
-    Ok(())
 }
 
 /// Highest fencing reservation recorded by this authority (0 if none).
@@ -611,13 +583,10 @@ pub(crate) fn provision_for_test(
 }
 
 #[cfg(test)]
-#[path = "authority_lifecycle/tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "authority_lifecycle/e2e_tests.rs"]
 mod e2e_tests;
 
 #[cfg(test)]
-#[path = "authority_lifecycle/schema_tests.rs"]
 mod schema_tests;

@@ -9,6 +9,8 @@ use crate::distributed::tcp::{Client, ClientTlsConfig, STALE_AUTHORITY, TcpError
 use std::ops::Deref;
 use std::{fmt, io};
 
+mod hooks;
+
 /// The verdict on a failed exchange with an owner during maintenance, by the
 /// class of the failure. A later pass can heal a lost connection, a deadline or
 /// a refusal, so the failure defers the relocation pass. Only what no retry
@@ -42,14 +44,6 @@ pub(in crate::distributed::remote_db) struct OwnerConnections {
     tls: Option<ClientTlsConfig>,
     /// One slot per endpoint, in endpoint order; empty before the first use.
     sessions: Box<[Option<Client>]>,
-}
-
-impl OwnerConnections {
-    #[cfg(test)]
-    pub(super) fn break_sessions_for_test(&mut self) -> usize {
-        let open = self.sessions.iter_mut().flatten();
-        open.map(Client::break_session_for_test).count()
-    }
 }
 
 impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
@@ -110,14 +104,9 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
         ) else {
             return Err(LocalDbError::new("unknown maintenance owner"));
         };
-        #[cfg(test)]
-        let fault = self.core.test_hooks.lock().owner_fault.clone();
         if let Some(client) = slot.take().filter(|client| !client.is_broken()) {
             let client = slot.insert(client);
-            #[cfg(test)]
-            {
-                client.fault = fault;
-            }
+            self.core.arm_owner_fault(client);
             return Ok(client);
         }
         let config = &self.core.config;
@@ -140,11 +129,8 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
             let what = format!("maintenance session to partition {}", endpoint.partition);
             owner_error(what, None, &error)
         };
-        #[cfg(test)]
-        if let Some(fault) = self.core.test_hooks.lock().owner_fault.clone()
-            && fault.exchange == "connect"
-        {
-            return Err(failed(fault.fire()));
+        if let Some(error) = self.core.owner_connect_fault() {
+            return Err(failed(error));
         }
         let mut client = Client::connect_shared(
             &endpoint.address,
@@ -162,10 +148,7 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
         if let Some(pool) = &self.core.live_pool {
             client.set_live_pool(pool.clone());
         }
-        #[cfg(test)]
-        {
-            client.fault = fault;
-        }
+        self.core.arm_owner_fault(&mut client);
         Ok(slot.insert(client))
     }
 }
