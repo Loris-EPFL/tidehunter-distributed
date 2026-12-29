@@ -8,8 +8,7 @@ use super::*;
 /// name stays fixed across formats, so an older record fails to load instead of
 /// reading as absent.
 pub(in crate::distributed::remote_db) const RECORD: &str = "durable-cut.v1";
-/// 2: the old record also held a periodic live cut and owner continuity marks.
-/// 3: `format`, `database` and `truncations` only.
+/// Format 3 holds `format`, `database` and `truncations`.
 pub(super) const FORMAT: u32 = 3;
 
 /// Every batch of `epoch` with a sequence below `next` is covered.

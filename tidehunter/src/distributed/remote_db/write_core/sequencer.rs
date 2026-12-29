@@ -331,7 +331,7 @@ impl Sequencer {
     }
 
     pub(super) fn complete_resolve(&self, sequence: u64) -> usize {
-        // Called only after outcome write, notify_all, key removal and dropping
+        // Called only after the outcome write, its notify_all and dropping
         // writer/publisher. FINALIZED prevents another publisher from reclaiming
         // a released-early slot while its original resolver still uses its data.
         self.slot(sequence)

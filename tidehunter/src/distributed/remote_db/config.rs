@@ -250,10 +250,9 @@ impl RemoteDatabaseConfig {
     }
 
     /// The admission wait budget: [`Self::admission_timeout`] when configured,
-    /// else the effective outcome timeout ([`Self::effective_outcome_timeout`]).
-    /// Deadline an admission wait may spend before it fails. An explicit
-    /// `admission_timeout` wins; otherwise it is the resolved outcome timeout, so
-    /// a caller never waits for a slot longer than it would wait for the result.
+    /// else the effective outcome timeout ([`Self::effective_outcome_timeout`]),
+    /// so a caller never waits for a slot longer than it would wait for the
+    /// result.
     pub fn effective_admission_timeout(&self) -> Duration {
         self.admission_timeout
             .unwrap_or_else(|| self.effective_outcome_timeout())

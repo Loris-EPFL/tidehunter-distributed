@@ -157,10 +157,9 @@ struct Shared {
     /// checked and parked cannot miss the wake.
     failure: Mutex<Option<String>>,
     counters: Counters,
-    /// Parallel publication only: the publisher's shared state, so
-    /// `wait_through` registers a cold waiter and re-wakes the tracker on
-    /// each nudge tick. `None` when the cut was started without a publisher
-    /// (tests); the guard and wake are no-ops then.
+    /// The publisher's shared state, so `wait_through` registers a cold waiter
+    /// and re-wakes the tracker on each nudge tick. `None` when the cut was
+    /// started without a publisher (tests); the guard and wake are no-ops then.
     publisher: Option<Arc<PublisherShared>>,
     /// What the actor has to do, set by [`Shared::wake_actor`] and by stop.
     /// A leaf lock: the actor releases it before it evaluates.
@@ -380,8 +379,7 @@ impl DurableCut {
     }
 
     /// Publication actor, after its contiguous prefix advanced and before the
-    /// floor's `Release` store ([`super::floor::PublishedFloor::advance`] runs
-    /// after `publish_pass` returns, in the actor's `pass`).
+    /// floor's `Release` store ([`super::floor::PublishedFloor::advance`]).
     pub(super) fn published(&self, next: u64) {
         // A reader loads this first, then the receipted ends: the receipt
         // stores of every batch below `next` happen before this store (each was
@@ -422,8 +420,8 @@ impl DurableCut {
         stop: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
         let shared = &self.shared;
-        // Parallel publication: the consistent cut advances only on tracker
-        // passes, and those wakes are batched behind the cursor backlog.
+        // The consistent cut advances only on tracker passes, and those wakes
+        // are batched behind the cursor backlog.
         // Register as a cold waiter (harvesters wake the tracker on every
         // publish meanwhile), wake on entry, and re-wake on each nudge tick:
         // the nudge park is this waiter's slice, so a missed or coalesced-
@@ -475,8 +473,7 @@ impl DurableCut {
                     shared.wake_poller(owner);
                 }
                 Shared::bump(&shared.counters.targeted_syncs);
-                // Re-wake the tracker on this slice tick; parallel-publication
-                // only, no-op in default mode.
+                // Re-wake the tracker on this slice tick.
                 if let Some(publisher) = &shared.publisher {
                     publisher.wake_tracker();
                 }

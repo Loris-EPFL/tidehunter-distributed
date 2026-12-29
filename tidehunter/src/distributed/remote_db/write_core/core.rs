@@ -407,9 +407,9 @@ impl WriteCore {
         self.ensure_healthy()?;
         let deadline = std::time::Instant::now() + self.config.timeout;
         self.wait_floor_covers(next, deadline)?;
-        // Live sequences span at most the ring capacity above reuse_next. The
-        // resolver sets the outcome under slot.data and finalize_slot notifies
-        // slot.done under it: the standard predicate wait, no lost wakeup.
+        // Live sequences span at most the ring capacity above reuse_next. An
+        // outcome is set and slot.done notified under slot.data: the standard
+        // predicate wait, no lost wakeup.
         // Allocation resets the outcome under slot.data before publishing a
         // new generation, so a matching generation never shows a stale outcome.
         for sequence in (self.sequencer.reuse_next()..next).take(self.sequencer.capacity()) {
@@ -528,7 +528,7 @@ impl WriteCore {
 
     /// Idempotent completion. It may run from the publication actor and from
     /// several harvesters at once. That is safe: this path takes only slot, admission and floor leaf
-    /// paths, holds no identity/key/owner/index lock, and each outcome is
+    /// paths, holds no owner or index lock, and each outcome is
     /// installed under the slot lock with its condition predicate (the
     /// resolution CAS and `outcome.is_none()`), so concurrent callers converge
     /// on one `Unknown` outcome and one recorded failure.

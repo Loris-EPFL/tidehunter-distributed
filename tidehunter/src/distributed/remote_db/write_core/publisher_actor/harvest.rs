@@ -208,13 +208,12 @@ impl PublisherHandle {
         at_barrier: bool,
         returns: &mut ChargeToken<'_>,
     ) -> Result<bool, LocalDbError> {
-        // (1) `DropCells` barrier, read as `publish_pass` reads it: a
-        // sequence above a fresh range is deferred to the tracker, which
-        // releases it when the prefix crosses the range and re-runs the
-        // deferred suffix. The range's own sequence publishes only when the
-        // contiguous prefix reaches it — a lower-version insert landing
-        // after the clear would resurrect what the range dropped — so the
-        // harvester holds it back and wakes the tracker; the tracker
+        // `DropCells` barrier: a sequence above a fresh range is deferred to
+        // the tracker, which releases it when the prefix crosses the range and
+        // re-runs the deferred suffix. The range's own sequence publishes only
+        // when the contiguous prefix reaches it — a lower-version insert
+        // landing after the clear would resurrect what the range dropped — so
+        // the harvester holds it back and wakes the tracker; the tracker
         // re-arms it (`at_barrier`) at the crossing.
         if let Some(range) = self.shared.range.sequence() {
             if sequence > range && self.waits_for_range(core, sequence) {
@@ -408,7 +407,7 @@ impl PublisherHandle {
             address.segment_generation,
         )?;
         core.test_hooks.publication_starts(sequence)?;
-        // (5) Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
+        // Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
         native_publication::publish(&batch, durable, &core.table, source)
             .map_err(LocalDbError::component)?;
         core.test_hooks.publication_inserted();
