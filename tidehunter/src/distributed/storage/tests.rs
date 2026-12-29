@@ -165,8 +165,7 @@ fn live_multi_frame_config() -> PartitionConfig {
 
 fn live_log_for(path: &Path, config: &PartitionConfig) -> PartitionLog {
     let log = PartitionLog::create_live(path, config.clone(), &shape(), metrics()).unwrap();
-    log.attach_frontier(&crate::distributed::durability::DurabilityConfig::default())
-        .unwrap();
+    log.attach_frontier().unwrap();
     log
 }
 
@@ -202,7 +201,6 @@ fn syncer_reports_every_synced_frame() {
 /// operations leave the stream recoverable.
 #[test]
 fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
-    use crate::distributed::durability::DurabilityConfig;
     {
         {
             let temp = tempdir::TempDir::new("live-abrupt-recovery").unwrap();
@@ -212,7 +210,7 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
             let path = temp.path().join("stream");
             let log =
                 PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-            log.attach_frontier(&DurabilityConfig::default()).unwrap();
+            log.attach_frontier().unwrap();
             let appended = append_live_fixture(&log, &config, 0);
             log.sync_for_frontier().unwrap();
             let end = log.appended_frontier();
@@ -406,9 +404,7 @@ fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
         )
         .unwrap(),
     );
-    let frontier = log
-        .attach_frontier(&crate::distributed::durability::DurabilityConfig::default())
-        .unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let worker = Arc::clone(&log);
     let syncer = Syncer::spawn("stop-spin-syncer", Arc::clone(&frontier), move |_| {
         worker.sync_for_frontier()

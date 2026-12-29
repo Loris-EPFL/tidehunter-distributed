@@ -608,7 +608,6 @@ fn a_write_held_at_the_target_lands_before_the_old_epoch_is_scanned() {
                 .unwrap()
         };
         let node = open();
-        node.set_durability(DurabilityConfig::default()).unwrap();
         fence(&node, 1).unwrap();
         let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected the first extent")

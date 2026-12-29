@@ -334,7 +334,7 @@ fn leased_close_rejects_missing_marker_and_nonzero_suffix() {
 #[test]
 fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames() {
     let (_temp, config, log) = fixture();
-    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (group, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let receipt = expected(&config, &group, 0, frame.len())[0];
@@ -702,7 +702,7 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
     for rollovers in 0..=2 {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
-        let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        let frontier = log.attach_frontier().unwrap();
         let first = log.lease_live_extent(authority(&config)).unwrap().0;
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
         let through = frame.len() as u64;
@@ -736,7 +736,7 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
 #[test]
 fn leased_whole_batch_reads_keep_the_synchronous_owner_barrier() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (group, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let receipt = expected(&config, &group, 0, frame.len())[0];
@@ -854,7 +854,7 @@ fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_dige
     for _ in 0..8 {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        log.attach_frontier().unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut receipts = Vec::new();
         let mut crcs = Vec::new();
@@ -906,7 +906,7 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
     for operation in 0..2 {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        log.attach_frontier().unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut reference = None;
         let mut end = 0;

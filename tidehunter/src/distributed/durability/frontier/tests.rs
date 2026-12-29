@@ -1,6 +1,7 @@
 //! Observers of the frontier and its syncer for the durability tests.
 
 use super::*;
+use std::time::Duration;
 
 /// A WAL position with the number of batches covered up to it since the frontier started.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -24,10 +25,6 @@ pub struct FrontierStats {
     pub peak_lag_bytes: u64,
     pub peak_lag_batches: u64,
     pub peak_lag_age: Duration,
-    pub pending_completions: usize,
-    pub peak_pending_completions: usize,
-    /// Completions that blocked on the full out-of-order buffer.
-    pub completion_full_waits: u64,
     pub fsync_calls: u64,
     pub fsync_failures: u64,
     /// Bytes and batches made durable by successful fsyncs.
@@ -57,22 +54,13 @@ impl Frontier {
         (
             FrontierPoint {
                 end: st.appended_end,
-                batches: st.appended_batches,
+                batches: st.hooks.appended_batches,
             },
             FrontierPoint {
                 end: st.synced_end,
-                batches: st.synced_batches,
+                batches: st.hooks.synced_batches,
             },
         )
-    }
-
-    /// Record that `batches` batches occupying `[start, end)` are completely written,
-    /// in any order relative to other completions. Advances the appended frontier over
-    /// every now-contiguous completion. Blocks while the out-of-order buffer is full
-    /// (see the module documentation).
-    pub fn complete(&self, start: u64, end: u64, batches: u64) -> Result<(), FrontierError> {
-        let mut st = self.state.lock();
-        self.complete_locked(&mut st, Some(start), end, batches)
     }
 
     /// Test wait for a passive syncer round: return once `synced_end >= target`
@@ -170,26 +158,6 @@ impl Frontier {
         }
     }
 
-    /// Test barrier: block until `count` writers counted a full-buffer wait. The count is
-    /// taken under the state lock right before the writer parks, so a test that sees it
-    /// knows the writer is parked. Panics with a message if `deadline` (a hang guard,
-    /// never a premise) passes first.
-    pub(in crate::distributed::durability) fn wait_full_waits(
-        &self,
-        count: u64,
-        deadline: Instant,
-    ) {
-        self.wait_test_counter("completion full waits", count, deadline, |st| {
-            st.counters.completion_full_waits
-        });
-    }
-
-    /// True once [`Frontier::stop`] ran: the syncer is on its final drain.
-    #[must_use]
-    pub fn stopping(&self) -> bool {
-        self.state.lock().stopping
-    }
-
     #[must_use]
     pub fn stats(&self) -> FrontierStats {
         self.stats_with(Instant::now)
@@ -206,27 +174,24 @@ impl Frontier {
     /// `Instant::elapsed` was before the split.
     fn stats_with(&self, clock: impl FnOnce() -> Instant) -> FrontierStats {
         let st = self.state.lock();
-        let c = &st.counters;
+        let c = &st.hooks;
         FrontierStats {
             appended: FrontierPoint {
                 end: st.appended_end,
-                batches: st.appended_batches,
+                batches: c.appended_batches,
             },
             synced: FrontierPoint {
                 end: st.synced_end,
-                batches: st.synced_batches,
+                batches: c.synced_batches,
             },
             lag_bytes: st.appended_end - st.synced_end,
-            lag_batches: st.appended_batches - st.synced_batches,
-            lag_age: st.unsynced_since.map_or(Duration::ZERO, |since| {
+            lag_batches: c.appended_batches - c.synced_batches,
+            lag_age: c.unsynced_since.map_or(Duration::ZERO, |since| {
                 clock().saturating_duration_since(since)
             }),
             peak_lag_bytes: c.peak_lag_bytes,
             peak_lag_batches: c.peak_lag_batches,
             peak_lag_age: c.peak_lag_age,
-            pending_completions: st.pending.len(),
-            peak_pending_completions: c.peak_pending,
-            completion_full_waits: c.completion_full_waits,
             fsync_calls: c.fsync_calls,
             fsync_failures: c.fsync_failures,
             fsync_bytes: c.fsync_bytes,

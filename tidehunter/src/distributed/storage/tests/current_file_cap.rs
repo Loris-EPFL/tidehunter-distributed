@@ -1,6 +1,5 @@
 //! Cap on the unretired current-generation files of one owner.
 use super::*;
-use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::CurrentFileCapExhausted;
 use crate::wal::position::WalFileId;
 
@@ -179,8 +178,7 @@ fn preallocation_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
 #[test]
 fn cap_refusal_prefills_nothing() {
     let (_temp, _config, log) = cap_fixture();
-    let durability = DurabilityConfig::default();
-    log.attach_frontier(&durability).unwrap();
+    log.attach_frontier().unwrap();
     let last = CAP - 1;
     advance_to_file(&log, last - 1);
     set_position(&log, last);

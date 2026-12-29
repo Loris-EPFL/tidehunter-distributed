@@ -73,7 +73,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
 #[test]
 fn leased_read_waits_for_validated_prefix_publication() {
     let (_temp, config, log) = adoption_fixture();
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     let mut reference = None;
@@ -234,7 +234,7 @@ fn fresh_live_files_are_ready_before_inline_and_background_grants() {
 fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
     for next_file in [false, true] {
         let (temp, config, log) = fixture();
-        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        log.attach_frontier().unwrap();
         let log = Arc::new(log);
         if next_file {
             let initial = log.lease_live_extent(authority(&config)).unwrap().0;
@@ -396,7 +396,7 @@ fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
 fn cold_grant_uses_existing_owner_coverage_and_native_never_syncs() {
     for covered in [false, true] {
         let (_temp, config, log) = fixture();
-        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        log.attach_frontier().unwrap();
         let log = Arc::new(log);
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (reference, frame) = cold_record(&config, &extent, 0);
@@ -504,7 +504,7 @@ fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
         // As in the owner: the appended frontier releases adopted frames.
-        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        log.attach_frontier().unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (reference, frame) = cold_record(&config, &extent, 0);
         skip(&extent, extent.start + frame.len() as u64);

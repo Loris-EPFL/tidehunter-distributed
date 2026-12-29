@@ -112,8 +112,8 @@ fn live_extent(
     let mut probe = GrantProbe::start();
     let log = shared.context.active_log(epoch)?;
     probe.log_found();
-    // The frontier freezes the durability policy before any extent can be
-    // returned to the coordinator.
+    // The log's syncer runs before any extent can be returned to the
+    // coordinator.
     let frontier = shared.frontier_for(&log)?;
     probe.frontier_ready();
     let closes_extent = matches!(&request, Request::AdoptLiveExtent { close: true, .. });

@@ -62,11 +62,11 @@ impl Syncer {
             .spawn(move || {
                 let _exit = SyncerExit(&worker);
                 // Terminates when `next_capture` returns None (stop or failure).
-                while let Some(capture) = worker.next_capture() {
-                    match sync(capture.end) {
-                        Ok(end) => worker.finish_sync(&capture, end),
+                while let Some(target) = worker.next_capture() {
+                    match sync(target) {
+                        Ok(end) => worker.finish_sync(target, end),
                         Err(error) => {
-                            worker.fail_sync(format!("fsync through {}: {error}", capture.end));
+                            worker.fail_sync(format!("fsync through {target}: {error}"));
                             return;
                         }
                     }

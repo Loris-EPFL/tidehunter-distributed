@@ -244,7 +244,7 @@ fn seal_with_open_and_preleased_extents_adopts_across_the_skip_marker() {
 #[test]
 fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
     let (temp, config, log) = fixture();
-    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
@@ -278,7 +278,7 @@ fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
 #[test]
 fn seal_fails_when_its_persist_cannot_cover_an_adopted_frame() {
     let (temp, config, log) = fixture();
-    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
@@ -333,7 +333,7 @@ fn seal_rejects_live_frames_beyond_a_torn_extent_tail() {
 fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
     {
         let (_temp, config, log) = fixture();
-        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        log.attach_frontier().unwrap();
         let log = Arc::new(log);
         let first = log.lease_live_extent(authority(&config)).unwrap().0;
         let next = log
@@ -397,7 +397,7 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
 fn position_root_does_not_authorize_an_above_cut_read() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
@@ -766,7 +766,7 @@ fn leased_seal_during_validation_discards_the_stale_round() {
 #[test]
 fn leased_crash_after_validation_before_publication_recovers_acknowledged_bytes() {
     let (temp, config, log) = adoption_fixture();
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     let mut receipts = Vec::new();

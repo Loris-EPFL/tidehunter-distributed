@@ -31,15 +31,12 @@ pub(super) struct Shared {
     // An abandoned barrier stays queued until the flusher serves it. Shutdown:
     // `Stop` after the workers joined; queued items are served first.
     pub(super) flush: mpsc::SyncSender<FlushCommand>,
-    // Lock order: `durability` before `syncers`. Both are cold on the append
-    // path (first append of each log, configuration and live fencing). A live
-    // extent request (lease or adoption) reads the tier under `durability`
-    // once per request; no lock here is taken per put.
-    pub(super) durability: Mutex<DurabilityState>,
     // One syncer thread per log that received appends. Live fencing retires the
     // old log's worker before recovery; shutdown joins any remaining workers.
+    // Cold: taken at the first lease of each log, live fencing and shutdown,
+    // never per put; it serializes the creation of a log's frontier.
     pub(super) syncers: Mutex<Vec<SyncerSlot>>,
-    // Leaf lock: never hold with `durability` or `syncers`; join off-lock.
+    // Leaf lock: never hold with `syncers`; join off-lock.
     pub(super) preparers: Mutex<Vec<PreparerSlot>>,
     // Parked durable-progress polls. Log syncers notify it after each sync.
     pub(super) progress: HubSender,
@@ -54,12 +51,6 @@ pub(super) struct Shared {
     /// of one diagnostic line per second, never a coordination value.
     pub(super) probe_log_last_ms: std::sync::atomic::AtomicU64,
     pub(super) hooks: OwnerHooks,
-}
-
-pub(super) struct DurabilityState {
-    pub(super) config: DurabilityConfig,
-    // Remains fixed even after a live fence retires the last syncer slot.
-    pub(super) started: bool,
 }
 
 pub(super) struct SyncerSlot {
@@ -208,14 +199,11 @@ impl Shared {
         if let Some(frontier) = log.frontier() {
             return Ok(frontier.clone());
         }
-        let mut durability = self.durability.lock();
         let mut slots = self.syncers.lock();
         if let Some(frontier) = log.frontier() {
             return Ok(frontier.clone());
         }
-        let frontier = log
-            .attach_frontier(&durability.config)
-            .map_err(TcpError::component)?;
+        let frontier = log.attach_frontier().map_err(TcpError::component)?;
         let worker = log.clone();
         let progress = self.progress.clone();
         let syncer = Syncer::spawn("value-wal-syncer", frontier.clone(), move |_end| {
@@ -230,9 +218,7 @@ impl Shared {
             log: log.clone(),
             syncer,
         });
-        durability.started = true;
         drop(slots);
-        drop(durability);
         Ok(frontier)
     }
 
@@ -341,10 +327,6 @@ impl ControlOwner {
             flush,
             progress: progress.sender(),
             archive_retirement_wait: archive_retirement_wait.sender(),
-            durability: Mutex::new(DurabilityState {
-                config: DurabilityConfig::default(),
-                started: false,
-            }),
             syncers: Mutex::new(Vec::new()),
             preparers: Mutex::new(Vec::new()),
             slow_log_threshold_ms: std::sync::atomic::AtomicU64::new(SLOW_REQUEST_LOG_MS),
@@ -395,31 +377,6 @@ impl ControlOwner {
                 .spawn(move || coordinator_lease::lease_watch(&watched.context))?,
         );
         Ok(owner)
-    }
-
-    /// Select policy before the first append or lease starts a stream frontier.
-    /// A frontier and syncer freeze the policy so queued writes cannot mix two
-    /// acknowledgement contracts.
-    pub(in crate::distributed::tcp) fn set_durability(
-        &self,
-        config: DurabilityConfig,
-    ) -> Result<(), TcpError> {
-        let mut current = self.shared.durability.lock();
-        if current.started {
-            return if current.config == config {
-                Ok(())
-            } else {
-                Err(TcpError::new(
-                    "durability configuration cannot change after a stream frontier starts",
-                ))
-            };
-        }
-        current.config = config;
-        Ok(())
-    }
-
-    pub(in crate::distributed::tcp) fn durability(&self) -> DurabilityConfig {
-        self.shared.durability.lock().config
     }
 
     pub(in crate::distributed::tcp) fn hooks(&self) -> &OwnerHooks {

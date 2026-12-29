@@ -138,7 +138,6 @@ fn a_defect_below_the_synced_end_stays_fatal() {
 
 #[test]
 fn completed_frames_publish_into_the_contiguous_appended_frontier() {
-    use crate::distributed::durability::DurabilityConfig;
     let temp = tempdir::TempDir::new("live-native-frontier").unwrap();
     let config = live_config();
     let log = PartitionLog::create_live(
@@ -148,7 +147,7 @@ fn completed_frames_publish_into_the_contiguous_appended_frontier() {
         metrics(),
     )
     .unwrap();
-    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let mut end = 0;
     for n in 0..3 {
         end = frame_end(append_live_fixture(&log, &config, n));
@@ -290,7 +289,6 @@ fn conflict_lookups_stay_exact_after_recovery() {
 /// The earlier valid native group is still unsynced when a later external
 /// reservation fails validation. No worker can publish beyond that reservation.
 fn incomplete_after_valid_prefix() -> (tempdir::TempDir, PartitionConfig, Arc<PartitionLog>) {
-    use crate::distributed::durability::DurabilityConfig;
     let temp = tempdir::TempDir::new("live-native-incomplete-sync").unwrap();
     let mut config = live_config();
     config.fragment_bytes = 16 * 1024;
@@ -304,7 +302,7 @@ fn incomplete_after_valid_prefix() -> (tempdir::TempDir, PartitionConfig, Arc<Pa
         )
         .unwrap(),
     );
-    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let first = append_live_fixture(&log, &config, 0);
     assert_eq!(frontier.synced(), 0);
     assert_eq!(frontier.appended(), frame_end(first));

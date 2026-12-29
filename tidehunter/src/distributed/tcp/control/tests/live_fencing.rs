@@ -58,7 +58,6 @@ fn open_live_with(
     config.partition.fragment_bytes = 16 * 1024;
     config.partition.wal_file_bytes = 32 * 1024;
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.set_durability(DurabilityConfig::default()).unwrap();
     let state_dir = root.join("target");
     let configfs = root.join("configfs");
     fs::create_dir(&state_dir).unwrap();

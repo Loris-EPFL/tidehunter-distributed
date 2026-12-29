@@ -6,7 +6,6 @@
 //! overlap; every other control is an exclusive barrier that first drains the
 //! ordered flush queue.
 
-use super::super::durability::DurabilityConfig;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::nvmeof::live_target::Teardown;
 use super::super::storage::{LogDurableProgress, PartitionLog};
@@ -34,7 +33,6 @@ mod owner;
 mod publication;
 mod queue;
 mod run;
-mod storage_node;
 
 use completion::{Ticket, release};
 use diag::ControlDiag;

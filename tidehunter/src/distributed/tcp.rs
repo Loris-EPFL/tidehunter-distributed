@@ -60,8 +60,8 @@ pub use durable_progress::{DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport};
 pub use error::TcpError;
 pub use generation_control::{InventoryGeneration, OwnerGenerationState, TrimReadiness};
 pub use host::{
-    DatabaseLiveTarget, DatabaseProvisionSpec, HostDurabilityDefaults, HostStatus, LiveTargetPool,
-    OwnerHost, OwnerHostConfig,
+    DatabaseLiveTarget, DatabaseProvisionSpec, HostStatus, LiveTargetPool, OwnerHost,
+    OwnerHostConfig,
 };
 pub use inventory::{FileMaintenanceStats, NodeInventory};
 pub use live_client::{

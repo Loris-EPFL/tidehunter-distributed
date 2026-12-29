@@ -23,7 +23,7 @@
 pub(crate) const MAX_FRAME_BYTES: usize = (1 << 30) - 4096;
 
 pub mod codec;
-pub mod durability;
+pub(crate) mod durability;
 pub(crate) mod frame;
 pub mod group;
 pub(crate) mod hybrid;

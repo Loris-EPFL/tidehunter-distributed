@@ -1,6 +1,5 @@
 use super::adoption::ADOPTION_COALESCE_FRAMES;
 use super::*;
-use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::{live_metrics::LiveNvmeMetrics, live_target::LiveTargetManager};
 use crate::distributed::tcp::{
     self, Client, NodeConfig, ServeShutdown, StorageNode, TlsFiles, Transport,
@@ -115,7 +114,6 @@ impl Fixture {
         frame: Option<usize>,
     ) -> Self {
         let node = StorageNode::open(config.clone(), tcp::tests::metrics()).unwrap();
-        node.set_durability(DurabilityConfig::default()).unwrap();
         let state_dir = temp.path().join("target");
         let configfs = temp.path().join("configfs");
         std::fs::create_dir(&state_dir).unwrap();
