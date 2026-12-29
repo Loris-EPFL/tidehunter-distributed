@@ -138,7 +138,6 @@ impl RemoteDatabase {
             mut cut_record,
             cut_record_changed,
             partitions,
-            report,
         } = recover::recover(
             &path,
             &shape,
@@ -235,31 +234,6 @@ impl RemoteDatabase {
         let lease_duration_ms = config.coordinator_lease_ms;
         let lease_holder = rand::random::<[u8; 16]>();
         let lease_targets = coordinator_lease::targets(&config, &tls_config, &shape);
-        eprintln!(
-            "RECOVERY REPLAY: tail_entries={} replay_buffer_budget={} spills={} \
-             spill_total_ns={} spill_max_ns={}",
-            report.tail_entries,
-            report.replay_buffer_budget,
-            report.spills,
-            report.spill_total_ns,
-            report.spill_max_ns,
-        );
-        eprintln!(
-            "RECOVERY TIMINGS: archive_open_ns={} table_open_ns={} archive_join_ns={} \
-             controller_connect_ns={} replay_ns={} checkpoint_load_ns={} fencing_ns={} \
-             connection_setup_ns={} tls_config_ns={} read_lane_setup_ns={} read_lane_wait_ns={}",
-            recovery_stats.archive_open_ns,
-            recovery_stats.table_open_ns,
-            recovery_stats.archive_join_ns,
-            recovery_stats.controller_connect_ns,
-            recovery_stats.tail_replay_ns,
-            recovery_stats.checkpoint_load_ns,
-            recovery_stats.fencing_ns,
-            recovery_stats.connection_setup_ns,
-            recovery_stats.tls_config_ns,
-            recovery_stats.read_lane_setup_ns,
-            recovery_stats.read_lane_wait_ns,
-        );
         let core = write_core::core::WriteCore::new(write_core::core::OpenState {
             clients: workers,
             reads,

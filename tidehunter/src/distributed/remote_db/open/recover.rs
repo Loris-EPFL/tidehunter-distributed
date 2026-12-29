@@ -2,7 +2,6 @@
 //! generations above it, up to the durable cut.
 
 use super::*;
-use crate::distributed::hybrid::replay::ReplayReport;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::tcp::live_archive::ArchiveOpenPlan;
 
@@ -13,7 +12,6 @@ pub(super) struct Recovered {
     pub(super) cut_record: Option<durable_cut::CutRecord>,
     pub(super) cut_record_changed: bool,
     pub(super) partitions: Vec<u32>,
-    pub(super) report: ReplayReport,
 }
 
 #[allow(
@@ -155,6 +153,11 @@ pub(super) fn recover(
     table.cuts().add_bytes(report.tail_value_bytes);
     stats.tail_batches = report.tail_batches;
     stats.tail_bytes = report.tail_bytes;
+    stats.tail_entries = report.tail_entries;
+    stats.replay_buffer_budget = report.replay_buffer_budget;
+    stats.replay_spills = report.spills;
+    stats.spill_total_ns = report.spill_total_ns;
+    stats.spill_max_ns = report.spill_max_ns;
     stats.retired_leftover_controllers = pool.retired_leftover_controllers();
     stats.retired_adoptable_leftovers = pool.retired_adoptable_leftovers();
     stats.below_cut_skipped = report.below_cut_skipped;
@@ -180,7 +183,6 @@ pub(super) fn recover(
         cut_record: Some(recovery.record),
         cut_record_changed: recovery.changed,
         partitions,
-        report,
     })
 }
 
@@ -251,8 +253,9 @@ fn pending_replay(
     (pending_fronts, pending_streams)
 }
 
-/// Counts and reports what the durable cut decided. A cut below a write that
-/// was confirmed before the last fail-stop is data loss.
+/// Counts what the durable cut decided, and reports the loss it cannot return
+/// as an error: an epoch that ends below its persisted cut, or below a write
+/// that was confirmed before the last fail-stop.
 fn report_cut(path: &Path, recovery: &durable_cut::RecoveryResult, stats: &mut RecoveryStats) {
     if let Some(confirmed) = durable_cut::confirmed_mark(path)
         && let Some(cut) = recovery
@@ -267,23 +270,22 @@ fn report_cut(path: &Path, recovery: &durable_cut::RecoveryResult, stats: &mut R
             confirmed.epoch, cut.recovered_end, confirmed.sequence
         );
     }
-    for recovered in &recovery.recovered {
+    for recovered in recovery
+        .recovered
+        .iter()
+        .filter(|recovered| recovered.recovered_below_last)
+    {
+        stats.recovered_below_persisted_total += 1;
         eprintln!(
-            "DURABLE CUT RECOVERED: epoch={} recovered_end={} last_persisted_cut={} missing={} reason={}",
+            "DURABLE CUT RECOVERED: epoch={} recovered_end={} last_persisted_cut={} reason={}",
             recovered.epoch,
             recovered.recovered_end,
             recovered
                 .last_persisted_cut
                 .map_or_else(|| "none".to_owned(), |cut| cut.to_string()),
-            recovered.recovered_below_last,
             recovered.reason.as_str()
         );
     }
-    stats.recovered_below_persisted_total = recovery
-        .recovered
-        .iter()
-        .filter(|recovered| recovered.recovered_below_last)
-        .count() as u64;
     stats.epochs_stopped_by_older_total = recovery
         .recovered
         .iter()

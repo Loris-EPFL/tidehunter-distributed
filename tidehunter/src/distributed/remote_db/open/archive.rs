@@ -105,12 +105,6 @@ pub(super) fn plan_archives(
     )
     .map_err(|error| LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string()))?;
     stats.archive_geometry = plans.first().map(|plan| plan.geometry);
-    if let Some(plan) = plans.first() {
-        eprintln!(
-            "live archive geometry: io_queues={} queue_size={}",
-            plan.geometry.io_queues, plan.geometry.queue_size,
-        );
-    }
     let controller_end = plans.first().map_or(u64::MAX, |plan| {
         plan.writer_subsystems
             .saturating_mul(FILES_PER_SUBSYSTEM)
