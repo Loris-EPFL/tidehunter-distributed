@@ -60,7 +60,6 @@ fn worker_with_failure_context(
         capacity,
         first_failure,
         (completion.clone(), completion),
-        true,
         None,
         LeasedSealPolicy {
             mode: LeasedSealMode::Adaptive,
@@ -84,7 +83,6 @@ fn worker_with_spin(
         capacity,
         Arc::new(std::sync::OnceLock::new()),
         (completion.clone(), completion),
-        true,
         None,
         LeasedSealPolicy {
             mode: LeasedSealMode::Adaptive,
@@ -108,7 +106,6 @@ fn worker_with_completion(
         Arc<write_core::test_completion::TestCompletion>,
         Arc<dyn write_core::completion::AppendCompletion>,
     ),
-    leased_submit_redrain: bool,
     before_submit: Option<SubmitSeam>,
     seal: LeasedSealPolicy,
 ) -> (ClientWorker, Arc<AtomicBool>) {
@@ -118,7 +115,6 @@ fn worker_with_completion(
         capacity,
         first_failure,
         completion,
-        leased_submit_redrain,
         before_submit,
         seal,
         Duration::ZERO,
@@ -139,7 +135,6 @@ fn worker_with_completion_spin(
         Arc<write_core::test_completion::TestCompletion>,
         Arc<dyn write_core::completion::AppendCompletion>,
     ),
-    leased_submit_redrain: bool,
     before_submit: Option<SubmitSeam>,
     seal: LeasedSealPolicy,
     inbox_spin: Duration,
@@ -159,7 +154,6 @@ fn worker_with_completion_spin(
                 fixture.config.partition.clone(),
                 max_pending,
                 crate::distributed::tcp::APPEND_COMMAND_WINDOW,
-                leased_submit_redrain,
                 seal,
                 inbox_spin,
             )
@@ -230,83 +224,71 @@ fn a_worker_without_a_spin_budget_records_no_spin() {
 }
 
 /// A group that becomes READY after the top-of-turn drain but before the frame
-/// is formed: with the pre-submit re-drain it joins that turn's frame; without
-/// it, it waits for the next frame, as the single drain did before the re-drain
-/// existed. The seam runs in exactly that window, in the turn that is about to
-/// submit, because the frame submission now precedes the reply release (F1a).
+/// is formed joins that turn's frame through the pre-submit re-drain. The seam
+/// runs in exactly that window, in the turn that is about to submit, because
+/// the frame submission precedes the reply release.
 #[test]
-fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
-    for redrain in [true, false] {
-        let fixture = Fixture::new(64 * 1024);
-        let mut client = fixture.writer();
-        client.leased_test_set_window(1);
-        let _hold = client.leased_test_hold(HeldWrite::Frame(0));
-        let capacity = 16;
-        let sink = write_core::test_completion::TestCompletion::new(
-            capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
-        );
-        let seam = SubmitSeam::default();
-        let (worker, failure) = worker_with_completion(
-            &fixture,
-            client,
-            capacity,
-            Arc::new(std::sync::OnceLock::new()),
-            (sink.clone(), sink.clone()),
-            redrain,
-            Some(seam.clone()),
-            LeasedSealPolicy {
-                mode: LeasedSealMode::Adaptive,
-                ..LeasedSealPolicy::default()
-            },
-        );
-        let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
-        let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
-        // Flight 1 carries batch 0; its completion is reaped and held.
-        let deadline = Instant::now() + PROGRESS_CAP;
-        while worker.client.lock().leased_test_reaped_writes() == 0 {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        let mut guard = worker.client.lock();
-        // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
-        // then makes batch 2 READY before that turn forms its frame, so only the
-        // re-drain can carry it into the frame.
-        let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
-        let third = sink.register(&batches[2..]).unwrap();
-        let late = batches[2].clone();
-        let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
-        let queue = Arc::clone(&worker.queue);
-        seam.arm(move || {
-            queue.ready(owner_sequence, late.version().sequence, late);
-        });
-        guard.leased_test_release_held();
-        drop(guard);
-        for (batch, reply) in batches.iter().zip([first, second, third]) {
-            let receipts = reply
-                .recv_timeout(Duration::from_secs(60))
-                .expect("the released flight replies")
-                .expect("the released flight succeeds");
-            assert_eq!(receipts.len(), 1);
-            assert_eq!(receipts[0].appended().version(), batch.version());
-        }
-        assert!(
-            seam.take().is_none(),
-            "the seam must run in exactly one submitting turn: redrain={redrain}"
-        );
-        assert_eq!(
-            *worker.accounting.formed_groups.lock(),
-            [[0], [1], [2]],
-            "redrain={redrain}"
-        );
-        assert_eq!(
-            fixture.metrics.snapshot().counts.leased_frames,
-            if redrain { 2 } else { 3 },
-            "redrain={redrain}"
-        );
-        drop(worker);
-        // Acquire observes any fatal outcome the worker published.
-        assert!(!failure.load(Ordering::Acquire));
+fn a_late_ready_group_joins_the_frame_about_to_be_submitted() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(1);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
+    let capacity = 16;
+    let sink = write_core::test_completion::TestCompletion::new(
+        capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
+    );
+    let seam = SubmitSeam::default();
+    let (worker, failure) = worker_with_completion(
+        &fixture,
+        client,
+        capacity,
+        Arc::new(std::sync::OnceLock::new()),
+        (sink.clone(), sink.clone()),
+        Some(seam.clone()),
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
+    );
+    let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
+    let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
+    // Flight 1 carries batch 0; its completion is reaped and held.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while worker.client.lock().leased_test_reaped_writes() == 0 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
     }
+    let mut guard = worker.client.lock();
+    // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
+    // then makes batch 2 READY before that turn forms its frame, so only the
+    // re-drain can carry it into the frame.
+    let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
+    let third = sink.register(&batches[2..]).unwrap();
+    let late = batches[2].clone();
+    let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
+    let queue = Arc::clone(&worker.queue);
+    seam.arm(move || {
+        queue.ready(owner_sequence, late.version().sequence, late);
+    });
+    guard.leased_test_release_held();
+    drop(guard);
+    for (batch, reply) in batches.iter().zip([first, second, third]) {
+        let receipts = reply
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the released flight replies")
+            .expect("the released flight succeeds");
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].appended().version(), batch.version());
+    }
+    assert!(
+        seam.take().is_none(),
+        "the seam must run in exactly one submitting turn"
+    );
+    assert_eq!(*worker.accounting.formed_groups.lock(), [[0], [1], [2]]);
+    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 2);
+    drop(worker);
+    // Acquire observes any fatal outcome the worker published.
+    assert!(!failure.load(Ordering::Acquire));
 }
 
 #[test]
@@ -1374,7 +1356,6 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
         capacity,
         Arc::new(std::sync::OnceLock::new()),
         (sink.clone(), sink.clone()),
-        true,
         None,
         policy,
     );

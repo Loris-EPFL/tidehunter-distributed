@@ -13,7 +13,6 @@ use std::fs::File;
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::Command as Process;
-use std::sync::atomic::Ordering;
 use std::sync::{Barrier, OnceLock};
 
 const OUTPUT: &str = "/home/hybr1d/Desktop/PDM/TideHunter/checkpoint-work/p11-local-bench";
@@ -197,29 +196,6 @@ impl Drop for Fixture {
             );
         }
     }
-}
-
-#[test]
-fn leased_submit_redrain_defaults_on_and_round_trips_off() {
-    let base = tempdir::TempDir::new("leased-submit-redrain").unwrap();
-    let mut fixture = Fixture::new(base.path(), "config");
-    // Absent means on, and on is not serialized: documents are unchanged.
-    let serialized = serde_json::to_value(&fixture.config).unwrap();
-    assert!(serialized.get("leased_submit_redrain").is_none());
-    let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized.clone()).unwrap();
-    assert!(legacy.leased_submit_redrain);
-    let mut off = serialized;
-    off["leased_submit_redrain"] = false.into();
-    let off: RemoteDatabaseConfig = serde_json::from_value(off).unwrap();
-    assert!(!off.leased_submit_redrain);
-    assert_eq!(
-        serde_json::to_value(&off).unwrap()["leased_submit_redrain"],
-        false
-    );
-    fixture.config.leased_submit_redrain = false;
-    fixture.config.validate().unwrap();
-    fixture.config.leased_submit_redrain = true;
-    fixture.config.validate().unwrap();
 }
 
 #[test]
@@ -1142,12 +1118,8 @@ fn overhead_case(
     idle: Duration,
 ) -> Value {
     // `C-buf-pre` sets `wal_prewrite`, which only changes when a fresh owner
-    // stream fallocates its files; the tier decides fragment fill. A `-base`
-    // suffix selects the pre-change write path in this process.
-    let base = arm.ends_with("-base");
-    let arm_kind = arm.trim_end_matches("-base");
-    crate::distributed::storage::BASELINE_WRITE_PATH.store(base, Ordering::Relaxed);
-    let prewrite = arm_kind == "C-buf-pre";
+    // stream fallocates its files; the tier decides fragment fill.
+    let prewrite = arm == "C-buf-pre";
     let fixture = super::pipeline_tests::Fixture::new_with_root(
         tempdir::TempDir::new_in(CACHE, "write-overhead").unwrap(),
         2,
@@ -1298,7 +1270,7 @@ fn write_overhead_attribution() {
     let arms = selection(
         "TH_OVERHEAD_ARMS",
         "C-buf-base,C-buf,C-buf-pre-base,C-buf-pre",
-        &["C-buf", "C-buf-pre", "C-buf-base", "C-buf-pre-base"],
+        &["C-buf", "C-buf-pre"],
     );
     let setting = |name: &str, default: usize| {
         std::env::var(name)

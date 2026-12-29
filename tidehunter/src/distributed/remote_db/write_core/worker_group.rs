@@ -3,9 +3,9 @@ use super::super::{
     check_frame_capacity,
 };
 use super::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
-use crate::distributed::nvmeof::live_metrics::OwnerDrainStop;
 use super::owner_queue::{HeadStop, OwnerQueue};
 use crate::distributed::group::{CompleteGroup, FrameBatches};
+use crate::distributed::nvmeof::live_metrics::OwnerDrainStop;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -16,9 +16,6 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub window: usize,
     pub append_occupancy: usize,
     pub append_bytes: AppendByteBudget,
-    /// `RemoteDatabaseConfig::leased_submit_redrain`; only leased live writes
-    /// have the pre-submit re-drain.
-    pub leased_submit_redrain: bool,
     /// Adaptive seal policy of the leased write path (S6).
     pub seal: LeasedSealPolicy,
     /// Bounded spin before the worker blocks on its empty inbox; zero blocks
@@ -31,7 +28,6 @@ impl WorkerPolicy {
         storage: PartitionConfig,
         window: usize,
         append_occupancy: usize,
-        leased_submit_redrain: bool,
         seal: LeasedSealPolicy,
         inbox_spin: std::time::Duration,
     ) -> Result<Self, LocalDbError> {
@@ -51,7 +47,6 @@ impl WorkerPolicy {
             window,
             append_occupancy,
             append_bytes,
-            leased_submit_redrain,
             seal,
             inbox_spin,
         })

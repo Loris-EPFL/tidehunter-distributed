@@ -3877,23 +3877,6 @@ pub(crate) fn receipt_for(
     }
 }
 
-/// Test-only measurement arm: restore the pre-change write path (root on
-/// every syncer barrier, no last-moment merge) in this process.
-#[cfg(test)]
-pub(crate) static BASELINE_WRITE_PATH: AtomicBool = AtomicBool::new(false);
-
-/// True when the test-only baseline arm is selected; always false otherwise.
-#[cfg(test)]
-pub(crate) fn baseline_write_path() -> bool {
-    // Relaxed: a measurement arm selected before the fixture opens.
-    BASELINE_WRITE_PATH.load(Ordering::Relaxed)
-}
-
-#[cfg(not(test))]
-pub(crate) fn baseline_write_path() -> bool {
-    false
-}
-
 /// The end a barrier must make durable, or `None` when it already is. An
 /// incomplete live frame does not block it.
 fn pending_appended(state: &State) -> Result<Option<u64>, StorageError> {
