@@ -1,7 +1,6 @@
 use super::*;
 
 /// Why [`LargeTable::update_cell_index`] could not run its update.
-#[cfg(feature = "experimental-distributed")]
 #[derive(Debug)]
 pub(crate) enum CellUpdateError<E> {
     /// A background worker failed, so the cell cannot be waited on.
@@ -14,12 +13,10 @@ impl<P: IndexPosition> LargeTable<P> {
     /// Attaches the distributed coordinator's background-worker latch so its
     /// intermittent waits end with the recorded failure instead of waiting
     /// forever for a flush that can never complete.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn attach_background_health(&mut self, health: Arc<BackgroundHealth>) {
         self.background_health = Some(health);
     }
 
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn check_background_health(&self) -> DbResult<()> {
         match &self.background_health {
             Some(health) => health.check(),
@@ -50,7 +47,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// order resolve, newer write, flush, unload, refill changes the stamp and
     /// fills nothing; without the flush, memory still holds the newer write or
     /// its tombstone.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn refill_lru<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
@@ -105,7 +101,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// answered without an owner round trip; a checkpoint below the flush
     /// frontier still resolves the index position so the per-key as-of rule is
     /// unchanged. Only the hybrid coordinator calls this.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn get_checkpoint_cached<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
@@ -119,7 +114,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// Promotes one `(keyspace, mutex)` shard for the hybrid's dirty queue.
     /// The hybrid owns the queue and its wakeups; native promotion continues
     /// to use [`Self::promote_dirty_pending`] unchanged.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn promote_pending_shard<L: Loader<Position = P>>(
         &self,
         loader: &L,
@@ -168,7 +162,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// relocation flush reads them (see [`Self::sync_flush_for_relocation`]):
     /// the cell is marked with a pending flush meanwhile, so its levels do not
     /// change, a drop of the cell waits, and writes stay in the overlay.
-    #[cfg(feature = "experimental-distributed")]
     #[cfg_attr(
         not(test),
         allow(
@@ -202,7 +195,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// L0 blob of an unloaded cell; `f` gets its result. `cleanup` runs under
     /// the same row lock as `f`, so a derived cache (the value LRU) is
     /// invalidated without releasing and reacquiring the row.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn update_cell_index_with_cleanup<L, B, D, R>(
         &self,
         context: &KsContext,
@@ -274,7 +266,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// entry and drops any PENDING updates still in it, which the barrier makes
     /// unreachable; for an array cell it clears the entry. Native
     /// `drop_cells_in_range` is unchanged.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn drop_cells_in_range_hybrid(
         &self,
         context: &KsContext,
@@ -311,7 +302,6 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// [`Self::update_flushed_index`] for a loader whose cut needs its byte
     /// cadence and anchor bound supplied by the loader (the hybrid).
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn update_flushed_index_with_loader<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
@@ -332,7 +322,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// its per-cell value-byte counter lives in its own control-region side
     /// data rather than in the frontier. One row lock; a cell that no longer
     /// exists is a no-op (it was dropped concurrently).
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn set_flushed_at(&self, context: &KsContext, cell: &CellId, bytes: u64) {
         let row = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
@@ -342,7 +331,6 @@ impl<P: IndexPosition> LargeTable<P> {
         }
     }
 
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn with_promoted_entry_with_loader<L: Loader<Position = P>, R>(
         &self,
         context: &KsContext,
@@ -361,7 +349,6 @@ impl<P: IndexPosition> LargeTable<P> {
 
 impl<P: IndexPosition> LargeTableEntry<P> {
     /// Sets the byte cadence for this cell.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn set_flushed_at(&mut self, bytes: u64) {
         if P::SEPARATE_CADENCE {
             self.extra.set_flushed_at(bytes);
@@ -369,7 +356,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     }
 
     /// Removes one key from the value LRU and updates the memory gauge.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn drop_cached_value(&mut self, key: &Bytes) {
         let previous = self.value_lru.as_mut().and_then(|value_lru| {
             value_lru
@@ -385,7 +371,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// the result only if it changed or its key space never unloads. The entry
     /// is not `Empty` (the caller treats that as absent), so the edge to
     /// `DirtyLoaded` here never needs a frontier anchor.
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn update_index<R, E>(
         &mut self,
         l0: Option<IndexTable<P>>,
@@ -432,7 +417,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
 impl<P: IndexPosition> CellAsOfView<P> {
     /// The whole view as one table: every level below L0 decoded and merged
     /// under `top`, positions and tombstones preserved.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn into_table(mut self, context: &KsContext) -> IndexTable<P> {
         let mut merged = IndexTable::<P>::default();
         for reader in self.below_l0.drain(..) {

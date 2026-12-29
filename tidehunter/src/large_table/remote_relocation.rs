@@ -4,7 +4,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// Like `lock_cell_waiting_for_flush`, but returns the recorded background
     /// error when a distributed index save failed. Native callers keep the
     /// upstream wait unchanged.
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn lock_cell_waiting_for_flush_checked(
         &self,
         context: &KsContext,
@@ -16,7 +15,6 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// [`Self::lock_cell_waiting_for_flush_with`] that returns the recorded
     /// background error instead of waiting for a flush that cannot complete.
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn lock_cell_waiting_for_flush_checked_with<G>(
         &self,
         context: &KsContext,
@@ -53,7 +51,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// alone. A checkpoint latch at or below a re-point keeps it in memory;
     /// the store that covers the stripe then finds it. Returns the blob
     /// positions the flush removed.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn flush_repointed_cell<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
@@ -127,7 +124,6 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// [`Self::update_relocated_index`] for a loader whose cut needs its byte
     /// cadence and anchor bound supplied by the loader (the hybrid).
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn update_relocated_index_with_loader<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
@@ -146,7 +142,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// stripe, native's `rebuild_control_region_from(stripe_end.max(..))`: a
     /// cell behind `scan_cut` or holding a re-point no blob holds is flushed
     /// whatever its byte age, so that the stored cut can cover the scan.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn flush_and_accumulate_for_relocation<L: Loader<Position = P>>(
         &self,
         loader: &L,
@@ -164,7 +159,6 @@ impl<P: IndexPosition> LargeTable<P> {
     }
 
     /// Whether any cell holds a relocation re-point or drop that no blob holds.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn has_unflushed_repoint(&self) -> bool {
         self.table.iter().any(|ks_table| {
             ks_table.rows.mutexes().iter().any(|mutex| {
@@ -181,7 +175,6 @@ impl<P: IndexPosition> LargeTable<P> {
 impl<P: IndexPosition> PendingRelocationFlush<'_, P> {
     /// [`Self::complete`] for a loader whose cut needs the loader's anchor
     /// bound to promote pending writes (the hybrid).
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn complete_with_loader<L: Loader<Position = P>>(
         mut self,
         loader: &L,
@@ -204,7 +197,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// relocation retires files on must find none; only a flush whose own cut
     /// admits it clears it, since a flush below it keeps the entry in memory
     /// only.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn note_repoint(&mut self, version: P::Cut) {
         let through = self.extra.unflushed_repoint().max(version);
         self.extra.set_unflushed_repoint(through);
@@ -212,7 +204,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
 
     /// A completed flush that leaves the cell clean wrote all of it, also a
     /// re-point at or above its cut: flat entries are written whatever the cut.
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn clear_repoint_mark_if_clean(&mut self) {
         if !self.state.is_dirty() {
             self.extra.set_unflushed_repoint(P::Cut::NONE);

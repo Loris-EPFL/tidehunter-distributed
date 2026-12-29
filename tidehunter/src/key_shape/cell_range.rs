@@ -1,7 +1,6 @@
 use super::*;
 
 /// Rejected endpoint of [`KeySpaceDesc::try_map_key_range_to_cell_range`].
-#[cfg(feature = "experimental-distributed")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CellRangeError {
     /// The keyspace has variable-length index keys.
@@ -18,7 +17,6 @@ impl KeySpaceDesc {
     /// Checked form of [`Self::map_key_range_to_cell_range`] for untrusted
     /// reduced keys: the same reduction and boundary math, without panics.
     /// It does not order the endpoints; the caller rejects a reversed range.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn try_map_key_range_to_cell_range(
         &self,
         from_inclusive: &[u8],

@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(any(test, feature = "experimental-distributed"))]
 #[derive(Default)]
 pub(super) struct MemoryStatsState {
     last_walk: Option<Instant>,
@@ -11,14 +10,12 @@ pub(super) struct MemoryStatsState {
 /// One cold memory-gauge snapshot: the logical index-memory totals and the
 /// process allocator state sampled in the same walk. The allocator state is
 /// `None` when `mallinfo2` is unavailable.
-#[cfg(any(test, feature = "experimental-distributed"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MemorySnapshot {
     pub(crate) stats: MemoryStats,
     pub(crate) allocator: Option<crate::metrics::AllocatorStats>,
 }
 
-#[cfg(any(test, feature = "experimental-distributed"))]
 #[derive(Clone, Copy)]
 pub(super) struct MemoryCellSample {
     flat_bytes: usize,
@@ -37,7 +34,6 @@ pub(super) struct MemoryCellSample {
 /// These are cold snapshot numbers: the periodic reporter walks the cell
 /// rows under their locks and sets the gauges. No data-path operation
 /// updates them.
-#[cfg(any(test, feature = "experimental-distributed"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MemoryStats {
     pub(crate) flat_bytes: u64,
@@ -70,12 +66,10 @@ pub(crate) struct MemoryStats {
     pub(crate) state_bytes: [u64; 5],
 }
 
-#[cfg(any(test, feature = "experimental-distributed"))]
 pub(super) fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-#[cfg(any(test, feature = "experimental-distributed"))]
 pub(super) fn memory_cell_sample<P: IndexPosition>(
     entry: &LargeTableEntry<P>,
     frames: &mut Vec<u32>,
@@ -105,7 +99,6 @@ pub(super) fn memory_cell_sample<P: IndexPosition>(
 /// Copy the raw per-cell counters and raw level frame lengths out of one row
 /// under its lock. Returns `false` when a reusable buffer is full, without
 /// allocating under the lock.
-#[cfg(any(test, feature = "experimental-distributed"))]
 pub(super) fn copy_memory_samples<P: IndexPosition>(
     entries: &Entries<P>,
     out: &mut Vec<MemoryCellSample>,
@@ -129,7 +122,6 @@ pub(super) fn copy_memory_samples<P: IndexPosition>(
     }
 }
 
-#[cfg(any(test, feature = "experimental-distributed"))]
 pub(super) fn sample_blob_bytes(frames: &[u32], sample: &MemoryCellSample) -> u64 {
     let start = sample.blob_frame_start;
     let end = start + sample.blob_frame_count;
@@ -141,7 +133,6 @@ pub(super) fn sample_blob_bytes(frames: &[u32], sample: &MemoryCellSample) -> u6
         .fold(0u64, u64::saturating_add)
 }
 
-#[cfg(any(test, feature = "experimental-distributed"))]
 pub(super) fn accumulate_memory_sample(
     stats: &mut MemoryStats,
     state_bytes: &mut [u64; 5],
@@ -209,7 +200,6 @@ pub(super) fn accumulate_memory_sample(
     }
 }
 
-#[cfg(any(test, feature = "experimental-distributed"))]
 impl MemoryStats {
     pub(super) fn add(&mut self, other: &Self) {
         self.flat_bytes = self.flat_bytes.saturating_add(other.flat_bytes);
@@ -291,7 +281,6 @@ impl MemoryStats {
 impl<P: IndexPosition> LargeTable<P> {
     /// True when the database's metrics handles exist and the memory-gauge
     /// reporter is enabled (`memory_gauge_interval_secs > 0`).
-    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(crate) fn memory_stats_enabled(&self) -> bool {
         self.metrics.memory_stats_enabled() && self.config.memory_gauge_interval_secs > 0
     }
@@ -302,7 +291,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// its periodic scrape. Between walks it returns the last snapshot so the
     /// published gauge names and values stay stable. Disabled metrics or a
     /// zero interval return `None` without walking or calling `mallinfo2`.
-    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(crate) fn report_memory_stats_if_due(&self) -> Option<MemorySnapshot> {
         if !self.memory_stats_enabled() {
             return None;
@@ -330,7 +318,6 @@ impl<P: IndexPosition> LargeTable<P> {
         self.report_memory_stats_with_allocator().0
     }
 
-    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(super) fn report_memory_stats_with_allocator(
         &self,
     ) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
@@ -343,7 +330,6 @@ impl<P: IndexPosition> LargeTable<P> {
         (stats, allocator)
     }
 
-    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(super) fn run_memory_stats_walk(&self, state: &mut MemoryStatsState) -> MemorySnapshot {
         let started = Instant::now();
         let (stats, allocator) = self.report_memory_stats_with_allocator();
@@ -354,7 +340,6 @@ impl<P: IndexPosition> LargeTable<P> {
         snapshot
     }
 
-    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(super) fn collect_memory_stats(
         &self,
     ) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
@@ -480,7 +465,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// The value-byte cadence this cell compares with the snapshot thresholds.
     /// Native uses the cut's own byte position, exactly as upstream compared
     /// `last_processed`; a version-carrying position uses its stored counter.
-    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(super) fn value_cache_bytes(&self) -> usize {
         if P::SEPARATE_CADENCE {
             self.extra.value_cache_bytes()
