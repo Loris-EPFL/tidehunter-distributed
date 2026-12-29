@@ -46,10 +46,6 @@ hex-literal = "1.0.0"
 parking_lot = {workspace = true, features = ["arc_lock"]}
 hex = "0.4.3"
 criterion = { version = "0.5", features = ["html_reports"] }
-# Benchmark JSONL uses the same vetted version without adding a native runtime edge.
-serde_json = "1.0.140"
-# Fixed-size benchmark runtime multiplexes logical callers; same locked Tokio.
-tokio = { version = "1.36.0", features = ["rt-multi-thread", "sync", "time"] }
 
 [features]
 # Always includes the leased live NVMe-oF route. It runs on Linux only: remote
@@ -77,15 +73,6 @@ required-features = ["test-utils"]
 name = "index_insert_benchmarks"
 harness = false
 required-features = ["test-utils"]
-
-[[bench]]
-name = "hybrid_position_benchmarks"
-harness = false
-required-features = ["test-utils", "experimental-distributed"]
-
-[[bench]]
-name = "admission_options"
-harness = false
 
 [lints.clippy]
 len_without_is_empty = "allow"
