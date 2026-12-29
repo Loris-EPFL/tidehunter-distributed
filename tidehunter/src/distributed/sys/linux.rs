@@ -11,18 +11,6 @@ use std::time::Duration;
 #[path = "tests/ring.rs"]
 mod tests;
 
-/// Whether the kernel reports `IORING_FEAT_EXT_ARG`.
-///
-/// This is a kernel property, not a ring option, so one probe serves every
-/// ring, and it records what the kernel reports instead of a version test.
-static TIMED_WAIT_SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    IoUring::new(2).is_ok_and(|ring| ring.params().is_feature_ext_arg())
-});
-
-pub(crate) fn timed_wait_supported() -> bool {
-    *TIMED_WAIT_SUPPORTED
-}
-
 /// `None`: Linux runs the leased live NVMe-oF route.
 pub(crate) fn route_unavailable() -> Option<String> {
     None

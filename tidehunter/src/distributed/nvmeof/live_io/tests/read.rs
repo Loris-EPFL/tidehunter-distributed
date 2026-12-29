@@ -80,7 +80,6 @@ fn local_file_exact_write_and_ordered_ranged_reads() {
     assert_eq!(io.stats().completions, 2);
 
     assert_eq!(io.stats().merged_members, 2);
-    assert_eq!(io.stats().read_sqes_saved, 2);
     assert!(io.shutdown().is_empty());
 }
 

@@ -21,7 +21,9 @@ impl LiveIo {
                 self.ring.submit_and_wait_n_timeout(wait_nr, timeout)
             }
         };
-        self.enter_returned = Some(self.account_submissions(pending, started));
+        let returned = Instant::now();
+        self.account_submissions(pending, started);
+        self.enter_returned = Some(returned);
         self.settle_wait(result)
     }
 
@@ -97,18 +99,11 @@ impl LiveIo {
         Ok(())
     }
 
-    /// Returns the clock it read after the enter.
-    fn account_submissions(&mut self, pending: usize, started: Instant) -> Instant {
-        // One enter per call: both callers issue exactly one ring enter.
-        self.stats.enters += 1;
+    fn account_submissions(&mut self, pending: usize, started: Instant) {
         // Even ETIME/EINTR may follow consumed SQEs. With no SQPOLL and one
         // queue owner, the SQ head gives the exact number consumed by this enter.
         let submitted = pending - self.ring.queued();
-        // Stop the submission clock before the per-token bookkeeping: this
-        // interval is the enter syscall, not the work done after it.
-        let returned = Instant::now();
-        let elapsed = returned.duration_since(started);
-        let mut requests = 0usize;
+        let mut requests = 0u64;
         for _ in 0..submitted {
             let Some(token) = self.queued.pop_front() else {
                 eprintln!("live io: submitted SQE has no queued token");
@@ -126,25 +121,15 @@ impl LiveIo {
                 eprintln!("live io: queued token {token} has no operation");
                 std::process::abort()
             };
-            self.stats.queue_ns += started.duration_since(op.queued).as_nanos();
             op.submitted = Some(started);
             self.hooks.sqe_submitted(op.write);
         }
-        self.stats.submit_ns += elapsed.as_nanos();
-        if requests != 0 {
-            // An inline flight's I/O stage starts when the enter that posts it
-            // starts, so a merged submit-and-wait enter stays inside the stage.
-            self.last_submit_at = Some(started);
-        }
-        // Wake-poll entries are not data submissions: keep the per-frame
-        // submission counters on the request SQEs only.
-        self.stats.submissions += requests as u64;
-        self.stats.submit_calls += u64::from(requests != 0);
-        returned
+        // Wake-poll entries are not data submissions.
+        self.stats.note_enter(requests);
     }
 
     fn mark_submission_error(&mut self, error: &io::Error) {
-        self.stats.errors += 1;
+        self.stats.note_error();
         self.fatal_at.get_or_insert_with(Instant::now);
         self.submit_failure
             .get_or_insert_with(|| (error.kind(), error.to_string()));

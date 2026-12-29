@@ -4,7 +4,7 @@
 //! retire.
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
-use crate::distributed::sys::{self, Ring, Sqe, timed_wait_supported};
+use crate::distributed::sys::{self, Ring, Sqe};
 use minibytes::Bytes;
 use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};
@@ -151,7 +151,6 @@ struct Operation {
     /// The buffer was an owned DMA write loan, so it returns to the write pool
     /// and not to the queue's block pool.
     owned: bool,
-    queued: Instant,
     submitted: Option<Instant>,
     /// What a resubmission after `EIO` needs.
     retry: Retry,
@@ -271,11 +270,6 @@ pub struct LiveIo {
     submit_failure: Option<(io::ErrorKind, String)>,
     stats: LiveIoStats,
     used_bytes: usize,
-    /// Instant at which the latest enter that consumed at least one SQE
-    /// started. The inline read leader takes it to stamp the flights that
-    /// enter posted, so their I/O stage starts at the submit syscall even when
-    /// the submission was merged into the leader's waiting enter.
-    last_submit_at: Option<Instant>,
     /// When the latest [`Self::submit_and_wait_reads`] enter returned, until
     /// [`Self::progress_after_enter`] takes it.
     enter_returned: Option<Instant>,

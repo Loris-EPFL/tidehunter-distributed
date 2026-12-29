@@ -82,12 +82,8 @@ impl LiveIo {
             shutdown_at: None,
             fatal_at: None,
             submit_failure: None,
-            stats: LiveIoStats {
-                ring_ext_arg: timed_wait_supported(),
-                ..LiveIoStats::default()
-            },
+            stats: LiveIoStats::default(),
             used_bytes: 0,
-            last_submit_at: None,
             enter_returned: None,
             wake_fd: None,
             wake_poll_enabled: false,
@@ -108,7 +104,6 @@ impl LiveIo {
         let fd = namespace.file.as_raw_fd();
         if self.ring.register_files(&[fd]).is_ok() {
             self.own_registered = true;
-            self.stats.file_ring_registered = true;
         }
     }
 

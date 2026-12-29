@@ -267,7 +267,6 @@ impl LiveIo {
         read: PlannedRead,
         data: &mut Option<WriteData<'_>>,
         token: u64,
-        now: Instant,
     ) -> Result<(Sqe, u64), LiveIoError> {
         let PlannedRead {
             direct_fd,
@@ -319,7 +318,6 @@ impl LiveIo {
                 buffer,
                 write,
                 owned: matches!(data, Some(WriteData::Owned(_))),
-                queued: now,
                 submitted: None,
                 retry: Retry {
                     target,
@@ -349,12 +347,11 @@ impl LiveIo {
             .checked_add(ranges.len() as u64)
             .ok_or(LiveIoError::Invalid("token exhausted"))?;
         let members: usize = ranges.iter().map(|read| read.members.len()).sum();
-        let read_bytes: u64 = ranges.iter().map(|read| read.len as u64).sum();
         let operations = ranges.len();
         // Scalar reads and writes keep all transient SQE metadata inline.
         let mut entries = SmallVec::<[(Sqe, u64); 1]>::with_capacity(ranges.len());
         for (token, read) in (self.next_token..end).zip(ranges) {
-            match self.stage(id, read, &mut data, token, now) {
+            match self.stage(id, read, &mut data, token) {
                 Ok(entry) => entries.push(entry),
                 Err(error) => {
                     self.unstage(&entries);
@@ -394,17 +391,8 @@ impl LiveIo {
         self.used_bytes += charge;
         self.queued.extend(self.next_token..end);
         self.next_token = end;
-        if write {
-            self.stats.write_requests += 1;
-            self.stats.write_operations += operations as u64;
-            self.stats.requested_write_bytes += read_bytes;
-        } else {
-            self.stats.read_requests += 1;
-            self.stats.read_operations += operations as u64;
-            self.stats.requested_read_bytes += read_bytes;
-            self.stats.merged_members += (members - operations) as u64;
-            self.stats.read_sqes_saved += (members - operations) as u64;
-        }
+        self.stats
+            .note_request(write, operations as u64, members as u64);
         Ok(LiveSubmitOutcome::Submitted)
     }
 }

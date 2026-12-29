@@ -43,7 +43,6 @@ fn merged_reads_preserve_order_duplicates_touching_and_gaps() {
         12288
     );
     assert_eq!(after.merged_members - before.merged_members, 3);
-    assert_eq!(after.read_sqes_saved - before.read_sqes_saved, 3);
     assert_eq!(after.copy_bytes_avoided - before.copy_bytes_avoided, 38);
     assert_eq!(io.credit(), io.capacity());
     assert_eq!(io.allocated_bytes, 0);
@@ -82,7 +81,7 @@ fn thirty_three_same_block_members_split_at_thirty_two() {
         assert_eq!(&record[..], &data[index * 7..index * 7 + 3]);
     }
     assert_eq!(io.stats().read_operations, 2);
-    assert_eq!(io.stats().read_sqes_saved, 31);
+    assert_eq!(io.stats().merged_members, 31);
     assert_eq!(io.used_bytes, 0);
 }
 
@@ -277,7 +276,6 @@ fn terminal_write_result_override_is_one_shot_and_keeps_unknown_outcomes() {
     assert_eq!(io.stats().errors, 2);
     assert_eq!(io.stats().failed_write_ops, 1);
     assert_eq!(io.stats().short_write_ops, 1);
-    assert_eq!(io.stats().short_write_bytes, 2048);
     assert_eq!(io.stats().completed_write_ops, 1);
     assert_eq!(io.stats().completions, 3);
 }
