@@ -3,6 +3,7 @@
 //! archive retirement requests.
 
 use super::*;
+use crate::distributed::tcp::live_wire::LiveArchiveReady;
 
 /// One archive namespace resolved from the immutable open snapshot.
 #[derive(Clone, Debug)]
@@ -239,6 +240,20 @@ impl Client {
         let Response::LiveArchiveReady(ready) = response else {
             return self.wrong_variant("OpenLiveArchive", &response, "LiveArchiveReady");
         };
+        let shards = self.check_archive_ready(epoch, plan, &ready)?;
+        let archive = self.page_archive_map(epoch, &ready, shards)?;
+        self.live_archive = Some(Arc::new(archive));
+        Ok(())
+    }
+
+    /// The shards of the barrier's answer, checked against the plan and the
+    /// archive naming.
+    fn check_archive_ready(
+        &mut self,
+        epoch: u64,
+        plan: crate::distributed::tcp::live_archive::ArchiveOpenPlan,
+        ready: &LiveArchiveReady,
+    ) -> Result<BTreeMap<u32, LiveArchiveShard>, TcpError> {
         if ready.epoch != epoch || ready.map_revision == 0 {
             return self.wrong_response(
                 "OpenLiveArchive",
@@ -276,6 +291,19 @@ impl Client {
                 ),
             );
         }
+        Ok(shards)
+    }
+
+    /// The map of the barrier's snapshot, read page by page and checked entry
+    /// by entry.
+    fn page_archive_map(
+        &mut self,
+        epoch: u64,
+        ready: &LiveArchiveReady,
+        shards: BTreeMap<u32, LiveArchiveShard>,
+    ) -> Result<ClientLiveArchive, TcpError> {
+        let database = self.expected.inventory.database;
+        let partition = self.expected.partition;
         let mut entries = BTreeMap::new();
         let mut after = None;
         let mut pages = 0usize;
@@ -393,14 +421,13 @@ impl Client {
                 ),
             );
         }
-        self.live_archive = Some(Arc::new(ClientLiveArchive {
+        Ok(ClientLiveArchive {
             epoch,
             map_revision: ready.map_revision,
             shards,
             entries,
             #[cfg(test)]
             pages,
-        }));
-        Ok(())
+        })
     }
 }

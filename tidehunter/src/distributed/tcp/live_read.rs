@@ -249,8 +249,8 @@ impl LiveReadCache {
         self.authority()
     }
 
-    pub(crate) fn release_pins(&mut self, client: &mut Client) -> Result<(), TcpError> {
-        self.owner_pins.release_unreferenced(client)
+    pub(crate) fn release_pins(&mut self, client: &mut Client) {
+        self.owner_pins.release_unreferenced(client);
     }
 
     fn fail_grant(&mut self, index: usize) {

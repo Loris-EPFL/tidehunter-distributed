@@ -293,9 +293,7 @@ impl ReadService {
             if let Some(pool) = pin_client.read_context().2 {
                 *state.live_pool.lock() = Some(pool);
             }
-            let owner_pins = Arc::new(
-                OwnerPins::new(OWNER_PIN_CAPACITY, Some(pin_client)).map_err(transport_error)?,
-            );
+            let owner_pins = Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, Some(pin_client)));
             let control_client = clients.next().expect("sized client list");
             recovery_stats.add_connection(control_client.connect_profile());
             startups.push(direct::OwnerStartup {
