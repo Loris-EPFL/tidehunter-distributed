@@ -18,13 +18,8 @@ use tidehunter_sync_core::admission::{ByteGate, RingPools};
 mod admission;
 mod diagnostics;
 mod direct;
-mod read_trace;
 use self::diagnostics::ReadDiagnostics;
 pub(crate) use self::diagnostics::deadline_error;
-pub use diagnostics::ReadProfileMonitor;
-use read_trace::ReadTrace;
-pub use read_trace::ReadTraceSnapshot;
-pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
 /// Builder of the deterministic position hash used by the direct grant
 /// snapshots, page deduplication, the read rings' maps, publication lookups and
@@ -202,7 +197,7 @@ impl ReadBatch {
     pub(crate) fn read_direct(&mut self, service: &ReadService) -> Result<(), LocalDbError> {
         let waves = self.members.chunks(MAX_REQUEST_MEMBERS);
         for (members, slots) in waves.zip(self.slots.chunks(MAX_REQUEST_MEMBERS)) {
-            let frames = service.read_members_before(members, self.deadline, None)?;
+            let frames = service.read_members_before(members, self.deadline)?;
             if frames.len() != slots.len() {
                 return Err(LocalDbError::new("remote read count mismatch"));
             }
@@ -235,8 +230,6 @@ struct State {
     /// Remote member requests started, one per direct read call.
     live_read_submissions: ShardedCounter,
     diagnostics: ReadDiagnostics,
-    owner_diagnostics: Box<[(u32, ReadDiagnostics)]>,
-    trace: Arc<ReadTrace>,
 }
 
 impl State {
@@ -298,11 +291,6 @@ impl ReadService {
 }
 
 impl ReadService {
-    /// True while the finite read profile still selects reads.
-    pub(crate) fn profile_timing(&self) -> bool {
-        self.state.diagnostics.timing()
-    }
-
     /// Count a relocation pass deferred by a filter read.
     pub(crate) fn note_relocation_deferral(&self) {
         self.state
@@ -352,13 +340,6 @@ impl ReadService {
             direct_pool: Mutex::new(None),
             live_read_submissions: ShardedCounter::new(),
             diagnostics: ReadDiagnostics::default(),
-            owner_diagnostics: config
-                .endpoints
-                .iter()
-                .map(|endpoint| (endpoint.partition, ReadDiagnostics::default()))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            trace: Arc::new(ReadTrace::default()),
         });
         let mut clients = clients.into_iter();
         let mut startups = Vec::with_capacity(owners);
@@ -404,13 +385,9 @@ impl ReadService {
         node: usize,
         position: &PhysicalValueAddress,
         deadline: Instant,
-        trace: Option<&ReadTraceChild>,
     ) -> Result<Frames, LocalDbError> {
-        let result =
-            self.direct
-                .read_members(&[(node, *position)], deadline, trace, self.max_bytes());
-        self.state.diagnostics.record_read(&result);
-        result
+        self.direct
+            .read_members(&[(node, *position)], deadline, self.max_bytes())
     }
 
     /// Read several members of one page on private rings owned by this calling
@@ -420,11 +397,10 @@ impl ReadService {
         &self,
         members: &[(usize, PhysicalValueAddress)],
         deadline: Instant,
-        trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, LocalDbError> {
         match self
             .direct
-            .read_members(members, deadline, trace, self.max_bytes())
+            .read_members(members, deadline, self.max_bytes())
         {
             Err(error) if error.message() == SPLIT && members.len() > 1 => {
                 // Split at the first owner boundary so one owner's batch stays
@@ -433,14 +409,11 @@ impl ReadService {
                     .iter()
                     .position(|(node, _)| *node != members[0].0)
                     .unwrap_or(members.len() / 2);
-                let mut frames = self.read_members_before(&members[..split], deadline, trace)?;
-                frames.extend(self.read_members_before(&members[split..], deadline, trace)?);
+                let mut frames = self.read_members_before(&members[..split], deadline)?;
+                frames.extend(self.read_members_before(&members[split..], deadline)?);
                 Ok(frames)
             }
-            result => {
-                self.state.diagnostics.record_read(&result);
-                result.map(Frames::into_vec)
-            }
+            result => result.map(Frames::into_vec),
         }
     }
 
@@ -531,14 +504,6 @@ impl ReadService {
 
     pub(super) fn poison(&self) {
         self.state.poison();
-    }
-
-    pub(in crate::distributed::remote_db) fn begin_trace(
-        &self,
-        caller_id: u64,
-        members: usize,
-    ) -> Option<ReadTraceCallGuard> {
-        self.state.trace.begin(caller_id, members)
     }
 
     /// Retire the victim file slots of one generation from every owner cache:

@@ -94,8 +94,6 @@ use fencing_generations::GenerationState;
 #[cfg(test)]
 mod checkpoint_read;
 pub(crate) mod pending_read;
-pub(crate) use pending_read::ReadTraceChild;
-pub use pending_read::ReadTraceSnapshot;
 pub(crate) mod write_core;
 use write_core::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
 use write_core::owner_queue::OwnerQueue;
@@ -106,7 +104,6 @@ use write_core::transport_budget::{
 use write_core::worker_group::{GroupDrain, WorkerPolicy, take_ready_group};
 pub(crate) mod read_cache;
 mod transports;
-pub use pending_read::ReadProfileMonitor;
 use pending_read::{PositionHashBuilder, ReadService};
 pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use read_cache::{ReadCache, ReadCachePolicy};
@@ -2749,11 +2746,6 @@ impl RemoteDatabase {
         refill: bool,
     ) -> Result<Option<Bytes>, LocalDbError> {
         self.ensure_healthy()?;
-        // Relaxed: diagnostic time only, never publication authority. The
-        // finite read-profile gate keeps an unarmed or spent sample at one
-        // relaxed load, with no clock and no shared read-modify-write.
-        let timing = self.reader.profile_timing();
-        let resolve_started = timing.then(Instant::now);
         let reduced = self.core.table.ks_desc(ks).reduce_key(key);
         let mut stamp = LevelStamp::new();
         let resolved = self.core.table.resolve_value_stamped(
@@ -2762,21 +2754,10 @@ impl RemoteDatabase {
             cut,
             refill.then_some(&mut stamp),
         )?;
-        if let Some(started) = resolve_started {
-            self.core
-                .read_resolve_ns
-                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-        }
         let Some(resolved) = resolved else {
             return Ok(None);
         };
-        let fetch_started = timing.then(Instant::now);
         let value = self.read_value(ks, key, reduced, cut, resolved, refill.then_some(&stamp));
-        if let Some(started) = fetch_started {
-            self.core
-                .value_read_ns
-                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-        }
         self.ensure_healthy()?;
         value
     }
@@ -2792,15 +2773,8 @@ impl RemoteDatabase {
         cut: BatchVersion,
     ) -> Result<bool, LocalDbError> {
         self.ensure_healthy()?;
-        // Relaxed: diagnostic time only, and only while the read profile is armed.
-        let started = self.reader.profile_timing().then(Instant::now);
         let reduced = self.core.table.ks_desc(ks).reduce_key(key);
         let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
-        if let Some(started) = started {
-            self.core
-                .read_resolve_ns
-                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-        }
         let Some(resolved) = resolved else {
             return Ok(false);
         };
@@ -2845,10 +2819,9 @@ impl RemoteDatabase {
         ks: KeySpace,
         keys: &[K],
         cut: BatchVersion,
-        trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, cut, trace, refill)
+        self.get_many_with(ks, keys, cut, refill)
     }
 
     /// The batch read of the Sui adapter at the live cut: the keys are resolved
@@ -2863,9 +2836,8 @@ impl RemoteDatabase {
         &self,
         ks: KeySpace,
         keys: &[K],
-        trace: Option<&pending_read::ReadTraceCallGuard>,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true)
+        self.get_many_with(ks, keys, self.core.table.live_cut(), true)
     }
 
     /// Both batch reads. A failed owner page is re-read through the scalar path
@@ -2877,14 +2849,10 @@ impl RemoteDatabase {
         ks: KeySpace,
         keys: &[K],
         cut: BatchVersion,
-        trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
         /// Rows one `ValueReader::read_many` call may hold.
         const PAGE_KEYS: usize = 256;
-        if let Some(trace) = trace {
-            trace.event("index_resolution_started");
-        }
         self.ensure_healthy()?;
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -2892,9 +2860,6 @@ impl RemoteDatabase {
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
         let mut results = Vec::with_capacity(keys.len());
-        // Relaxed: page diagnostic time only, and only while the read profile is
-        // armed; one relaxed load per page otherwise.
-        let timing = self.reader.profile_timing();
         // Owners whose read deadline passed in this call: they are not waited
         // for again, so one dead owner costs one timeout per call.
         let mut late: Vec<usize> = Vec::new();
@@ -2910,7 +2875,6 @@ impl RemoteDatabase {
             )
         };
         for page in keys.chunks(PAGE_KEYS) {
-            let resolve_started = timing.then(Instant::now);
             // Allocated on the first position of the page: a page answered
             // entirely from resident values and empty cells touches no owner,
             // and pre-sizing these two vectors would allocate for nothing.
@@ -2975,11 +2939,6 @@ impl RemoteDatabase {
                     Err(error) => results.push(Err(error)),
                 }
             }
-            if let Some(started) = resolve_started {
-                self.core
-                    .read_resolve_ns
-                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
-            }
             let waits_on_late = |position: VersionPosition| {
                 self.reader
                     .owner_to_fetch(ks, position, descriptor.need_check_index_key())
@@ -3003,10 +2962,6 @@ impl RemoteDatabase {
             if rows.is_empty() {
                 continue;
             }
-            if let Some(trace) = trace {
-                trace.event("value_fetch_started");
-            }
-            let fetch_started = timing.then(Instant::now);
             // The page is one group. A deadline replaces it with smaller ones
             // (`after_deadline`); only then `split` allocates.
             let mut next = Some(PageRows {
@@ -3071,11 +3026,6 @@ impl RemoteDatabase {
                         }
                     }
                 }
-            }
-            if let Some(started) = fetch_started {
-                self.core
-                    .value_read_ns
-                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
             }
         }
         self.ensure_healthy()?;

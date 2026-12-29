@@ -107,21 +107,6 @@ impl Stage {
         &self,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        self.run_sampled(true, f)
-    }
-    /// Run `f` under a stage timer only while `sampled` holds.
-    ///
-    /// A disarmed sample costs one caller-side load: no clock, no counter and
-    /// no `Drop`. `run_if` kept the call and error counts, which is what made
-    /// the read profile keep recording after its sample was spent.
-    fn run_sampled<T, E>(
-        &self,
-        sampled: bool,
-        f: impl FnOnce() -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        if !sampled {
-            return f();
-        }
         let mut timer = self.start();
         let result = f();
         timer.failed = result.is_err();
@@ -461,10 +446,7 @@ struct Remote {
     relocator: relocation::RemoteRelocator,
     /// Shared only with the relocation worker, which `relocator` joins.
     db: Arc<ConcurrentRemoteDatabase>,
-    scalar_read: Stage,
-    bulk_read: Stage,
     write_commit: Stage,
-    profile: super::remote_db::ReadProfileMonitor,
     /// Entries skipped by held-checkpoint iterators after a bounded re-resolve
     /// (see `iter`), reported as `iterator_latched_skips`: a rise means a latch
     /// may have failed to keep a row. Tombstones are not counted.
@@ -660,45 +642,27 @@ impl EngineOpMetrics {
     }
 }
 
-/// The remote batch read of the Sui adapter: one trace, one batched owner
-/// fetch. Shared by `multi_get` and `multi_exists`, so only the Sui entry
-/// point records the engine op metric and the internal use is not counted
-/// twice.
+/// The remote batch read of the Sui adapter: one batched owner fetch. The
+/// caller records the engine op metric.
 fn remote_multi_get<K: AsRef<[u8]>>(
     remote: &Remote,
     ks: KeySpace,
     keys: &[K],
-    caller_id: Option<u64>,
 ) -> Vec<Result<Option<Bytes>>> {
     // An empty page has nothing to resolve and no owner to contact: answer it
-    // before the trace, the stage timer and the output vector exist.
+    // before the output vector exists.
     if keys.is_empty() {
         return Vec::new();
     }
-    let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
     // One call for any key count: the table pages internally at the value
     // reader's bounded window, so no separate large-read path exists.
-    let values = remote
-        .bulk_read
-        .run_sampled(remote.db.read_profile_timing(), || {
-            if let Some(trace) = trace.as_ref() {
-                remote.db.traced_get_many(ks, keys, Some(trace))
-            } else {
-                remote.db.get_many(ks, keys)
-            }
-        });
-    let output: Vec<_> = match values {
+    match remote.db.get_many(ks, keys) {
         Ok(values) => values
             .into_iter()
             .map(|value| value.map_err(remote_error))
             .collect(),
         Err(e) => keys.iter().map(|_| Err(remote_error_copy(&e))).collect(),
-    };
-    if let Some(trace) = trace {
-        trace.event("api_finished");
-        trace.finish(output.iter().all(Result::is_ok));
     }
-    output
 }
 
 /// Presence page of the Sui adapter without the value-cache refill of
@@ -711,12 +675,7 @@ fn remote_contains_many<K: AsRef<[u8]>>(
     if keys.is_empty() {
         return Vec::new();
     }
-    let values = remote
-        .bulk_read
-        .run_sampled(remote.db.read_profile_timing(), || {
-            remote.db.contains_many(ks, keys)
-        });
-    match values {
+    match remote.db.contains_many(ks, keys) {
         Ok(values) => values
             .into_iter()
             .map(|value| value.map_err(remote_error))
@@ -903,7 +862,6 @@ impl Db {
         let exposed = db.exposed_keyspaces().clone();
         db.configure_sui_read_cache();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
-        let profile = db.read_profile_monitor();
         let relocator =
             relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(DbError::from)?;
         // The retained-generation table is at or above 75 % of its bound: ask
@@ -924,10 +882,7 @@ impl Db {
             Backend::Remote(Remote {
                 relocator,
                 db,
-                scalar_read: Stage::default(),
-                bulk_read: Stage::default(),
                 write_commit: Stage::default(),
-                profile,
                 latched_skips: Arc::new(AtomicU64::new(0)),
                 iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),
             }),
@@ -1106,26 +1061,6 @@ impl Db {
         export.map_err(remote_error)
     }
 
-    /// Set before serving; zero disables extra actor/protocol diagnostic clocks.
-    pub fn set_read_profile_limit(&self, limit: u64) {
-        if let Backend::Remote(remote) = &self.backend {
-            remote.db.set_read_profile_limit(limit);
-        }
-    }
-    /// Snapshot best-effort caller-local traces; aggregate samples remain independent.
-    pub fn read_trace_snapshot(&self) -> Option<super::remote_db::ReadTraceSnapshot> {
-        match &self.backend {
-            Backend::Remote(remote) => Some(remote.db.read_trace_snapshot()),
-            Backend::Native(_) => None,
-        }
-    }
-    /// Snapshot sampled owner spans by configured partition without network I/O.
-    /// Native backends have no remote owner partitions.
-    pub fn visit_read_profile_partitions(&self, mut set: impl FnMut(u32, &'static str, u64)) {
-        if let Backend::Remote(remote) = &self.backend {
-            remote.profile.visit_partitions(&mut set);
-        }
-    }
     /// Drain admitted remote writes and finalize finite per-connection profile
     /// samples before a local metrics snapshot is collected.
     pub fn finish_write_profile(&self) -> Result<()> {
@@ -1226,18 +1161,7 @@ impl Db {
             "remote_timing_available",
             u64::from(self.native().is_none()),
         );
-        set("read_profile_enabled", 0);
-        set("read_profile_server_available", 0);
-        set("read_profile_transport_progress_available", 0);
-        set("scalar_read_ns_available", 0);
-        set("bulk_read_ns_available", 0);
-        set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
-            let read_timing_available = u64::from(remote.db.read_profile_enabled());
-            set("scalar_read_ns_available", read_timing_available);
-            set("bulk_read_ns_available", read_timing_available);
-            set("read_index_ns_available", read_timing_available);
-            visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
                 remote.write_commit.ns.load(Ordering::Relaxed),
@@ -1255,7 +1179,7 @@ impl Db {
                 "write_commit_errors",
                 remote.write_commit.errors.load(Ordering::Relaxed),
             );
-            remote.profile.visit(&mut set);
+            remote.db.visit_read_counters(&mut set);
             set(
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
@@ -1409,18 +1333,7 @@ impl Db {
             "remote_timing_available",
             u64::from(self.native().is_none()),
         );
-        set("read_profile_enabled", 0);
-        set("read_profile_server_available", 0);
-        set("read_profile_transport_progress_available", 0);
-        set("scalar_read_ns_available", 0);
-        set("bulk_read_ns_available", 0);
-        set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
-            let read_timing_available = u64::from(remote.db.read_profile_enabled());
-            set("scalar_read_ns_available", read_timing_available);
-            set("bulk_read_ns_available", read_timing_available);
-            set("read_index_ns_available", read_timing_available);
-            visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
                 remote.write_commit.ns.load(Ordering::Relaxed),
@@ -1438,7 +1351,7 @@ impl Db {
                 "write_commit_errors",
                 remote.write_commit.errors.load(Ordering::Relaxed),
             );
-            remote.profile.visit(&mut set);
+            remote.db.visit_read_counters(&mut set);
             set(
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
@@ -1609,39 +1522,9 @@ impl Db {
                     .engine_ops
                     .as_ref()
                     .map(|metrics| metrics.get_timer(ks));
-                self.remote_get(remote, ks, key)
-            }
-        }
-    }
-    pub fn traced_get(&self, ks: KeySpace, key: &[u8], caller_id: u64) -> Result<Option<Bytes>> {
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.read_keys.fetch_add(1, Ordering::Relaxed);
-        match &self.backend {
-            Backend::Native(db) => db.get(ks, key),
-            Backend::Remote(remote) => {
-                let _timer = self
-                    .engine_ops
-                    .as_ref()
-                    .map(|metrics| metrics.get_timer(ks));
-                remote
-                    .scalar_read
-                    .run_sampled(remote.db.read_profile_timing(), || {
-                        remote
-                            .db
-                            .traced_get(ks, key, caller_id)
-                            .map_err(remote_error)
-                    })
-            }
-        }
-    }
-    /// The remote scalar read, without the engine op metric: `traced_get`
-    /// records its op metric once.
-    fn remote_get(&self, remote: &Remote, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
-        remote
-            .scalar_read
-            .run_sampled(remote.db.read_profile_timing(), || {
                 remote.db.get(ks, key).map_err(remote_error)
-            })
+            }
+        }
     }
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
         match &self.backend {
@@ -1650,7 +1533,7 @@ impl Db {
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
                 db.exists(ks, key)
             }
-            Backend::Remote(remote) if !self.shape.ks(ks).need_check_index_key() => {
+            Backend::Remote(remote) => {
                 let _timer = self
                     .engine_ops
                     .as_ref()
@@ -1659,43 +1542,12 @@ impl Db {
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
                 remote.db.contains(ks, key).map_err(remote_error)
             }
-            Backend::Remote(remote) => {
-                let _timer = self
-                    .engine_ops
-                    .as_ref()
-                    .map(|metrics| metrics.exists_timer(ks));
-                self.read_calls.fetch_add(1, Ordering::Relaxed);
-                self.read_keys.fetch_add(1, Ordering::Relaxed);
-                remote
-                    .scalar_read
-                    .run_sampled(remote.db.read_profile_timing(), || {
-                        remote.db.contains(ks, key).map_err(remote_error)
-                    })
-            }
         }
     }
     pub fn multi_get<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
         keys: &[K],
-    ) -> Vec<Result<Option<Bytes>>> {
-        self.multi_get_inner(ks, keys, None)
-    }
-
-    pub fn traced_multi_get<K: AsRef<[u8]>>(
-        &self,
-        ks: KeySpace,
-        keys: &[K],
-        caller_id: u64,
-    ) -> Vec<Result<Option<Bytes>>> {
-        self.multi_get_inner(ks, keys, Some(caller_id))
-    }
-
-    fn multi_get_inner<K: AsRef<[u8]>>(
-        &self,
-        ks: KeySpace,
-        keys: &[K],
-        caller_id: Option<u64>,
     ) -> Vec<Result<Option<Bytes>>> {
         // Sui issues empty `multi_get` pages during catch-up. They are not a
         // read: skip the counters and the vector of results.
@@ -1712,7 +1564,7 @@ impl Db {
             Backend::Remote(remote) => remote,
         };
         let began = Instant::now();
-        let output = remote_multi_get(remote, ks, keys, caller_id);
+        let output = remote_multi_get(remote, ks, keys);
         if let Some(metrics) = &self.engine_ops {
             metrics.observe_gets(ks, keys.len(), began.elapsed().as_micros());
         }

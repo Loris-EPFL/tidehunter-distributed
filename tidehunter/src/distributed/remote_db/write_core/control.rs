@@ -1,5 +1,5 @@
 use super::super::{
-    AuthorityWriteStats, LocalDbError, LocalDbStats, PipelineStats, WriteProfileSnapshot,
+    AuthorityWriteStats, LocalDbError, PipelineStats, WriteProfileSnapshot,
     failure_context, receive,
 };
 use super::completion::DrainStop;
@@ -295,14 +295,6 @@ impl WriteCore {
             .map_or(0, |cut| cut.owner_nudges(owner))
     }
 
-    pub(in crate::distributed::remote_db) fn database_stats(&self) -> LocalDbStats {
-        let mut stats = self.stats.database();
-        // Relaxed counters carry diagnostic time only, not publication authority.
-        stats.read_resolve_ns += self.read_resolve_ns.load(Ordering::Relaxed);
-        stats.value_read_ns += self.value_read_ns.load(Ordering::Relaxed);
-        stats.read_resolve_ns_available = stats.read_resolve_ns != 0;
-        stats
-    }
 
     pub(in crate::distributed::remote_db) fn authority_write_stats(&self) -> AuthorityWriteStats {
         self.stats.write()

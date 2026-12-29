@@ -331,7 +331,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// this lock. It holds only the owner sessions of the retries of left files.
     pub(in crate::distributed::remote_db) retirement: Mutex<OwnerConnections>,
     pub stats: CoreCounters,
-    pub read_resolve_ns: AtomicU64,
     /// Files below an adopted start that the last retirement left; while it is
     /// not zero, the snapshot cadence, close and open retire again. Starts at
     /// one: an earlier run may have left files. Relaxed: a count, the
@@ -364,7 +363,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// Non-zero for long means a reader holds old files and a generation stays
     /// untrimmed. Diagnostic only: relaxed, nothing is ordered against it.
     pub(crate) retirement_busy_replies: AtomicU64,
-    pub value_read_ns: AtomicU64,
     /// Stops new batches before an owner stream reaches its limits.
     pub room: super::stream_room::StreamRoom,
     pub admission: Arc<concurrent::Admission>,
@@ -456,7 +454,6 @@ impl WriteCore {
             retirement: Default::default(),
             stats: CoreCounters::new(open.recovery),
             admission,
-            read_resolve_ns: AtomicU64::new(0),
             retirement_left: AtomicU64::new(1),
             retirement_warned: AtomicBool::new(false),
             store_deferrals: AtomicU64::new(0),
@@ -464,7 +461,6 @@ impl WriteCore {
             relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),
-            value_read_ns: AtomicU64::new(0),
             room,
             concurrent_failure: open.concurrent_failure,
             first_failure: open.first_failure,

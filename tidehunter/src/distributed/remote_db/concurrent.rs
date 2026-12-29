@@ -12,7 +12,7 @@ use super::super::native_publication::member_positions;
 // Private implementation shares its parent's internal types.
 use super::*;
 use crate::lock_metrics::ProbedMutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
     Charge as WriteGrant, OwnerCharge,
 };
@@ -698,8 +698,6 @@ pub struct ConcurrentRemoteDatabase {
     pub(super) shape: KeyShape,
     pub(super) config: RemoteDatabaseConfig,
     pub(super) epoch: u64,
-    pub(super) read_resolve_ns: AtomicU64,
-    pub(super) value_read_ns: AtomicU64,
     io_clients: Vec<(u32, ControlHandle)>,
 }
 
@@ -968,8 +966,6 @@ impl ConcurrentRemoteDatabase {
             shape: core.shape.clone(),
             config: core.config.clone(),
             epoch: core.epoch,
-            read_resolve_ns: AtomicU64::new(0),
-            value_read_ns: AtomicU64::new(0),
             io_clients: core
                 .config
                 .endpoints
@@ -1241,11 +1237,7 @@ impl ConcurrentRemoteDatabase {
         self.cache.stats()
     }
     pub fn stats(&self) -> LocalDbStats {
-        let mut stats = self.database.core.database_stats();
-        stats.read_resolve_ns += self.read_resolve_ns.load(Ordering::Relaxed);
-        stats.read_resolve_ns_available = self.read_profile_enabled();
-        stats.value_read_ns += self.value_read_ns.load(Ordering::Relaxed);
-        stats
+        self.database.core.stats.database()
     }
     pub fn pipeline_stats(&self) -> PipelineStats {
         self.database.core.pipeline_stats()
@@ -1293,15 +1285,7 @@ impl ConcurrentRemoteDatabase {
         Some(self.cache.stats())
     }
     pub fn try_stats(&self) -> Option<LocalDbStats> {
-        let core = &self.database.core;
-        let mut stats = core.stats.database();
-        // Relaxed diagnostic counters; see WriteCore::database_stats.
-        stats.read_resolve_ns += core.read_resolve_ns.load(Ordering::Relaxed)
-            + self.read_resolve_ns.load(Ordering::Relaxed);
-        stats.read_resolve_ns_available = self.read_profile_enabled();
-        stats.value_read_ns +=
-            core.value_read_ns.load(Ordering::Relaxed) + self.value_read_ns.load(Ordering::Relaxed);
-        Some(stats)
+        Some(self.database.core.stats.database())
     }
     pub fn try_per_keyspace_read_cache_stats(
         &self,
@@ -1404,9 +1388,6 @@ mod tests;
 
 #[cfg(test)]
 mod get_many_geometry_tests;
-
-#[cfg(test)]
-mod trace_tests;
 
 /// Where one relocation copy landed: the member frame address and the CRC-32 of
 /// its payload, which the pass compares with the indexed CRC of the source.

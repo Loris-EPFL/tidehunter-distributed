@@ -41,7 +41,7 @@ impl RemoteDatabase {
         ks: KeySpace,
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
-        self.get_many_at_cut(ks, keys, self.core.table.live_cut(), None, true)?
+        self.get_many_at_cut(ks, keys, self.core.table.live_cut(), true)?
             .into_iter()
             .collect()
     }
@@ -81,7 +81,7 @@ impl RemoteDatabase {
     }
 
     pub(crate) fn stats(&self) -> LocalDbStats {
-        self.core.database_stats()
+        self.core.stats.database()
     }
 }
 
