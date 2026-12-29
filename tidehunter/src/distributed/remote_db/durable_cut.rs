@@ -112,15 +112,8 @@ struct OwnerShared {
 
 #[derive(Default)]
 struct Counters {
-    reports: AtomicU64,
-    nudges: AtomicU64,
-    persists: AtomicU64,
     persist_failures: AtomicU64,
     poll_failures: AtomicU64,
-    certifications: AtomicU64,
-    /// Syncs requested by `wait_through` callers (explicit flushes and
-    /// relocation copies).
-    targeted_syncs: AtomicU64,
 }
 
 struct Shared {
@@ -220,23 +213,12 @@ impl Shared {
 /// Diagnostic snapshot of the durable cut. Counters are weakly consistent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DurableCutStats {
-    /// False when no durable-cut service is attached.
-    pub enabled: bool,
     pub epoch: u64,
     /// In-memory exclusive cut: every batch of `epoch` below this sequence is
     /// synced. The open-time record holds truncations only.
     pub persisted_next: u64,
-    pub reports: u64,
-    pub nudges: u64,
-    pub persists: u64,
     pub persist_failures: u64,
     pub poll_failures: u64,
-    /// Successful [`DurableCut::wait_through`] waits (explicit flushes and
-    /// relocation copy barriers) that observed the cut covering their target.
-    pub certifications: u64,
-    /// Targeted syncs requested by `wait_through` callers (explicit flushes
-    /// and relocation copies).
-    pub targeted_syncs: u64,
 }
 
 #[derive(Default)]
@@ -442,7 +424,6 @@ impl DurableCut {
             }
             // Acquire pairs with the actor's Release store of the in-memory cut.
             if shared.consistent.load(Ordering::Acquire) >= next {
-                Shared::bump(&shared.counters.certifications);
                 return Ok(());
             }
             stop()?;
@@ -464,15 +445,11 @@ impl DurableCut {
                         continue;
                     }
                     state.hooks.nudged();
-                    // AcqRel pairs with the poller's swap. Counted only when the
-                    // flag was clear.
-                    if !state.nudge.swap(true, Ordering::AcqRel) {
-                        Shared::bump(&shared.counters.nudges);
-                    }
+                    // AcqRel pairs with the poller's swap.
+                    state.nudge.swap(true, Ordering::AcqRel);
                     // The flag is read only after a wake.
                     shared.wake_poller(owner);
                 }
-                Shared::bump(&shared.counters.targeted_syncs);
                 // Re-wake the tracker on this slice tick.
                 if let Some(publisher) = &shared.publisher {
                     publisher.wake_tracker();
@@ -514,16 +491,10 @@ impl DurableCut {
         let counters = &self.shared.counters;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         DurableCutStats {
-            enabled: true,
             epoch: self.shared.epoch,
             persisted_next,
-            reports: load(&counters.reports),
-            nudges: load(&counters.nudges),
-            persists: load(&counters.persists),
             persist_failures: load(&counters.persist_failures),
             poll_failures: load(&counters.poll_failures),
-            certifications: load(&counters.certifications),
-            targeted_syncs: load(&counters.targeted_syncs),
         }
     }
 
@@ -672,7 +643,6 @@ fn poll_owner(
             .fetch_max(report.synced_end, Ordering::Release);
         // Release: the waiters' and the actor's reads.
         state.synced.fetch_max(synced_next, Ordering::Release);
-        Shared::bump(&shared.counters.reports);
         shared.wake_actor();
     }
 }
@@ -717,7 +687,6 @@ fn run_actor(shared: &Shared, mut tracker: Tracker) {
             // either saw it or is parked when this notify runs.
             drop(shared.advanced.lock());
             shared.advanced_cv.notify_all();
-            Shared::bump(&shared.counters.persists);
         }
         if stopping {
             return;

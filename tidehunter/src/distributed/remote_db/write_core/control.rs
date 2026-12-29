@@ -103,8 +103,7 @@ impl WriteCore {
                 Err(error)
             }
             Err(error) => {
-                // Relaxed: a diagnostic count and its log limit order nothing.
-                self.store_deferrals.fetch_add(1, Ordering::Relaxed);
+                // Relaxed: the log limit orders nothing.
                 if self
                     .store_deferrals_logged
                     .fetch_or(reason, Ordering::Relaxed)

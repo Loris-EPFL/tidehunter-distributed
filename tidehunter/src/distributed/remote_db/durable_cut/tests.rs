@@ -542,7 +542,7 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
         "the poller reconnected to a route that cannot wait"
     );
     let stats = cut.stats();
-    assert_eq!((stats.poll_failures, stats.reports), (2, 0));
+    assert_eq!(stats.poll_failures, 2);
     assert_eq!(stats.persisted_next, 0);
     let error = cut
         .wait_through(1, Duration::from_millis(50), || Ok(()))

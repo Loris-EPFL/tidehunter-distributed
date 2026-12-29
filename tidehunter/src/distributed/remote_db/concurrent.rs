@@ -397,7 +397,7 @@ impl ConcurrentRemoteDatabase {
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.database.recovery_stats()
     }
-    /// Durable-cut progress of this epoch; `enabled` is false when untracked.
+    /// Durable-cut progress of this epoch.
     pub fn durable_cut_stats(&self) -> super::DurableCutStats {
         self.database.core.durable_cut_stats()
     }

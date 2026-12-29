@@ -163,11 +163,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// A failed retry of left files was logged since the last relocation run
     /// started.
     pub(crate) retirement_warned: AtomicBool,
-    /// Region stores deferred because a wait for the owners ended first.
-    /// Relaxed: a diagnostic count.
-    pub(crate) store_deferrals: AtomicU64,
-    /// Reasons of a deferred store already logged, one bit each. Relaxed: it
-    /// only limits the log.
+    /// Reasons already logged for a region store deferred because a wait for
+    /// the owners ended first, one bit each. Relaxed: it only limits the log.
     pub(crate) store_deferrals_logged: AtomicU8,
     /// True while a relocation pass runs. The snapshot cadence thread reads it
     /// to turn off the byte trigger (native `Db::relocation_running`): the
@@ -266,7 +263,6 @@ impl WriteCore {
             admission,
             retirement_left: AtomicU64::new(1),
             retirement_warned: AtomicBool::new(false),
-            store_deferrals: AtomicU64::new(0),
             store_deferrals_logged: AtomicU8::new(0),
             relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
