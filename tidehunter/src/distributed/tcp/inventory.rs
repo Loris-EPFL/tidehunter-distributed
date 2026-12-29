@@ -418,33 +418,6 @@ impl ReaderAuthority {
     }
 }
 impl NodeInventory {
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(super) fn process_resources_for_benchmark(
-        &self,
-        epoch: u64,
-    ) -> Result<crate::read_probe::ProcessResources, TcpError> {
-        self.active(epoch)?;
-        crate::read_probe::ProcessResources::process().map_err(TcpError::component)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(super) fn read_evidence_for_benchmark(
-        &self,
-        epoch: u64,
-        evict: bool,
-    ) -> Result<crate::read_probe::ReadEvidence, TcpError> {
-        self.active(epoch)?;
-        let mut evidence =
-            crate::read_probe::ReadEvidence::process().map_err(TcpError::component)?;
-        for log in self.logs.values() {
-            let current = log
-                .read_evidence_for_benchmark(evict)
-                .map_err(TcpError::component)?;
-            evidence.file_bytes += current.file_bytes;
-            evidence.resident_bytes += current.resident_bytes;
-        }
-        Ok(evidence)
-    }
     pub(in crate::distributed::tcp) fn persisted_high_water(
         config: &NodeConfig,
     ) -> Result<u64, TcpError> {

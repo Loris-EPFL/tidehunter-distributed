@@ -156,14 +156,14 @@ fn control_admission_keeps_the_existing_session_bound() {
         let id = client.reactor.allocate_id().unwrap();
         client
             .stream
-            .queue(id, &Request::Stats, client.frame_limit)
+            .queue(id, &Request::PartitionStats, client.frame_limit)
             .unwrap();
     }
     let next_id = client.reactor.next_id;
     let bytes = client.stream.output_bytes;
     for _ in 0..128 {
         let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
-        assert!(!client.submit_control(&Request::Stats, deadline).unwrap());
+        assert!(!client.submit_control(&Request::PartitionStats, deadline).unwrap());
         assert_eq!(client.reactor.next_id, next_id);
         assert_eq!(client.stream.output.len(), SESSION_REQUESTS);
         assert_eq!(client.stream.output_bytes, bytes);
@@ -267,7 +267,7 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
         )
     };
     let mut controls: std::collections::VecDeque<(u64, Request)> =
-        std::collections::VecDeque::from([(9_u64, Request::Stats)]);
+        std::collections::VecDeque::from([(9_u64, Request::PartitionStats)]);
     let mut adoptions: std::collections::VecDeque<(u64, Request)> =
         std::collections::VecDeque::from([adoption(1), adoption(2)]);
     merge_adoption_lane(&mut controls, &mut adoptions);

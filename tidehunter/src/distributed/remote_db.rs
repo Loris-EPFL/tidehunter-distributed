@@ -3151,55 +3151,6 @@ impl RemoteDatabase {
         self.core.read_cache.clear();
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    /// # Errors
-    /// Returns pending-write, connection or remote Linux evidence errors.
-    pub fn read_evidence_for_benchmark(
-        &mut self,
-        evict: bool,
-    ) -> Result<Vec<(u32, crate::read_probe::ReadEvidence)>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.core.reads.ensure_idle()?;
-        self.drain()?;
-        if evict {
-            self.clear_read_cache();
-        }
-        let epoch = self.core.epoch;
-        self.core
-            .clients
-            .iter()
-            .zip(&self.core.config.endpoints)
-            .map(|(client, endpoint)| {
-                client
-                    .control(move |client| client.read_evidence_for_benchmark(epoch, evict))
-                    .map(|p| (endpoint.partition, p))
-            })
-            .collect()
-    }
-
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    /// Collect each storage process outside timed operations, without eviction.
-    /// # Errors
-    /// Returns pending-read, write, authenticated transport or accounting errors.
-    pub fn process_resources_for_benchmark(
-        &mut self,
-    ) -> Result<Vec<(u32, crate::read_probe::ProcessResources)>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.core.reads.ensure_idle()?;
-        self.drain()?;
-        let epoch = self.core.epoch;
-        self.core
-            .clients
-            .iter()
-            .zip(&self.core.config.endpoints)
-            .map(|(client, endpoint)| {
-                client
-                    .control(move |client| client.process_resources_for_benchmark(epoch))
-                    .map(|resources| (endpoint.partition, resources))
-            })
-            .collect()
-    }
-
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
         for (_, stats) in self.storage_stats_by_partition()? {
@@ -3701,7 +3652,7 @@ impl ClientWorker {
         }
     }
 
-    #[cfg(any(test, all(target_os = "linux", feature = "test-utils")))]
+    #[cfg(test)]
     fn control<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,

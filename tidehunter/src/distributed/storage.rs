@@ -986,24 +986,6 @@ impl PartitionLog {
         &self.registration.config
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(crate) fn read_evidence_for_benchmark(
-        &self,
-        evict: bool,
-    ) -> std::io::Result<crate::read_probe::ReadEvidence> {
-        if self.live_stream {
-            let state = self.state.lock();
-            if !state.sealed
-                && (state.open_live_extent.is_some() || state.next_live_extent.is_some())
-            {
-                return Err(io::Error::other(
-                    "mapped residency probe unavailable during live writes",
-                ));
-            }
-        }
-        self.wal.read_evidence_for_benchmark(evict)
-    }
-
     pub(crate) fn retain_local_authority(mut self, lock: Arc<DbLock>) -> Self {
         self._local_authority = Some(lock);
         self

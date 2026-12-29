@@ -435,23 +435,6 @@ fn write_and_settle(client: &mut Client, batch: &tcp::CompleteBatch) -> tcp::Dur
     receipt
 }
 
-#[cfg(all(target_os = "linux", feature = "test-utils"))]
-#[test]
-fn mapped_residency_probe_accepts_closed_leased_extent() {
-    let fixture = Fixture::new(16384);
-    let mut client = fixture.writer();
-    write(&mut client, &fixture.batch(0));
-    let log = fixture.node.inventory.lock().active(1).unwrap();
-    assert_eq!(
-        log.read_evidence_for_benchmark(true)
-            .unwrap_err()
-            .to_string(),
-        "mapped residency probe unavailable during live writes"
-    );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    assert!(log.read_evidence_for_benchmark(true).is_ok());
-}
-
 #[test]
 fn leased_acknowledge_cqe_and_match_owner_receipts() {
     {
@@ -702,7 +685,7 @@ fn leased_refused_async_submission_records_no_timing() {
     let deadline = Instant::now() + Duration::from_secs(2);
     assert!(
         client
-            .submit_control(&tcp::Request::Stats, deadline)
+            .submit_control(&tcp::Request::PartitionStats, deadline)
             .unwrap()
     );
     client.submit_leased_adoption(true).unwrap();

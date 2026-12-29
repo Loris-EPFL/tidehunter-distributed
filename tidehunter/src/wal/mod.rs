@@ -416,26 +416,6 @@ pub(crate) struct WalMemberReadPlan {
 }
 
 impl Wal {
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(crate) fn read_evidence_for_benchmark(
-        &self,
-        evict: bool,
-    ) -> io::Result<crate::read_probe::ReadEvidence> {
-        let files = self.files.load();
-        if evict {
-            for file in files.files.values() {
-                file.sync_all()?;
-            }
-            self.maps.load().discard_resident_pages_for_benchmark()?;
-        }
-        let mut evidence = crate::read_probe::ReadEvidence::process()?;
-        for file in files.files.values() {
-            let (bytes, resident) = crate::read_probe::file_residency(file, evict)?;
-            evidence.file_bytes += bytes;
-            evidence.resident_bytes += resident;
-        }
-        Ok(evidence)
-    }
     #[doc(hidden)] // Used by tools/tideconsole to open WAL files directly
     pub fn open(
         base_path: &Path,
@@ -1265,26 +1245,6 @@ impl Wal {
             }
         }
         File::open(&files.base_path)?.sync_all()
-    }
-
-    /// Cold-path benchmark observation; it does not inspect or fault WAL pages.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn registered_file_count(&self) -> usize {
-        self.files.load().files.len()
-    }
-
-    /// Observe registered file lengths at a diagnostic boundary. Lengths include
-    /// preallocated space and do not represent dirty or physically written bytes.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn registered_file_inventory(&self) -> io::Result<(usize, u64)> {
-        let files = self.files.load_full();
-        let mut bytes = 0_u64;
-        for file in files.files.values() {
-            bytes = bytes.checked_add(file.metadata()?.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "WAL file length sum overflow")
-            })?;
-        }
-        Ok((files.files.len(), bytes))
     }
 
     /// Persist every file currently registered and its directory entry.

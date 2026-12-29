@@ -50,35 +50,6 @@ fn seal(inventory: &mut NodeInventory, epoch: u64) -> Result<(), TcpError> {
     NodeInventory::seal_epoch(&mut &mut *inventory, &mut slot, epoch, |_| Ok(()))
 }
 
-#[cfg(all(target_os = "linux", feature = "test-utils"))]
-#[test]
-fn benchmark_eviction_includes_sealed_source_epochs() {
-    let temporary = tempdir::TempDir::new("node-evict-retained").unwrap();
-    let mut config = config(&temporary.path().join("node"));
-    let mut inventory = open_live_inventory(&mut config, temporary.path()).unwrap();
-    fence(&mut inventory, 1).unwrap();
-    let batch = crate::distributed::tcp::tests::batch(&config, 1, 0);
-    let source = inventory.active(1).unwrap();
-    let receipt = append_frame(&source, RequestAuthority { epoch: 1 }, vec![batch]).unwrap()[0];
-    source.persist_through(receipt).unwrap();
-    drop(source);
-    seal(&mut inventory, 1).unwrap();
-    fence(&mut inventory, 2).unwrap();
-    let source_bytes = inventory.logs[&1]
-        .read_evidence_for_benchmark(false)
-        .unwrap()
-        .file_bytes;
-    let expected: u64 = inventory
-        .logs
-        .values()
-        .map(|log| log.read_evidence_for_benchmark(false).unwrap().file_bytes)
-        .sum();
-    assert!(source_bytes > 0);
-    let evidence = inventory.read_evidence_for_benchmark(2, true).unwrap();
-    assert_eq!(evidence.file_bytes, expected);
-    assert!(inventory.read_evidence_for_benchmark(1, true).is_err());
-}
-
 /// Write `value` as `file` in a closed owner root and check that open
 /// fails with legacy `mode` before any mutation.
 fn assert_legacy_open_rejected(file: &str, value: serde_yaml::Value, mode: &str) {

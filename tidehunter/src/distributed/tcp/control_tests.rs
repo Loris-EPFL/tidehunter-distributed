@@ -313,38 +313,6 @@ fn active_stream_lookup_takes_no_inventory_lock() {
 /// The retired CheckpointPosition tag reaches the owner as a clear refusal,
 /// not as a position proof or a flush barrier.
 #[test]
-fn retired_checkpoint_position_request_is_refused() {
-    let temp = tempdir::TempDir::new("control-retired-position").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config, metrics()).unwrap();
-    let (completed, completions) = mpsc::sync_channel(1);
-    assert!(
-        command(
-            &node,
-            1,
-            Request::RetiredCheckpointPosition {
-                authority_epoch: 1,
-                epoch: 1,
-                through: 0,
-            },
-            4096,
-            &completed,
-        )
-        .is_ok()
-    );
-    let error = match receive(&completions, 1).response {
-        Ok(_) => panic!("the retired request must fail"),
-        Err(error) => error,
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("CheckpointPosition protocol step is retired"),
-        "{error}"
-    );
-}
-
-#[test]
 fn active_commands_retain_both_queue_bounds() {
     for bytes_full in [false, true] {
         let temp = tempdir::TempDir::new("control-bounds").unwrap();
@@ -372,7 +340,7 @@ fn active_commands_retain_both_queue_bounds() {
         );
         let accepted = if bytes_full { 1 } else { MAX_COMMANDS };
         for id in 2..=accepted {
-            assert!(command(&node, id as u64, Request::Stats, 1, &completed).is_ok());
+            assert!(command(&node, id as u64, Request::PartitionStats, 1, &completed).is_ok());
         }
         let rejected = command(&node, 99, Request::Seal { epoch: 1 }, 1, &completed);
         assert!(rejected.is_err());
@@ -630,23 +598,17 @@ fn diagnostics_reply_while_the_owner_flush_barrier_is_blocked() {
         .set_flush_barrier_cap_for_test(Duration::from_millis(200));
     let (completed, completions) = mpsc::sync_channel(8);
     let barriers = node.flush_barriers_sent();
-    for (id, request) in [
-        (1, Request::Stats),
-        (2, Request::StatsDetailed),
-        (3, Request::PartitionStats),
-    ] {
-        assert!(command(&node, id, request, 1, &completed).is_ok());
-        let response = receive(&completions, id).response;
-        assert!(
-            response.is_ok(),
-            "diagnostic {id} failed while the flusher was blocked"
-        );
-        assert_eq!(
-            node.flush_barriers_sent(),
-            barriers,
-            "diagnostic {id} enqueued an owner flush barrier"
-        );
-    }
+    assert!(command(&node, 1, Request::PartitionStats, 1, &completed).is_ok());
+    let response = receive(&completions, 1).response;
+    assert!(
+        response.is_ok(),
+        "the counter read failed while the flusher was blocked"
+    );
+    assert_eq!(
+        node.flush_barriers_sent(),
+        barriers,
+        "the counter read enqueued an owner flush barrier"
+    );
     persist_resume.send(()).unwrap();
     drop(node);
 }
@@ -3572,7 +3534,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 61);
+    assert_eq!(PROTOCOL, 62);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }

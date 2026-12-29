@@ -849,7 +849,7 @@ fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
     let lease = Request::lease(1);
     assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
     // A reply that can fill a frame reserves one.
-    assert_eq!(request_charge(&Request::Stats, 64, max), max + 512);
+    assert_eq!(request_charge(&Request::PartitionStats, 64, max), max + 512);
     // A request larger than its reply is charged its own frame.
     let large = 2 * SPARE_OUTPUT_BYTES;
     assert_eq!(request_charge(&lease, large, max), large + 512);

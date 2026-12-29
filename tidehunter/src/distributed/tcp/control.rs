@@ -1511,20 +1511,6 @@ fn run(shared: &Shared) {
                 pause();
             }
         }
-        if matches!(&request, Request::RetiredCheckpointPosition { .. }) {
-            complete(
-                shared,
-                id,
-                charge,
-                completed,
-                Err(TcpError::new("CheckpointPosition protocol step is retired")),
-                profile,
-                measured,
-                began,
-                diag,
-            );
-            continue;
-        }
         if shared.context.terminal.load(Ordering::Acquire)
             && !shared.context.permits_recovery_control(&request)
         {
@@ -1802,7 +1788,7 @@ fn run(shared: &Shared) {
         // is a snapshot either way. An owner-wide flush would only couple the
         // status reply to the flusher's health: a wedged syncer turned every
         // status into a 20 s exclusive-control FIFO blockage. Diagnostics
-        // (Status, Stats, StatsDetailed, PartitionStats, LiveTargetStats) read
+        // (Status, PartitionStats, LiveTargetStats) read
         // counters or snapshots and must not join the barrier either.
         let read_owned_barrier = match &request {
             Request::ResolveLiveRecords { .. }
@@ -1812,8 +1798,6 @@ fn run(shared: &Shared) {
             | Request::LiveArchiveRetirementStatus { .. }
             | Request::ReleaseLiveEpochPin { .. }
             | Request::Status { .. }
-            | Request::Stats
-            | Request::StatsDetailed
             | Request::PartitionStats
             | Request::LiveTargetStats => true,
             request => is_maintenance_request(request) && !is_sealed_retirement(request),
@@ -3122,9 +3106,6 @@ impl ControlContext {
             Request::ReleaseLiveEpochPin { .. } => {
                 unreachable!("release handled before health check")
             }
-            Request::RetiredCheckpointPosition { .. } => {
-                Err(TcpError::new("CheckpointPosition protocol step is retired"))
-            }
             Request::FileInventoryPage {
                 authority_generation,
                 source_generation,
@@ -3310,16 +3291,6 @@ impl ControlContext {
                 }
                 Ok(Response::Sealed)
             }
-            Request::StatsDetailed => {
-                let stats = self.inventory.lock().stats()?;
-                Ok(Response::StatsDetailed {
-                    groups: stats.appended_groups,
-                    barriers: stats.persistence_barriers,
-                    namespace_syncs: stats.namespace_syncs,
-                    records: stats.registered_records,
-                    metadata: stats.reference_metadata_bytes,
-                })
-            }
             Request::PartitionStats => {
                 let partition = {
                     let inventory = self.inventory.lock();
@@ -3332,38 +3303,11 @@ impl ControlContext {
                     control: self.control_stats(),
                 })))
             }
-            Request::Stats => {
-                let stats = self.inventory.lock().stats()?;
-                Ok(Response::Stats {
-                    groups: stats.appended_groups,
-                    barriers: stats.persistence_barriers,
-                    records: stats.registered_records,
-                    metadata: stats.reference_metadata_bytes,
-                })
-            }
             Request::ConnectionProfile { .. }
             | Request::OwnerTimelineArm { .. }
             | Request::OwnerTimelineFetch { .. } => Err(TcpError::new(
                 "connection diagnostics require an authenticated session",
             )),
-            #[cfg(not(all(target_os = "linux", feature = "test-utils")))]
-            Request::ReadEvidence { .. } | Request::ProcessResources { .. } => {
-                Err(TcpError::new(super::EVIDENCE_UNAVAILABLE))
-            }
-            #[cfg(all(target_os = "linux", feature = "test-utils"))]
-            Request::ReadEvidence { epoch, evict } => {
-                let inventory = self.inventory.lock();
-                inventory.active(epoch)?;
-                inventory
-                    .read_evidence_for_benchmark(epoch, evict)
-                    .map(Response::ReadEvidence)
-            }
-            #[cfg(all(target_os = "linux", feature = "test-utils"))]
-            Request::ProcessResources { epoch } => self
-                .inventory
-                .lock()
-                .process_resources_for_benchmark(epoch)
-                .map(Response::ProcessResources),
             Request::InventoryPage(page) => self
                 .inventory
                 .lock()

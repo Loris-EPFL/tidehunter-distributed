@@ -417,16 +417,6 @@ impl ReadService {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
-        if !self.direct.idle() {
-            return Err(LocalDbError::new(
-                "finish or drop outstanding reads before diagnostics",
-            ));
-        }
-        Ok(())
-    }
-
     /// SeqCst: see `WriteCore::ensure_healthy`.
     pub(super) fn failed(&self) -> bool {
         self.state.failed.load(Ordering::SeqCst)
