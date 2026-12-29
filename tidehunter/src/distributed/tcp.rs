@@ -54,7 +54,6 @@ mod wire_tag_tests;
 
 pub use super::nvmeof::LiveQueueGeometry;
 pub use client::Client;
-pub use client_profile::ClientConnectProfile;
 pub use config::{LIFECYCLE_TIMEOUT, NodeConfig, ServeShutdown, TcpLimits, TlsFiles};
 pub use durable_progress::{DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport};
 pub use error::TcpError;

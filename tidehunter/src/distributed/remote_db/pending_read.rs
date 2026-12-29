@@ -270,7 +270,6 @@ impl ReadService {
         config: &RemoteDatabaseConfig,
         epoch: u64,
         clients: Vec<Client>,
-        recovery_stats: &mut RecoveryStats,
         first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     ) -> Result<Self, LocalDbError> {
         let owners = config.endpoints.len().max(1);
@@ -289,13 +288,11 @@ impl ReadService {
         let mut startups = Vec::with_capacity(owners);
         for _ in 0..owners {
             let pin_client = clients.next().expect("sized client list");
-            recovery_stats.add_connection(pin_client.connect_profile());
             if let Some(pool) = pin_client.read_context().2 {
                 *state.live_pool.lock() = Some(pool);
             }
             let owner_pins = Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, Some(pin_client)));
             let control_client = clients.next().expect("sized client list");
-            recovery_stats.add_connection(control_client.connect_profile());
             startups.push(direct::OwnerStartup {
                 client: Arc::new(Mutex::new(control_client)),
                 owner_pins,

@@ -131,5 +131,5 @@ pub(super) fn start_reads(
     for (index, client) in prepared.clients.iter_mut().enumerate() {
         share_archive(index / lanes_per_owner, client);
     }
-    ReadService::from_clients(config, epoch, prepared.clients, stats, first_failure)
+    ReadService::from_clients(config, epoch, prepared.clients, first_failure)
 }

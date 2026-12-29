@@ -81,7 +81,6 @@ pub(super) fn connect_owners(
     for client in &connected.clients {
         let status = client.connected_status();
         fencing_generations::check_owner_status(status.partition.partition, status, manifest)?;
-        stats.add_connection(client.connect_profile());
     }
     Ok(Sessions {
         tls,

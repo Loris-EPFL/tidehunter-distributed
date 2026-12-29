@@ -64,7 +64,6 @@ impl Client {
         std::mem::swap(&mut self.reactor, &mut fresh.reactor);
         self.broken = false;
         self.connected_status = Some(status);
-        self.connect_profile = fresh.connect_profile;
         drop(fresh);
         Ok(())
     }

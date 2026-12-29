@@ -90,17 +90,6 @@ pub struct RecoveryStats {
     /// below its recorded end.
     pub epochs_stopped_by_older_total: u64,
 }
-impl RecoveryStats {
-    pub(super) fn add_connection(
-        &mut self,
-        profile: crate::distributed::tcp::ClientConnectProfile,
-    ) {
-        self.connect_worker_ns += profile.connect_ns;
-        self.status_worker_ns += profile.status_ns;
-        self.tls_worker_ns += profile.tls_ns;
-    }
-}
-
 /// The owner append pipeline since the open.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {

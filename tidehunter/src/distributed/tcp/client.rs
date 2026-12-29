@@ -16,7 +16,6 @@ pub struct Client {
     pub(super) page_limit: usize,
     pub(super) reactor: reactor::ClientState,
     pub(super) connected_status: Option<NodeStatus>,
-    pub(super) connect_profile: ClientConnectProfile,
     /// The authenticated route of this session, kept so the read lane can
     /// rebuild an aborted session on the same owner. It carries no pin state.
     pub(super) route: connect_shared::ReconnectRoute,
@@ -197,9 +196,6 @@ impl Client {
             .expect("connected client status")
     }
 
-    pub(crate) fn connect_profile(&self) -> ClientConnectProfile {
-        self.connect_profile
-    }
     pub(super) fn request(&mut self, request: Request) -> Result<Response, TcpError> {
         #[cfg(test)]
         if let Some(reply) = self.test_replies.pop_front() {

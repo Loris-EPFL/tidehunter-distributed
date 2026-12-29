@@ -401,8 +401,7 @@ impl HostClient {
             tls,
             client_config,
             Instant::now() + timeout,
-        )?
-        .session;
+        )?;
         let mut client = Self {
             stream: session,
             endpoint: endpoint.to_owned(),
