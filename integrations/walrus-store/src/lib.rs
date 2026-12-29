@@ -10,16 +10,21 @@
 //! owner. The caller may then name the value in its own store. Deletions do not
 //! wait: a lost deletion leaves an unused value, never a wrong one, because a
 //! key's value never changes.
+//!
+//! [`Store::open_native`] keeps the same tables in single-node TideHunter, for
+//! comparison; its writes wait for the disk only if configured.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tidehunter::config::Config;
 use tidehunter::db::{DbError, DbResult};
 pub use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
+use tidehunter::metrics::Metrics;
 pub use tidehunter::minibytes::Bytes;
 
 use crate::reclaim::Reclaim;
@@ -46,6 +51,20 @@ pub struct StoreConfig {
 
 fn default_relocation_interval_secs() -> u64 {
     60
+}
+
+/// Single-node TideHunter in place of the storage servers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeStoreConfig {
+    pub database: Config,
+    #[serde(default = "default_relocation_interval_secs")]
+    pub relocation_interval_secs: u64,
+    /// Whether a write waits for the disk, as with the storage servers. By
+    /// default it returns, as single-node TideHunter does, once it is in the
+    /// page cache.
+    #[serde(default)]
+    pub sync_every_write: bool,
 }
 
 impl From<RemoteDatabaseConfig> for StoreConfig {
@@ -119,6 +138,9 @@ const MUTEXES: usize = 1024;
 /// a bulk write. Batch header, and per member a record header and the key.
 const BATCH_SLACK: usize = 4096;
 const MEMBER_SLACK: usize = 128;
+/// Batch limits of a bulk write into single-node TideHunter.
+const NATIVE_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const NATIVE_BATCH_OPERATIONS: usize = 4096;
 
 fn sliver_key(shard: u16, blob_id: &BlobId) -> [u8; SLIVER_KEY_LEN] {
     let mut key = [0; SLIVER_KEY_LEN];
@@ -167,6 +189,16 @@ pub struct Store {
     metadata: KeySpace,
     max_batch_bytes: usize,
     max_batch_operations: usize,
+    sync_every_write: bool,
+}
+
+/// The limits and settings of one of the two backends.
+struct Settings {
+    max_batch_bytes: usize,
+    max_batch_operations: usize,
+    relocation_interval_secs: u64,
+    reclaim_percent: u8,
+    sync_every_write: bool,
 }
 
 impl Store {
@@ -185,6 +217,25 @@ impl Store {
         })
     }
 
+    /// The same tables in single-node TideHunter below `path`.
+    pub fn open_native(path: &Path, config: NativeStoreConfig) -> Result<Self> {
+        let NativeStoreConfig {
+            database,
+            relocation_interval_secs,
+            sync_every_write,
+        } = config;
+        std::fs::create_dir_all(path)?;
+        let settings = Settings {
+            max_batch_bytes: NATIVE_BATCH_BYTES,
+            max_batch_operations: NATIVE_BATCH_OPERATIONS,
+            relocation_interval_secs,
+            reclaim_percent: database.relocation_max_reclaim_pct,
+            sync_every_write,
+        };
+        let db = sui::Db::open_native(path, key_shape(), Arc::new(database), Metrics::new())?;
+        Self::new(db, settings)
+    }
+
     fn open_with(
         path: &Path,
         config: StoreConfig,
@@ -194,10 +245,17 @@ impl Store {
             database,
             relocation_interval_secs,
         } = config;
-        let max_batch_bytes = database.storage.batch_limits.max_encoded_bytes;
-        let max_batch_operations = database.storage.batch_limits.max_operations as usize;
-        let reclaim_percent = database.index.relocation_max_reclaim_pct;
-        let db = open(path, key_shape(), database)?;
+        let settings = Settings {
+            max_batch_bytes: database.storage.batch_limits.max_encoded_bytes,
+            max_batch_operations: database.storage.batch_limits.max_operations as usize,
+            relocation_interval_secs,
+            reclaim_percent: database.index.relocation_max_reclaim_pct,
+            sync_every_write: true,
+        };
+        Self::new(open(path, key_shape(), database)?, settings)
+    }
+
+    fn new(db: Arc<sui::Db>, settings: Settings) -> Result<Self> {
         let keyspace = |name: &str| {
             db.try_ks(name).ok_or_else(|| {
                 other_error(format!("walrus store: the database has no keyspace {name}"))
@@ -211,8 +269,8 @@ impl Store {
         let reclaim = Reclaim::start(
             &db,
             keyspace(TICKS)?,
-            Duration::from_secs(relocation_interval_secs),
-            reclaim_percent,
+            Duration::from_secs(settings.relocation_interval_secs),
+            settings.reclaim_percent,
         )?;
         Ok(Self {
             reclaim,
@@ -220,9 +278,18 @@ impl Store {
             primary,
             secondary,
             metadata,
-            max_batch_bytes,
-            max_batch_operations,
+            max_batch_bytes: settings.max_batch_bytes,
+            max_batch_operations: settings.max_batch_operations,
+            sync_every_write: settings.sync_every_write,
         })
+    }
+
+    /// Returns once the writes before it are where a returned write must be.
+    fn written(&self) -> Result<()> {
+        if self.sync_every_write {
+            self.db.flush()?;
+        }
+        Ok(())
     }
 
     /// Stop the database's threads and release the coordinator directory.
@@ -245,7 +312,7 @@ impl Store {
             sliver_key(key.shard, &key.blob_id).to_vec(),
             value,
         )?;
-        Ok(self.db.flush()?)
+        self.written()
     }
 
     /// Store many slivers, durable when this returns. Not atomic: the writes
@@ -278,7 +345,7 @@ impl Store {
             return Ok(());
         }
         batch.commit()?;
-        Ok(self.db.flush()?)
+        self.written()
     }
 
     pub fn sliver(&self, key: SliverKey) -> Result<Option<Bytes>> {
@@ -323,7 +390,7 @@ impl Store {
     /// Store the metadata of one blob; durable when this returns.
     pub fn put_metadata(&self, blob_id: &BlobId, value: Vec<u8>) -> Result<()> {
         self.db.insert(self.metadata, blob_id.to_vec(), value)?;
-        Ok(self.db.flush()?)
+        self.written()
     }
 
     pub fn metadata(&self, blob_id: &BlobId) -> Result<Option<Bytes>> {
@@ -375,7 +442,7 @@ impl Store {
         for table in [self.primary, self.secondary] {
             self.db.drop_cells_in_range(table, &first, &last)?;
         }
-        self.db.flush()?;
+        self.written()?;
         self.reclaim.deleted();
         Ok(())
     }
@@ -384,7 +451,7 @@ impl Store {
     pub fn clear_metadata(&self) -> Result<()> {
         self.db
             .drop_cells_in_range(self.metadata, &[0; 32], &[u8::MAX; 32])?;
-        self.db.flush()?;
+        self.written()?;
         self.reclaim.deleted();
         Ok(())
     }

@@ -2,9 +2,13 @@
 //! over kernel NVMe/TCP: every byte is compared. Root and `nvmet-tcp`; see
 //! `lab/run.sh`. No speed is measured.
 //!
-//! usage: walrus-store-lab prepare <case> <port> <full|small>
+//! usage: walrus-store-lab prepare <case> <port> <full|small> [processes]
 //!        walrus-store-lab write|verify|reclaim <case>
 //!        walrus-store-lab writer|check-acks <case> <ack log>
+//!        walrus-store-lab native-config <file>
+//!
+//! The steps of `lab/run.sh` expect three storage processes, the default;
+//! `lab/compare.sh` prepares one.
 
 #[allow(dead_code)]
 #[path = "../../../../tidehunter/examples/support/tcp_cluster.rs"]
@@ -16,6 +20,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use tidehunter::config::Config;
 use tidehunter::distributed::codec::BatchLimits;
 use tidehunter::distributed::durability::DurabilityConfig;
 use tidehunter::distributed::group::GroupLimits;
@@ -24,7 +29,9 @@ use tidehunter::distributed::tcp::{
     LiveClientConfig, LiveInitiatorIdentity, PollingPolicy, Transport,
 };
 use tidehunter::key_shape::{KeyShape, KeyType};
-use walrus_store::{Axis, BlobId, RemoteDatabaseConfig, SliverKey, Store, StoreConfig};
+use walrus_store::{
+    Axis, BlobId, NativeStoreConfig, RemoteDatabaseConfig, SliverKey, Store, StoreConfig,
+};
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -52,8 +59,15 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["prepare", case, port, size @ ("full" | "small")] => {
-            prepare(Path::new(case), port.parse()?, *size == "small")
+            prepare(Path::new(case), port.parse()?, *size == "small", OWNERS)
         }
+        ["prepare", case, port, size @ ("full" | "small"), owners] => prepare(
+            Path::new(case),
+            port.parse()?,
+            *size == "small",
+            owners.parse()?,
+        ),
+        ["native-config", file] => native_config(Path::new(file)),
         ["write", case] => write(Path::new(case)),
         ["verify", case] => verify(Path::new(case)),
         ["writer", case, log] => writer(Path::new(case), Path::new(log)),
@@ -80,7 +94,7 @@ fn uuid_nqn() -> ([u8; 16], String) {
 }
 
 /// `small` has log files of 16 MiB, so that the reclaim case fills many.
-fn storage(small: bool) -> LocalInventoryConfig {
+fn storage(small: bool, owners: u32) -> LocalInventoryConfig {
     let (batch, fragment) = if small {
         (4 * MIB, 8 * MIB)
     } else {
@@ -88,7 +102,7 @@ fn storage(small: bool) -> LocalInventoryConfig {
     };
     LocalInventoryConfig {
         database: [0; 16],
-        partitions: (0..OWNERS).collect(),
+        partitions: (0..owners).collect(),
         batch_limits: BatchLimits {
             max_operations: 4096,
             max_encoded_bytes: batch,
@@ -104,14 +118,30 @@ fn storage(small: bool) -> LocalInventoryConfig {
     }
 }
 
-fn prepare(case: &Path, port: u16, small: bool) -> Result<()> {
-    let addresses = (0..OWNERS)
+/// Single-node TideHunter with log files of the same size as the storage
+/// processes have, 256 MiB.
+fn native_config(file: &Path) -> Result<()> {
+    let database = Config {
+        wal_file_size: 256 * MIB as u64,
+        ..Config::default()
+    };
+    let config = NativeStoreConfig {
+        database,
+        relocation_interval_secs: 60,
+        sync_every_write: false,
+    };
+    std::fs::write(file, serde_json::to_vec_pretty(&config)?)?;
+    Ok(())
+}
+
+fn prepare(case: &Path, port: u16, small: bool, owners: u32) -> Result<()> {
+    let addresses = (0..owners)
         .map(|owner| {
             let port = port + u16::try_from(owner)?;
             Ok(format!("127.0.0.1:{port}").parse()?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let identities: Vec<_> = (0..OWNERS).map(|_| uuid_nqn()).collect();
+    let identities: Vec<_> = (0..owners).map(|_| uuid_nqn()).collect();
     let live = LiveClientConfig {
         host_nqn: identities[0].1.clone(),
         host_id: identities[0].0,
@@ -143,9 +173,9 @@ fn prepare(case: &Path, port: u16, small: bool) -> Result<()> {
         case,
         &addresses,
         &KeyShape::new_single(4, 1, KeyType::uniform(1)),
-        storage(small),
+        storage(small, owners),
         Transport::TcpTrusted,
-        &vec![Transport::TcpTrusted; OWNERS as usize],
+        &vec![Transport::TcpTrusted; owners as usize],
         Default::default(),
         PollingPolicy::Adaptive,
         DurabilityConfig::default(),

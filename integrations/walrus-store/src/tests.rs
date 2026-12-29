@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::testing::LocalCluster;
-use crate::{Axis, BlobId, SliverKey, Store};
+use crate::{Axis, BlobId, NativeStoreConfig, SliverKey, Store};
 
 const OWNERS: u16 = 3;
 const SHARDS: [u16; 3] = [0, 7, 999];
@@ -54,6 +54,40 @@ fn temp() -> tempdir::TempDir {
 fn assert_sliver(store: &Store, key: SliverKey, len: usize) {
     let stored = store.sliver(key).expect("read").expect("present");
     assert!(stored[..] == value(key, len)[..], "{key:?} of {len} bytes");
+}
+
+#[test]
+fn single_node_tidehunter_keeps_values_across_a_reopen() {
+    let dir = temp();
+    let open = || {
+        let config = NativeStoreConfig {
+            database: Default::default(),
+            relocation_interval_secs: 60,
+            sync_every_write: true,
+        };
+        Store::open_native(&dir.path().join("native"), config).expect("open the store")
+    };
+    let store = open();
+    store
+        .put_slivers(keys(4).map(|key| (key, value(key, 2048))))
+        .expect("bulk put");
+    store
+        .put_metadata(&blob(1), vec![9; 66_012])
+        .expect("metadata");
+    store.delete_blob(&blob(2), &SHARDS).expect("delete");
+    store.close().expect("close");
+
+    let store = open();
+    for key in keys(4) {
+        if key.blob_id == blob(2) {
+            assert!(!store.contains_sliver(key).expect("contains"), "{key:?}");
+        } else {
+            assert_sliver(&store, key, 2048);
+        }
+    }
+    let metadata = store.metadata(&blob(1)).expect("read").expect("present");
+    assert_eq!(metadata[..], [9; 66_012]);
+    store.close().expect("close");
 }
 
 #[test]
