@@ -106,11 +106,7 @@ impl CacheTable {
             policy,
             budget_bytes,
             metadata_bytes,
-            protected_reserve_bytes: if policy.protected_keyspace.is_some() {
-                payload_budget / 4
-            } else {
-                0
-            },
+            protected_reserve_bytes: policy.protected_reserve(payload_budget),
             protected_retained_bytes: 0,
             regular_retained_bytes: 0,
             counters,
@@ -182,7 +178,7 @@ impl CacheTable {
     }
 
     fn preflight(&mut self, key: &CacheKey, payload_bytes: usize) -> Option<u64> {
-        let protected = self.policy.protected_keyspace == Some(key.keyspace);
+        let protected = self.policy.protects(key.keyspace);
         let reserve = if protected {
             0
         } else {
@@ -217,17 +213,6 @@ impl CacheTable {
             || protected_candidate
             || self.protected_retained_bytes.saturating_sub(entry.charge())
                 >= self.protected_reserve_bytes
-    }
-
-    pub(super) fn configure_policy(&mut self, policy: ReadCachePolicy) {
-        debug_assert_eq!(self.counters.entries.load(Ordering::Relaxed), 0);
-        self.policy = policy;
-        let payload_budget = self.budget_bytes.saturating_sub(self.metadata_bytes);
-        self.protected_reserve_bytes = if policy.protected_keyspace.is_some() {
-            payload_budget / 4
-        } else {
-            0
-        };
     }
 
     /// The lock-free size checks against `budget_bytes`, this shard's budget.
@@ -293,7 +278,7 @@ impl CacheTable {
             post_publish: _,
         } = prepared;
         let keyspace_id = usize::from(key.keyspace);
-        let protected = self.policy.protected_keyspace == Some(key.keyspace);
+        let protected = self.policy.protects(key.keyspace);
         let start = self.set_start(fingerprint);
         if self.slots[start..start + WAYS]
             .iter()

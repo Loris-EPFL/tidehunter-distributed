@@ -1,15 +1,17 @@
 use super::stats::load;
 use super::*;
 use crate::distributed::types::BatchVersion;
-use crate::key_shape::{KeyShapeBuilder, KeyType};
+use crate::key_shape::{KeyShape, KeyShapeBuilder, KeyType};
 
 const SINGLE_SET_BUDGET: usize = WAYS * (FIXED_SLOT_BYTES + MIN_ENTRY_CHARGE);
 
 fn protected_policy(keyspace: u8) -> ReadCachePolicy {
-    ReadCachePolicy {
-        protected_keyspace: Some(keyspace),
+    let mut policy = ReadCachePolicy {
+        protected_percent: 25,
         ..ReadCachePolicy::default()
-    }
+    };
+    policy.protected.insert(keyspace);
+    policy
 }
 
 /// One logical write: its cache key and the value bytes it published.
@@ -584,9 +586,8 @@ fn protected_summary_entries_survive_streaming_warm_and_demand_churn() {
     assert!(cache.protected_retained_bytes > 0);
 }
 #[test]
-fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
-    let mut builder = KeyShapeBuilder::new();
-    for name in [
+fn key_space_settings_protect_a_share_and_skip_warming() {
+    let shape = named_shape(&[
         "checkpoint_content",
         "certified_checkpoints",
         "checkpoint_by_digest",
@@ -594,12 +595,33 @@ fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
         "checkpoint_sequence_by_contents_digest",
         "watermarks",
         "ordinary_application_data",
-    ] {
-        builder.add_key_space(name, 1, 1, KeyType::uniform(1));
-    }
-    let shape = builder.build();
+    ]);
     let budget = 32 * 1024;
-    let cache = ReadCache::new_with_policy(budget, ReadCachePolicy::for_sui_shape(&shape));
+    let policy = ReadCachePolicy::new(
+        &shares(&[("certified_checkpoints", 25)]),
+        &names(&[
+            "checkpoint_by_digest",
+            "checkpoint_sequence_by_contents_digest",
+            "watermarks",
+        ]),
+        &shape,
+    )
+    .unwrap();
+    let cache = ReadCache::new_with_policy(budget, policy);
+    {
+        // A quarter of the payload budget is kept for the protected key space.
+        let table = cache.shards[0].table.lock();
+        assert_eq!(
+            table.protected_reserve_bytes,
+            (table.budget_bytes - table.metadata_bytes) / 4
+        );
+    }
+    for keyspace in shape.iter_ks() {
+        assert_eq!(
+            policy.protects(keyspace.id().0),
+            keyspace.name() == "certified_checkpoints"
+        );
+    }
 
     for (version, keyspace) in shape.iter_ks().enumerate() {
         let (reference, mutation) =
@@ -624,33 +646,65 @@ fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
         );
     }
 
-    // Sui epoch/perpetual shapes lack the protected checkpoint family and
-    // therefore keep ordinary read-after-write warming for alias-like names.
-    let mut builder = KeyShapeBuilder::new();
-    builder.add_key_space("checkpoint_by_digest", 1, 1, KeyType::uniform(1));
-    builder.add_key_space("watermarks", 1, 1, KeyType::uniform(1));
-    let non_checkpoint_shape = builder.build();
-    let non_checkpoint = ReadCache::new_with_policy(
-        budget,
-        ReadCachePolicy::for_sui_shape(&non_checkpoint_shape),
-    );
-    let (reference, mutation) = record_for_keyspace(20, b"contents", 0);
-    let warmed =
-        non_checkpoint.prepare_post_publish(reference.identity, reference.keyspace, &mutation);
-    assert!(non_checkpoint.insert_prepared(warmed));
+    // The names alone mean nothing: without a setting every key space warms
+    // and nothing is reserved.
+    let plain_policy = ReadCachePolicy::new(
+        &shares(&[]),
+        &names(&[]),
+        &named_shape(&["certified_checkpoints", "watermarks"]),
+    )
+    .unwrap();
+    let plain = ReadCache::new_with_policy(budget, plain_policy);
+    assert_eq!(plain.shards[0].table.lock().protected_reserve_bytes, 0);
+    let (reference, mutation) = record_for_keyspace(20, b"contents", 1);
+    let warmed = plain.prepare_post_publish(reference.identity, reference.keyspace, &mutation);
+    assert!(plain.insert_prepared(warmed));
     assert_eq!(
-        non_checkpoint.get(reference.identity, reference.keyspace),
+        plain.get(reference.identity, reference.keyspace),
         Some(mutation)
     );
+}
 
-    let generic = ReadCache::new(budget);
-    let (reference, mutation) = record_for_keyspace(21, b"digest-alias", 2);
-    let warmed = generic.prepare_post_publish(reference.identity, reference.keyspace, &mutation);
-    assert!(generic.insert_prepared(warmed));
-    assert_eq!(
-        generic.get(reference.identity, reference.keyspace),
-        Some(mutation)
-    );
+fn named_shape(key_spaces: &[&str]) -> KeyShape {
+    let mut builder = KeyShapeBuilder::new();
+    for &name in key_spaces {
+        builder.add_key_space(name, 1, 1, KeyType::uniform(1));
+    }
+    builder.build()
+}
+
+fn shares(shares: &[(&str, u8)]) -> BTreeMap<String, u8> {
+    shares
+        .iter()
+        .map(|&(name, share)| (name.to_owned(), share))
+        .collect()
+}
+
+fn names(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|&name| name.to_owned()).collect()
+}
+
+#[test]
+fn protected_shares_share_one_reserve_of_at_most_the_cache() {
+    let shape = named_shape(&["a", "b", "c"]);
+    let two = ReadCachePolicy::new(
+        &shares(&[("a", 10), ("b", 30), ("c", 0)]),
+        &names(&[]),
+        &shape,
+    )
+    .unwrap();
+    assert!(two.protects(0) && two.protects(1) && !two.protects(2));
+    assert_eq!(two.protected_reserve(1000), 400);
+    for (protected, no_warm) in [
+        (shares(&[("a", 60), ("b", 41)]), names(&[])),
+        (shares(&[("d", 1)]), names(&[])),
+        (shares(&[]), names(&["d"])),
+    ] {
+        let error = ReadCachePolicy::new(&protected, &no_warm, &shape)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }
 
 #[test]
@@ -850,7 +904,7 @@ fn clear_resets_entries_and_counters_but_keeps_the_policy() {
     let (key, _) = record(1, b"value");
     assert!(cache.get(key.identity, key.keyspace).is_none());
     let table = cache.shards[0].table.lock();
-    assert_eq!(table.policy.protected_keyspace, Some(0));
+    assert!(table.policy.protects(0));
     assert!(table.protected_reserve_bytes > 0);
 }
 

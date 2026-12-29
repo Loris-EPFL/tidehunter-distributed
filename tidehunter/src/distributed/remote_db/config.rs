@@ -1,6 +1,7 @@
 //! The configuration of a remote database.
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod validate;
 
@@ -97,10 +98,23 @@ pub struct RemoteDatabaseConfig {
     ///
     /// A value is cached only if it fits one shard of the budget: at most about
     /// 0.92 MiB at 8 and 64 MiB, 3.68 MiB at 256 MiB and 7.36 MiB at 512 MiB,
-    /// growing with the budget above that. Where the adapter protects some
-    /// keyspaces, the others get three quarters of these.
+    /// growing with the budget above that. A protected share
+    /// ([`Self::read_cache_protected_percent`]) leaves the other key spaces the
+    /// rest of these.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
+    /// Percent of the read cache that other key spaces cannot take from the
+    /// values of a key space, by key space name. The listed key spaces use one
+    /// reserve, the sum of their percents. The open fails on a name the shape
+    /// does not have or a sum above 100. Absent: nothing is reserved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub read_cache_protected_percent: BTreeMap<String, u8>,
+    /// Key spaces whose values a write does not put into the read cache, by
+    /// name: only a read fills it, for values that are rarely read back. The
+    /// open fails on a name the shape does not have. Absent: every write warms
+    /// the cache.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub read_cache_no_warm_key_spaces: BTreeSet<String>,
     /// Explicit host slice for cache ownership and bounded pending read buffers.
     #[serde(default = "default_read_memory_allowance_bytes")]
     pub read_memory_allowance_bytes: usize,

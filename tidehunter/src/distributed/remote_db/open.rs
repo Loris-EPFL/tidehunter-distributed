@@ -89,6 +89,12 @@ impl RemoteDatabase {
         } = authority_lifecycle::open_authority(path, &mut config, shape, |config, shape_yaml| {
             new_authority_manifest(config, shape_yaml)
         })?;
+        // A wrong cache setting fails before any owner is fenced.
+        let cache_policy = ReadCachePolicy::new(
+            &config.read_cache_protected_percent,
+            &config.read_cache_no_warm_key_spaces,
+            &shape,
+        )?;
         // Use the configured identity for comparisons, and the provisioned
         // per-database identity for actual namespace grants and connections.
         authority_lifecycle::apply_effective_initiators(&mut config);
@@ -196,7 +202,10 @@ impl RemoteDatabase {
             .map(|(i, e)| (e.partition, i))
             .collect();
         let reads = Arc::new(reads);
-        let read_cache = Arc::new(ReadCache::new(config.read_cache_bytes));
+        let read_cache = Arc::new(ReadCache::new_with_policy(
+            config.read_cache_bytes,
+            cache_policy,
+        ));
         let reader = Arc::new(ValueReader::new(
             Arc::clone(&reads),
             Arc::clone(&read_cache),

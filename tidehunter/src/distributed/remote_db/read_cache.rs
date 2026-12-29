@@ -36,7 +36,9 @@
 //!
 //! A sharded cache keeps at least [`MIN_SHARD_BYTES`] per shard; budgets below
 //! twice that use one shard, and a record above its shard's allowance is not
-//! cached. A protected keyspace reserves a quarter of the resident allowance.
+//! cached. The key spaces with a protected share
+//! (`RemoteDatabaseConfig::read_cache_protected_percent`) keep that much of
+//! the resident allowance.
 //!
 //! Every stored value is a copy in an exact-size allocation (`detach`), whatever
 //! backs the caller's `Bytes`: a value that is a slice of an aligned read block
@@ -61,12 +63,14 @@
 //! <https://github.com/CacheLib/CacheLib/blob/main/cachelib/allocator/NvmAdmissionPolicy.h>
 
 use crate::distributed::shard_lock::StableHasher;
+use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::MutationVersion;
 use hooks::LockCount;
 use minibytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hash};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -114,44 +118,96 @@ const COPY_UNDER_LOCK_BYTES: usize = 64 * 1024;
 /// one cache line; there is no table behind any stripe.
 const DISABLED_STRIPES: usize = 16;
 
-/// Per-open cache placement policy. The exceptions are resolved from the
-/// persisted shape's keyspace names once.
+/// A set of key space ids.
+#[derive(Clone, Copy, Default)]
+struct KeySpaceSet([u64; 4]);
+
+impl KeySpaceSet {
+    fn insert(&mut self, keyspace: u8) {
+        let id = usize::from(keyspace);
+        self.0[id / 64] |= 1u64 << (id % 64);
+    }
+
+    fn contains(&self, keyspace: u8) -> bool {
+        let id = usize::from(keyspace);
+        self.0[id / 64] & (1u64 << (id % 64)) != 0
+    }
+}
+
+/// Per-open cache placement policy: the key space names of the configuration,
+/// resolved once against the shape.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReadCachePolicy {
-    protected_keyspace: Option<u8>,
-    skip_post_publish_warming: [u64; 4],
+    /// The key spaces with a protected share. They use one reserve.
+    protected: KeySpaceSet,
+    /// Size of that reserve, in percent of the payload budget.
+    protected_percent: u8,
+    skip_post_publish_warming: KeySpaceSet,
 }
 
 impl ReadCachePolicy {
-    pub(super) fn for_sui_shape(shape: &crate::key_shape::KeyShape) -> Self {
-        let mut policy = Self {
-            protected_keyspace: shape
-                .iter_ks()
-                .find(|keyspace| {
-                    !keyspace.destroyed() && keyspace.name() == "certified_checkpoints"
-                })
-                .map(|keyspace| keyspace.id().0),
-            ..Self::default()
+    /// The arguments are [`RemoteDatabaseConfig`]'s
+    /// `read_cache_protected_percent` and `read_cache_no_warm_key_spaces`.
+    ///
+    /// # Errors
+    /// A name that `shape` does not have, or shares that add up to more than
+    /// 100 %.
+    ///
+    /// [`RemoteDatabaseConfig`]: super::RemoteDatabaseConfig
+    pub(super) fn new(
+        protected_percent: &BTreeMap<String, u8>,
+        no_warm: &BTreeSet<String>,
+        shape: &crate::key_shape::KeyShape,
+    ) -> Result<Self, LocalDbError> {
+        let invalid = |message: String| {
+            LocalDbError::with_kind(std::io::ErrorKind::InvalidInput, message)
         };
-        if policy.protected_keyspace.is_some() {
-            for keyspace in shape.iter_ks().filter(|keyspace| !keyspace.destroyed()) {
-                if matches!(
-                    keyspace.name(),
-                    "checkpoint_by_digest"
-                        | "checkpoint_sequence_by_contents_digest"
-                        | "watermarks"
-                ) {
-                    let id = usize::from(keyspace.id().0);
-                    policy.skip_post_publish_warming[id / 64] |= 1u64 << (id % 64);
-                }
+        let id = |name: &str| {
+            shape
+                .iter_ks()
+                .find(|keyspace| !keyspace.destroyed() && keyspace.name() == name)
+                .map(|keyspace| keyspace.id().0)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "a read cache setting names the unknown key space '{name}'"
+                    ))
+                })
+        };
+        let mut policy = Self::default();
+        let mut percent = 0u32;
+        for (name, &share) in protected_percent {
+            let keyspace = id(name)?;
+            if share != 0 {
+                policy.protected.insert(keyspace);
+                percent = percent.saturating_add(u32::from(share));
             }
         }
-        policy
+        for name in no_warm {
+            policy.skip_post_publish_warming.insert(id(name)?);
+        }
+        policy.protected_percent = u8::try_from(percent)
+            .ok()
+            .filter(|&percent| percent <= 100)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "the protected read cache shares of the key spaces add up to {percent} %"
+                ))
+            })?;
+        Ok(policy)
+    }
+
+    fn protects(&self, keyspace: u8) -> bool {
+        self.protected.contains(keyspace)
     }
 
     fn skips_post_publish_warming(&self, keyspace: u8) -> bool {
-        let id = usize::from(keyspace);
-        self.skip_post_publish_warming[id / 64] & (1u64 << (id % 64)) != 0
+        self.skip_post_publish_warming.contains(keyspace)
+    }
+
+    /// The bytes of `payload_budget` kept for the protected key spaces.
+    fn protected_reserve(&self, payload_budget: usize) -> usize {
+        // u128: the product cannot overflow.
+        (payload_budget as u128 * u128::from(self.protected_percent) / 100) as usize
     }
 }
 
@@ -411,13 +467,6 @@ impl ReadCache {
         total
     }
 
-    /// Install a placement policy on an empty cache. Rare; locks each shard in
-    /// turn and never holds two.
-    pub(super) fn configure_policy(&self, policy: ReadCachePolicy) {
-        for shard in self.shards.iter() {
-            shard.lock().configure_policy(policy);
-        }
-    }
 
     /// Evict every entry of `keyspace` older than the `DropCells` batch at
     /// `version`. The cache no longer retains keys, so the dropped cell range

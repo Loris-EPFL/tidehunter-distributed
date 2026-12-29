@@ -96,6 +96,8 @@ pub(super) fn coordinator_config(
         page_write_window: None,
         tracker_linger_us: 200,
         read_cache_bytes: 64 * 1024,
+        read_cache_protected_percent: Default::default(),
+        read_cache_no_warm_key_spaces: Default::default(),
         read_memory_allowance_bytes: 512 * 1024 * 1024,
         read_grants_per_owner: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
         cpu_dma_latency: false,

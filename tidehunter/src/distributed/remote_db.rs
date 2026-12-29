@@ -210,12 +210,6 @@ impl RemoteDatabase {
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
     }
-    /// Enable the adapter's cache policy, chosen by keyspace name.
-    pub(super) fn configure_sui_read_cache(&mut self) {
-        let policy = ReadCachePolicy::for_sui_shape(&self.core.shape);
-        self.core.read_cache.configure_policy(policy);
-    }
-
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
         for (_, stats) in self.storage_stats_by_partition()? {
