@@ -1,3 +1,4 @@
+use super::adoption::ADOPTION_COALESCE_FRAMES;
 use super::*;
 use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::{live_metrics::LiveNvmeMetrics, live_target::LiveTargetManager};

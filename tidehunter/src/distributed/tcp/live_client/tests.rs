@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::tcp::LiveQueueGeometry;
 #[test]
 fn io_timings_use_retired_cq_and_submission_counts() {
     use crate::distributed::nvmeof::{live_io::LiveIoStats, live_metrics::LiveNvmeMetrics};
