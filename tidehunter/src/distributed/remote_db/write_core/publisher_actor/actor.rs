@@ -47,12 +47,17 @@ pub(super) struct PublisherActor {
 }
 
 impl PublisherActor {
-    /// The service loop. Every wait is a bounded spin followed by the blocking
-    /// receive of the control channel (a coalescing wake), so it is bounded by
-    /// the configured timeout and exits on the shutdown flag.
+    /// The service loop. It waits on the control channel (a coalescing wake)
+    /// and exits on the shutdown flag, which its setter follows with a wake.
     pub(super) fn run(self, control: mpsc::Receiver<ControlMsg>, mut state: PublisherState) {
         // Every way out of this function, panic included, confirms the exit.
         let _exit = ExitGuard(Arc::clone(&self.shared));
+        // `published_seq` as read just before the last tracker pass. The linger
+        // park wakes for a pass only while the counter differs from it: the
+        // counter only grows, so a publication that lands mid-pass is never
+        // absorbed, and a hole that no pass can cross does not keep the tracker
+        // spinning.
+        let mut seq_at_pass_start = 0;
         loop {
             if self.shared.shut.load(Ordering::Acquire) {
                 // A stop that reached the flag: drain what is left, then exit.
@@ -60,7 +65,7 @@ impl PublisherActor {
                 break;
             }
             let mut drained: SmallVec<[ControlMsg; 8]> = SmallVec::new();
-            match self.wait_control(&control) {
+            match self.wait_control(&control, seq_at_pass_start) {
                 ControlWait::Message(message) => drained.push(message),
                 // Every control sender dropped: the owner is gone.
                 ControlWait::Closed => break,
@@ -141,14 +146,8 @@ impl PublisherActor {
             // global state.
             if let Some(core) = self.core.upgrade() {
                 let from = state.published_next;
-                // Baseline the publication counter for the linger park before
-                // the pass scans: any publish landing during or after the pass
-                // leaves published_seq above this, so the park wakes for it
-                // instead of a backlog snapshot absorbing it.
-                self.shared.seq_at_pass_start.store(
-                    self.shared.published_seq.load(Ordering::SeqCst),
-                    Ordering::SeqCst,
-                );
+                // Before the pass scans.
+                seq_at_pass_start = self.shared.published_seq.load(Ordering::SeqCst);
                 let TrackerOutcome { result, credits } =
                     tracker_pass(&self.shared, &core, &mut state);
                 // The end-of-pass order: the durable cut, the applied cut,
@@ -201,7 +200,11 @@ impl PublisherActor {
     /// registered. Only a linger window with no new publication commits to the
     /// indefinite park, which the harvester's CAS then wakes exactly once. Zero
     /// linger keeps the single blocking receive, which is counted as a park.
-    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
+    fn wait_control(
+        &self,
+        control: &mpsc::Receiver<ControlMsg>,
+        seq_at_pass_start: u64,
+    ) -> ControlWait {
         // A timed park bounds floor/cut/checkpoint staleness without a
         // per-write wake. The park-state stores and loads below and the
         // harvester's published_seq-increment/CAS form a Dekker pair under one
@@ -217,19 +220,13 @@ impl PublisherActor {
                     // Publish the park decision (SeqCst store) before the
                     // published_seq load: a harvester that publishes after
                     // this store always observes PARKED_INDEFINITELY and wakes
-                    // the tracker (Rustonomicon, happens-before). Compare the
-                    // monotonic publication counter against the value
-                    // baselined before the last pass: any publish since then
-                    // differs, so it is never absorbed. A hole no pass can
-                    // cross stops the spinning once the re-baselined pass sets
-                    // seq_at_pass_start to the current value; the CAS wake
-                    // still fires on the next publish after an indefinite park.
+                    // the tracker. A publication since the last pass shows in
+                    // the counter; the CAS wake fires for the next one after an
+                    // indefinite park.
                     self.shared
                         .park_state
                         .store(PARK_STATE_INDEFINITELY, Ordering::SeqCst);
-                    if self.shared.published_seq.load(Ordering::SeqCst)
-                        != self.shared.seq_at_pass_start.load(Ordering::SeqCst)
-                    {
+                    if self.shared.published_seq.load(Ordering::SeqCst) != seq_at_pass_start {
                         // New work since the last pass: process it instead of
                         // parking. The synthetic Wake is a no-op in the drain
                         // loop but drives the tracker pass below.
