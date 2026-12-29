@@ -1,6 +1,7 @@
 //! Test access to the cut cell and the allocation view.
 
-use super::super::{AllocationView, CutCell};
+use super::super::AllocationView;
+use super::super::cut::CutCell;
 use crate::distributed::types::BatchVersion;
 use std::sync::atomic::Ordering;
 

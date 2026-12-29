@@ -15,16 +15,15 @@
 //!
 //! [`WalEntry`]: crate::db::WalEntry
 
-use super::decode_pool::{DecodeOutcome, DecodePool, DecodeTask, worth_pooling};
+use super::decode_pool::DecodePool;
 use super::location::LocationTable;
 use super::position::VersionPosition;
-use crate::db::decode_record_frame;
 use crate::distributed::hybrid::table::ResolvedValue;
-use crate::distributed::remote_db::pending_read::{ReadBatch, ReadService};
+use crate::distributed::remote_db::pending_read::ReadService;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};
+use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
 use crate::lock_metrics::ShardedCounter;
 use minibytes::Bytes;
 use std::io;
@@ -35,11 +34,13 @@ use std::time::{Duration, Instant};
 
 #[cfg_attr(test, path = "read/tests/hooks.rs")]
 mod hooks;
-use hooks::Hooks;
+mod batch;
+mod decode;
+pub(crate) use decode::{SourceRecord, index_key_sum};
+pub(super) use decode::{MemberKey, decode_entry_at};
 
-/// Bytes of the per-member frame header: entry length and entry CRC. The
-/// hybrid read verifies the position's CRC.
-const MEMBER_HEADER_LEN: usize = 8;
+use decode::{MEMBER_HEADER_LEN, decode_member, record_crc};
+use hooks::Hooks;
 
 /// True when `position` names a native put record whose value is empty: the
 /// member frame is the 8-byte member header plus the native record header
@@ -63,6 +64,7 @@ pub(crate) fn is_empty_value_position(
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
 /// exact scan builder used.
 pub(crate) const MAX_PAGE_RECORDS: usize = 256;
+
 /// Bound on the lookups of one read whose record is missing: each further one
 /// needs another relocation pass to have moved the key during that read.
 const MAX_RE_RESOLVES: usize = 4;
@@ -410,240 +412,6 @@ impl ValueReader {
             .ok_or_else(|| LocalDbError::new("direct member read returned no value"))
     }
 
-    /// Resolve several values of one keyspace, preserving input order.
-    ///
-    /// Values already resident are removed from the transport work; the rest
-    /// are grouped by owner and fetched as bounded read batches through the same
-    /// lanes as scalar reads. A missing or mismatched member fails the whole
-    /// call, exactly like a scalar read.
-    ///
-    /// Each row holds the full key of its member. A reducing keyspace reads
-    /// through [`Self::read_many_entries`] instead.
-    pub(crate) fn read_many<K: RowKey>(
-        &self,
-        ks: KeySpace,
-        rows: &[(K, VersionPosition)],
-    ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
-        Self::check_page_len(rows.len())?;
-        self.hooks.before_batch_read()?;
-        let mut values: Vec<Option<Bytes>> = vec![None; rows.len()];
-        let mut remote: Vec<Option<VersionPosition>> = vec![None; rows.len()];
-        let mut wanted = Vec::with_capacity(rows.len());
-        for (slot, (_, position)) in rows.iter().enumerate() {
-            Self::check_position(*position)?;
-            if let Some(value) = self.cache.get(position.identity(), ks.0) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                values[slot] = Some(value);
-                continue;
-            }
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            remote[slot] = Some(*position);
-            let (node, address) = self.resolve(*position)?;
-            wanted.push((node, slot, address));
-        }
-        self.hooks.before_batch_submit(&wanted)?;
-        let mut batch = ReadBatch::new(
-            &self.lanes,
-            values,
-            wanted,
-            Instant::now() + self.read_timeout,
-        )?;
-        self.drain(&mut batch)?;
-        let desc = self.shape.ks(ks);
-        let mut slots = Vec::with_capacity(rows.len());
-        let mut members = Vec::with_capacity(rows.len());
-        for (slot, (key, position)) in rows.iter().enumerate() {
-            if remote[slot].is_none() {
-                continue;
-            }
-            let frame = batch.values[slot]
-                .take()
-                .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            slots.push(slot);
-            members.push((MemberKey::Full(key), *position, frame));
-        }
-        let outcomes = self.decode_page(desc, members);
-        if slots.len() != outcomes.len() {
-            return Err(LocalDbError::new("decode page returned the wrong count"));
-        }
-        for (slot, outcome) in slots.into_iter().zip(outcomes) {
-            let entry = outcome.inspect_err(|_| {
-                self.decode_failures.fetch_add(1, Ordering::Relaxed);
-            })?;
-            let value = entry.map(|(_, value)| value);
-            if let Some(value) = &value {
-                let prepared = self.cache.prepare(rows[slot].1.identity(), ks.0, value);
-                self.cache.insert_prepared(prepared);
-            }
-            batch.values[slot] = value;
-        }
-        Ok(batch.values)
-    }
-
-    /// [`Self::read_many`] for a keyspace whose index key is a reduction of the
-    /// full key, returning the member's own key with its value.
-    ///
-    /// The index holds only the reduced key, so two full keys can share one
-    /// entry and the value at a position is trustworthy only against the key the
-    /// member itself carries. The caller compares that key with the one it asked
-    /// for and answers absent on a mismatch. The identity cache is not consulted
-    /// and not filled: it stores a value by position, which a shared reduction
-    /// makes ambiguous, so the scalar reduced read bypasses it too (see
-    /// `RemoteDatabase::read_value`).
-    ///
-    /// Owner grouping, the page bound, the call deadline and a test fault are the
-    /// same as [`Self::read_many`], so a page costs one owner read per owner while
-    /// one wave of members fits the read byte gate; a wave above it is split
-    /// into several owner reads per owner.
-    pub(crate) fn read_many_entries<K: RowKey>(
-        &self,
-        ks: KeySpace,
-        rows: &[(K, VersionPosition)],
-    ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
-        self.read_entry_page(ks, rows, |_| {})
-    }
-
-    /// [`Self::read_many_entries`] with each record's verified CRC, which a
-    /// relocation copy of it must keep.
-    pub(crate) fn read_source_records<K: RowKey>(
-        &self,
-        ks: KeySpace,
-        rows: &[(K, VersionPosition)],
-    ) -> Result<Vec<SourceRecord>, LocalDbError> {
-        let mut crcs = Vec::with_capacity(rows.len());
-        let entries = self.read_entry_page(ks, rows, |frame| crcs.push(record_crc(frame)))?;
-        Ok(entries.into_iter().zip(crcs).collect())
-    }
-
-    /// Relocation's read in log order: rows of any keyspace, each
-    /// `(keyspace, position, sum)` bound to its index entry by the
-    /// [`index_key_sum`] of the entry's key instead of the key itself. Answers
-    /// each record with its full key and verified CRC, in row order.
-    pub(crate) fn read_moved_records(
-        &self,
-        rows: &[(KeySpace, VersionPosition, u32)],
-    ) -> Result<Vec<SourceRecord>, LocalDbError> {
-        let frames = self.fetch_page(rows.iter().map(|row| row.1))?;
-        let mut records = Vec::with_capacity(rows.len());
-        let mut frames = frames.into_iter();
-        // One decode per run of a keyspace: the read is one page, so that
-        // neighbours of different keyspaces still merge.
-        for run in rows.chunk_by(|a, b| a.0 == b.0) {
-            let desc = self.shape.ks(run[0].0);
-            let mut crcs = Vec::with_capacity(run.len());
-            let members = run
-                .iter()
-                .zip(frames.by_ref())
-                .map(|(&(_, position, sum), frame)| {
-                    crcs.push(record_crc(&frame));
-                    (MemberKey::<&Bytes>::Summed(sum), position, frame)
-                })
-                .collect();
-            for (outcome, crc) in self.decode_page(desc, members).into_iter().zip(crcs) {
-                let entry = outcome.inspect_err(|_| {
-                    self.decode_failures.fetch_add(1, Ordering::Relaxed);
-                })?;
-                records.push((entry, crc));
-            }
-        }
-        if records.len() != rows.len() {
-            return Err(LocalDbError::new("decode page returned the wrong count"));
-        }
-        Ok(records)
-    }
-
-    /// [`Self::read_moved_records`] for one row, on the single-record path, for
-    /// a page that failed.
-    pub(crate) fn read_moved_record(
-        &self,
-        &(keyspace, position, sum): &(KeySpace, VersionPosition, u32),
-    ) -> Result<SourceRecord, LocalDbError> {
-        Self::check_position(position)?;
-        let frame = self.fetch(position)?;
-        let desc = self.shape.ks(keyspace);
-        let entry =
-            decode_entry_at(desc, MemberKey::Summed(sum), position, &frame).inspect_err(|_| {
-                self.decode_failures.fetch_add(1, Ordering::Relaxed);
-            })?;
-        Ok((entry, record_crc(&frame)))
-    }
-
-    /// The record frames of one page of positions, in order.
-    fn fetch_page(
-        &self,
-        positions: impl ExactSizeIterator<Item = VersionPosition>,
-    ) -> Result<Vec<Bytes>, LocalDbError> {
-        let rows = positions.len();
-        Self::check_page_len(rows)?;
-        self.hooks.before_batch_read()?;
-        self.hooks.page_fetch(rows);
-        let mut wanted = Vec::with_capacity(rows);
-        for (slot, position) in positions.enumerate() {
-            Self::check_position(position)?;
-            // No hit or miss is counted here: the identity cache is not part of
-            // this read, and the scalar reduced read counts neither.
-            let (node, address) = self.resolve(position)?;
-            wanted.push((node, slot, address));
-        }
-        self.hooks.before_batch_submit(&wanted)?;
-        let mut batch = ReadBatch::new(
-            &self.lanes,
-            vec![None; rows],
-            wanted,
-            Instant::now() + self.read_timeout,
-        )?;
-        self.drain(&mut batch)?;
-        batch
-            .values
-            .into_iter()
-            .map(|frame| frame.ok_or_else(|| LocalDbError::new("missing remote read result")))
-            .collect()
-    }
-
-    /// One batched read; `observe` sees each record frame before it is decoded.
-    fn read_entry_page<K: RowKey>(
-        &self,
-        ks: KeySpace,
-        rows: &[(K, VersionPosition)],
-        mut observe: impl FnMut(&Bytes),
-    ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
-        let frames = self.fetch_page(rows.iter().map(|row| row.1))?;
-        let desc = self.shape.ks(ks);
-        let members = rows
-            .iter()
-            .zip(frames)
-            .map(|((indexed_key, position), frame)| {
-                observe(&frame);
-                (MemberKey::Indexed(indexed_key), *position, frame)
-            })
-            .collect();
-        let outcomes = self.decode_page(desc, members);
-        if rows.len() != outcomes.len() {
-            return Err(LocalDbError::new("decode page returned the wrong count"));
-        }
-        let mut entries: Vec<Option<(Bytes, Bytes)>> = vec![None; rows.len()];
-        for (slot, outcome) in outcomes.into_iter().enumerate() {
-            entries[slot] = outcome.inspect_err(|_| {
-                self.decode_failures.fetch_add(1, Ordering::Relaxed);
-            })?;
-        }
-        Ok(entries)
-    }
-
-    /// The page bound of every batched read: one call keeps every fetched frame
-    /// resident, so it is bounded like the page builder it replaced. An iterator
-    /// page asks for at most [`MAX_PAGE_RECORDS`] rows and a larger caller pages
-    /// itself, which bounds value memory per call instead of letting a scan pin
-    /// an unbounded frame set.
-    fn check_page_len(len: usize) -> Result<(), LocalDbError> {
-        if len > MAX_PAGE_RECORDS {
-            return Err(LocalDbError::new(
-                "value page exceeds the bounded read page size",
-            ));
-        }
-        Ok(())
-    }
-
     /// Verify and decode one member frame.
     ///
     /// Every rejection counts as a decode failure; corruption and a key
@@ -659,42 +427,6 @@ impl ValueReader {
         decode_member(&self.shape, ks, key, position, frame).inspect_err(|_| {
             self.decode_failures.fetch_add(1, Ordering::Relaxed);
         })
-    }
-
-    /// Decode one page of fetched members `(key, position, frame)`, in order.
-    ///
-    /// A page at or above the pool thresholds is decoded on the fixed pool,
-    /// which takes an owned key; a smaller page, and every point read (which
-    /// never reaches here), decodes on the caller from the borrowed key, so no
-    /// handoff is added where it cannot pay for itself. The pool is created on
-    /// the first pooled page only.
-    fn decode_page<K: RowKey>(
-        &self,
-        desc: &KeySpaceDesc,
-        members: Vec<(MemberKey<&K>, VersionPosition, Bytes)>,
-    ) -> Vec<DecodeOutcome> {
-        let payload = members.iter().fold(0usize, |bytes, (_, _, frame)| {
-            bytes.saturating_add(frame.len())
-        });
-        // A page with nothing to decode (all cache hits) has no payload, so it
-        // is not a decode batch on either path.
-        if !worth_pooling(payload) || self.decode_pool.worker_count() == 0 {
-            return members
-                .into_iter()
-                .map(|(key, position, frame)| {
-                    decode_entry_at(desc, key.map(K::as_ref), position, &frame)
-                })
-                .collect();
-        }
-        let tasks = members
-            .into_iter()
-            .map(|(key, position, frame)| DecodeTask {
-                key: key.map(K::shared),
-                position,
-                frame,
-            })
-            .collect();
-        self.decode_pool.decode(desc, tasks).0
     }
 
     /// What the identity cache answers for `position` without an owner.
@@ -731,11 +463,6 @@ impl ValueReader {
         position.resolve(&self.locations)
     }
 
-    /// Run a read page on the calling thread's private ring.
-    fn drain(&self, batch: &mut ReadBatch) -> Result<(), LocalDbError> {
-        batch.read_direct(&self.lanes)
-    }
-
     pub(crate) fn cache_hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
@@ -747,180 +474,6 @@ impl ValueReader {
     pub(crate) fn decode_failure_count(&self) -> u64 {
         self.decode_failures.load(Ordering::Relaxed)
     }
-}
-
-/// The key of one row of a batch read: borrowed from the caller, or already
-/// shared.
-pub(crate) trait RowKey: AsRef<[u8]> {
-    /// The key for a decode worker.
-    fn shared(&self) -> Bytes;
-}
-
-impl RowKey for Bytes {
-    fn shared(&self) -> Bytes {
-        self.clone()
-    }
-}
-
-impl RowKey for &[u8] {
-    fn shared(&self) -> Bytes {
-        Bytes::copy_from_slice(self)
-    }
-}
-
-/// The key a member must carry.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum MemberKey<K> {
-    /// The caller's full key, compared with the member's full key, as native's
-    /// record read compares it.
-    Full(K),
-    /// The index key, for a read that holds no full key (scan, relocation):
-    /// the member's key must reduce to it. A hashed keyspace is not checked, as
-    /// it would hash every row: as native, the address names the record.
-    Indexed(K),
-    /// The [`index_key_sum`] of the index key, for a relocation that does not
-    /// hold the keys; otherwise as [`Self::Indexed`].
-    Summed(u32),
-}
-
-/// A short stand-in for a reduced key of keyspace `desc`.
-pub(crate) fn index_key_sum(desc: &KeySpaceDesc, index_key: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new_with_initial(u32::from(desc.id().0));
-    hasher.update(index_key);
-    hasher.finalize()
-}
-
-impl<K> MemberKey<K> {
-    fn map<U>(self, key: impl FnOnce(K) -> U) -> MemberKey<U> {
-        match self {
-            Self::Full(full) => MemberKey::Full(key(full)),
-            Self::Indexed(indexed) => MemberKey::Indexed(key(indexed)),
-            Self::Summed(sum) => MemberKey::Summed(sum),
-        }
-    }
-}
-
-impl MemberKey<Bytes> {
-    pub(super) fn borrowed(&self) -> MemberKey<&[u8]> {
-        match self {
-            Self::Full(key) => MemberKey::Full(key),
-            Self::Indexed(key) => MemberKey::Indexed(key),
-            Self::Summed(sum) => MemberKey::Summed(*sum),
-        }
-    }
-}
-
-/// A record's decoded entry (`None` for a tombstone) and its verified CRC.
-pub(crate) type SourceRecord = (Option<(Bytes, Bytes)>, u32);
-
-/// The CRC in a record header. Only meaningful for a frame `decode_entry_at`
-/// accepted, which refuses one shorter than the header.
-fn record_crc(frame: &Bytes) -> u32 {
-    frame
-        .get(4..MEMBER_HEADER_LEN)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map_or(0, u32::from_be_bytes)
-}
-
-/// Verify and decode one member frame for a read of `key`.
-///
-/// See [`decode_entry_at`] for the checks.
-fn decode_member(
-    shape: &KeyShape,
-    ks: KeySpace,
-    key: &[u8],
-    position: VersionPosition,
-    frame: &Bytes,
-) -> Result<Option<Bytes>, LocalDbError> {
-    decode_entry_at(shape.ks(ks), MemberKey::Full(key), position, frame)
-        .map(|entry| entry.map(|(_, value)| value))
-}
-
-/// Verify one member frame and return the member's full key with its value.
-/// `Ok(None)` is a tombstone, or for [`MemberKey::Full`] a member of another
-/// full key with the same index key, which native's record read answers absent.
-///
-/// The frame is a `Bytes` so the entry handed to the native decoder is a slice
-/// of it: the returned key and value share the fetched allocation and no payload
-/// byte is copied on a read.
-///
-/// Where the frame comes from, and what keeping a slice of it costs, is
-/// documented once on [`ValueReader::fetch`].
-///
-/// The frame is the record `[entry length u32][CRC-32 of the entry][native
-/// entry]`. As native, it is trusted when the length the position names, the
-/// header length and the CRC agree and the entry carries the key: an address
-/// names one record, never reused. A late zeroed page fails the first two.
-pub(super) fn decode_entry_at(
-    desc: &KeySpaceDesc,
-    expected: MemberKey<&[u8]>,
-    position: VersionPosition,
-    frame: &Bytes,
-) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
-    let header = frame
-        .get(..MEMBER_HEADER_LEN)
-        .ok_or_else(|| member_error(position, "member frame shorter than its header"))?;
-    let declared = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    let crc = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-    let payload = frame.slice(MEMBER_HEADER_LEN..);
-    if frame.len() != position.len() as usize || declared != payload.len() {
-        return Err(member_error(
-            position,
-            "member frame length disagrees with its position or header",
-        ));
-    }
-    if crc32fast::hash(&payload) != crc {
-        return Err(member_error(position, "member record CRC mismatch"));
-    }
-    // A decode failure is a content failure, whatever the native decoder's own
-    // error kind: mark it `InvalidData` so the value path never retries it.
-    let (key, value) = decode_record_frame(payload).map_err(|error| {
-        LocalDbError::with_kind(io::ErrorKind::InvalidData, format!("{error:?}"))
-    })?;
-    // An index key is already reduced, so only the member's key is reduced:
-    // never both sides.
-    let named = match expected {
-        MemberKey::Full(full) => key.as_ref() == full,
-        MemberKey::Indexed(indexed) => {
-            matches!(desc.key_indexing(), KeyIndexing::Hash)
-                || desc.reduce_key(&key).as_ref() == indexed
-        }
-        MemberKey::Summed(sum) => {
-            matches!(desc.key_indexing(), KeyIndexing::Hash)
-                || index_key_sum(desc, &desc.reduce_key(&key)) == sum
-        }
-    };
-    if named {
-        return Ok(value.map(|value| (key, value)));
-    }
-    match expected {
-        // Another full key under the same index key: the keys are hashed only
-        // on this path.
-        MemberKey::Full(full) if desc.reduce_key(&key) == desc.reduce_key(full) => Ok(None),
-        _ => Err(member_error(
-            position,
-            "member entry names another key than the index asked for",
-        )),
-    }
-}
-
-/// Error for a member frame that does not match the position that names it.
-///
-/// The suffix names the check, because a length disagreement, a record CRC
-/// mismatch and a key mismatch are different findings.
-fn member_error(position: VersionPosition, what: &str) -> LocalDbError {
-    // `InvalidData` is the value path's marker for "the local member check
-    // rejected these bytes": `retryable_read_error` uses it so a corrupted or
-    // substituted member is never retried.
-    LocalDbError::with_kind(
-        io::ErrorKind::InvalidData,
-        format!(
-            "{what}: version {}:{} member {} (member frame check)",
-            position.batch().epoch,
-            position.batch().sequence,
-            position.operation_index(),
-        ),
-    )
 }
 
 #[cfg(test)]

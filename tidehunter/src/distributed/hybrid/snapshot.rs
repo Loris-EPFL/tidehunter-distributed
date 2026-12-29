@@ -670,3 +670,6 @@ fn region_rows(
     rows
 }
 
+#[cfg(test)]
+mod tests;
+

@@ -1,9 +1,10 @@
 //! Cut-front, latch and allocation-watermark contract (plan S4 acceptance).
 
-use super::{
-    AllocationView, AppliedFront, CutCell, CutFront, CutLatches, CutSources, PublishedFront,
-    UNSET_OFFSET, ValueBytes, allocation_capacity, compose_last_processed, next_stored_target,
+use super::allocation::UNSET_OFFSET;
+use super::cut::{
+    AppliedFront, CutCell, CutLatches, PublishedFront, ValueBytes, compose_last_processed,
 };
+use super::{AllocationView, CutFront, CutSources, allocation_capacity, next_stored_target};
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::types::BatchVersion;
 use crate::wal::position::IndexCut;
@@ -337,7 +338,7 @@ fn the_max_configuration_queue_holds_one_snapshot_interval() {
 
 #[test]
 fn advance_with_an_equal_or_lower_cut_publishes_nothing() {
-    let cell = super::CutCell::new(v(1, 5));
+    let cell = CutCell::new(v(1, 5));
     let marker = cell.marker();
     assert!(!cell.advance(v(1, 5)));
     assert!(!cell.advance(v(1, 4)));
@@ -349,7 +350,7 @@ fn advance_with_an_equal_or_lower_cut_publishes_nothing() {
 fn a_paused_writer_never_yields_a_torn_cut() {
     use std::sync::mpsc;
 
-    let cell = Arc::new(super::CutCell::new(v(1, 111)));
+    let cell = Arc::new(CutCell::new(v(1, 111)));
     let (odd_tx, odd_rx) = mpsc::sync_channel(1);
     let (resume_tx, resume_rx) = mpsc::sync_channel(1);
 

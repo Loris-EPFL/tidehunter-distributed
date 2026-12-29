@@ -42,7 +42,3 @@ pub(crate) use snapshot::{SnapshotConfig, StoredSnapshot, spawn_snapshot_thread}
 #[cfg(test)]
 pub(crate) use snapshot::hooks::{SnapshotBoundary, inject_snapshot_fault};
 
-#[cfg(test)]
-mod replay_tests;
-#[cfg(test)]
-mod snapshot_tests;
