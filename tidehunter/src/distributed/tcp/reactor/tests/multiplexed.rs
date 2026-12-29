@@ -530,16 +530,21 @@ fn a_holder_check_is_answered_while_an_exclusive_control_holds_the_slot() {
     let held = checker
         .check_holder(1, [9; 16], PROGRESS_CAP)
         .expect("a check is answered while the exclusive slot is held");
-    assert!(held, "the fence in progress has not taken over yet");
+    assert_eq!(
+        held,
+        HolderState::Held,
+        "the fence in progress has not taken over yet"
+    );
     resume_tx.send(()).expect("the fence holder is live");
     fence
         .join()
         .expect("the fence thread panicked")
         .expect("the fence completes after release");
-    assert!(
-        !checker
+    assert_eq!(
+        checker
             .check_holder(1, [9; 16], PROGRESS_CAP)
             .expect("a check after the fence"),
+        HolderState::TakenOver,
         "the completed fence took the database over"
     );
 }

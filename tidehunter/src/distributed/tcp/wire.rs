@@ -54,6 +54,18 @@ pub(super) fn read_transport_mode(
     Ok(())
 }
 
+/// What became of the generation an open fenced on this owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum HolderState {
+    /// This open holds it.
+    Held,
+    /// A newer open fenced the database, or another open holds the generation.
+    TakenOver,
+    /// Nobody holds it: this owner process has not seen it fenced, as after a
+    /// restart, or the generation is sealed.
+    Unheld,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub partition: PartitionConfig,
@@ -514,9 +526,9 @@ pub(super) enum Response {
         database: [u8; 16],
         generation: u64,
     },
-    /// Whether the asking open holds the generation.
+    /// What became of the asking open's generation.
     Holder {
-        held: bool,
+        state: HolderState,
     },
     /// Single ArchiveReady barrier after old subsystems are disabled.
     LiveArchiveReady(live_wire::LiveArchiveReady),

@@ -83,6 +83,59 @@ fn owners_killed_with_a_write_queued_lose_no_confirmed_write() {
     assert_recovered(&fixture, &confirmed);
 }
 
+/// Every owner process restarts while one write waits for its owner's worker,
+/// and the holder check notices first: a restarted owner holds nobody's
+/// generation, which is no takeover, so the queued write is still written out.
+#[test]
+fn owners_restarted_and_found_by_the_holder_check_lose_no_confirmed_write() {
+    let mut fixture = fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    on_owner(0, || core.write(vec![put(999, 1)])).unwrap();
+    let stalled = core.clients[0].client.lock();
+    let queued = spawn_write(&core, 0, vec![put(1000, 1)]);
+    wait_for("the queued version is allocated", || {
+        core.next_sequence() == 2
+    });
+    let mut confirmed = confirm_elsewhere(&core);
+    fixture.stop_owners();
+    fixture.restart_owners().unwrap();
+    wait_for("the holder check to fail the database", || {
+        core.ensure_healthy().is_err()
+    });
+    // Longer than the pause between checks: every watch has had its answer.
+    std::thread::sleep(Duration::from_secs(3));
+    drop(stalled);
+    assert!(queued.recv_timeout(WAIT).unwrap().is_err());
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    confirmed.extend([999, 1000]);
+    assert_recovered(&fixture, &confirmed);
+}
+
+/// Another open fences one owner only. The database fails, and only the writer
+/// of that owner is stopped: the others keep the right to their last writes.
+#[test]
+fn a_takeover_of_one_owner_stops_only_that_owners_writer() {
+    let fixture = fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    fixture.fence_owner(1, db.epoch() + 1);
+    wait_for("the writer of the fenced owner to stop", || {
+        core.clients[1].client.lock().ensure_held().is_err()
+    });
+    wait_for("the database to fail", || core.ensure_healthy().is_err());
+    for owner in [0, 2, 3, 4] {
+        core.clients[owner]
+            .client
+            .lock()
+            .ensure_held()
+            .expect("an owner nobody else fenced");
+    }
+    assert!(db.shutdown().is_err());
+}
+
 /// A caller that drew its version before the failure and hands its batch over
 /// after every outcome was installed: the batch is still written.
 #[test]

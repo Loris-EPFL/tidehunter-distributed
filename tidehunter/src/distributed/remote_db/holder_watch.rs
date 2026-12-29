@@ -2,13 +2,15 @@
 //! asks whether this open still holds it, on a session of its own, so no check
 //! waits behind a write.
 //!
-//! An owner that answers no fails the database at once: another open fenced a
-//! newer generation, which write-protected the older files before it read
-//! them, or the owner restarted. Nothing else does. An owner that does not
-//! answer is asked again on a new session for as long as the database is open,
-//! and nothing expires, so a stall, a pause or a cut network never fails it. A
-//! second open beside a running one needs a copy of the directory, since the
-//! directory lock admits one open.
+//! An owner that no longer holds the generation for this open fails the
+//! database at once: another open fenced a newer one, which write-protected
+//! the older files before it read them, or the owner restarted. Only the first
+//! stops that owner's write session; after a restart nothing was taken, and
+//! the fail-stop still writes out what it holds. Nothing else fails the
+//! database: an owner that does not answer is asked again on a new session for
+//! as long as the database is open, and nothing expires, so a stall, a pause or
+//! a cut network never fails it. A second open beside a running one needs a
+//! copy of the directory, since the directory lock admits one open.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +20,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 
 use super::super::storage::LocalDbError;
-use super::super::tcp::{Client, TcpError, WakeFd};
+use super::super::tcp::{Client, HolderState, TcpError, WakeFd};
 use super::write_core::core::WriteCore;
 
 mod hooks;
@@ -108,9 +110,10 @@ impl Stop {
 
 /// The watch threads of one database, one per endpoint.
 pub(super) struct HolderWatch {
-    /// Set once an owner answered no, before the database fails. The write
-    /// sessions read it before a resume step or a queue connect.
-    superseded: Arc<AtomicBool>,
+    /// One flag per endpoint, set once that owner answered that another open
+    /// took the database, before the database fails. Its write session reads
+    /// it before a resume step, a queue connect and the last writes.
+    superseded: Vec<Arc<AtomicBool>>,
     stop: Arc<Stop>,
     wakes: Vec<Arc<WakeFd>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -146,15 +149,15 @@ impl HolderWatch {
                     "holder check session to partition {partition}: {error}"
                 ))
             })?;
-            let held = client
+            let state = client
                 .check_holder(epoch, holder, open_within)
                 .map_err(|error| {
                     LocalDbError::new(format!(
                         "holder check to partition {partition} at open: {error}"
                     ))
                 })?;
-            if !held {
-                return Err(superseded_error(partition));
+            if state != HolderState::Held {
+                return Err(lost_error(partition, state));
             }
             Ok((wake, client))
         })?;
@@ -165,7 +168,7 @@ impl HolderWatch {
         // Built before the threads, so that a failed spawn drops it, which
         // stops and joins those that already run.
         let mut watch = Self {
-            superseded: Arc::default(),
+            superseded: targets.iter().map(|_| Arc::default()).collect(),
             stop: Arc::default(),
             wakes: sessions.iter().map(|(wake, _)| wake.clone()).collect(),
             threads: Mutex::new(Vec::with_capacity(targets.len())),
@@ -177,7 +180,7 @@ impl HolderWatch {
                 epoch,
                 holder,
                 budget,
-                superseded: watch.superseded.clone(),
+                superseded: watch.superseded[index].clone(),
                 stop: watch.stop.clone(),
                 wake,
                 core: core.clone(),
@@ -192,9 +195,9 @@ impl HolderWatch {
         Ok(watch)
     }
 
-    /// The flag the write sessions of this database read.
-    pub(super) fn superseded(&self) -> Arc<AtomicBool> {
-        self.superseded.clone()
+    /// The takeover flag that owner `index`'s write session reads.
+    pub(super) fn superseded(&self, index: usize) -> Arc<AtomicBool> {
+        self.superseded[index].clone()
     }
 
     /// Stop every thread and join it. Safe to call twice; the second call
@@ -217,13 +220,14 @@ impl Drop for HolderWatch {
     }
 }
 
-fn superseded_error(partition: u32) -> LocalDbError {
+fn lost_error(partition: u32, state: HolderState) -> LocalDbError {
+    let why = match state {
+        HolderState::TakenOver => "the database was opened elsewhere",
+        _ => "the owner restarted",
+    };
     LocalDbError::with_kind(
         std::io::ErrorKind::ConnectionAborted,
-        format!(
-            "owner partition {partition} no longer holds this open's generation: the database \
-             was opened elsewhere, or the owner restarted"
-        ),
+        format!("owner partition {partition} no longer holds this open's generation: {why}"),
     )
 }
 
@@ -257,11 +261,15 @@ impl WatchContext {
                 continue;
             };
             match client.check_holder(self.epoch, self.holder, self.budget) {
-                Ok(true) => {}
-                Ok(false) => {
-                    // Release pairs with the write sessions' Acquire.
-                    self.superseded.store(true, Ordering::Release);
-                    self.core.fail(superseded_error(partition));
+                Ok(HolderState::Held) => {}
+                Ok(state) => {
+                    // A restarted owner forgot its holder and nobody took the
+                    // database: the fail-stop still writes out what it holds.
+                    if state == HolderState::TakenOver {
+                        // Release pairs with the write session's Acquire.
+                        self.superseded.store(true, Ordering::Release);
+                    }
+                    self.core.fail(lost_error(partition, state));
                     return;
                 }
                 // No answer: ask on a new session.

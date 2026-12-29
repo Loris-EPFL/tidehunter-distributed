@@ -104,7 +104,10 @@ asked again for as long as it takes.
 
 - A coordinator or storage process that is stopped (`SIGSTOP`, a debugger, swapping) and
   continued goes on without loss. A stalled storage process still fails the writes that wait for
-  it longer than the request timeouts (`timeout`, `live_nvme.io_timeout_ms`).
+  it longer than the request timeouts (`timeout`, `live_nvme.io_timeout_ms`). Unlike
+  single-node, a write that was in flight across a pause longer than `timeout` can report an
+  unknown outcome. With `resume_transient_writes: false`, a coordinator pause with a write in
+  flight stops the database.
 - A pause of a whole host or virtual machine, or a network cut, can still stop the database: the
   kernel gives up its NVMe connections after the keep-alive timeout and does not reconnect them.
   Reopen.

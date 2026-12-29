@@ -89,7 +89,7 @@ pub(crate) use live_recovery::{RecoveryControl, RecoveryStage};
 pub(crate) use progress_wait::WakeFd;
 pub(crate) use reactor::HostClient;
 pub(super) use wire::{APPEND_COMMAND_WINDOW, APPEND_SESSION_BYTES};
-pub(crate) use wire::{HARD_FRAME_LIMIT, StatusReply};
+pub(crate) use wire::{HARD_FRAME_LIMIT, HolderState, StatusReply};
 
 #[cfg(test)]
 pub(crate) use generation_control::tests::OwnerTrimCrash;

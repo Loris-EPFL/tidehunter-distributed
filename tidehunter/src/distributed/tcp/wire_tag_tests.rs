@@ -2,7 +2,9 @@
 //! declaration index, so the ordered variant list below *is* the tag table.
 //! Changing it requires a protocol bump.
 
-use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
+use super::{
+    HARD_FRAME_LIMIT, HolderState, PROTOCOL, Request, Response, TcpError, WireError, wire_codec,
+};
 use bincode::Options;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -174,7 +176,9 @@ fn bincode_tag_is_the_declaration_index() {
         .expect("encode response");
     assert_eq!(reply[..4], 1u32.to_le_bytes());
     let reply = wire_codec(HARD_FRAME_LIMIT)
-        .serialize(&Response::Holder { held: true })
+        .serialize(&Response::Holder {
+            state: HolderState::Held,
+        })
         .expect("encode response");
     assert_eq!(reply[..4], 21u32.to_le_bytes());
 }

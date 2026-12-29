@@ -13,15 +13,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::TcpError;
+use super::{HolderState, TcpError};
 
 /// The holder of one database's serving generation on this owner. A leaf lock:
 /// no other lock is taken and no I/O runs under it.
 #[derive(Default)]
 pub(super) struct HolderCell {
-    /// The generation and the open that fenced it; `None` until a fence and
-    /// after the generation is sealed.
-    held: Mutex<Option<(u64, [u8; 16])>>,
+    /// The newest generation fenced since this process started and the open
+    /// that fenced it, `None` once the generation is sealed.
+    held: Mutex<Option<(u64, Option<[u8; 16]>)>>,
 }
 
 impl HolderCell {
@@ -33,13 +33,15 @@ impl HolderCell {
     /// epoch.
     pub(super) fn check_fence(&self, epoch: u64, holder: [u8; 16]) -> Result<(), TcpError> {
         match *self.held.lock() {
-            Some((held, other)) if held == epoch && other != holder => Err(TcpError::with_kind(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "this database is open elsewhere, from a copy of its directory \
+            Some((held, Some(other))) if held == epoch && other != holder => {
+                Err(TcpError::with_kind(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "this database is open elsewhere, from a copy of its directory \
                      (fencing generation {epoch} is held by another open)"
-                ),
-            )),
+                    ),
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -47,21 +49,27 @@ impl HolderCell {
     /// Bind the freshly fenced `epoch` to `holder`. Called after a successful
     /// fence install.
     pub(super) fn bind(&self, epoch: u64, holder: [u8; 16]) {
-        *self.held.lock() = Some((epoch, holder));
+        *self.held.lock() = Some((epoch, Some(holder)));
     }
 
     /// Forget the holder of sealed `epoch`. A stale Seal of another epoch
     /// leaves the holder of the newer one.
     pub(super) fn release(&self, epoch: u64) {
-        let mut held = self.held.lock();
-        if held.is_some_and(|(bound, _)| bound == epoch) {
-            *held = None;
+        if let Some((bound, by)) = self.held.lock().as_mut()
+            && *bound == epoch
+        {
+            *by = None;
         }
     }
 
-    /// Whether `holder` still holds `epoch`.
-    pub(super) fn holds(&self, epoch: u64, holder: [u8; 16]) -> bool {
-        *self.held.lock() == Some((epoch, holder))
+    /// What became of the generation `epoch` that `holder` fenced.
+    pub(super) fn state(&self, epoch: u64, holder: [u8; 16]) -> HolderState {
+        match *self.held.lock() {
+            Some((bound, _)) if bound > epoch => HolderState::TakenOver,
+            Some((bound, Some(by))) if bound == epoch && by == holder => HolderState::Held,
+            Some((bound, Some(_))) if bound == epoch => HolderState::TakenOver,
+            _ => HolderState::Unheld,
+        }
     }
 }
 
@@ -71,9 +79,9 @@ mod tests;
 /// The coordinator's client methods. They live beside the cell that answers
 /// them, so the wire pair reads as one contract.
 impl super::Client {
-    /// Attach the database's refusal flag, set once an owner answered that this
-    /// open no longer holds its generation. Only a write worker's client gets
-    /// one; every other client leaves it unset.
+    /// Attach this owner's takeover flag, set once the owner answered that
+    /// another open took the database. Only a write worker's client gets one;
+    /// every other client leaves it unset.
     pub(crate) fn set_superseded_flag(&mut self, superseded: Arc<AtomicBool>) {
         self.superseded = Some(superseded);
     }
@@ -94,14 +102,15 @@ impl super::Client {
         }
     }
 
-    /// Ask the owner whether `holder` still holds `authority_epoch`, within
-    /// `budget` and never more than the session's own timeout.
+    /// Ask the owner what became of the generation `authority_epoch` that
+    /// `holder` fenced, within `budget` and never more than the session's own
+    /// timeout.
     pub(crate) fn check_holder(
         &mut self,
         authority_epoch: u64,
         holder: [u8; 16],
         budget: Duration,
-    ) -> Result<bool, TcpError> {
+    ) -> Result<HolderState, TcpError> {
         let previous = self.timeout;
         self.timeout = previous.min(budget);
         let reply = self.request(super::Request::CheckHolder {
@@ -110,7 +119,7 @@ impl super::Client {
         });
         self.timeout = previous;
         match reply? {
-            super::Response::Holder { held } => Ok(held),
+            super::Response::Holder { state } => Ok(state),
             response => self.wrong_variant("CheckHolder", &response, "Holder"),
         }
     }

@@ -273,8 +273,8 @@ impl RemoteDatabase {
         })?;
         completion.bind(&core);
         // Every owner answers that this open holds the generation before the
-        // database accepts a write. The write workers' clients read the watch's
-        // flag, so nothing runs on the submission path.
+        // database accepts a write. Each write worker's client reads its owner's
+        // takeover flag, so nothing runs on the submission path.
         let holder_watch = holder_watch::HolderWatch::start(
             watch_targets,
             epoch,
@@ -283,11 +283,11 @@ impl RemoteDatabase {
             #[cfg(test)]
             hooks.check_hook.take(),
         )?;
-        for worker in &core.clients {
+        for (owner, worker) in core.clients.iter().enumerate() {
             worker
                 .client
                 .lock()
-                .set_superseded_flag(holder_watch.superseded());
+                .set_superseded_flag(holder_watch.superseded(owner));
         }
         let database = Self {
             core,

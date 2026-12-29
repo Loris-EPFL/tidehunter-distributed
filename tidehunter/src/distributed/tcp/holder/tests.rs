@@ -15,10 +15,20 @@ fn cell_at_epoch(epoch: u64) -> HolderCell {
 #[test]
 fn only_the_fencing_open_holds_its_generation() {
     let cell = cell_at_epoch(3);
-    assert!(cell.holds(3, HOLDER_A));
-    assert!(!cell.holds(3, HOLDER_B), "another open of the same epoch");
-    assert!(!cell.holds(2, HOLDER_A), "a stale epoch");
-    assert!(!cell.holds(4, HOLDER_A), "an epoch nobody fenced");
+    assert_eq!(cell.state(3, HOLDER_A), HolderState::Held);
+    assert_eq!(cell.state(3, HOLDER_B), HolderState::TakenOver, "a copy");
+    assert_eq!(
+        cell.state(2, HOLDER_A),
+        HolderState::TakenOver,
+        "an older open"
+    );
+    assert_eq!(
+        cell.state(4, HOLDER_A),
+        HolderState::Unheld,
+        "nobody fenced it"
+    );
+    let restarted = HolderCell::default();
+    assert_eq!(restarted.state(3, HOLDER_A), HolderState::Unheld);
 }
 
 #[test]
@@ -76,12 +86,22 @@ fn a_superseded_writer_writes_no_closing_skip_frame() {
 fn a_newer_fence_takes_over_and_a_stale_seal_keeps_it() {
     let cell = cell_at_epoch(1);
     cell.bind(2, HOLDER_B);
-    assert!(!cell.holds(1, HOLDER_A), "the old holder is superseded");
+    assert_eq!(cell.state(1, HOLDER_A), HolderState::TakenOver);
     cell.release(1);
-    assert!(cell.holds(2, HOLDER_B), "a stale Seal changes nothing");
+    assert_eq!(
+        cell.state(2, HOLDER_B),
+        HolderState::Held,
+        "a stale Seal changes nothing"
+    );
     cell.release(2);
-    assert!(
-        !cell.holds(2, HOLDER_B),
+    assert_eq!(
+        cell.state(2, HOLDER_B),
+        HolderState::Unheld,
         "a sealed generation has no holder"
+    );
+    assert_eq!(
+        cell.state(1, HOLDER_A),
+        HolderState::TakenOver,
+        "the newer open closed; the older one stays superseded"
     );
 }

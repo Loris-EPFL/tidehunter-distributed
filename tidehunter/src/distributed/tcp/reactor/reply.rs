@@ -33,9 +33,12 @@ pub(super) fn answer_holder_check(
     else {
         return Ok(false);
     };
-    let held =
-        !control.hooks.refuses_holder_check() && control.holder.holds(*authority_epoch, *holder);
-    queue_response(pending, envelope.id, Response::Holder { held })?;
+    let state = if control.hooks.refuses_holder_check() {
+        HolderState::Unheld
+    } else {
+        control.holder.state(*authority_epoch, *holder)
+    };
+    queue_response(pending, envelope.id, Response::Holder { state })?;
     Ok(true)
 }
 
