@@ -171,18 +171,6 @@ impl InlineGate {
     }
 }
 
-#[cfg(test)]
-impl InlineGate {
-    /// The gate of a fixture controller, which has no block device.
-    pub(super) fn admit_double(&self, nqn: &str) -> io::Result<()> {
-        let mut double = self.double.lock().map_err(poisoned)?;
-        match double.as_mut() {
-            Some(target) => self.admit_writer(nqn, target.as_mut()),
-            None => Ok(()),
-        }
-    }
-}
-
 enum Refusal {
     /// The controller was lost in the probe's write.
     Died,
@@ -380,5 +368,4 @@ fn limit_disk(block_root: &Path, disk: &str, kib: u32) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "inline_tests.rs"]
 mod tests;

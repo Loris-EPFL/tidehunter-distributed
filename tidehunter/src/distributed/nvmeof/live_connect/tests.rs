@@ -2,6 +2,9 @@ use super::*;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::atomic::AtomicUsize;
 
+pub(super) mod access;
+use access::retire_controller;
+
 /// Deadline of a call that must end by timing out. It is the stimulus, not a
 /// measurement: the call polls until the deadline and the outcome does not depend on
 /// its value. The only way to fail such a test is a stall of the test thread longer
@@ -388,24 +391,17 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             controller_root: controllers,
             block_root: PathBuf::from("/sys/class/block"),
             udev_queue: queue,
-            namespace_watch: None,
-            #[cfg(test)]
-            test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             disks: Mutex::default(),
             inline: Default::default(),
+            hooks: Default::default(),
         }),
         instance: 0,
         deletion: DeletionState::NotStarted,
         registry,
         intent_path: temp.path().join("no-intent"),
         teardown_locks: Vec::new(),
-        #[cfg(test)]
-        disconnect_hook: None,
-        #[cfg(test)]
-        keep_alive_hook: Some(Arc::new(|_, _| {})),
-        #[cfg(test)]
-        after_keep_alive_hook: None,
+        hooks: Default::default(),
     };
     let error = controller
         .disconnect(Instant::now() + EXPECTED_TIMEOUT)
@@ -3204,12 +3200,10 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
         controller_root: controllers.clone(),
         block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
-        namespace_watch: None,
-        #[cfg(test)]
-        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
+        hooks: Default::default(),
     };
     resolver.verify().expect("the matching controller verifies");
     // A live controller with another host identity is a real mismatch.
@@ -3292,12 +3286,10 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
         controller_root: controllers.clone(),
         block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
-        namespace_watch: None,
-        #[cfg(test)]
-        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
+        hooks: Default::default(),
     };
     // The bounded wait ends at its own deadline and never reports a loss.
     let error = resolver
@@ -3606,9 +3598,10 @@ fn namespace_resolver_fixture(
         controller_root: controllers.clone(),
         block_root: block_root.clone(),
         udev_queue: temp.path().join("no-udev-queue"),
-        namespace_watch,
-        #[cfg(test)]
-        test_binding_file: None,
+        hooks: ResolverHooks {
+            watch: namespace_watch,
+            binding_file: None,
+        },
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
@@ -3776,7 +3769,7 @@ fn only_a_writable_rdma_namespace_waits_for_the_proof() {
         ] {
             std::fs::write(disk.join(attribute), value).unwrap();
         }
-        resolver.test_binding_file = Some(temp.path().join("namespace"));
+        resolver.hooks.binding_file = Some(temp.path().join("namespace"));
         let writes = Arc::new(AtomicUsize::new(0));
         *resolver.inline.double.lock().unwrap() = Some(Box::new(AcceptingProbe(writes.clone())));
         let binding = resolver.resolve_namespace(1, [1; 16], access, Instant::now() + PROGRESS_CAP);
@@ -3975,7 +3968,7 @@ fn resolver_falls_back_to_rescan_when_watch_open_fails_and_namespace_is_visible(
         std::fs::write(disk.join(attribute), value).unwrap();
     }
     let test_binding = temp.path().join("resolved-binding");
-    resolver.test_binding_file = Some(test_binding.clone());
+    resolver.hooks.binding_file = Some(test_binding.clone());
     let before = namespace_watch_degraded_total();
     let deadline = Instant::now() + PROGRESS_CAP;
     let binding = resolver
@@ -4245,12 +4238,10 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
         controller_root: controllers,
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
-        namespace_watch: None,
-        #[cfg(test)]
-        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
+        hooks: Default::default(),
     };
     let deadline = Instant::now() + EXPECTED_TIMEOUT;
     let error = resolver
@@ -4312,12 +4303,10 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         controller_root: controllers,
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
-        namespace_watch: None,
-        #[cfg(test)]
-        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
+        hooks: Default::default(),
     };
     let deadline = Instant::now() + Duration::from_millis(100);
     let error = resolver

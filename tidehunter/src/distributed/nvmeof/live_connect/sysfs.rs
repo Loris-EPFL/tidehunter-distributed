@@ -198,27 +198,6 @@ pub(super) struct PinnedIdentity {
     pub(super) inode: u64,
 }
 
-#[cfg(test)]
-pub(super) fn retire_controller(
-    state: &mut DeletionState,
-    controller_path: &Path,
-    device: u64,
-    inode: u64,
-    deadline: Instant,
-    verify: impl FnOnce() -> io::Result<()>,
-    delete: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    retire_controller_with_before_delete(
-        state,
-        controller_path,
-        PinnedIdentity { device, inode },
-        deadline,
-        verify,
-        || Ok(()),
-        delete,
-    )
-}
-
 /// Retires a controller after running `before_delete` once, immediately before
 /// the delete store. `before_delete` is best-effort: its error is logged and
 /// cannot prevent the delete from running.

@@ -36,16 +36,6 @@ pub(super) struct Intent {
     pub(super) owner_incarnation: Option<[u8; 16]>,
 }
 
-/// Test-only gate that holds a connect worker before it creates a controller,
-/// so a caller can time out while the worker is still alive.
-#[cfg(test)]
-pub(super) struct WorkerPause {
-    entered: std::sync::mpsc::SyncSender<()>,
-    release: std::sync::mpsc::Receiver<()>,
-    /// The released worker reports a controller instead of a timeout.
-    succeeds: bool,
-}
-
 /// A pre-existing intent kept by `enforce_adopt_budget` with the resources
 /// its live controller consumes until the pool adopts or retires it.
 struct KeptAdoptIntent {
@@ -100,21 +90,7 @@ pub(super) struct RegistryInner {
     /// controllers are not yet adopted into the pool. Their resources count
     /// against the pool's RDMA budget until adopted or retired.
     kept_adopt_intents: Mutex<std::collections::HashMap<PathBuf, KeptAdoptIntent>>,
-    /// Test only: the next fabrics connect write returns ECONNRESET before it
-    /// touches the kernel, with its intent already durable.
-    #[cfg(test)]
-    pub(super) connect_rejected: std::sync::atomic::AtomicU32,
-    /// Test only: the next connects fail after writing their durable intent,
-    /// exactly as a `create` whose verify finds the new controller stopped
-    /// does. The intent is left for reconciliation.
-    #[cfg(test)]
-    pub(super) after_reserve_lost: std::sync::atomic::AtomicU32,
-    /// Test only: connect workers to hold before they create a controller.
-    #[cfg(test)]
-    pub(super) worker_pauses: Mutex<std::collections::VecDeque<WorkerPause>>,
-    /// Test only: clock used by the connect deadline checks.
-    #[cfg(test)]
-    pub(super) connect_clock: Mutex<Option<Arc<dyn Fn() -> Instant + Send + Sync>>>,
+    pub(super) hooks: RegistryHooks,
 }
 
 #[derive(Clone)]
@@ -188,33 +164,6 @@ impl LiveConnectionRegistry {
         )
     }
 
-    /// Test only: a second descriptor on the registry lock's open file
-    /// description, standing in for the copy a forked child inherits.
-    #[cfg(test)]
-    pub(super) fn lock_handle_for_test(&self) -> io::Result<File> {
-        self.inner._lock.try_clone()
-    }
-
-    /// Testable constructor with the controller sysfs root and udev queue
-    /// explicitly named, and no queue floor.
-    #[cfg(test)]
-    pub(super) fn open_at(
-        directory: &Path,
-        controller_root: &Path,
-        udev_queue: &Path,
-        mode: RegistryMode,
-        keep_alive_tmo: u32,
-    ) -> io::Result<Self> {
-        Self::open_rooted(
-            directory,
-            controller_root,
-            udev_queue,
-            mode,
-            keep_alive_tmo,
-            None,
-        )
-    }
-
     /// Every constructor ends here. Production passes the kernel paths above.
     pub(super) fn open_rooted(
         directory: &Path,
@@ -260,14 +209,7 @@ impl LiveConnectionRegistry {
                 own_intents: Mutex::new(std::collections::HashSet::new()),
                 adopted_intents: Mutex::new(std::collections::HashSet::new()),
                 kept_adopt_intents: Mutex::new(std::collections::HashMap::new()),
-                #[cfg(test)]
-                after_reserve_lost: std::sync::atomic::AtomicU32::new(0),
-                #[cfg(test)]
-                connect_rejected: std::sync::atomic::AtomicU32::new(0),
-                #[cfg(test)]
-                worker_pauses: Mutex::new(std::collections::VecDeque::new()),
-                #[cfg(test)]
-                connect_clock: Mutex::new(None),
+                hooks: Default::default(),
             }),
         };
         registry.reconcile()?;
@@ -757,130 +699,6 @@ impl LiveConnectionRegistry {
             .load(Ordering::Relaxed)
     }
 
-    /// Test only: the next fabrics connect write returns ECONNRESET.
-    #[cfg(test)]
-    pub(crate) fn fail_next_connect_rejected(&self) {
-        self.inner.connect_rejected.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Test only: consume one armed definitive connect rejection.
-    #[cfg(test)]
-    pub(super) fn take_connect_rejected_for_test(&self) -> bool {
-        self.inner
-            .connect_rejected
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |armed| {
-                armed.checked_sub(1)
-            })
-            .is_ok()
-    }
-
-    /// Test only: the next connect fails after its durable intent is written,
-    /// leaving the intent behind like a `create` verify loss.
-    #[cfg(test)]
-    pub(crate) fn fail_next_after_reserve_loss(&self) {
-        self.inner
-            .after_reserve_lost
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Test only: hold the next connect worker before it creates a
-    /// controller. Returns the entry signal and the release sender; the
-    /// released worker reports a typed worker-uncertain error and never opens
-    /// a fabrics device.
-    #[cfg(test)]
-    pub(crate) fn block_next_connect_worker(
-        &self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        self.push_worker_pause(false)
-    }
-
-    /// As [`Self::block_next_connect_worker`], but the released worker reports
-    /// a controller, as a connect that succeeded late does.
-    #[cfg(test)]
-    pub(crate) fn block_next_connect_worker_that_succeeds(
-        &self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        self.push_worker_pause(true)
-    }
-
-    #[cfg(test)]
-    fn push_worker_pause(
-        &self,
-        succeeds: bool,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release) = std::sync::mpsc::sync_channel(1);
-        self.inner
-            .worker_pauses
-            .lock()
-            .expect("worker pause lock")
-            .push_back(WorkerPause {
-                entered,
-                release,
-                succeeds,
-            });
-        (entered_rx, release_tx)
-    }
-
-    /// Test only: hold a connect worker if a pause is armed.
-    #[cfg(test)]
-    pub(super) fn pause_worker(&self) -> io::Result<bool> {
-        let pause = self
-            .inner
-            .worker_pauses
-            .lock()
-            .map_err(|_| invalid("worker pause poisoned"))?
-            .pop_front();
-        let Some(pause) = pause else {
-            return Ok(false);
-        };
-        let _ = pause.entered.send(());
-        let _ = pause.release.recv();
-        if pause.succeeds {
-            return Ok(true);
-        }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "test: the released connect worker fails",
-        ))
-    }
-
-    /// Test only: replace the clock used by connect deadline checks.
-    #[cfg(test)]
-    pub(crate) fn set_connect_clock_for_test(&self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) {
-        *self.inner.connect_clock.lock().expect("connect clock lock") = Some(clock);
-    }
-
-    /// Test only: the injected connect clock, if armed.
-    #[cfg(test)]
-    pub(super) fn connect_clock_for_test(&self) -> Option<Arc<dyn Fn() -> Instant + Send + Sync>> {
-        self.inner
-            .connect_clock
-            .lock()
-            .ok()
-            .and_then(|clock| clock.clone())
-    }
-
-    /// Test only: one armed after-reserve loss, if any.
-    #[cfg(test)]
-    pub(super) fn take_after_reserve_loss(&self) -> bool {
-        self.inner
-            .after_reserve_lost
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |armed| {
-                armed.checked_sub(1)
-            })
-            .is_ok()
-    }
-
     /// Whether a controller with this subsystem and host identity remains in
     /// the kernel. `deleting` and `dead` controllers do not block a connect;
     /// everything else does, including `connecting` and `resetting`.
@@ -1012,24 +830,17 @@ impl LiveConnectionRegistry {
                 controller_root: self.inner.controller_root.clone(),
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: self.inner.udev_queue.clone(),
-                namespace_watch: None,
-                #[cfg(test)]
-                test_binding_file: None,
                 keep_alive_tmo: self.inner.keep_alive_tmo,
                 disks: Mutex::default(),
                 inline: InlineGate::new(self.inner.write_capped.clone()),
+                hooks: Default::default(),
             }),
             instance: m.instance,
             deletion,
             registry: self.clone(),
             intent_path,
             teardown_locks: Vec::new(),
-            #[cfg(test)]
-            disconnect_hook: None,
-            #[cfg(test)]
-            keep_alive_hook: Some(Arc::new(|_, _| {})),
-            #[cfg(test)]
-            after_keep_alive_hook: None,
+            hooks: Default::default(),
         }
     }
 
@@ -1251,7 +1062,7 @@ impl LiveConnectionRegistry {
 
     /// Publish one complete intent atomically. Recovery ignores abandoned
     /// temporary files.
-    fn write_intent(&self, intent: &Intent) -> io::Result<PathBuf> {
+    pub(super) fn write_intent(&self, intent: &Intent) -> io::Result<PathBuf> {
         let mut nonce = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let nonce = uuid_string(nonce);
@@ -1270,11 +1081,6 @@ impl LiveConnectionRegistry {
         Ok(path)
     }
 
-    /// Test only: publish an intent as if a previous process had left it.
-    #[cfg(test)]
-    pub(super) fn seed_intent(&self, intent: &Intent) -> io::Result<PathBuf> {
-        self.write_intent(intent)
-    }
     pub(crate) fn has_intent(&self, nqn: &str, host_nqn: &str) -> io::Result<bool> {
         let _guard = self
             .inner

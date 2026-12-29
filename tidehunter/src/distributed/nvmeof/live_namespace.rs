@@ -8,6 +8,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(test, feature = "test-utils"))]
+mod local_fixture;
 #[cfg(test)]
 mod tests;
 
@@ -398,57 +400,6 @@ impl LiveNamespace {
             bytes,
             block_size: binding.block_size,
             access: binding.access,
-            controller_lease: None,
-        })
-    }
-    /// Local-file functional qualification only. This does not qualify NVMe hardware.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn open_local_file(
-        path: &Path,
-        bytes: u64,
-        block_size: u32,
-        access: LiveNamespaceAccess,
-    ) -> io::Result<Self> {
-        Self::open_fixture_file(path, bytes, block_size, access, true)
-    }
-
-    /// Buffered regular-file control for workstation measurements, not NVMe qualification.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn open_local_file_buffered(
-        path: &Path,
-        bytes: u64,
-        block_size: u32,
-        access: LiveNamespaceAccess,
-    ) -> io::Result<Self> {
-        Self::open_fixture_file(path, bytes, block_size, access, false)
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    fn open_fixture_file(
-        path: &Path,
-        bytes: u64,
-        block_size: u32,
-        access: LiveNamespaceAccess,
-        direct: bool,
-    ) -> io::Result<Self> {
-        if !Self::valid_geometry(bytes, block_size) {
-            return Err(invalid("invalid fixture geometry"));
-        }
-        let direct = if direct { sys::direct_io_flag()? } else { 0 };
-        let file = OpenOptions::new()
-            .read(true)
-            .write(access == LiveNamespaceAccess::ReadWrite)
-            .custom_flags(libc::O_CLOEXEC | direct)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() != bytes {
-            return Err(invalid("invalid local file fixture"));
-        }
-        Ok(Self {
-            file,
-            bytes,
-            block_size,
-            access,
             controller_lease: None,
         })
     }
