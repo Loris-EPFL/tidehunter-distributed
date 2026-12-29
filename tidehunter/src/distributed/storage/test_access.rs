@@ -152,21 +152,12 @@ impl PartitionLog {
     /// Barrier covering everything appended: adopt, then persist.
     pub fn persist_appended(&self) -> Result<u64, StorageError> {
         self.self_adopt_live_extent()?;
-        self.persist_scope(None)?;
-        Ok(self.durable_frontier.load(Ordering::Acquire))
-    }
-
-    pub fn persist_appended_profiled(
-        &self,
-        profile: &mut StorageWriteProfile,
-    ) -> Result<u64, StorageError> {
-        self.self_adopt_live_extent()?;
-        self.persist_scope(Some(profile))?;
+        self.persist_scope()?;
         Ok(self.durable_frontier.load(Ordering::Acquire))
     }
 
     pub fn persist_through(&self, appended: AppendedBatch) -> Result<DurableBatch, StorageError> {
-        self.persist_receipts(&[appended], None)?;
+        self.persist_receipts(&[appended])?;
         Ok(DurableBatch(appended))
     }
 
@@ -176,41 +167,16 @@ impl PartitionLog {
         &self,
         appended: &[AppendedBatch],
     ) -> Result<Vec<DurableBatch>, StorageError> {
-        self.persist_receipts(appended, None)?;
+        self.persist_receipts(appended)?;
         Ok(appended.iter().copied().map(DurableBatch).collect())
     }
 
-    pub fn persist_many_profiled(
-        &self,
-        appended: &[AppendedBatch],
-        profile: &mut StorageWriteProfile,
-    ) -> Result<Vec<DurableBatch>, StorageError> {
-        self.persist_receipts(appended, Some(profile))?;
-        Ok(appended.iter().copied().map(DurableBatch).collect())
-    }
-
-    /// Check every receipt, persist if one is not durable, and count the
-    /// receipts in the profile.
-    fn persist_receipts(
-        &self,
-        receipts: &[AppendedBatch],
-        mut profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<(), StorageError> {
-        let pending = pending_receipts(&self.state.lock(), receipts);
-        match pending {
-            Ok(Some(_)) => self.persist_scope(profile.as_deref_mut())?,
-            Ok(None) | Err(_) => {
-                if let Some(profile) = profile.as_deref_mut() {
-                    profile.persistence_capture = None;
-                    profile.persist_calls += 1;
-                    profile.persist_noops += u64::from(pending.is_ok());
-                    profile.persist_errors += u64::from(pending.is_err());
-                }
-                pending?;
-            }
-        }
-        if let Some(profile) = profile {
-            profile.persisted_receipts += receipts.len() as u64;
+    /// Check every receipt and persist if one is not durable.
+    fn persist_receipts(&self, receipts: &[AppendedBatch]) -> Result<(), StorageError> {
+        // The state guard ends with this statement, before the persist.
+        let pending = pending_receipts(&self.state.lock(), receipts)?;
+        if pending.is_some() {
+            self.persist_scope()?;
         }
         Ok(())
     }

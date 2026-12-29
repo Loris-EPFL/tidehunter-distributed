@@ -137,9 +137,6 @@ impl Wake {
 pub(super) struct Waiter {
     pub(super) id: u64,
     pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
-    pub(super) profile: ConnectionProfile,
-    pub(super) measured: bool,
-    pub(super) began: Option<Instant>,
     pub(super) identity: PollIdentity,
     pub(super) log: Weak<PartitionLog>,
     pub(super) wake: Wake,
@@ -202,14 +199,7 @@ impl Waiter {
 
     fn answer(self, response: Result<Response, TcpError>) {
         let progress = self.progress;
-        control::deliver(
-            self.id,
-            self.completed,
-            response,
-            self.profile,
-            self.measured,
-            self.began,
-        );
+        control::deliver(self.id, self.completed, response);
         // The wake follows the published reply (see `CompletionNotify`).
         drop(progress);
     }

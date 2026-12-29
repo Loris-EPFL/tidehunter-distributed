@@ -155,11 +155,6 @@ counter_fields!(
     /// Poll slices one parked acknowledgement wait spent, one syscall each. A
     /// wait call is hard-capped at 20 slices (`LEASED_WAIT_POLLS`).
     leased_worker_wait_polls,
-    /// Worker inbox spins that observed a READY owner-queue entry before
-    /// parking, and spins whose budget expired with nothing ready. Both stay
-    /// zero unless the inbox spin budget opts in.
-    leased_inbox_spin_hits,
-    leased_inbox_spin_skips,
     /// Reads that survived a verified controller loss: the read requeued the
     /// members, evicted the dead lease and re-issued the same bytes on a new
     /// controller (completion requeue or reconnect after a lost namespace open).
@@ -319,11 +314,6 @@ counter_fields!(
     actor_parks,
     /// Frames the owner worker published on its own thread.
     inline_installs,
-    /// Caller ack spins that observed the slot outcome installed before
-    /// parking, and spins whose budget expired so the caller parked. Both stay
-    /// zero unless the ack spin budget opts in.
-    leased_ack_spin_hits,
-    leased_ack_spin_skips,
     /// Member values (mutations) carried by one sealed leased frame (sum and
     /// sealed-frame count; the ratio is values per frame, the packing evidence)
     /// and the widest frame of a producer.
@@ -384,11 +374,6 @@ counter_fields!(
 pub struct LiveNvmeStats {
     #[serde(flatten)]
     pub counts: LiveNvmeCounts,
-    /// Lock evidence of the whole process (see `lock_metrics`): the
-    /// same five numbers per lock class as the publisher split, flattened so a
-    /// boundary snapshot, a measurement delta and a scrape read one shape.
-    #[serde(flatten)]
-    pub(crate) locks: crate::lock_metrics::LockSnapshot,
     pub routes: Vec<LiveRouteEvidence>,
     pub fences: Vec<LiveFenceEvidence>,
     pub route_evidence_dropped: u64,
@@ -616,17 +601,6 @@ impl LiveNvmeCounters {
         self.leased_worker_spin_skips
             .fetch_add(1, Ordering::Relaxed);
     }
-    /// The worker inbox spin found a READY owner-queue entry: it drained
-    /// without parking.
-    pub(crate) fn record_leased_inbox_spin_hit(&self) {
-        // Relaxed: independent wait evidence, not inbox-state publication.
-        self.leased_inbox_spin_hits.fetch_add(1, Ordering::Relaxed);
-    }
-    /// The worker inbox spin budget expired with nothing ready: it parked.
-    pub(crate) fn record_leased_inbox_spin_skip(&self) {
-        // Relaxed: independent wait evidence, not inbox-state publication.
-        self.leased_inbox_spin_skips.fetch_add(1, Ordering::Relaxed);
-    }
     /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
     #[cfg(test)]
     pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
@@ -844,17 +818,6 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The caller ack spin found the slot outcome installed: no park.
-    pub(crate) fn record_leased_ack_spin_hit(&self) {
-        // Relaxed: independent wait evidence, not slot-state publication.
-        self.leased_ack_spin_hits.fetch_add(1, Ordering::Relaxed);
-    }
-    /// The caller ack spin budget expired: it parked on the slot.
-    pub(crate) fn record_leased_ack_spin_skip(&self) {
-        // Relaxed: independent wait evidence, not slot-state publication.
-        self.leased_ack_spin_skips.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// One blocking control receive of the actor after its linger window.
     pub(crate) fn record_actor_park(&self) {
         // Relaxed: evidence only.
@@ -987,7 +950,6 @@ impl LiveNvmeMetrics {
         }
         LiveNvmeStats {
             counts,
-            locks: crate::lock_metrics::snapshot(),
             routes: registry.routes.clone(),
             fences: registry.fences.clone(),
             route_evidence_dropped: registry.route_evidence_dropped,

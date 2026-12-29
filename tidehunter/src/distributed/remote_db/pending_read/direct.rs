@@ -27,13 +27,13 @@ use crate::distributed::nvmeof::live_io::{
 };
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveNvmeMetrics};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
+use crate::distributed::sharded_counter::{SHARDS, shard};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::live_read::{
     FileSlot, LiveReadCache, OwnerPins, WalFileOffsets, record_read_io_delta,
 };
 use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::types::PhysicalValueAddress;
-use crate::lock_metrics::{SHARDS, shard};
 use arc_swap::{ArcSwap, Guard};
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;

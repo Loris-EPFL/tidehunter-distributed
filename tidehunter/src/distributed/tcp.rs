@@ -11,12 +11,11 @@
 
 mod capacity;
 pub mod checkpoint;
-mod diagnostics;
 mod reactor;
 mod transport;
 pub(crate) use client_profile::ClientTlsConfig;
 pub use client_profile::{ClientConnectProfile, LiveInlineExportStats};
-pub use transport::{Transport, TransportProgressStats};
+pub use transport::Transport;
 mod archive_retirement_wait;
 mod client_profile;
 mod control;
@@ -60,7 +59,6 @@ pub(super) mod live_read;
 mod live_recovery;
 pub(crate) use live_recovery::{RecoveryControl, RecoveryStage};
 mod relocation_scan;
-pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
 #[cfg(test)]
 pub(crate) use live_control::ClientLiveArchive;
 mod live_wire;
@@ -200,7 +198,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 62 removes the benchmark requests ReadEvidence, ProcessResources, Stats and
 /// StatsDetailed and the retired CheckpointPosition tags; later tags shift.
 /// 63 removes OwnerTimelineArm and OwnerTimelineFetch; later tags shift.
-const PROTOCOL: u32 = 63;
+/// 64 removes ConnectionProfile; later tags shift.
+/// 65 removes the polling policy from the status (payload change in place).
+const PROTOCOL: u32 = 65;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -312,19 +312,6 @@ pub struct TlsFiles {
     pub server_name: String,
 }
 
-/// Network-owner scheduling only, not a whole-system lock-free guarantee.
-/// Adaptive waits for socket readiness only when a TCP owner is fully drained;
-/// arrivals wake it without an idle-sleep floor. Active TCP yields.
-/// Busy keeps bounded sweeps and all shutdown and deadline checks, but never
-/// explicitly sleeps/yields while driving the established connection.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PollingPolicy {
-    #[default]
-    Adaptive,
-    Busy,
-}
-
 /// The owner's refusal of a request whose authority epoch is no longer the
 /// active one: another coordinator fenced it.
 pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
@@ -368,6 +355,7 @@ fn fence_write_back(unsynced_bytes: u64) -> Duration {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcpLimits {
     pub max_frame_bytes: usize,
     pub max_connections: usize,
@@ -377,8 +365,6 @@ pub struct TcpLimits {
     /// requests use at least [`LIFECYCLE_TIMEOUT`]. Established authenticated
     /// sessions may remain idle without expiring.
     pub io_timeout: Duration,
-    #[serde(default)]
-    pub polling: PollingPolicy,
 }
 impl Default for TcpLimits {
     fn default() -> Self {
@@ -392,7 +378,6 @@ impl Default for TcpLimits {
             max_reads: 256,
             recovery_page_batches: 128,
             io_timeout: Duration::from_secs(10),
-            polling: PollingPolicy::Adaptive,
         }
     }
 }
@@ -468,7 +453,6 @@ pub struct NodeStatus {
     /// References per live record resolution.
     pub max_reads: usize,
     pub recovery_page_batches: usize,
-    pub polling: PollingPolicy,
     /// The owner is configured for direct live NVMe-oF WAL access.
     pub live_nvmeof: bool,
     /// Owner incarnation: random, created when the owner opened, never persisted.
@@ -486,47 +470,6 @@ pub struct NodeStatus {
 pub struct RecoveryPage {
     pub batches: Vec<(ReplayBatch, DurableBatch)>,
     pub next: Option<usize>,
-}
-
-/// Explicit diagnostic timings of control exchanges; ordinary requests take no
-/// extra stage clocks. Exchange starts after queueing and also waits for local
-/// request-output retirement; encode/decode intervals are nested inside it.
-/// Legacy send/header/body clocks are zero: partial multiplexed I/O cannot be
-/// attributed to one request. Socket clocks are collected at connection scope only.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct TcpReadProfile {
-    pub request_encode_ns: u64,
-    pub request_encode_count: u64,
-    pub exchange_ns: u64,
-    pub exchange_count: u64,
-    /// Not attributable per request under multiplexing; zero in protocol v2.
-    pub request_send_ns: u64,
-    pub response_header_ns: u64,
-    pub response_body_ns: u64,
-    pub socket: SocketProfile,
-    pub response_decode_ns: u64,
-    pub response_decode_count: u64,
-    pub record_verify_ns: u64,
-    pub record_verify_count: u64,
-    pub requests: u64,
-}
-
-impl TcpReadProfile {
-    pub(crate) fn add(&mut self, next: Self) {
-        self.request_encode_ns += next.request_encode_ns;
-        self.request_encode_count += next.request_encode_count;
-        self.exchange_ns += next.exchange_ns;
-        self.exchange_count += next.exchange_count;
-        self.request_send_ns += next.request_send_ns;
-        self.response_header_ns += next.response_header_ns;
-        self.response_body_ns += next.response_body_ns;
-        self.socket.add(next.socket);
-        self.response_decode_ns += next.response_decode_ns;
-        self.response_decode_count += next.response_decode_count;
-        self.record_verify_ns += next.record_verify_ns;
-        self.record_verify_count += next.record_verify_count;
-        self.requests += next.requests;
-    }
 }
 
 #[derive(Debug)]
@@ -925,11 +868,6 @@ enum Request {
     Seal {
         epoch: u64,
     },
-    /// Connection-local diagnostics, explicit and disabled by default.
-    ConnectionProfile {
-        enabled: bool,
-        reset: bool,
-    },
     /// Whole-file retirement. `epoch` older than the authority: older
     /// sealed stream (no seals, no witness). `epoch` equal to it: durably
     /// sealed files of the serving stream, with the adopted Exact witness.
@@ -1139,7 +1077,6 @@ impl Request {
             | Self::ProvisionDatabase { .. }
             | Self::DropDatabase { .. } => true,
             Self::PartitionStats
-            | Self::ConnectionProfile { .. }
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
@@ -1196,10 +1133,6 @@ impl Request {
             data_timeout
         }
     }
-
-    fn is_measurement_control(&self) -> bool {
-        matches!(self, Self::PartitionStats | Self::ConnectionProfile { .. })
-    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Receipt {
@@ -1245,8 +1178,6 @@ enum Response {
     Status(StatusReply),
     Sealed,
     Error(WireError),
-    /// Diagnostics must not enlarge every ordinary response value.
-    ConnectionProfile(Box<ConnectionProfile>),
     DurableProgress(DurableProgressReport),
     /// Boxed so ordinary responses do not grow.
     PartitionStats(Box<PartitionStatsReply>),
@@ -1306,6 +1237,9 @@ pub struct StorageNode {
     /// Test-only: later `Status`/host requests that revalidated the TLS peer.
     #[cfg(test)]
     revalidation_checks: AtomicU64,
+    /// Test-only: owner sweeps that paused instead of waiting on readiness.
+    #[cfg(test)]
+    paused_sweeps: AtomicU64,
     pub(super) live_nvme_selected: bool,
 }
 impl StorageNode {
@@ -1397,6 +1331,8 @@ impl StorageNode {
             progress_wait_hook: Mutex::new(None),
             #[cfg(test)]
             revalidation_checks: AtomicU64::new(0),
+            #[cfg(test)]
+            paused_sweeps: AtomicU64::new(0),
             live_nvme_selected,
         }))
     }
@@ -1900,7 +1836,7 @@ impl StorageNode {
 
     #[cfg(test)]
     fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
-        self.control_context.handle_profiled(request, limits)
+        self.control_context.handle(request, limits)
     }
 }
 
@@ -1944,11 +1880,9 @@ pub struct Client {
     frame_limit: usize,
     max_reads: usize,
     page_limit: usize,
-    diagnostics: Option<TcpReadProfile>,
     reactor: reactor::ClientState,
     connected_status: Option<NodeStatus>,
     connect_profile: ClientConnectProfile,
-    polling: PollingPolicy,
     /// The authenticated route of this session, kept so the read lane can
     /// rebuild an aborted session on the same owner. It carries no pin state:
     /// the lifetime-export model removed the export pins.
@@ -2243,87 +2177,18 @@ impl Client {
         self.connect_profile
     }
     fn request(&mut self, request: Request) -> Result<Response, TcpError> {
-        self.request_inner(request, None)
+        #[cfg(test)]
+        if let Some(reply) = self.test_replies.pop_front() {
+            self.test_requests.push(request);
+            return reply;
+        }
+        self.exchange_correlated(&request)
     }
 
     /// Drain the reply of an accepted asynchronous control request before
     /// closing the control session, bounded by `deadline`.
     pub(crate) fn drain_pending_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
         self.drain_control(deadline)
-    }
-    fn request_inner(
-        &mut self,
-        request: Request,
-        profile: Option<&mut TcpReadProfile>,
-    ) -> Result<Response, TcpError> {
-        #[cfg(test)]
-        if let Some(reply) = self.test_replies.pop_front() {
-            self.test_requests.push(request);
-            return reply;
-        }
-        if self.diagnostics.is_none() || request.is_measurement_control() {
-            return self.exchange(&request, profile);
-        }
-        let mut measured = TcpReadProfile::default();
-        let response = self.exchange(&request, Some(&mut measured));
-        if let Some(profile) = profile {
-            profile.add(measured);
-        }
-        if response.is_ok()
-            && let Some(total) = &mut self.diagnostics
-        {
-            total.add(measured);
-        }
-        response
-    }
-    fn exchange(
-        &mut self,
-        request: &Request,
-        profile: Option<&mut TcpReadProfile>,
-    ) -> Result<Response, TcpError> {
-        self.exchange_correlated(request, profile)
-    }
-    /// Capture/reset this authenticated connection's server clocks. The caller
-    /// keeps this extra control exchange outside measured data operations.
-    /// # Errors
-    /// Returns transport, protocol or remote errors; failed connections cannot be reused.
-    pub fn connection_profile(
-        &mut self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<ConnectionProfile, TcpError> {
-        // Exclude this diagnostic control exchange from the client transport
-        // snapshot, including the encrypted profile response itself.
-        let client_transport = self.transport_progress_stats();
-        let mut previous = self.diagnostics.take().unwrap_or_default();
-        previous.socket = self.stream.sock.profile.take().unwrap_or_default();
-        // The control exchange is deliberately outside both client timing
-        // windows and the returned transport snapshot.
-        self.stream.configure_transport_stats(false, false);
-        let response = self.request(Request::ConnectionProfile { enabled, reset })?;
-        match response {
-            Response::ConnectionProfile(mut profile) => {
-                self.stream.configure_transport_stats(enabled, reset);
-                self.stream.sock.profile = enabled.then(|| {
-                    if reset {
-                        SocketProfile::default()
-                    } else {
-                        previous.socket
-                    }
-                });
-                self.diagnostics = enabled.then(|| {
-                    if reset {
-                        TcpReadProfile::default()
-                    } else {
-                        previous
-                    }
-                });
-                profile.client = previous;
-                profile.client_transport = client_transport;
-                Ok(*profile)
-            }
-            response => self.wrong_variant("ConnectionProfile", &response, "ConnectionProfile"),
-        }
     }
     fn wrong_response<T>(
         &mut self,
@@ -2428,7 +2293,6 @@ impl Client {
         self.frame_limit = status.max_frame_bytes;
         self.max_reads = status.max_reads;
         self.page_limit = status.recovery_page_batches;
-        self.polling = status.polling;
         // A status or fence reply is the latest authenticated owner state; the
         // live connect records its incarnation in the durable intent.
         self.connected_status = Some(status.clone());
