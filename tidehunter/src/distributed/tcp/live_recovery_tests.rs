@@ -3,7 +3,13 @@
 use super::{Client, RecoveryControl, RecoveryPage, RecoveryStage, TcpError, expired_message};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+impl RecoveryControl {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.state.lock().deadline
+    }
+}
 
 impl Client {
     /// [`Client::replay_live_wal_page_controlled`] with the connect timeout as

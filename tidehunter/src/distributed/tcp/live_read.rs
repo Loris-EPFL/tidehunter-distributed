@@ -7,6 +7,7 @@
 //! values are slices of the aligned I/O blocks (no copy); a retained value
 //! keeps its whole block alive, so a long-lived cache should copy before
 //! retaining.
+use super::live_control::local_fixture;
 use super::{Client, TcpError};
 use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
 use crate::distributed::nvmeof::live_io::{NamespaceSlot, ReadIoDelta};
@@ -19,6 +20,7 @@ use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_n
 use crate::distributed::tcp::live_wire::{LiveArchiveEntry, LiveArchiveShard};
 use crate::distributed::types::PhysicalValueAddress;
 use connect::{ConnectError, connect_budget, failed, failed_io, pool_deadline};
+use hooks::{CacheHooks, GrantHooks};
 use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
@@ -105,10 +107,7 @@ struct Grant {
     last_used: u64,
     /// Its namespace failed: never submit again, retire when drained.
     broken: bool,
-    /// Test override for the controller-lost probe: a local-file grant has no
-    /// kernel controller to inspect.
-    #[cfg(test)]
-    controller_lost: Option<bool>,
+    hooks: GrantHooks,
     // The lease outlives every descriptor on the shared ring: retirement
     // detaches the grant's namespace slots before dropping the lease.
     // `None` only for grants over local files in tests.
@@ -284,14 +283,12 @@ fn lru_victim(grants: impl Iterator<Item = (usize, bool, u64)>) -> Option<usize>
 
 /// Whether a grant's pinned controller is verifiably gone.
 fn grant_controller_lost(grant: &Grant) -> bool {
-    #[cfg(test)]
-    if let Some(lost) = grant.controller_lost {
-        return lost;
-    }
-    grant
-        .lease
-        .as_ref()
-        .is_some_and(|lease| lease.controller_lost())
+    grant.hooks.controller_lost().unwrap_or_else(|| {
+        grant
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.controller_lost())
+    })
 }
 
 /// One attached namespace file of a grant in the direct read path.
@@ -408,8 +405,7 @@ pub(crate) struct LiveReadCache {
     /// Grant id and slot of the last file detached for room: the next search
     /// starts after it.
     release_hand: Option<(u64, usize)>,
-    #[cfg(test)]
-    next_resolve_fault: Option<std::io::ErrorKind>,
+    hooks: CacheHooks,
     grant_capacity: usize,
     grant_lookup: HashMap<GrantKey, usize>,
     archive_lookup: HashMap<(u64, u64), ArchiveSlot>,
@@ -457,8 +453,7 @@ impl LiveReadCache {
             files: HashMap::new(),
             pending_retire: Vec::new(),
             release_hand: None,
-            #[cfg(test)]
-            next_resolve_fault: None,
+            hooks: Default::default(),
             grant_capacity: LIVE_READ_CACHE_CAPACITY,
             grant_lookup: HashMap::new(),
             archive_lookup: HashMap::new(),
@@ -549,18 +544,6 @@ impl LiveReadCache {
         self.owner_pins.drop_session_if_shared(session);
     }
 
-    fn synthetic_pin(client: &Client) -> bool {
-        #[cfg(test)]
-        {
-            client.synthetic_permanent_pin
-        }
-        #[cfg(not(test))]
-        {
-            let _ = client;
-            false
-        }
-    }
-
     fn ensure_authority(&self, epoch: u64) -> u64 {
         if self.authority() == 0 {
             let _ = self
@@ -568,25 +551,6 @@ impl LiveReadCache {
                 .compare_exchange(0, epoch, Ordering::AcqRel, Ordering::Acquire);
         }
         self.authority()
-    }
-
-    /// Answer the next resolve with an error of `kind`.
-    #[cfg(test)]
-    pub(crate) fn fail_next_resolve_for_test(&mut self, kind: std::io::ErrorKind) {
-        self.next_resolve_fault = Some(kind);
-    }
-
-    /// Mark every cached grant's controller lost for the next direct read
-    /// test, without retiring the grant yet. The failed read's rescue path
-    /// must evict the lease and reopen through a fresh controller.
-    #[cfg(test)]
-    pub(crate) fn force_controller_lost_for_test(&mut self) {
-        for grant in &mut self.grants {
-            grant.controller_lost = Some(true);
-            if let Some(lease) = &grant.lease {
-                lease.force_controller_lost(true);
-            }
-        }
     }
 
     pub(crate) fn release_pins(&mut self, client: &mut Client) -> Result<(), TcpError> {
@@ -744,11 +708,6 @@ impl LiveReadCache {
                 Ok(PinReady::Wait)
             }
         }
-    }
-
-    fn acquire_synthetic_pin(&self, key: PinKey, location: PinLocation) -> PinReady {
-        let lease = self.owner_pins.acquire_synthetic(key, location.clone());
-        PinReady::Ready { location, lease }
     }
 
     /// Detach exactly one idle namespace slot, leaving its grant and the other
@@ -1142,21 +1101,12 @@ impl LiveReadCache {
                 return Ok(Opened::Grant(index));
             }
             let key = (authority, partition, generation, file);
-            let ready = if Self::synthetic_pin(client) {
-                self.acquire_synthetic_pin(
-                    key,
-                    PinLocation {
-                        bytes: file_bytes,
-                        block_size: 4096,
-                        address: String::new(),
-                        service: 0,
-                        transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
-                        #[cfg(any(test, feature = "test-utils"))]
-                        path: None,
-                    },
-                )
-            } else {
-                self.ensure_pin(
+            let synthetic = self
+                .hooks
+                .synthetic_pin(client, &self.owner_pins, key, file_bytes);
+            let ready = match synthetic {
+                Some(ready) => ready,
+                None => self.ensure_pin(
                     client,
                     authority,
                     partition,
@@ -1164,7 +1114,7 @@ impl LiveReadCache {
                     generation,
                     file,
                     state.deadline,
-                )?
+                )?,
             };
             let (location, mut lease) = match ready {
                 PinReady::Ready { location, lease } => (location, lease),
@@ -1173,22 +1123,13 @@ impl LiveReadCache {
                     return Ok(Opened::Retry);
                 }
             };
-            #[cfg(not(any(test, feature = "test-utils")))]
-            let _ = &location;
             let since = *state.connect_since.get_or_insert_with(Instant::now);
             let deadline = connect_budget(state.deadline, since, connect_timeout);
             if let Some(index) = self.find_grant_key(grant_generation, partition, subsystem) {
                 if self.has_grant_slot(index, generation, file) {
                     return Ok(Opened::Grant(index));
                 }
-                #[cfg(any(test, feature = "test-utils"))]
-                if client.live_write_local_fixture
-                    && let Some(path) = location.path.clone()
-                    && let Some(pool) = client.live_pool.as_ref()
-                {
-                    pool.register_local_namespace(&name.nqn, name.nsid, path)
-                        .map_err(TcpError::component)?;
-                }
+                local_fixture::register(client, &name.nqn, name.nsid, &location.path)?;
                 match self.attach_grant_namespace(client, index, &name, generation, file, deadline)
                 {
                     Ok(()) => {
@@ -1228,27 +1169,15 @@ impl LiveReadCache {
             counters.record_grant_miss();
             counters.record_metadata_request();
         }
-        let (location, mut lease) = if Self::synthetic_pin(client) {
-            match self.acquire_synthetic_pin(
-                (authority, partition, generation, file),
-                PinLocation {
-                    bytes: file_bytes,
-                    block_size: 4096,
-                    address: String::new(),
-                    service: 0,
-                    transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
-                    #[cfg(any(test, feature = "test-utils"))]
-                    path: None,
-                },
-            ) {
-                PinReady::Ready { location, lease } => (location, lease),
-                PinReady::Wait => {
-                    state.waiting_pins = true;
-                    return Ok(Opened::Retry);
-                }
-            }
-        } else {
-            match self.ensure_pin(
+        let synthetic = self.hooks.synthetic_pin(
+            client,
+            &self.owner_pins,
+            (authority, partition, generation, file),
+            file_bytes,
+        );
+        let ready = match synthetic {
+            Some(ready) => ready,
+            None => self.ensure_pin(
                 client,
                 authority,
                 partition,
@@ -1256,19 +1185,16 @@ impl LiveReadCache {
                 generation,
                 file,
                 state.deadline,
-            )? {
-                PinReady::Ready { location, lease } => (location, lease),
-                PinReady::Wait => {
-                    state.waiting_pins = true;
-                    return Ok(Opened::Retry);
-                }
+            )?,
+        };
+        let (location, mut lease) = match ready {
+            PinReady::Ready { location, lease } => (location, lease),
+            PinReady::Wait => {
+                state.waiting_pins = true;
+                return Ok(Opened::Retry);
             }
         };
-        #[cfg(any(test, feature = "test-utils"))]
-        let fixture_path = client
-            .live_write_local_fixture
-            .then(|| location.path.clone())
-            .flatten();
+        let fixture_path = location.path.clone();
         let since = *state.connect_since.get_or_insert_with(Instant::now);
         let connect_deadline = connect_budget(state.deadline, since, connect_timeout);
         let id = self.next_grant;
@@ -1307,13 +1233,7 @@ impl LiveReadCache {
             transport,
             geometry,
         };
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(path) = fixture_path
-            && let Some(pool) = client.live_pool.as_ref()
-        {
-            pool.register_local_namespace(&target.nqn, target.nsid, path)
-                .map_err(TcpError::component)?;
-        }
+        local_fixture::register(client, &target.nqn, target.nsid, &fixture_path)?;
         let scope = GrantScope {
             generation: grant_generation,
             partition,
@@ -1382,12 +1302,8 @@ impl LiveReadCache {
         self.sync_client_session(client);
         self.owner_pins.ensure_session(deadline)?;
         self.retire_after_lost_pins(client);
-        #[cfg(test)]
-        if let Some(kind) = self.next_resolve_fault.take() {
-            return Err(TcpError::with_kind(
-                kind,
-                "test: the owner refused the grant",
-            ));
+        if let Some(error) = self.hooks.resolve_fault() {
+            return Err(error);
         }
         if let Some(slot) = self.direct_file(&position) {
             return Ok(Some(slot));
@@ -1712,21 +1628,12 @@ impl LiveReadCache {
         }
         // Pin the file before any member of it can be admitted. The atomic
         // resolve lease carries this call's namespace-slot reference.
-        let ready = if Self::synthetic_pin(client) {
-            self.acquire_synthetic_pin(
-                pin_key,
-                PinLocation {
-                    bytes: file_bytes,
-                    block_size: 4096,
-                    address: String::new(),
-                    service: 0,
-                    transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
-                    #[cfg(any(test, feature = "test-utils"))]
-                    path: None,
-                },
-            )
-        } else {
-            self.ensure_pin(
+        let synthetic = self
+            .hooks
+            .synthetic_pin(client, &self.owner_pins, pin_key, file_bytes);
+        let ready = match synthetic {
+            Some(ready) => ready,
+            None => self.ensure_pin(
                 client,
                 authority,
                 partition,
@@ -1734,7 +1641,7 @@ impl LiveReadCache {
                 address.segment_generation,
                 file,
                 state.deadline,
-            )?
+            )?,
         };
         let mut lease = match ready {
             PinReady::Ready { lease, .. } => lease,
@@ -1992,8 +1899,7 @@ impl LiveReadCache {
                 },
             );
         }
-        #[cfg(any(test, feature = "test-utils"))]
-        if client.is_local_live_fixture() {
+        if local_fixture::is_local(client) {
             // Local-file fixtures have no kernel controller; the first read
             // registers the pinned file path and connects the archive shard
             // grant.
@@ -2239,14 +2145,16 @@ impl LiveReadCache {
             active: 0,
             last_used: 0,
             broken: false,
-            #[cfg(test)]
-            controller_lost: None,
+            hooks: Default::default(),
             lease: Some(lease),
         })
     }
 }
 
 mod connect;
+#[cfg_attr(not(test), path = "live_read/hooks.rs")]
+#[cfg_attr(test, path = "live_read/tests/hooks.rs")]
+mod hooks;
 mod pins;
 pub(crate) use pins::{OWNER_PIN_CAPACITY, OwnerPins, PinAcquire, PinKey, PinLease, PinLocation};
 

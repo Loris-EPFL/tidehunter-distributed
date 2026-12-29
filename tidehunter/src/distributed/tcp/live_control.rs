@@ -9,6 +9,18 @@ use crate::distributed::tcp::live_wire::ReplayCursor;
 use crate::distributed::tcp::live_wire::{ArchiveShardState, LiveArchiveEntry, LiveArchiveShard};
 use std::collections::BTreeMap;
 
+#[cfg_attr(
+    not(any(test, feature = "test-utils")),
+    path = "live_control/no_local_fixture.rs"
+)]
+#[cfg_attr(
+    any(test, feature = "test-utils"),
+    path = "live_control/local_fixture.rs"
+)]
+pub(crate) mod local_fixture;
+#[cfg(test)]
+mod test_access;
+
 /// One replay page as its replies arrive: a reply may end inside a group, and
 /// inside a batch of it.
 #[derive(Default)]
@@ -43,25 +55,6 @@ pub(crate) struct ClientLiveArchive {
 }
 
 impl ClientLiveArchive {
-    /// A map of `shards` and their `entries`, without an owner that serves it.
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        epoch: u64,
-        shards: Vec<LiveArchiveShard>,
-        entries: Vec<LiveArchiveEntry>,
-    ) -> Self {
-        Self {
-            epoch,
-            map_revision: 1,
-            shards: shards.into_iter().map(|s| (s.shard, s)).collect(),
-            entries: entries
-                .into_iter()
-                .map(|e| ((e.generation, e.file_index), e))
-                .collect(),
-            pages: 1,
-        }
-    }
-
     pub(crate) fn resolve(&self, generation: u64, file: u64) -> Option<ClientArchiveBinding> {
         let entry = self.entries.get(&(generation, file))?;
         let shard = self.shards.get(&entry.shard)?;
@@ -98,18 +91,6 @@ impl ClientLiveArchive {
     }
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&(u64, u64), &LiveArchiveEntry)> {
         self.entries.iter()
-    }
-    #[cfg(test)]
-    pub(crate) fn page_count(&self) -> usize {
-        self.pages
-    }
-    #[cfg(test)]
-    pub(crate) fn entry_count(&self) -> usize {
-        self.entries.len()
-    }
-    #[cfg(test)]
-    pub(crate) fn shard_count(&self) -> usize {
-        self.shards.len()
     }
     pub(crate) fn map_revision(&self) -> u64 {
         self.map_revision
@@ -267,10 +248,6 @@ impl Client {
     }
     pub(crate) fn has_archive_plan(&self) -> bool {
         self.archive_plan.is_some()
-    }
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn is_local_live_fixture(&self) -> bool {
-        self.live_write_local_fixture
     }
     /// Open the owner's single archive barrier for `epoch`, page the immutable
     /// snapshot and validate every shard and entry against the deterministic
@@ -452,11 +429,6 @@ impl Client {
         }));
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) fn live_config_for_test(&self) -> Option<LiveClientConfig> {
-        self.live_config.clone()
-    }
-
     pub(crate) fn open_live_exports(&mut self, authority_epoch: u64) -> Result<(), TcpError> {
         use super::super::nvmeof::live_metrics::LiveTimingStage;
         let started = Instant::now();
@@ -964,24 +936,8 @@ impl Client {
         fresh.read_session = self.read_session.saturating_add(1);
         fresh.page_limit = self.page_limit;
         fresh.max_reads = self.max_reads;
-        #[cfg(test)]
-        {
-            fresh.synthetic_permanent_pin = self.synthetic_permanent_pin;
-            fresh.reactor.control_cap = self.reactor.control_cap.take();
-        }
-        #[cfg(any(test, feature = "test-utils"))]
-        {
-            fresh.live_write_local_fixture = self.live_write_local_fixture;
-        }
+        local_fixture::carry(self, &mut fresh);
         *self = fresh;
         Ok(())
-    }
-
-    /// Test only: point the authenticated route at another endpoint, so a test
-    /// exercises a refused replacement without building a second owner. The
-    /// session itself is unchanged; mark it broken first.
-    #[cfg(test)]
-    pub(crate) fn rebind_endpoint_for_test(&mut self, endpoint: &str) {
-        self.route.endpoint = endpoint.to_owned();
     }
 }

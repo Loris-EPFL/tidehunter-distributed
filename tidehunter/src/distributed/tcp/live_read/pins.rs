@@ -15,6 +15,7 @@
 //! referenced, the set records one release request per episode and returns
 //! `Wait` on the owner release eventfd.
 
+use super::local_fixture::FixturePath;
 use super::*;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_storage::{LIVE_PIN_CAPACITY, NON_LANE_LIVE_PIN_RESERVE};
@@ -37,8 +38,7 @@ pub(crate) struct PinLocation {
     pub address: String,
     pub service: u16,
     pub transport: NvmeofTransport,
-    #[cfg(any(test, feature = "test-utils"))]
-    pub path: Option<std::path::PathBuf>,
+    pub path: FixturePath,
 }
 
 /// Atomic referenced-ready result of [`OwnerPins::resolve`].
@@ -169,12 +169,6 @@ impl OwnerPins {
         }
     }
 
-    /// Owner-held pin reservations: cached entries plus pending releases.
-    #[cfg(test)]
-    pub(crate) fn count(&self) -> usize {
-        self.count.load(Ordering::Acquire)
-    }
-
     /// Number of sessions that broke under attached slots. Acquire pairs with
     /// the Release increment. A reader that misses a newer count uses a slot
     /// as a read in flight does.
@@ -196,15 +190,6 @@ impl OwnerPins {
             .as_mut()
             .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
         self.ensure_dedicated_session_locked(client, deadline)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn break_session_for_test(&self) {
-        if let Ok(mut control) = self.control.lock()
-            && let Some(client) = control.as_mut()
-        {
-            client.break_session_for_test();
-        }
     }
 
     /// Replaces a broken dedicated pin-control session. The owner dropped the
@@ -327,48 +312,6 @@ impl OwnerPins {
         })
     }
 
-    /// Test-only synthetic pin for a unit fixture that fakes the owner
-    /// permanent export; no owner token exists, so release skips it.
-    pub(crate) fn acquire_synthetic(
-        self: &Arc<Self>,
-        key: PinKey,
-        location: PinLocation,
-    ) -> PinLease {
-        let mut shard = match self.shard(key).lock() {
-            Ok(shard) => shard,
-            Err(_) => {
-                // Poisoned shard: return a lease whose drop detaches no entry.
-                return PinLease {
-                    pins: Arc::clone(self),
-                    key,
-                    armed: false,
-                };
-            }
-        };
-        if let Some(entry) = shard.get_mut(&key) {
-            entry.refs += 1;
-            entry.last_used = self.tick();
-        } else {
-            shard.insert(
-                key,
-                PinEntry {
-                    token: [0; 16],
-                    session: 0,
-                    location,
-                    refs: 1,
-                    last_used: self.tick(),
-                },
-            );
-            self.count.fetch_add(1, Ordering::AcqRel);
-        }
-        drop(shard);
-        PinLease {
-            pins: Arc::clone(self),
-            key,
-            armed: true,
-        }
-    }
-
     /// Ensure one shared pin exists for the file and return a lease carrying
     /// its reference. A hit updates its LRU stamp and takes the reference with
     /// no owner exchange. A miss resolves one token through the dedicated
@@ -444,8 +387,7 @@ impl OwnerPins {
                 address: entry.binding.address,
                 service: entry.binding.service,
                 transport: entry.binding.transport,
-                #[cfg(any(test, feature = "test-utils"))]
-                path: Some(entry.segment.path),
+                path: FixturePath::of(entry.segment.path),
             };
             (token, location, session)
         } else {
@@ -885,3 +827,6 @@ impl OwnerPins {
         self.count.fetch_sub(removed, Ordering::AcqRel);
     }
 }
+
+#[cfg(test)]
+mod test_access;
