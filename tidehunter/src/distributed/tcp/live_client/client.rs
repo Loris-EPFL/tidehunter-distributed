@@ -111,18 +111,17 @@ impl super::Client {
         for buffer in &mut self.live_leased.prefix_buffers {
             if buffer.capacity() == 0 {
                 buffer
-                    .try_reserve_exact(1024)
+                    .try_reserve_exact(PREFIX_HISTORY_LIMIT)
                     .map_err(super::TcpError::component)?;
             }
         }
         if self.live_config.as_ref() != Some(config) {
-            {
-                assert!(
-                    self.live_leased.slots.is_empty(),
-                    "queue change has waiting leased replies"
-                );
-                self.drain_live_writer(&mut Vec::new())?;
+            if !self.live_leased.slots.is_empty() {
+                return Err(super::TcpError::new(
+                    "queue change has waiting leased replies",
+                ));
             }
+            self.drain_live_writer(&mut Vec::new())?;
             self.live_config = Some(selected.into_owned());
             self.select_model_fixture();
         }

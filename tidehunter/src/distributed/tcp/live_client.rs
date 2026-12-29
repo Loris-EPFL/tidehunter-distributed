@@ -179,10 +179,9 @@ struct Extent {
     /// extent has no written bytes and closes by control adoption without
     /// opening a fabrics connection.
     queue_bound: bool,
-    /// Reservation front: the next byte no frame has claimed. One CAS per
-    /// sealed frame. The assembler is the only writer; the atomic keeps a
-    /// second sealer legal.
-    wal_cursor: std::sync::atomic::AtomicU64,
+    /// Reservation front: the next byte no frame has claimed. Only the worker
+    /// thread, which owns this writer, reserves.
+    wal_cursor: u64,
     written_end: u64,
     acknowledged: LeasedPrefix,
     reserved: LeasedPrefix,
@@ -193,9 +192,13 @@ struct Extent {
     /// is appended and waits for the page writes in flight, so its settle
     /// predicate converges under continuous load instead of racing new bytes.
     rollover: bool,
-    /// At most 1024 boundaries; full current history settles before submission.
+    /// At most [`PREFIX_HISTORY_LIMIT`] boundaries; a full history settles
+    /// before the next submission.
     prefixes: std::collections::VecDeque<LeasedPrefix>,
 }
+
+/// Frame boundaries an extent records between two adoptions.
+const PREFIX_HISTORY_LIMIT: usize = 1024;
 
 pub(crate) enum LeasedSubmit {
     Submitted(u64),
@@ -371,7 +374,6 @@ pub(super) struct LeasedWriter {
     /// `None` until the first frame completes, and then the wait never spins.
     leased_write_span_ewma_ns: Option<u64>,
     worker_wake: Option<std::os::fd::RawFd>,
-    worker_wake_registered: bool,
     /// Highest exclusive end of an extent granted to this writer, for the
     /// coordinator's stream room.
     granted_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -414,10 +416,6 @@ pub(super) struct LeasedWriter {
     /// Set for a fail-stop's last writes: no control reply is waited for past
     /// it.
     stop_by: Option<Instant>,
-    /// Set by the read-only resume probe when its entry lease check refused, so
-    /// the step log can name the bound that applied. Cleared at the start of
-    /// every probe step. Read by the step log; it changes no decision.
-    probe_bound_lease: bool,
     /// The transient break that triggered the resume now running or last
     /// failed, recorded before the resume runs so a resume failure can name
     /// the break it was healing. The worker's one thread owns this record; a

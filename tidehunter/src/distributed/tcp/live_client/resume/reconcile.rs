@@ -203,7 +203,7 @@ impl Client {
         // The resume evicts only this queue's controller: a rollover can put
         // `closing` in another subsystem, whose controller stays healthy.
         self.live_leased.detached_nqn = Some(queue.target.nqn.clone());
-        self.live_leased.worker_wake_registered = false;
+        self.live_leased.hooks.wake_registered(false);
         // No flight in the deque is owed a CQE by any queue any more.
         self.live_leased.queue_detached = true;
         match self.resume_reaper.as_ref() {

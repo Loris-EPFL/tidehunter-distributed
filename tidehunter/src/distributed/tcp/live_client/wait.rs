@@ -17,26 +17,10 @@ pub(super) const LEASED_WAIT_SPIN_BUDGET: std::time::Duration = std::time::Durat
 /// well under a microsecond.
 pub(super) const LEASED_WAIT_SPIN_CHUNK: u32 = 64;
 
-/// One work-wake poll slice on the acknowledgement path. It is the fallback
-/// when the ring cannot watch the worker wake: the wait then polls the
-/// descriptor itself, and with a flight in the ring the enter below is
-/// authoritative. The ring is re-checked between two slices, so a release or
-/// adopt signal that races the poll is still seen inside the window.
-///
-/// A 50 us slice costs at most one extra syscall on a wait that a working wake
-/// ends anyway, and it bounds the reaction without a wake to about the slow
-/// tail of a wake-up. `ppoll` carries the interval: `poll` cannot express a
-/// timeout below one millisecond.
-pub(super) const LEASED_WAIT_POLL_SLICE: std::time::Duration = std::time::Duration::from_micros(50);
-
-/// Poll slices one wait call may spend. A hard cap, so an interrupted poll
-/// cannot extend the syscall count of one call.
-pub(super) const LEASED_WAIT_POLLS: u64 = 20;
-
-/// Longest one wait call stays parked: the window the previous single poll
-/// covered. Returning to the caller at this cadence keeps queue merges,
-/// shutdown checks and newly admitted work on the same 1 ms progress step, so
-/// a stalled frame cannot hold the worker for a whole flight deadline.
+/// Longest one wait call stays parked. Returning to the caller at this cadence
+/// keeps queue merges, shutdown checks and newly admitted work on a 1 ms
+/// progress step, so a stalled frame cannot hold the worker for a whole flight
+/// deadline.
 ///
 /// It is the outer bound of the ring wait. The ring normally watches the worker
 /// wake with a poll request (`live_io.rs` `register_worker_wake`), so a
@@ -44,8 +28,7 @@ pub(super) const LEASED_WAIT_POLLS: u64 = 20;
 /// kernel that refuses that request, a released wake, or a silent descriptor
 /// leaves this clamp as the bound. The caller repeats the wait until the
 /// flight deadline.
-pub(super) const LEASED_WAIT_CLAMP: std::time::Duration =
-    std::time::Duration::from_micros(LEASED_WAIT_POLL_SLICE.as_micros() as u64 * LEASED_WAIT_POLLS);
+pub(super) const LEASED_WAIT_CLAMP: std::time::Duration = std::time::Duration::from_millis(1);
 
 impl super::Client {
     /// Deadline of the next terminal event a wait must observe. A submitted

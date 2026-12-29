@@ -32,7 +32,6 @@ impl super::Client {
         &mut self,
         offset: u64,
         len: usize,
-        queue_empty: bool,
         seal: &mut FrameSeal<'_>,
     ) -> Result<(u64, Instant, Instant), super::TcpError> {
         self.ensure_leased_healthy()?;
@@ -61,7 +60,6 @@ impl super::Client {
                 .next_flight_id
                 .checked_add(1)
                 .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
-            let _ = (config, queue_empty);
             let write = FrameWrite {
                 id,
                 offset,
@@ -262,7 +260,7 @@ impl super::Client {
         }
         let offset = marker % current.lease.extent.segment.bytes;
         let (id, deadline, submitted_at) =
-            self.submit_leased_frame(offset, 4096, true, &mut FrameSeal::Skip { lead: &lead })?;
+            self.submit_leased_frame(offset, 4096, &mut FrameSeal::Skip { lead: &lead })?;
         self.live_leased.slots.push(Slot {
             id,
             token,

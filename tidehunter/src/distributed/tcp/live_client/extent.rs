@@ -1,12 +1,9 @@
 use super::*;
 
 impl Extent {
-    /// The reservation front, read once. Only the assembler reserves today, so
-    /// this is a plain read on the fast path.
+    /// The reservation front.
     pub(super) fn cursor(&self) -> u64 {
-        // Acquire pairs with the releasing CAS below and with any reader that
-        // derives committed bytes from the reservation.
-        self.wal_cursor.load(std::sync::atomic::Ordering::Acquire)
+        self.wal_cursor
     }
 
     /// Reserve `len` bytes at the front of this grant. `None` when the frame
@@ -16,25 +13,14 @@ impl Extent {
     /// generation an offset is written with one record only. The reservation
     /// only advances, a resume rewrites no frame, and a data break with writes
     /// outstanding fail-stops.
-    pub(super) fn reserve(&self, len: u64) -> Option<u64> {
-        let mut cursor = self.cursor();
-        loop {
-            let end = cursor.checked_add(len)?;
-            if end > self.lease.extent.end {
-                return None;
-            }
-            match self.wal_cursor.compare_exchange_weak(
-                cursor,
-                end,
-                // AcqRel publishes the reservation and observes a competing
-                // one; a failed attempt only needs the fresh value.
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(cursor),
-                Err(actual) => cursor = actual,
-            }
+    pub(super) fn reserve(&mut self, len: u64) -> Option<u64> {
+        let cursor = self.wal_cursor;
+        let end = cursor.checked_add(len)?;
+        if end > self.lease.extent.end {
+            return None;
         }
+        self.wal_cursor = end;
+        Some(cursor)
     }
 }
 
@@ -59,7 +45,7 @@ impl LeasedWriter {
         self.current = Some(Extent {
             lease: leased,
             queue_bound: false,
-            wal_cursor: std::sync::atomic::AtomicU64::new(start),
+            wal_cursor: start,
             written_end: start,
             acknowledged: LeasedPrefix {
                 end: start,

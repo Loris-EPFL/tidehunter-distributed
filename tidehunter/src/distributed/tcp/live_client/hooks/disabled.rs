@@ -112,6 +112,9 @@ impl WriterHooks {
     pub(in super::super) fn move_drain_pause(&mut self, _queue: &mut QueueHooks) {}
 
     #[inline]
+    pub(in super::super) fn wake_registered(&mut self, _registered: bool) {}
+
+    #[inline]
     pub(in super::super) fn resume_started(&mut self) {}
 
     #[inline]

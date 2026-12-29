@@ -97,7 +97,7 @@ impl super::Client {
         let through = appended.min(write_end);
         let offset = base % segment_bytes;
         let (id, deadline, submitted_at) =
-            self.submit_leased_frame(offset, write_len, true, &mut FrameSeal::Page { base })?;
+            self.submit_leased_frame(offset, write_len, &mut FrameSeal::Page { base })?;
         let overlapped = !self.live_leased.packed.inflight.is_empty();
         self.live_leased.packed.inflight.push(PackedPendingWrite {
             id,

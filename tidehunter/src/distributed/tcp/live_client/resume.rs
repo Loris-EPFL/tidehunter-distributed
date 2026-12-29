@@ -484,20 +484,15 @@ impl Client {
     ///
     /// Like [`Self::within_resume_budget`], the session timeout is capped for
     /// the call and restored afterwards; a spent ceiling never reaches the
-    /// wire. The `probe_bound_lease` flag records whether the entry lease check
-    /// refused, so the step log can name the bound that applied.
+    /// wire.
     pub(super) fn within_probe_budget<T>(
         &mut self,
         ceiling: Instant,
         step: impl FnOnce(&mut Self) -> Result<T, TcpError>,
     ) -> Result<T, TcpError> {
-        if let Some(validity) = &self.lease_validity
-            && let Err(error) = validity.ensure_writable(self.expected.partition)
-        {
-            self.live_leased.probe_bound_lease = true;
-            return Err(error);
+        if let Some(validity) = &self.lease_validity {
+            validity.ensure_writable(self.expected.partition)?;
         }
-        self.live_leased.probe_bound_lease = false;
         self.live_leased.hooks.probe_entered();
         let remaining = ceiling.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

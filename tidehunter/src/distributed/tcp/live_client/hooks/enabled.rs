@@ -99,6 +99,8 @@ pub(in super::super) struct WriterHooks {
     /// Skip the pre-park spin, so a test reaches the ring enter with a
     /// completion already posted.
     pub(in super::super) skip_wait_spin: bool,
+    /// Whether the ring watches the worker wake.
+    pub(in super::super) worker_wake_registered: bool,
     pub(in super::super) largest_close_profile: AdoptProfile,
     /// Discard the next prelease reply, as a session break loses it.
     pub(in super::super) drop_prelease_reply: bool,
@@ -238,6 +240,10 @@ impl WriterHooks {
 
     pub(in super::super) fn move_drain_pause(&mut self, queue: &mut QueueHooks) {
         queue.drain_pause = self.drain_pause.take();
+    }
+
+    pub(in super::super) fn wake_registered(&mut self, registered: bool) {
+        self.worker_wake_registered = registered;
     }
 
     pub(in super::super) fn resume_started(&mut self) {
