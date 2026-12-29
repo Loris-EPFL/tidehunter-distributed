@@ -364,7 +364,10 @@ impl PartitionLog {
             ));
         }
         let len = config.fragment_bytes - start % config.fragment_bytes;
-        if len >= 1 << 30 || !start.is_multiple_of(4096) || !len.is_multiple_of(4096) {
+        if len >= 1 << 30
+            || !start.is_multiple_of(BLOCK_BYTES)
+            || !len.is_multiple_of(BLOCK_BYTES)
+        {
             return Err(StorageError::Invalid("invalid live extent geometry"));
         }
         check_stream_end(start, len)?;
@@ -439,7 +442,7 @@ impl PartitionLog {
                 bytes: metadata.len(),
                 device: metadata.dev(),
                 inode: metadata.ino(),
-                block_size: 4096,
+                block_size: LIVE_BLOCK_SIZE as u32,
             },
             start,
             end,

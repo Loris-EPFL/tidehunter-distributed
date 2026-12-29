@@ -137,7 +137,7 @@ impl PartitionLog {
             // attempts; each successful frame still advances by at least 4 KiB.
             // Retain three attempts per minimum-size frame for rechecks,
             // including stale rounds, and the fatal loop bound.
-            let steps = self.config().fragment_bytes / 4096 * 3 + 3;
+            let steps = self.config().fragment_bytes / BLOCK_BYTES * 3 + 3;
             for _ in 0..steps {
                 let gate = {
                     let state = self.state.lock();
@@ -590,7 +590,7 @@ impl PartitionLog {
         {
             return Err(StorageError::IncompleteLiveFrame);
         }
-        let read_len = (through - start).min(end - start).min(4096) as usize;
+        let read_len = (through - start).min(end - start).min(BLOCK_BYTES) as usize;
         if buffer.len() < read_len {
             buffer.resize(read_len, 0);
         }
@@ -663,7 +663,7 @@ impl PartitionLog {
             });
         }
         // Acceptance checked this header word, so it is the frame CRC.
-        let crc = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        let crc = frame::header_crc(frame);
         Ok(ValidatedLiveFrame { batches, crc })
     }
 

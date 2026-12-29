@@ -144,7 +144,7 @@ impl PartitionLog {
         // so it starts at the next page boundary and the zero padding below it
         // is part of the last page write. At a block-aligned frontier the marker
         // starts right there.
-        let marker = if through.is_multiple_of(4096) {
+        let marker = if through.is_multiple_of(BLOCK_BYTES) {
             through
         } else {
             crate::distributed::group::packed::page_ceil(through)
@@ -188,7 +188,7 @@ impl PartitionLog {
     fn finish_live_extent_for_seal(&self) -> Result<(), StorageError> {
         // Revocation has drained external writes. Each retry discovers another
         // frame; the finite extent bounds progress.
-        for _ in 0..2 * (self.config().fragment_bytes / 4096 + 2) {
+        for _ in 0..2 * (self.config().fragment_bytes / BLOCK_BYTES + 2) {
             self.self_adopt_live_extent()?;
             let adopted = self.state.lock().appended_end;
             self.persist_scope()?;
@@ -251,7 +251,7 @@ impl PartitionLog {
                                     .next_live_extent
                                     .as_ref()
                                     .ok_or(StorageError::Poisoned)?;
-                                open.buffer.resize(4096, 0);
+                                open.buffer.resize(LIVE_BLOCK_SIZE, 0);
                                 if let Err(error) = next.allocation.file.read_exact_at(
                                     &mut open.buffer,
                                     next.extent.start % next.extent.segment.bytes,

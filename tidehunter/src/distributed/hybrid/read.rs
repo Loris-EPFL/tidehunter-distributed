@@ -19,6 +19,7 @@ use super::decode_pool::DecodePool;
 use super::location::LocationTable;
 use super::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
+use crate::distributed::codec::MEMBER_HEADER_LEN;
 use crate::distributed::remote_db::pending_read::ReadService;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
@@ -38,7 +39,7 @@ mod hooks;
 pub(super) use decode::{MemberKey, decode_entry_at};
 pub(crate) use decode::{SourceRecord, index_key_sum};
 
-use decode::{MEMBER_HEADER_LEN, decode_member, record_crc};
+use decode::{decode_member, record_crc};
 use hooks::Hooks;
 
 /// True when `position` names a native put record whose value is empty: the

@@ -453,9 +453,8 @@ impl PartitionLog {
                     .map_err(boundary_error)?;
                 boundary = decoded
                     .frame_end
-                    .checked_add(7)
-                    .ok_or(StorageError::Capacity)?
-                    & !7;
+                    .checked_next_multiple_of(8)
+                    .ok_or(StorageError::Capacity)?;
                 if boundary > from {
                     return Err(StorageError::Invalid(FRAME_BOUNDARY));
                 }
@@ -545,9 +544,8 @@ impl PartitionLog {
             }
             cursor = decoded
                 .frame_end
-                .checked_add(7)
-                .ok_or(StorageError::Capacity)?
-                & !7;
+                .checked_next_multiple_of(8)
+                .ok_or(StorageError::Capacity)?;
             count += decoded.receipts.len();
             bytes = next_bytes;
             groups.push(decoded);
