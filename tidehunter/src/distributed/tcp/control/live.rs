@@ -7,21 +7,12 @@ impl ControlContext {
     /// One bounded seal kick on the file preparer thread. A storage-detected
     /// corruption below the durable position has already poisoned the log;
     /// readers follow it. An I/O error only leaves the file unsealed until a
-    /// later kick. Takes the inventory only to count, never the gate.
+    /// later kick. Takes neither the inventory nor the gate.
     pub(super) fn seal_ready_files(&self, log: &Arc<PartitionLog>) {
-        let result = log.seal_ready_files();
-        if matches!(result, Ok(0)) {
-            return;
-        }
-        if let Err(error) = &result
+        if let Err(error) = log.seal_ready_files()
             && !matches!(error, StorageError::Io(_))
         {
             self.poison_readers();
-            return;
-        }
-        if let Ok(sealed) = result {
-            let stats = &mut self.inventory.lock().file_maintenance;
-            stats.sealed_files = stats.sealed_files.saturating_add(sealed as u64);
         }
     }
     /// The preparer never waits for the lifecycle gate: fence, seal and final
@@ -115,8 +106,8 @@ impl ControlContext {
         // Prepared file: answer from its published binding with only the
         // inventory mutex. No reap, no target work, no lifecycle gate, so a
         // seal, retirement revoke or tombstone removal never delays it.
-        let published = {
-            let mut inventory = self.inventory.lock();
+        {
+            let inventory = self.inventory.lock();
             let ready = (|| {
                 // Acquire observes terminal authority published during unlocked I/O.
                 if self.poison_pending.load(Ordering::Acquire)
@@ -140,7 +131,7 @@ impl ControlContext {
                         profile,
                     });
                 }
-                Ok(None) => inventory.has_live_binding(epoch, extent.segment.file_index),
+                Ok(None) => {}
                 Err(error) => {
                     // Same contract as the gated path: the granted extent
                     // has no usable binding, so its outcome is unknown.
@@ -157,11 +148,8 @@ impl ControlContext {
         // gate. Lock order: lifecycle gate, then inventory. The reap and the
         // export release the inventory across their syncs, so appends and live
         // completions on the other workers never wait for them.
-        let gate_started = Instant::now();
         let mut lifecycle = self.lifecycle.lock();
-        let gate_wait_ns = gate_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let mut inventory = self.inventory.lock();
-        inventory.record_grant_gate_wait(published, gate_wait_ns);
         timing.gate_acquired(publish_started);
         let binding = (|| {
             let current = inventory.active(epoch)?;

@@ -63,7 +63,9 @@ pub use host::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostStatus, LiveTargetPool, OwnerHost,
     OwnerHostConfig,
 };
-pub use inventory::{FileMaintenanceStats, NodeInventory};
+#[cfg(test)]
+pub(crate) use inventory::FileMaintenanceStats;
+pub use inventory::NodeInventory;
 pub use live_client::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };

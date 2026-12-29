@@ -38,7 +38,10 @@ impl NodeInventory {
             .released(|| log.reserve_sealed_retirement(proofs))
             .map_err(TcpError::component)?
         else {
-            inventory.file_maintenance.busy_retirements += 1;
+            #[cfg(test)]
+            {
+                inventory.file_maintenance.busy_retirements += 1;
+            }
             return Ok(RetirementOutcome::Busy);
         };
         if !Arc::ptr_eq(&inventory.retirement_log(authority_epoch, epoch)?, &log) {
@@ -54,7 +57,10 @@ impl NodeInventory {
             // it asks (`Client::evict_retirement_files`).
             if inventory.victims_pinned(epoch, &files) {
                 inventory.sealed_retirement_pinned(&log, epoch, &files);
-                inventory.file_maintenance.busy_retirements += 1;
+                #[cfg(test)]
+                {
+                    inventory.file_maintenance.busy_retirements += 1;
+                }
                 return Ok(RetirementOutcome::Busy);
             }
             let target = live_target(inventory, slot)?;
@@ -133,7 +139,10 @@ impl NodeInventory {
             .map_err(TcpError::component)?
             == RetirementOutcome::Busy
         {
-            inventory.lock().file_maintenance.busy_retirements += 1;
+            #[cfg(test)]
+            {
+                inventory.lock().file_maintenance.busy_retirements += 1;
+            }
             return Ok(RetirementOutcome::Busy);
         }
         let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
@@ -153,7 +162,10 @@ impl NodeInventory {
             .reserve_serving_retirement(&files)
             .map_err(TcpError::component)?
         else {
-            inventory.lock().file_maintenance.busy_retirements += 1;
+            #[cfg(test)]
+            {
+                inventory.lock().file_maintenance.busy_retirements += 1;
+            }
             return Ok(RetirementOutcome::Busy);
         };
         NodeInventory::park_after_serving_reserve(inventory);
@@ -168,7 +180,10 @@ impl NodeInventory {
                 || !guard.successor_published(&log, authority_epoch)?
             {
                 guard.serving_retirement_deferred(&log, authority_epoch, &files);
-                guard.file_maintenance.busy_retirements += 1;
+                #[cfg(test)]
+                {
+                    guard.file_maintenance.busy_retirements += 1;
+                }
                 return Ok(RetirementOutcome::Busy);
             }
             // The victims are clean and the successor exists: keep the
@@ -191,7 +206,10 @@ impl NodeInventory {
             .authorize_file_retirement(proofs, witness)
             .map_err(TcpError::component)?;
         if outcome == RetirementOutcome::Busy {
-            inventory.lock().file_maintenance.busy_retirements += 1;
+            #[cfg(test)]
+            {
+                inventory.lock().file_maintenance.busy_retirements += 1;
+            }
             return Ok(outcome);
         }
         Self::finish_active_retirement(inventory, lifecycle, &log)?;
@@ -207,15 +225,8 @@ impl NodeInventory {
     ) -> Result<(), TcpError> {
         let done = log.finish_file_retirement().map_err(TcpError::component)?;
         if done.is_empty() {
-            // Pending entries with no outcome: the pass was deferred (see
-            // `FileMaintenanceStats::deferred_retirements`), never lost.
-            if !log.pending_file_retirements().is_empty() {
-                let mut guard = inventory.lock();
-                guard.file_maintenance.deferred_retirements = guard
-                    .file_maintenance
-                    .deferred_retirements
-                    .saturating_add(1);
-            }
+            // Nothing to finish, or the pass was deferred: its entries stay
+            // pending and are never lost.
             return Ok(());
         }
         // Read in its own statement: the inventory guard is dropped before
@@ -233,8 +244,10 @@ impl NodeInventory {
         let mut guard = inventory.lock();
         let count = u64::try_from(done.len()).unwrap_or(u64::MAX);
         guard.value_wal_unlinks = guard.value_wal_unlinks.saturating_add(count);
-        guard.file_maintenance.retired_files =
-            guard.file_maintenance.retired_files.saturating_add(count);
+        #[cfg(test)]
+        {
+            guard.file_maintenance.retired_files += count;
+        }
         Ok(())
     }
 

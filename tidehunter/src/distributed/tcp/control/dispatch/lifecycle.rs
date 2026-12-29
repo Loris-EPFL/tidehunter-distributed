@@ -140,9 +140,7 @@ impl ControlContext {
     pub(super) fn partition_stats(&self) -> Result<Response, TcpError> {
         let partition = {
             let inventory = self.inventory.lock();
-            let mut stats = inventory.stats()?;
-            stats.deferred_retirements = inventory.file_maintenance.deferred_retirements;
-            stats
+            inventory.stats()?
         };
         Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
             partition,

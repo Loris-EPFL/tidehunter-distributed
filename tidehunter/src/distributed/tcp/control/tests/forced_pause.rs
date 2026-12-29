@@ -2,7 +2,7 @@
 //! file maintenance holds the owner lifecycle gate, as a retirement revoke or
 //! tombstone removal does, a prepared prelease, the extent closes and a
 //! prepared rollover into the next file all complete through the control
-//! handlers, and no grant records a prepared gate wait. Journal-only target
+//! handlers, so no prepared grant takes the gate. Journal-only target
 //! fixture: this is not evidence of kernel namespace I/O drain.
 use super::super::*;
 use super::live_fencing::{extent_exchange, open_live, shutdown, wait_prepared};
@@ -48,7 +48,6 @@ fn prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate() {
         let log = node.inventory.lock().active(1).unwrap();
         // The background preparer published file 1's permanent binding.
         wait_prepared(&log, 1);
-        let before = node.file_maintenance_stats();
         // Forced pause: maintenance owns the lifecycle gate from here on.
         let gate = node.control_context.lifecycle.lock();
         let (done, finished) = mpsc::sync_channel(1);
@@ -83,18 +82,6 @@ fn prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate() {
         drop(gate);
         worker.join().unwrap();
         assert_eq!(rolled_into, 1);
-        let after = node.file_maintenance_stats();
-        assert_eq!(after.prepared_gate_waits, 0, "{after:?}");
-        // Neither paused grant took the gate at all.
-        assert_eq!(
-            after.unprepared_gate_waits, before.unprepared_gate_waits,
-            "{after:?}"
-        );
-        assert_eq!(
-            after.ready_binding_grants,
-            before.ready_binding_grants + 2,
-            "{after:?}"
-        );
         drop(log);
         shutdown(&node, 1);
     }

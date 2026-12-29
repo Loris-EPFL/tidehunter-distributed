@@ -19,6 +19,7 @@ mod archive_retirement;
 mod bindings;
 mod capacity;
 mod fence;
+#[cfg(test)]
 mod file_maintenance;
 mod health;
 pub(super) use health::ActiveStream;
@@ -33,6 +34,7 @@ mod target_open;
 #[cfg(any(test, feature = "test-utils"))]
 pub(super) use target_open::with_live_target_fixture;
 
+#[cfg(test)]
 pub use file_maintenance::FileMaintenanceStats;
 
 /// What may still be written to the file of a live binding.
@@ -222,6 +224,7 @@ pub struct NodeInventory {
     /// process. The file inventory page reports it.
     value_wal_unlinks: u64,
     /// Changed only under this mutex; see `FileMaintenanceStats`.
+    #[cfg(test)]
     pub(super) file_maintenance: FileMaintenanceStats,
     /// Whether a live target is installed. Immutable after installation, so
     /// reading it needs no gate.

@@ -346,7 +346,13 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
         node.inventory.try_lock().is_some(),
         "the inventory is held between two file steps"
     );
-    let before = node.file_maintenance_stats();
+    assert!(
+        !node
+            .live_binding_snapshot_for_test()
+            .iter()
+            .any(|((epoch, _), ..)| *epoch == 2),
+        "the grant must take the gated path, not a published binding"
+    );
     let (done, finished) = std::sync::mpsc::sync_channel(1);
     let lessee = {
         let node = node.clone();
@@ -364,12 +370,6 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
         finished.recv_timeout(PROGRESS_CAP),
         Ok(true),
         "a grant waited for the trim deletion or failed"
-    );
-    let after = node.file_maintenance_stats();
-    assert_eq!(
-        after.prepared_gate_waits + after.unprepared_gate_waits,
-        before.prepared_gate_waits + before.unprepared_gate_waits + 1,
-        "the grant did not take the lifecycle gate path: {after:?}"
     );
     lessee.join().unwrap();
     resume.send(()).unwrap();
