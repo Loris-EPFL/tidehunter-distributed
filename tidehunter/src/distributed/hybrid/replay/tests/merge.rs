@@ -224,6 +224,17 @@ fn a_live_generation_without_a_front_is_refused() {
 }
 
 #[test]
+fn a_front_list_naming_a_stream_twice_is_refused() {
+    // Each row would start its own reader thread, so a damaged region must not
+    // decide how many threads replay starts.
+    let fronts = [front(0, 1, 0), front(1, 1, 0), front(0, 1, 64)];
+    let error = stream_starts(&fronts, &[(0, 1), (1, 1)], 64)
+        .err()
+        .expect("a stream named twice must fail");
+    assert!(error.to_string().contains("twice"), "{error}");
+}
+
+#[test]
 fn stored_front_is_the_replay_start() {
     let later = batch(2, &[([2, 0, 0, 0], b"a2")]);
     // The page service only knows the stored start; a request at 0 would be an

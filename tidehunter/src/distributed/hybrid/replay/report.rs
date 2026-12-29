@@ -18,6 +18,11 @@ pub(crate) enum ReplaySourceError {
         partition: u32,
         generation: u64,
     },
+    /// The control region names one stream twice.
+    DuplicateFront {
+        partition: u32,
+        generation: u64,
+    },
     /// A replay stream has no location ID in the frozen table. Fail closed.
     MissingLocation {
         partition: u32,
@@ -46,6 +51,13 @@ impl std::fmt::Display for ReplaySourceError {
                 f,
                 "live generation {generation} on partition {partition} has no stored replay front"
             ),
+            Self::DuplicateFront {
+                partition,
+                generation,
+            } => write!(
+                f,
+                "control region names stream ({partition}, {generation}) twice"
+            ),
             Self::MissingLocation {
                 partition,
                 generation,
@@ -66,6 +78,7 @@ impl std::error::Error for ReplaySourceError {
             Self::Position(error) => Some(error),
             Self::UnknownPartition(_)
             | Self::MissingFront { .. }
+            | Self::DuplicateFront { .. }
             | Self::MissingLocation { .. }
             | Self::InvalidPage(_) => None,
         }

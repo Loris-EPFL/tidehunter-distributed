@@ -32,7 +32,9 @@ const REPLAY_PAGE_WINDOW: usize = 0;
 ///
 /// The producers of a generation start at the merge's first request for one of
 /// its streams, so replay holds pages of one generation only: at most two per
-/// owner, however many generations are retained.
+/// owner, however many generations are retained. The plan names each stream
+/// once ([`super::stream_starts`]), so there is at most one producer thread per
+/// owner at a time.
 ///
 /// A partition may retain more than one fencing generation, and its one client
 /// serves all of them. The client is therefore behind a mutex, held only for

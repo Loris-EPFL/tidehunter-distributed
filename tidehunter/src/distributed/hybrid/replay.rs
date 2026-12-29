@@ -114,17 +114,23 @@ pub(crate) fn replay_start(front: u64, fragment_bytes: u64) -> u64 {
 /// A stored front outside `live_streams` belongs to a trim-pending or
 /// already-absent generation: dead by construction, so it is skipped and
 /// counted. A live generation with no stored front is refused, because
-/// replaying without it would silently drop that stream's suffix.
+/// replaying without it would silently drop that stream's suffix. A stream named
+/// twice is refused: each entry is one reader thread.
 fn stream_starts(
     fronts: &[StreamFront],
     live_streams: &[(u32, u64)],
     fragment_bytes: u64,
 ) -> Result<(Vec<StreamStart>, u64), ReplaySourceError> {
     // Sets: both lists hold one entry per retained stream, up to the bound.
-    let stored: HashSet<(u32, u64)> = fronts
-        .iter()
-        .map(|front| (front.partition, front.generation))
-        .collect();
+    let mut stored = HashSet::with_capacity(fronts.len());
+    for front in fronts {
+        if !stored.insert((front.partition, front.generation)) {
+            return Err(ReplaySourceError::DuplicateFront {
+                partition: front.partition,
+                generation: front.generation,
+            });
+        }
+    }
     for &(partition, generation) in live_streams {
         if !stored.contains(&(partition, generation)) {
             return Err(ReplaySourceError::MissingFront {
