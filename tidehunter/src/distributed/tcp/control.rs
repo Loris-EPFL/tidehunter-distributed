@@ -10,7 +10,7 @@ use super::super::durability::DurabilityConfig;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::nvmeof::live_target::Teardown;
 use super::super::storage::{LogDurableProgress, PartitionLog};
-use super::archive_retirement_wait;
+use super::archive_retirement_wait::{self, StatusWait};
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
 use super::inventory::InventoryAccess;
 use super::reactor::reply::request_kind_name;
@@ -36,7 +36,7 @@ mod queue;
 mod run;
 mod storage_node;
 
-use completion::{complete, release};
+use completion::{Ticket, release};
 use diag::ControlDiag;
 use flush::{FlushCommand, fail_queued_flush, flush_run};
 #[cfg(test)]
