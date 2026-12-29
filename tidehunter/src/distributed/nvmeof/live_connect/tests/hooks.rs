@@ -108,6 +108,8 @@ pub(super) struct RegistryHooks {
     /// Armed connects that fail after their intent is durable, as a `create`
     /// whose verify finds the new controller stopped does.
     pub(super) after_reserve_lost: AtomicU32,
+    /// Armed connect worker spawns that fail.
+    pub(super) spawn_refused: AtomicU32,
     pub(super) worker_pauses: Mutex<VecDeque<WorkerPause>>,
     pub(super) connect_clock: Mutex<Option<ConnectClock>>,
 }
@@ -137,6 +139,13 @@ impl RegistryHooks {
     pub(super) fn after_reserve(&self) -> io::Result<()> {
         if take(&self.after_reserve_lost) {
             return Err(controller_lost_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn_worker(&self) -> io::Result<()> {
+        if take(&self.spawn_refused) {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(())
     }

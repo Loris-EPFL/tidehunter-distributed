@@ -93,6 +93,28 @@ fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
     );
 }
 
+/// No worker ran, so no controller can exist: the intent must not keep the
+/// identity reserved.
+#[test]
+fn a_connect_whose_worker_cannot_spawn_keeps_no_intent() {
+    let temp = tempdir::TempDir::new("connect-spawn-refused").unwrap();
+    let (registry, _controllers) = adoption_registry(temp.path());
+    let target = adoption_target("nqn.2026-01.test:spawn-refused", 1);
+    registry.fail_next_connect_spawn();
+    let error = match registry.connect_controller(
+        &target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        None,
+        Instant::now() + PROGRESS_CAP,
+    ) {
+        Ok(_) => panic!("a connect without a worker cannot return a controller"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(!registry.has_intent(&target.nqn, ADOPT_HOST).unwrap());
+}
+
 #[test]
 fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
     use std::os::unix::fs::MetadataExt;

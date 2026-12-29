@@ -205,6 +205,14 @@ impl LiveConnectionRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The next connect cannot spawn its worker.
+    pub(crate) fn fail_next_connect_spawn(&self) {
+        self.inner
+            .hooks
+            .spawn_refused
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Holds the next connect worker before it creates a controller. Returns the
     /// entry signal and the release sender; the released worker reports a typed
     /// worker-uncertain error and never opens a fabrics device.
