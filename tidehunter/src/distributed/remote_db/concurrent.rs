@@ -261,7 +261,7 @@ impl ConcurrentRemoteDatabase {
                 // Waits for admission only when no copy of this call is
                 // unfinished: an unfinished one holds a slot until this thread
                 // finishes it.
-                let chunk = mutations[start..start + take].to_vec();
+                let chunk = &mutations[start..start + take];
                 let Some(queued) = core.submit_relocated(chunk, in_flight.is_empty())? else {
                     break;
                 };

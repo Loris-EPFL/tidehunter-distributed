@@ -2335,8 +2335,8 @@ fn relocated_copies_in_flight_publish_and_return_their_addresses() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    let first = on_owner(0, || core.submit_relocated(vec![put(1, 1)], true)).unwrap();
-    let second = on_owner(0, || core.submit_relocated(vec![put(2, 2)], false)).unwrap();
+    let first = on_owner(0, || core.submit_relocated(&[put(1, 1)], true)).unwrap();
+    let second = on_owner(0, || core.submit_relocated(&[put(2, 2)], false)).unwrap();
     for (queued, sequence) in [(first.unwrap(), 0), (second.unwrap(), 1)] {
         let (written, address, batch) = core.finish_relocated(queued).unwrap();
         assert_eq!(written, version(&core, sequence));

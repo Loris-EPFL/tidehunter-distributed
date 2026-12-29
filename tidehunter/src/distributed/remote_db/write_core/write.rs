@@ -209,10 +209,10 @@ impl WriteCore {
     /// (`CompleteBatch::is_relocated`).
     pub(in crate::distributed::remote_db) fn submit_relocated(
         self: &Arc<Self>,
-        mutations: Vec<Mutation>,
+        mutations: &[Mutation],
         block: bool,
     ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
-        match self.enqueue_window(&mutations, block, false, WindowKind::Relocated) {
+        match self.enqueue_window(mutations, block, false, WindowKind::Relocated) {
             Ok(queued) => Ok(Some(queued)),
             Err(error) if !block && error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
