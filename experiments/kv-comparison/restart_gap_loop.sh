@@ -1,11 +1,11 @@
 #!/bin/bash
 # Repeat the first application kill until the application burns cores and the
 # stacks are taken, for at most 2 h. One slot ticket per round of three cases,
-# and none while another job waits for the slot or cargo runs.
-# usage: restart_gap_loop.sh <package 8 hex>
-H=$HOME/th/src/RestartGap; end=$(($(date +%s) + 7200)); round=0; baseline=baseline
+# and none while another job holds or waits for the slot.
+# usage: restart_gap_loop.sh <package 8 hex> [seconds]
+H=$HOME/th/src/RestartGap; end=$(($(date +%s) + ${2:-7200})); round=0; baseline=baseline
 while [ $(date +%s) -lt $end ]; do
-  while [ -n "$(ls ~/th/locks/queue 2>/dev/null)" ] || pgrep -x cargo >/dev/null; do
+  while [ -n "$(ls ~/th/locks/queue 2>/dev/null)" ]; do
     [ $(date +%s) -lt $end ] || { echo "time is up, no catch"; exit 0; }
     sleep 30
   done
