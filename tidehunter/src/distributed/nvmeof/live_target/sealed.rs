@@ -52,9 +52,7 @@ pub(super) fn in_parallel<T: Sync>(
 }
 
 impl LiveTargetManager {
-    /// Disable and drain every enabled namespace in this scope, then remove
-    /// every owned configfs object and port. Objects of another scope are
-    /// never touched, and a port shared with a foreign subsystem is refused.
+    /// The marker of `wal_path` in the pinned sealed-marker directory.
     pub(super) fn marker_path(&self, wal_path: &Path) -> io::Result<PathBuf> {
         if !wal_path.is_absolute()
             || wal_path
@@ -236,9 +234,7 @@ impl LiveTargetManager {
     /// it, release the inode tombstone. The directory sync precedes the durable
     /// tombstone update, so a crash cannot resurrect an untracked old file.
     pub fn retire_deleted_file(&mut self, file: &LiveFileIdentity) -> io::Result<()> {
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
         self.revoke_unpublished_file(&file.path)?;
         // By path: the file is unlinked, so a newer one may hold its inode.
         if self.exports.iter().any(|e| e.file.path == file.path) {
@@ -247,23 +243,7 @@ impl LiveTargetManager {
         if self.sealed_file(&file.path)?.as_ref() != Some(file) {
             return Err(invalid("unknown fenced WAL identity"));
         }
-        match fs::symlink_metadata(&file.path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-            Ok(_) => return Err(invalid("WAL path still exists")),
-        }
-        let parent = file
-            .path
-            .parent()
-            .ok_or_else(|| invalid("WAL has no parent directory"))?;
-        if !self.fixture {
-            check_path(parent, false)?;
-        }
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(parent)?
-            .sync_all()?;
+        self.sync_unlinked(&file.path, "WAL path still exists")?;
         let marker = self.marker_path(&file.path)?;
         let result = self
             .hooks

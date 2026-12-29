@@ -127,15 +127,9 @@ impl LiveTargetManager {
         if bindings.is_empty() {
             return Ok(());
         }
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
         let result = self.write_protect_inner(bindings);
-        if let Err(error) = &result {
-            self.quarantine("write-protect", &bindings[0].nqn, error);
-            self.stats.errors = self.stats.errors.saturating_add(1);
-        }
-        result
+        self.quarantine_failed("write-protect", &bindings[0].nqn, result)
     }
 
     pub(super) fn write_protect_inner(&mut self, bindings: &[LiveTargetBinding]) -> io::Result<()> {
@@ -150,14 +144,11 @@ impl LiveTargetManager {
         }
         let retry_until = Instant::now() + Duration::from_secs(20);
         for (nqn, group) in &by_subsystem {
-            let sub = PathBuf::from("subsystems").join(nqn);
+            let sub = subsystem_path(nqn);
             let private_host = PathBuf::from("hosts").join(self.commissioning_host());
             let private_host_link = sub.join("allowed_hosts").join(self.commissioning_host());
             self.link_if_absent(&private_host_link, &private_host)?;
-            let private_link = PathBuf::from("ports")
-                .join(self.config.commissioning_port_id.to_string())
-                .join("subsystems")
-                .join(nqn);
+            let private_link = self.port_link(self.config.commissioning_port_id, nqn);
             self.link_if_absent(&private_link, &sub)?;
             self.hooks.commission_group();
             let mut failure = None;
@@ -217,20 +208,14 @@ impl LiveTargetManager {
         if bindings.is_empty() {
             return Ok(());
         }
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
         let result = self
             .find_exports(bindings.iter())
             .and_then(|marked| {
                 self.write_sealed_all(marked.iter().map(|&at| &self.exports[at].file))
             })
             .and_then(|()| self.sealed_directory.sync_all());
-        if let Err(error) = &result {
-            self.quarantine("mark sealed", &bindings[0].nqn, error);
-            self.stats.errors = self.stats.errors.saturating_add(1);
-        }
-        result
+        self.quarantine_failed("mark sealed", &bindings[0].nqn, result)
     }
 
     /// Wait for every command the target admitted on `bindings`, by disabling
@@ -239,21 +224,17 @@ impl LiveTargetManager {
     /// arrive later and stays on the namespace across the toggle, so after
     /// `write_protect` and this call no write can reach the files any more.
     pub fn drain(&mut self, bindings: &[LiveTargetBinding]) -> io::Result<()> {
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
+        let Some(first) = bindings.first() else {
+            return Ok(());
+        };
         let result = bindings.iter().try_for_each(|binding| {
             self.hooks.drain();
-            let enable = PathBuf::from("subsystems")
-                .join(&binding.nqn)
-                .join(format!("namespaces/{}/enable", binding.nsid));
+            let enable =
+                subsystem_path(&binding.nqn).join(format!("namespaces/{}/enable", binding.nsid));
             self.put(&enable, "0")?;
             self.put(&enable, "1")
         });
-        if let Err(error) = &result {
-            self.quarantine("drain", &bindings[0].nqn, error);
-            self.stats.errors = self.stats.errors.saturating_add(1);
-        }
-        result
+        self.quarantine_failed("drain", &first.nqn, result)
     }
 }
