@@ -96,16 +96,8 @@ impl super::super::super::RemoteDatabase {
         config: super::super::super::RemoteDatabaseConfig,
         lease_hook: SendHook,
     ) -> Result<Self, crate::distributed::storage::LocalDbError> {
-        Self::open_inner_with(
-            path,
-            shape,
-            config,
-            crate::metrics::Metrics::new(),
-            None,
-            None,
-            Some(lease_hook),
-            None,
-            Some(false),
-        )
+        let mut hooks = crate::distributed::remote_db::hooks::OpenHooks::local_fixture(false);
+        hooks.lease_hook = Some(lease_hook);
+        Self::open_inner_with(path, shape, config, crate::metrics::Metrics::new(), hooks)
     }
 }

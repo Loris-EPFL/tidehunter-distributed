@@ -1,6 +1,20 @@
 //! Access to the concurrent facade that only tests use.
-use super::super::{BatchVersion, LocalDbError, WriteMetricsSnapshot};
+use super::super::write_core::core::WriteCore;
+use super::super::{BatchVersion, LocalDbError, RemoteDatabase, WriteMetricsSnapshot};
 use super::ConcurrentRemoteDatabase;
+use std::sync::Arc;
+
+impl ConcurrentRemoteDatabase {
+    /// The shared write engine, for the hooks a crash or checkpoint test
+    /// installs before it drives the adapter.
+    pub(in crate::distributed::remote_db) fn core_for_test(&self) -> &Arc<WriteCore> {
+        &self.database.core
+    }
+
+    pub(in crate::distributed::remote_db) fn database_for_test(&self) -> Arc<RemoteDatabase> {
+        Arc::clone(&self.database)
+    }
+}
 
 impl ConcurrentRemoteDatabase {
     /// One metrics snapshot that waits for every lock, so tests never see the

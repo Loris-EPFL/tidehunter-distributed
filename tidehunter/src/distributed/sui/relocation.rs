@@ -1,8 +1,8 @@
-//! Asynchronous R1 relocation worker of one remote database
-//! (CAPACITY-R0-R1.md §5), the leased counterpart of native's relocator.
+//! Asynchronous relocation worker of one remote database, the counterpart of
+//! native's relocator.
 //!
 //! One joined thread per database runs passes on the shared
-//! `ConcurrentRemoteDatabase`; it never holds the Sui `Db`, so dropping the
+//! `ConcurrentRemoteDatabase`; it never holds the adapter `Db`, so dropping the
 //! last `Db` handle joins it without a self-join. `start` returns at once:
 //! requests that arrive while a pass is queued or running coalesce into one
 //! successor pass. One non-coalescing test slot carries a named observed pass;
@@ -24,13 +24,16 @@ use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+#[cfg(feature = "test_methods")]
+mod test_methods;
+
 /// What one distributed relocation pass persisted, beside the native-shaped
 /// `RelocationObservation`.
 ///
 /// Native relocation has no persistence step to report: a pass is complete when
 /// the worker returns. The distributed pass re-points index entries and may
 /// adopt callback starts and retire owner files only after a *covering*
-/// snapshot stores those re-points (plan A18/A22-A24), so the observation alone
+/// snapshot stores those re-points, so the observation alone
 /// would show `DidWork` for a pass that was deferred and reclaimed nothing.
 ///
 /// The pass outcomes, without a third gate value:

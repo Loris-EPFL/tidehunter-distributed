@@ -90,8 +90,7 @@ impl ClientWorker {
             first_failure,
             partition,
             policy,
-            #[cfg(test)]
-            before_submit,
+            submit_hook,
         } = diagnostics;
         let worker_wake = Arc::new(crate::distributed::sys::eventfd()?);
         client.set_worker_wake(std::os::fd::AsRawFd::as_raw_fd(&*worker_wake));
@@ -110,12 +109,7 @@ impl ClientWorker {
         let worker_queue = Arc::clone(&queue);
         let accounting = Arc::new(WorkerAccounting::default());
         let worker_accounting = Arc::clone(&accounting);
-        #[cfg(test)]
-        let caller_failure = Arc::clone(&failure);
-        #[cfg(test)]
-        let caller_first_failure = Arc::clone(&first_failure);
-        #[cfg(test)]
-        let test_allocation = Arc::clone(&allocations);
+        let hooks = WorkerHooks::new(&failure, &first_failure, partition, &allocations);
         let thread = thread::Builder::new()
             .name("value-wal-tcp".into())
             .spawn(move || {
@@ -149,8 +143,7 @@ impl ClientWorker {
                     shared,
                     allocations,
                     leased_write_window,
-                    #[cfg(test)]
-                    before_submit,
+                    submit_hook,
                 );
                 owner.run();
                 owner.finish();
@@ -164,16 +157,7 @@ impl ClientWorker {
             thread: Mutex::new(Some(thread)),
             queue,
             accounting,
-            #[cfg(test)]
-            failure: caller_failure,
-            #[cfg(test)]
-            first_failure: caller_first_failure,
-            #[cfg(test)]
-            partition,
-            #[cfg(test)]
-            test_completion: None,
-            #[cfg(test)]
-            allocation: test_allocation,
+            hooks,
         })
     }
 }

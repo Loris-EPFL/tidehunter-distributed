@@ -1,7 +1,7 @@
 //! Coordinator file I/O accounting.
 //!
 //! Coordinator file I/O is a process-wide cumulative counter set (relaxed
-//! atomics), so a benchmark can assign writes to its windows by the time they
+//! atomics), so a caller can assign writes to time windows by when they
 //! happened. Nothing here takes a lock: callers pass values that they captured
 //! under the locks they already hold, in the existing lock order.
 

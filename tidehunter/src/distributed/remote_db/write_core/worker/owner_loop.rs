@@ -11,8 +11,7 @@ use super::super::stop_writes;
 use super::super::worker_group::WorkerPolicy;
 use super::{leased_failure_stage, record_lease_reservations};
 use crate::distributed::group::FrameBatches;
-#[cfg(test)]
-use crate::distributed::remote_db::SubmitSeam;
+use crate::distributed::remote_db::SubmitHook;
 use crate::distributed::remote_db::{
     Command, FirstFailure, GroupDrain, LeasedMembers, LocalDbError, OrderedCommand, WorkerItem,
     failure_context, first_unresolved_leased, record_first_failure, release_leased_replies,
@@ -69,8 +68,7 @@ pub(super) struct OwnerLoop<'a> {
     /// First turn a ready stage found no free flight below `K_target`. Read
     /// only when `max_wait_us` is non-zero.
     pub(super) seal_wait_since: Option<Instant>,
-    #[cfg(test)]
-    pub(super) before_submit: Option<SubmitSeam>,
+    pub(super) submit_hook: SubmitHook,
 }
 
 impl<'a> OwnerLoop<'a> {
@@ -78,7 +76,7 @@ impl<'a> OwnerLoop<'a> {
         shared: Shared<'a>,
         allocations: ExtentQueue,
         write_window: usize,
-        #[cfg(test)] before_submit: Option<SubmitSeam>,
+        submit_hook: SubmitHook,
     ) -> Self {
         Self {
             shared,
@@ -90,8 +88,7 @@ impl<'a> OwnerLoop<'a> {
             allocations,
             disconnected: false,
             seal_wait_since: None,
-            #[cfg(test)]
-            before_submit,
+            submit_hook,
         }
     }
 

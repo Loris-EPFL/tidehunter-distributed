@@ -35,17 +35,7 @@ impl OwnerLoop<'_> {
             return ControlFlow::Continue(false);
         };
         let epoch = batches[0].version().epoch;
-        #[cfg(test)]
-        if let Some(action) = self
-            .before_submit
-            .as_ref()
-            .and_then(crate::distributed::remote_db::SubmitSeam::take)
-        {
-            // Test seam: a group the top-of-turn drain left ALLOCATED becomes
-            // READY here, before the re-drain below and before any submission,
-            // which is the window that re-drain exists for.
-            action();
-        }
+        self.submit_hook.before_submit();
         self.merge_ready_groups(client)?;
         let frame = self.next_frame(client, epoch);
         if !self.seals_now(client, &frame) {

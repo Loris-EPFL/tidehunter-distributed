@@ -103,7 +103,7 @@ fn worker_with_completion(
                 seal,
             )
             .unwrap(),
-            before_submit,
+            submit_hook: SubmitHook(before_submit),
         },
         route,
         Arc::new(AllocationView::new(1)),
@@ -112,7 +112,7 @@ fn worker_with_completion(
         allocation_capacity(64 * 1024 * 1024, 4096, max_pending),
     )
     .unwrap();
-    worker.test_completion = Some(sink);
+    worker.hooks.test_completion = Some(sink);
     (worker, failure)
 }
 
@@ -190,7 +190,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     let (worker, failure) = worker_with_capacity(&fixture, fixture.writer(), 1);
     let first = fixture.batch(0);
     let second = fixture.batch(1);
-    let completion = worker.test_completion.as_ref().unwrap();
+    let completion = worker.hooks.test_completion.as_ref().unwrap();
     let first_reply = completion.register(std::slice::from_ref(&first)).unwrap();
     let second_reply = completion.register(std::slice::from_ref(&second)).unwrap();
     let guard = worker.client.lock();
@@ -296,7 +296,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let pending_after = worker.client.lock().leased_adoption_pending();
     let control_fenced = matches!(control.try_recv(), Err(mpsc::TryRecvError::Empty));
     let drain_batch = fixture.batch(1);
-    let completion = worker.test_completion.as_ref().unwrap();
+    let completion = worker.hooks.test_completion.as_ref().unwrap();
     let drained = completion
         .register(std::slice::from_ref(&drain_batch))
         .unwrap();
