@@ -705,10 +705,6 @@ impl ConcurrentRemoteDatabase {
         self.database.database_id()
     }
 
-    pub fn live_nvmeof_stats(&self) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
-        self.live_metrics.as_ref().map(|metrics| metrics.snapshot())
-    }
-
     /// Test observation: the shared write engine, for the hooks a crash or
     /// checkpoint test installs before it drives the adapter.
     #[cfg(test)]
@@ -1015,16 +1011,9 @@ impl ConcurrentRemoteDatabase {
         self.database.core.pipeline_stats()
     }
 
-    /// Visit one local-only snapshot of write owner, checkpoint, and cache metrics.
-    /// This performs no diagnostic RPC.
-    pub fn visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) {
-        visit(WriteMetricsSnapshot {
-            authority: self.database.core.authority_write_stats(),
-            pipeline: self.pipeline_stats(),
-            read_cache: self.cache.stats(),
-        });
-    }
-    /// Bounded metrics snapshot; lock contention makes the whole snapshot unavailable.
+    /// Visit one local-only snapshot of write owner, checkpoint, and cache
+    /// metrics, without a diagnostic RPC. Lock contention makes the whole
+    /// snapshot unavailable.
     pub fn try_visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) -> Option<()> {
         // Copy each domain separately; metrics must not introduce a reverse
         // stats/Admission→slot lock order.
@@ -1108,6 +1097,8 @@ impl Drop for ConcurrentRemoteDatabase {
     }
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;
 

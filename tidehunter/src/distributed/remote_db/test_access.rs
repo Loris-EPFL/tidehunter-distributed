@@ -11,6 +11,11 @@ impl RemoteDatabase {
         self.ensure_healthy()
     }
 
+    /// Discard derivative cache contents without changing index/WAL state.
+    pub(crate) fn clear_read_cache(&mut self) {
+        self.core.read_cache.clear();
+    }
+
     pub(crate) fn live_nvmeof_stats(
         &self,
     ) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
@@ -71,15 +76,5 @@ impl RemoteDatabase {
 
     pub(crate) fn stats(&self) -> LocalDbStats {
         self.core.stats.database()
-    }
-}
-
-impl ConcurrentRemoteDatabase {
-    /// The publication watermark: every batch below it is visible.
-    pub(crate) fn published_cut(&self) -> Result<BatchVersion, LocalDbError> {
-        self.ensure_healthy()?;
-        let cut = self.table.current();
-        self.ensure_healthy()?;
-        Ok(cut)
     }
 }

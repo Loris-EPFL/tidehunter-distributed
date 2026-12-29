@@ -1,4 +1,4 @@
-use super::super::{AuthorityWriteStats, LocalDbError, PipelineStats, failure_context, receive};
+use super::super::{LocalDbError, PipelineStats, failure_context, receive};
 use super::core::WriteCore;
 use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
@@ -288,10 +288,6 @@ impl WriteCore {
         self.durable_cut
             .get()
             .map_or(0, |cut| cut.owner_nudges(owner))
-    }
-
-    pub(in crate::distributed::remote_db) fn authority_write_stats(&self) -> AuthorityWriteStats {
-        self.stats.write()
     }
 
     pub(in crate::distributed::remote_db) fn pipeline_stats(&self) -> PipelineStats {

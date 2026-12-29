@@ -66,6 +66,8 @@ fn remote_error_copy(e: &super::storage::LocalDbError) -> DbError {
 mod marker_tests;
 #[cfg(test)]
 mod read_tests;
+#[cfg(test)]
+mod test_access;
 
 /// Cumulative completed spans, including failed calls and unwinding. Nanoseconds
 /// are sums across callers, not wall time or means. Recording allocates nothing.
@@ -403,15 +405,6 @@ fn remote_contains_many<K: AsRef<[u8]>>(
     }
 }
 impl Db {
-    /// Live payload counters and verified namespace evidence, not configuration
-    /// intent. Returns `None` when this database does not use live NVMe-oF.
-    pub fn live_nvmeof_stats(&self) -> Option<super::nvmeof::live_metrics::LiveNvmeStats> {
-        match &self.backend {
-            Backend::Remote(remote) => remote.db.live_nvmeof_stats(),
-            Backend::Native(_) => None,
-        }
-    }
-
     /// The provisioned database identity of a remote backend; `None` for the
     /// native backend.
     pub fn remote_database_id(&self) -> Option<[u8; 16]> {
@@ -660,84 +653,9 @@ impl Db {
         }
     }
 
-    /// Local counter snapshots only. Scalar/commit totals include their nested
-    /// engine stages; they are not additive CPU or wall-clock fractions.
-    pub fn visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) {
-        self.visit_memory_metrics(&mut set);
-        visit_stages!(set, self, write_gate_wait);
-        set(
-            "remote_timing_available",
-            u64::from(self.native().is_none()),
-        );
-        if let Backend::Remote(remote) = &self.backend {
-            set(
-                "write_commit_calls",
-                self.operations.load(Ordering::Relaxed),
-            );
-            set(
-                "write_commit_errors",
-                remote.write_commit_errors.load(Ordering::Relaxed),
-            );
-            remote.db.visit_read_counters(&mut set);
-            set(
-                "iterator_latched_skips",
-                remote.latched_skips.load(Ordering::Relaxed),
-            );
-            remote.iterator_metrics.visit(&mut set);
-            set(
-                "snapshot_latch_deferrals",
-                remote.db.snapshot_latch_deferrals(),
-            );
-            // Pressure of the retained-generation table (owner streams against
-            // the control-region bound): 1 from 75 % of the bound, where the
-            // open already asked relocation to retire old generations.
-            let pressure = remote.db.stream_pressure();
-            set("retained_streams", pressure.streams as u64);
-            set("retained_stream_pressure", u64::from(pressure.is_soft()));
-            set("relocation_files_left", remote.db.relocation_files_left());
-            remote.db.visit_retirement_gauges(&mut set);
-            set(
-                "retirement_busy_replies",
-                remote.db.retirement_busy_replies(),
-            );
-            set("older_rows_without_end", remote.db.older_rows_without_end());
-            // The value reader's cache and integrity counters: a CRC or key-binding
-            // failure of a fetched member is a decode failure, counted here.
-            let reader = remote.db.value_reader();
-            set("value_cache_hits", reader.cache_hits());
-            set("value_cache_misses", reader.cache_misses());
-            set("value_decode_failures", reader.decode_failure_count());
-            remote.db.visit_write_metrics(|snapshot| {
-                coordinator_evidence::visit_coordinator_io(&mut set);
-                let authority = snapshot.authority;
-                set("write_authority_windows", authority.authority_windows);
-                set("write_authority_batches", authority.authority_batches);
-                let pipeline = snapshot.pipeline;
-                set("write_append_requests", pipeline.append_requests);
-                set("write_concurrent_admitted", pipeline.concurrent_admitted);
-                set(
-                    "write_concurrent_pending_peak",
-                    pipeline.concurrent_pending_peak as u64,
-                );
-                set(
-                    "write_concurrent_queued_peak",
-                    pipeline.concurrent_queued_peak as u64,
-                );
-                set(
-                    "write_concurrent_queue_bytes_peak",
-                    pipeline.concurrent_queue_bytes_peak as u64,
-                );
-                let cache = snapshot.read_cache;
-                set("cache_inserts", cache.inserts);
-                set("cache_bypass_admission", cache.bypass_admission);
-                set("cache_rejected_oversize", cache.rejected_oversize);
-                set("cache_bypass_disabled", cache.bypass_disabled);
-                set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
-                set("cache_admitted_bytes", cache.admitted_bytes);
-                set("cache_entries", cache.entries as u64);
-            });
-        }
-    }
+    /// Local counter snapshots only; `None` when a lock is busy. Scalar/commit
+    /// totals include their nested engine stages; they are not additive CPU or
+    /// wall-clock fractions.
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
         self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);

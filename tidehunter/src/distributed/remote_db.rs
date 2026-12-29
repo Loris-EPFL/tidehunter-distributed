@@ -3129,11 +3129,6 @@ impl RemoteDatabase {
         self.core.read_cache.configure_policy(policy);
     }
 
-    /// Discard derivative cache contents without changing index/WAL state.
-    pub fn clear_read_cache(&mut self) {
-        self.core.read_cache.clear();
-    }
-
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
         for (_, stats) in self.storage_stats_by_partition()? {

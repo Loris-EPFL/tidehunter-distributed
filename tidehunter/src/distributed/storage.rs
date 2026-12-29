@@ -123,7 +123,6 @@ pub use crate::wal::WalMemberReadPolicy;
 
 /// Original engine defaults (`Config::default()` in `config.rs`).
 pub const NATIVE_FRAGMENT_BYTES: u64 = 128 * 1024 * 1024;
-pub const NATIVE_WAL_FILE_BYTES: u64 = 10 * (1 << 30);
 const NATIVE_MAX_MAPS: usize = 16;
 const RESEARCH_MAX_MAPS: usize = 3;
 
