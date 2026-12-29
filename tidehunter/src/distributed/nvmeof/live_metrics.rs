@@ -9,19 +9,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_PRODUCERS: usize = 1 << 20;
 
-// The counters before `test_sum` are exported. The others are protocol events
-// that only the tests observe: they do not exist in a production build.
-// `test_peak` fields keep the largest value across producers instead of a sum.
+// The counters before `test_sum` are exported, as `<name>_total` with the help
+// text beside them. The others are protocol events that only the tests observe:
+// they do not exist in a production build. `test_peak` fields keep the largest
+// value across producers instead of a sum.
 macro_rules! counter_fields {
     (
-        $($(#[$attr:meta])* $name:ident),+;
+        $($name:ident => $help:literal),+;
         test_sum: $($test:ident),+;
         test_peak: $($peak:ident),+
     ) => {
         #[derive(Clone, Copy, Debug, Default)]
         #[cfg_attr(test, derive(serde::Serialize))]
         pub struct LiveNvmeCounts {
-            $($(#[$attr])* pub $name: u64,)+
+            $(#[doc = $help] pub $name: u64,)+
             $(#[cfg(test)] pub $test: u64,)+
             $(#[cfg(test)] pub $peak: u64,)+
         }
@@ -45,6 +46,14 @@ macro_rules! counter_fields {
         }
 
         impl LiveNvmeCounts {
+            /// Name without the prefix, value and help text of every exported
+            /// counter.
+            pub(super) fn exported(
+                &self,
+            ) -> impl IntoIterator<Item = (&'static str, u64, &'static str)> {
+                [$((concat!(stringify!($name), "_total"), self.$name, $help),)+]
+            }
+
             fn add(&mut self, other: Self) {
                 $(self.$name = self.$name.saturating_add(other.$name);)+
                 $(#[cfg(test)] { self.$test = self.$test.saturating_add(other.$test); })+
@@ -55,36 +64,26 @@ macro_rules! counter_fields {
 }
 
 counter_fields!(
-    completed_read_ops,
-    completed_read_bytes,
-    completed_write_ops,
-    completed_write_bytes,
-    recovery_read_ops,
-    recovery_read_bytes,
-    errors,
-    unknown_writes,
-    failed_write_ops,
-    short_write_ops,
-    leased_timed_out_writes,
-    leased_full_writes,
-    /// Read CQEs that returned `EIO` and were resubmitted.
-    read_eio_retries,
-    /// Read operations that still returned `EIO` after every retry.
-    read_eio_exhausted,
-    /// Write CQEs that returned `EIO` and were rewritten.
-    write_eio_retries,
-    /// Write operations that still failed after every page rewrite.
-    write_eio_exhausted,
-    /// Write-resume attempts that reached the reconnect.
-    resume_attempts,
-    /// Resume attempts that a decision check or the budget refused.
-    resume_refused,
-    /// Reads that survived a verified controller loss: the read requeued the
-    /// members, evicted the dead lease and re-issued the same bytes on a new
-    /// controller.
-    read_controller_resumes,
-    /// Write queues that run without a wake eventfd.
-    leased_eventfd_unavailable;
+    completed_read_ops => "Completed live read operations",
+    completed_read_bytes => "Bytes completed by live read operations",
+    completed_write_ops => "Completed live write operations",
+    completed_write_bytes => "Bytes completed by live write operations",
+    recovery_read_ops => "Completed live recovery read operations",
+    recovery_read_bytes => "Bytes completed by live recovery reads",
+    errors => "Live data plane errors",
+    unknown_writes => "Writes with unknown outcome",
+    failed_write_ops => "Negative terminal write CQEs including retirement after a timeout",
+    short_write_ops => "Short terminal write CQEs including retirement after a timeout",
+    leased_timed_out_writes => "Leased writes failing their I/O deadline",
+    leased_full_writes => "Leased writes rejected by queue credit",
+    read_eio_retries => "Read CQEs that returned EIO and were resubmitted",
+    read_eio_exhausted => "Read operations that still returned EIO after every retry",
+    write_eio_retries => "Write CQEs that returned EIO and were rewritten",
+    write_eio_exhausted => "Write operations that still failed after every rewrite",
+    resume_attempts => "Write-resume attempts that reached the reconnect",
+    resume_refused => "Write resumes refused by a decision check or by the budget",
+    read_controller_resumes => "Reads re-issued on a new controller after a verified controller loss",
+    leased_eventfd_unavailable => "Write queues that run without a wake eventfd";
     test_sum:
     leased_frames,
     leased_bytes,
