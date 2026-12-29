@@ -89,7 +89,7 @@ impl LocalDbError {
                 io::ErrorKind::InvalidData,
                 format!(
                     "open refused: recovery would drop {} batches, versions {first} to {last} of \
-                     generation {epoch}, among them writes that were reported as successful before \
+                     generation {epoch}, which may include writes reported as successful before \
                      the database stopped. Nothing was dropped. To open without them, set \
                      accept_lost_writes: {{epoch: {epoch}, first: {first}, last: {last}}}",
                     last - first + 1

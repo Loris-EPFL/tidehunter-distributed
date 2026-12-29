@@ -99,7 +99,8 @@ set accept_lost_writes: {epoch: 1, first: 60497, last: 64688}
 
 Nothing is stored by a refused open, and every further open is refused with the same numbers.
 The versions are an upper bound on what was confirmed: the last one was, the first is the
-missing write.
+missing write. The last one can be a copy made by relocation, which holds nothing of the
+application's.
 
 The writes cannot be recovered. To open without them, add the line of the error to the
 configuration and open once; the loss is then recorded and later opens are normal. The setting
