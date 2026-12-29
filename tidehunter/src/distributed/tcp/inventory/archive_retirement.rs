@@ -331,6 +331,12 @@ impl NodeInventory {
         identities: &[(u64, u64)],
         map_revision: u64,
     ) -> Result<ArchiveRetirementAcked, TcpError> {
+        // The bound of one retirement request; the scans below are quadratic.
+        if identities.len() > 256 {
+            return Err(TcpError::new(
+                "archive retirement identity count exceeds bound",
+            ));
+        }
         let archive = inventory
             .live_archive
             .as_ref()
