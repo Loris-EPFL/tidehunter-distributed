@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::distributed::test_bounds::PROGRESS_CAP;
+
+mod access;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 
@@ -51,7 +53,7 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
     )
     .unwrap();
     let deadline = Instant::now() + PROGRESS_CAP;
-    while io.held_completions.is_empty() {
+    while io.hooks.held_completions.is_empty() {
         assert!(Instant::now() < deadline, "the write CQE was not held");
         let _ = io.wait(Duration::from_millis(10));
         let _ = io.progress().unwrap();
@@ -62,7 +64,7 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
     );
     signal_wake(wake.as_raw_fd());
     assert!(
-        !io.held_completions.is_empty(),
+        !io.hooks.held_completions.is_empty(),
         "premise: the frame CQE is still held when the wake is signalled"
     );
     assert!(
@@ -897,7 +899,7 @@ fn truncated_local_file_short_read_retires_without_retry() {
 #[test]
 fn failed_partial_preparation_restores_buffer_capacity() {
     let (_dir, mut io) = fixture_limits(16384, 4, 4 * (4096 + 4095));
-    io.fail_buffer_after = Some(1);
+    io.hooks.fail_buffer_after = Some(1);
     let deadline = Instant::now() + Duration::from_secs(10);
     assert!(io.submit_reads(1, &[(0, 1), (8192, 1)], deadline).is_err());
     assert_eq!(io.pool.len(), 1);
@@ -946,8 +948,7 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
         .plan_reads(io.namespace.as_ref().unwrap().bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
-        io.submit(0, reads, None, deadline, Instant::now())
-            .unwrap(),
+        io.submit(0, reads, None, deadline, Instant::now()).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(io.stats().submissions, 0);
@@ -979,8 +980,7 @@ fn deferred_read_wait_carries_its_submission_in_one_enter() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(20, 16)]).unwrap();
     assert_eq!(
-        io.submit_planned_reads_deferred(1, plan, deadline)
-            .unwrap(),
+        io.submit_planned_reads_deferred(1, plan, deadline).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(
@@ -1020,8 +1020,7 @@ fn deferred_read_wait_timeout_is_not_a_submission_error() {
     let before = io.stats();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(0, 8)]).unwrap();
-    io.submit_planned_reads_deferred(1, plan, deadline)
-        .unwrap();
+    io.submit_planned_reads_deferred(1, plan, deadline).unwrap();
     assert!(io.wait(Duration::ZERO).is_ok());
     assert_eq!(io.stats().enters - before.enters, 1);
     assert_eq!(io.stats().submissions - before.submissions, 1);
@@ -1048,8 +1047,7 @@ fn refused_merged_enter_is_a_submission_error() {
     let before = io.stats();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(0, 8)]).unwrap();
-    io.submit_planned_reads_deferred(7, plan, deadline)
-        .unwrap();
+    io.submit_planned_reads_deferred(7, plan, deadline).unwrap();
     io.override_enter_result(libc::EIO);
     let error = io
         .wait(Duration::from_secs(10))
@@ -1346,7 +1344,7 @@ fn terminal_write_result_override_is_one_shot_and_keeps_unknown_outcomes() {
             completion(&mut io).result,
             Err(LiveIoError::UnknownWrite)
         ));
-        assert!(io.next_completion_result.is_none());
+        assert!(io.hooks.next_completion_result.is_none());
         assert_eq!(io.credit(), io.capacity());
         assert_eq!(io.allocated_bytes, 8191);
     }
@@ -1557,12 +1555,12 @@ fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
     io.override_completion_result(1, -libc::EINVAL);
     io.submit_write(1, 0, &[7; 4096], deadline).unwrap();
     io.submit_write(2, 4096, &[9; 4096], deadline).unwrap();
-    wait_until(&mut io, |io| io.held_completions.len() == 2);
+    wait_until(&mut io, |io| io.hooks.held_completions.len() == 2);
     // A later successful CQE clears the queue-level errno. The two held
     // completions still name their own outcomes.
     io.submit_write(3, 8192, &[5; 4096], deadline).unwrap();
     wait_until(&mut io, |io| {
-        io.stats().completed_write_ops == 2 && io.held_completions.len() == 2
+        io.stats().completed_write_ops == 2 && io.hooks.held_completions.len() == 2
     });
     assert_eq!(
         io.last_write_errno(),

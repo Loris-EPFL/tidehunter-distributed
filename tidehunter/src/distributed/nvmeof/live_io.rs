@@ -14,15 +14,15 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 mod buffers;
-
-#[cfg(test)]
-mod test_support;
+#[cfg_attr(test, path = "live_io/tests/hooks.rs")]
+mod hooks;
 #[cfg(test)]
 mod tests;
 
 pub use buffers::LiveWriteBuffer;
 
 use buffers::*;
+use hooks::Hooks;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_MERGE_MEMBERS: usize = 32;
@@ -315,24 +315,6 @@ pub(crate) struct ReadPlan {
     reads: SmallVec<[PlannedRead; 1]>,
 }
 
-impl ReadPlan {
-    /// SQE slots this plan takes.
-    #[cfg(test)]
-    pub(crate) fn slots(&self) -> usize {
-        self.reads.len()
-    }
-
-    /// Buffer bytes of the direct reads: each block range plus the 4095-byte
-    /// alignment slack of a 4 KiB block.
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.reads
-            .iter()
-            .filter(|read| read.len != 0)
-            .map(|read| read.len + 4095)
-            .sum()
-    }
-}
 struct Operation {
     request: u64,
     members: SmallVec<[MemberSlice; 1]>,
@@ -424,8 +406,6 @@ pub(crate) struct NamespaceSlot(pub(crate) u32);
 /// filled and cleared slot by slot with `IORING_REGISTER_FILES_UPDATE`, so no
 /// namespace attach or detach waits for the ring to become idle.
 const FIXED_FILE_TABLE: u32 = 1025;
-#[cfg(test)]
-const MAX_ATTACHED_NAMESPACES: usize = 1024;
 
 pub struct LiveIo {
     ring: Ring,
@@ -492,54 +472,10 @@ pub struct LiveIo {
     wake_poll_enabled: bool,
     /// One poll request is queued or in the kernel for `wake_fd`.
     wake_poll_armed: bool,
-    #[cfg(test)]
-    wake_poll_completions: u64,
-    #[cfg(test)]
-    fail_buffer_after: Option<usize>,
-    #[cfg(test)]
-    next_completion_result: Option<i32>,
-    #[cfg(test)]
-    next_submit_result: Option<i32>,
-    /// Fails the next waiting enter like a submit the kernel refuses; the
-    /// queued SQEs stay queued so a later progress call can submit them.
-    #[cfg(test)]
-    next_enter_result: Option<i32>,
-    /// Every later enter fails with this errno and takes no entry.
-    #[cfg(test)]
-    refused_enters: Option<i32>,
-    /// The next waiting enter takes this many entries, then fails with the
-    /// errno.
-    #[cfg(test)]
-    partial_enter: Option<(u32, i32)>,
-    /// `(offset, len)` of every accepted write, in submission order. Test only:
-    /// a resume test proves where a rewrite landed.
-    #[cfg(test)]
-    submitted_writes: Vec<(u64, usize)>,
-    /// `(offset, bytes)` of every page command a write retry submitted, in
-    /// order. Test only: an `EIO` retry proves it rewrote the requested bytes
-    /// at the requested offsets.
-    #[cfg(test)]
-    retried_writes: Vec<(u64, Vec<u8>)>,
-    /// `(request, errno)` pairs whose every write CQE reports `errno`. Test
-    /// only: a request the device keeps failing fails its page rewrites too.
-    #[cfg(test)]
-    failed_write_requests: Vec<(u64, i32)>,
-    /// Per submitted write, whether it carried FUA. Test only: the resume must
-    /// resend a frame with the sync mode its original submission recorded.
     /// Errno of the latest completed namespace write when that write failed.
-    /// A resume classifies a break from it, so it is recorded in production.
+    /// A resume classifies a break from it.
     last_write_errno: Option<i32>,
-    #[cfg(test)]
-    held_ids: Vec<u64>,
-    #[cfg(test)]
-    completion_results: Vec<(u64, i32)>,
-
-    #[cfg(test)]
-    held_completions: Vec<LiveCompletion>,
-    /// Expire the next accepted request at submission time, after its SQEs are
-    /// queued, so its CQE is observed past the deadline.
-    #[cfg(test)]
-    expire_after_submit: bool,
+    hooks: Hooks,
 }
 impl LiveIo {
     pub fn new(
@@ -642,35 +578,8 @@ impl LiveIo {
             wake_fd: None,
             wake_poll_enabled: false,
             wake_poll_armed: false,
-            #[cfg(test)]
-            wake_poll_completions: 0,
-            #[cfg(test)]
-            fail_buffer_after: None,
-            #[cfg(test)]
-            next_completion_result: None,
-            #[cfg(test)]
-            next_submit_result: None,
-            #[cfg(test)]
-            next_enter_result: None,
-            #[cfg(test)]
-            refused_enters: None,
-            #[cfg(test)]
-            partial_enter: None,
-            #[cfg(test)]
-            submitted_writes: Vec::new(),
-            #[cfg(test)]
-            retried_writes: Vec::new(),
-            #[cfg(test)]
-            failed_write_requests: Vec::new(),
             last_write_errno: None,
-            #[cfg(test)]
-            held_ids: Vec::new(),
-            #[cfg(test)]
-            completion_results: Vec::new(),
-            #[cfg(test)]
-            held_completions: Vec::new(),
-            #[cfg(test)]
-            expire_after_submit: false,
+            hooks: Default::default(),
         };
         io.init_fixed_files(sparse_table);
         Ok(io)
@@ -850,10 +759,7 @@ impl LiveIo {
     /// eventfd once and let the next progress pass re-arm the poll.
     fn handle_wake_completion(&mut self, result: i32) {
         self.wake_poll_armed = false;
-        #[cfg(test)]
-        {
-            self.wake_poll_completions += 1;
-        }
+        self.hooks.wake_completion();
         if !self.wake_poll_enabled {
             return;
         }
@@ -923,62 +829,6 @@ impl LiveIo {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn attach(
-        &mut self,
-        namespace: Arc<LiveNamespace>,
-    ) -> Result<NamespaceSlot, LiveIoError> {
-        if self.closed {
-            return Err(LiveIoError::Invalid("queue closed"));
-        }
-        if namespace.block_size != self.block_size {
-            return Err(LiveIoError::Invalid(
-                "attached namespace block size differs",
-            ));
-        }
-        let (slot, reused) = match self.attached.iter().position(Option::is_none) {
-            Some(index) => (index, true),
-            None => {
-                if self.attached.len() >= MAX_ATTACHED_NAMESPACES {
-                    return Err(LiveIoError::Invalid("too many attached namespaces"));
-                }
-                (self.attached.len(), false)
-            }
-        };
-        let fd = namespace.file.as_raw_fd();
-        if !reused {
-            self.attached.push(Some(namespace));
-            self.slot_registered.push(false);
-        } else {
-            self.attached[slot] = Some(namespace);
-        }
-        if self.fixed_table
-            && self
-                .ring
-                .register_files_update(slot as u32 + 1, &[fd])
-                .is_ok_and(|updated| updated == 1)
-        {
-            self.slot_registered[slot] = true;
-        }
-        Ok(NamespaceSlot(slot as u32))
-    }
-
-    /// Plan one read against an attached namespace.
-    #[cfg(test)]
-    pub(crate) fn plan_read_request_at(
-        &self,
-        slot: NamespaceSlot,
-        ranges: &[(u64, usize)],
-    ) -> Result<ReadPlan, LiveIoError> {
-        let namespace = self
-            .attached
-            .get(slot.0 as usize)
-            .and_then(Option::as_ref)
-            .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
-        let reads = self.plan_reads_single(slot.0 as usize + 1, namespace.bytes, ranges)?;
-        Ok(ReadPlan { reads })
-    }
-
     /// Plan one read whose ranges name namespaces by plain descriptor.
     pub(crate) fn plan_read_request_direct(
         &self,
@@ -1013,11 +863,7 @@ impl LiveIo {
         }
         let pending = self.ring.queued();
         let started = Instant::now();
-        #[cfg(test)]
-        let injected = self.injected_enter();
-        #[cfg(not(test))]
-        let injected: Option<io::Result<usize>> = None;
-        let result = match injected {
+        let result = match self.hooks.waiting_enter(&mut self.ring) {
             Some(result) => result,
             None => {
                 let wait_nr = u32::try_from(wait_nr)
@@ -1041,38 +887,6 @@ impl LiveIo {
                 Err(LiveIoError::Io(error))
             }
         }
-    }
-
-    /// Submit a read planned against an attached namespace.
-    #[cfg(test)]
-    pub(crate) fn submit_planned_reads_at(
-        &mut self,
-        id: u64,
-        slot: NamespaceSlot,
-        plan: ReadPlan,
-        deadline: Instant,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        if !self
-            .attached
-            .get(slot.0 as usize)
-            .is_some_and(Option::is_some)
-        {
-            return Err(LiveIoError::Invalid("invalid namespace slot"));
-        }
-        self.submit_planned(id, plan, deadline, Instant::now(), true)
-    }
-
-    /// Submit now for an ordinary lane, or enqueue the SQEs for a deferred
-    /// lane-worker batch without entering the kernel.
-    #[cfg(test)]
-    pub(crate) fn submit_planned_reads_or_deferred(
-        &mut self,
-        id: u64,
-        plan: ReadPlan,
-        deadline: Instant,
-        defer: bool,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), !defer)
     }
 
     fn submit_planned(
@@ -1117,16 +931,6 @@ impl LiveIo {
     /// Descriptor that polls readable while the completion queue holds an entry.
     pub(crate) fn ring_fd(&self) -> RawFd {
         self.ring.as_raw_fd()
-    }
-    /// Bytes currently held by idle blocks in this ring's cache.
-    #[cfg(test)]
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.retained_bytes
-    }
-    /// Bytes returned by dropped slices and still queued for this ring.
-    #[cfg(test)]
-    pub(crate) fn pending_return_bytes(&self) -> usize {
-        self.lane.queued_bytes.load(Ordering::Relaxed)
     }
     /// Descriptor and submission time of each operation the kernel holds.
     pub(crate) fn pending_fds(&self) -> impl Iterator<Item = (RawFd, Instant)> + '_ {
@@ -1176,19 +980,6 @@ impl LiveIo {
     pub(crate) fn completion_ready(&mut self) -> bool {
         self.ring.completion_ready()
     }
-    /// Free request credit: `(SQE slots, bytes)` another read may take now.
-    #[cfg(test)]
-    pub(crate) fn credit(&self) -> (usize, usize) {
-        (
-            self.slots.saturating_sub(self.operations.len()),
-            self.max_bytes.saturating_sub(self.used_bytes),
-        )
-    }
-    /// Total request credit, for the check that a read fits an idle queue.
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> (usize, usize) {
-        (self.slots, self.max_bytes)
-    }
     fn plan_charge(&self, reads: &[PlannedRead]) -> Result<usize, LiveIoError> {
         let slack = (self.block_size as usize).max(4096) - 1;
         reads
@@ -1202,43 +993,6 @@ impl LiveIo {
             })
             .ok_or(LiveIoError::Invalid("request charge overflow"))
     }
-    #[cfg(test)]
-    fn plan_reads(
-        &self,
-        bytes: u64,
-        ranges: &[(u64, usize)],
-    ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
-        self.plan_reads_single(0, bytes, ranges)
-    }
-
-    #[cfg(test)]
-    fn plan_reads_single(
-        &self,
-        file_index: usize,
-        bytes: u64,
-        ranges: &[(u64, usize)],
-    ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
-        if ranges.is_empty() || ranges.len() > self.slots * MAX_MERGE_MEMBERS {
-            return Err(LiveIoError::Invalid("request exceeds member limit"));
-        }
-        // Built in this frame: `with_capacity` returns the inline array by value.
-        let mut aligned = SmallVec::<[AlignedRange; 32]>::new();
-        aligned.reserve(ranges.len());
-        for (index, &(offset, len)) in ranges.iter().enumerate() {
-            let (start, size, member) = self.range(bytes, offset, len)?;
-            aligned.push(AlignedRange {
-                file_index,
-                direct_fd: None,
-                offset: start,
-                len: size,
-                member,
-                member_len: len,
-                index,
-            });
-        }
-        self.plan_aligned(&mut aligned, ranges.len())
-    }
-
     /// Plan one read across namespaces named by plain descriptors. Each range
     /// is `(fd, namespace_bytes, offset, len)`. Ranges on the same descriptor
     /// may merge; different descriptors never merge.
@@ -1388,14 +1142,7 @@ impl LiveIo {
     }
 
     fn buffer(&mut self, len: usize) -> Result<Buffer, LiveIoError> {
-        #[cfg(test)]
-        if let Some(left) = self.fail_buffer_after.as_mut() {
-            if *left == 0 {
-                self.fail_buffer_after = None;
-                return Err(LiveIoError::Invalid("injected buffer failure"));
-            }
-            *left -= 1;
-        }
+        self.hooks.buffer()?;
         self.reclaim();
         if let Some(index) = self.pool.iter().position(|b| b.len == len) {
             let buffer = self.pool.swap_remove(index);
@@ -1514,11 +1261,7 @@ impl LiveIo {
         if self.closed || self.fatal_at.is_some() {
             return Err(LiveIoError::Invalid("queue closed"));
         }
-        #[cfg(test)]
-        if let Some(errno) = self.next_submit_result.take() {
-            self.stats.errors += 1;
-            return Err(LiveIoError::Io(io::Error::from_raw_os_error(errno)));
-        }
+        self.hooks.write_buffer(&mut self.stats)?;
         let namespace = self.own_namespace()?;
         if namespace.access != LiveNamespaceAccess::ReadWrite {
             return Err(LiveIoError::Invalid("namespace is read only"));
@@ -1689,10 +1432,7 @@ impl LiveIo {
                     return Err(error);
                 }
             };
-            #[cfg(test)]
-            if let Some(WriteData::Borrowed(data)) = &data {
-                buffer.slice_mut().copy_from_slice(data);
-            }
+            self.hooks.fill(data.as_ref(), &mut buffer);
             let token = self.next_token + index as u64;
             let entry = if flush {
                 Sqe::DataSync {
@@ -1717,9 +1457,8 @@ impl LiveIo {
                 }
             };
             entries.push((entry, token));
-            #[cfg(test)]
             if data.is_some() && !flush {
-                self.submitted_writes.push((offset, len));
+                self.hooks.write_accepted(offset, len);
             }
             // Built in place: no second copy moves every operation.
             self.operations.insert(
@@ -1759,14 +1498,7 @@ impl LiveIo {
             self.unstage(&entries);
             return Ok(LiveSubmitOutcome::Full);
         }
-        // Test-only: an accepted request can be made already overdue at
-        // insertion, so its CQE is observed past the deadline, with no sleep.
-        #[cfg(test)]
-        let deadline = if std::mem::take(&mut self.expire_after_submit) {
-            Instant::now()
-        } else {
-            deadline
-        };
+        let deadline = self.hooks.deadline(deadline);
         self.requests.insert(
             id,
             Request {
@@ -1818,18 +1550,12 @@ impl LiveIo {
     pub fn wait(&mut self, timeout: Duration) -> Result<bool, LiveIoError> {
         let pending = self.ring.queued();
         let started = Instant::now();
-        #[cfg(test)]
-        if let Some(errno) = self.next_enter_result.take() {
-            // The kernel refused this submit-and-wait enter. The SQEs stay
-            // queued, exactly as after a failed submit, so this is a
-            // submission error and not a wait timeout. The enter itself is
-            // still a syscall, so it is accounted like one.
-            let error = io::Error::from_raw_os_error(errno);
-            self.account_submissions(pending, started);
-            self.mark_submission_error(&error);
-            return Err(LiveIoError::Io(error));
-        }
-        let result = self.ring.submit_and_wait_timeout(timeout);
+        // A refused enter leaves its SQEs queued, as a failed submit does: it
+        // is a submission error and not a wait timeout.
+        let result = match self.hooks.wait_enter() {
+            Some(result) => result,
+            None => self.ring.submit_and_wait_timeout(timeout),
+        };
         self.account_submissions(pending, started);
         match result {
             Ok(_) => Ok(self.completion_ready()),
@@ -1861,13 +1587,7 @@ impl LiveIo {
             return Ok(());
         }
         let started = Instant::now();
-        #[cfg(test)]
-        let refused = self
-            .refused_enters
-            .map(|errno| Err(io::Error::from_raw_os_error(errno)));
-        #[cfg(not(test))]
-        let refused: Option<io::Result<usize>> = None;
-        let result = match refused {
+        let result = match self.hooks.submit_enter() {
             Some(result) => result,
             None => self.ring.submit(),
         };
@@ -1916,13 +1636,11 @@ impl LiveIo {
             };
             self.stats.queue_ns += started.duration_since(op.queued).as_nanos();
             op.submitted = Some(started);
-            #[cfg(test)]
-            crate::failpoints::write_model::submitted(
-                op.write,
+            self.hooks.sqe_submitted(op.write, || {
                 self.requests
                     .get(&op.request)
-                    .is_some_and(|request| request.flush),
-            );
+                    .is_some_and(|request| request.flush)
+            });
         }
         self.stats.submit_ns += elapsed.as_nanos();
         if requests != 0 {
@@ -1992,17 +1710,7 @@ impl LiveIo {
         mut on_completion: impl FnMut(LiveCompletion),
     ) -> Result<(), LiveIoError> {
         let clock = || observed.unwrap_or_else(Instant::now);
-        #[cfg(test)]
-        {
-            let mut index = 0;
-            while index < self.held_completions.len() {
-                if self.held_ids.contains(&self.held_completions[index].id) {
-                    index += 1;
-                } else {
-                    on_completion(self.held_completions.remove(index));
-                }
-            }
-        }
+        self.hooks.release_held(&mut on_completion);
         self.ensure_wake_poll();
         let _ = self.flush_submissions();
         // Frame CQEs, one wake-poll CQE and one poll-remove CQE can be present
@@ -2038,29 +1746,10 @@ impl LiveIo {
                 eprintln!("live io: operation names missing request {request}");
                 std::process::abort()
             };
-            #[cfg(test)]
-            let result = if let Some((_, failed)) = self
-                .failed_write_requests
-                .iter()
-                .find(|entry| entry.0 == request)
-            {
-                // The test models a verdict that does not clear, so its page
-                // rewrites fail the same way the original command did.
-                *failed
-            } else if let Some(index) = self
-                .completion_results
-                .iter()
-                .position(|entry| entry.0 == request)
-            {
-                self.completion_results.swap_remove(index).1
-            } else {
-                self.next_completion_result.take().unwrap_or(result)
-            };
+            let result = self.hooks.completion_result(request, result);
             let errno = if write {
                 // A successful write clears the record, so the value always
                 // names the latest write's outcome and never an older failure.
-                // Read after the test override, which stands in for the device's
-                // verdict; without it the production order is unchanged.
                 let errno = (result < 0).then_some(-result);
                 self.last_write_errno = errno;
                 errno
@@ -2165,10 +1854,8 @@ impl LiveIo {
                 // queue has a free entry.
                 if unsafe { self.ring.push(&[(entry, user_data)]) } {
                     resubmitted = true;
-                    #[cfg(test)]
                     if write {
-                        self.retried_writes
-                            .push((offset, buffer.slice()[at..at + page as usize].to_vec()));
+                        self.hooks.write_retried(offset, buffer.slice(), at, page);
                     }
                     // The next enter consumes this SQE; its token must be
                     // queued so submission accounting finds the operation.
@@ -2268,9 +1955,7 @@ impl LiveIo {
                     eprintln!("live io: request {request} retired twice");
                     std::process::abort()
                 };
-                #[cfg(test)]
-                self.failed_write_requests
-                    .retain(|(failed, _)| *failed != request);
+                self.hooks.request_retired(request);
                 self.used_bytes -= req.charge;
                 // A read whose every CQE reports success is a success even when
                 // the queue observes it after the deadline: the deadline bounds
@@ -2311,12 +1996,9 @@ impl LiveIo {
                     errno,
                     failed_fd,
                 };
-                #[cfg(test)]
-                if self.held_ids.contains(&request) {
-                    self.held_completions.push(completion);
-                    continue;
+                if let Some(completion) = self.hooks.hold(completion) {
+                    on_completion(completion);
                 }
-                on_completion(completion);
             }
         }
         // A consumed wake leaves the one-shot poll unarmed. Queue it now, while
