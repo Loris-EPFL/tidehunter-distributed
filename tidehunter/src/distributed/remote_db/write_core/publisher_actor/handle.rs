@@ -128,7 +128,7 @@ impl PublisherHandle {
         let _ = self.control.try_send(ControlMsg::Wake);
     }
 
-    /// The backlog threshold that wakes the tracker (parallel publication):
+    /// The backlog threshold that wakes the tracker:
     /// the write path's ring-occupancy pre-wake forces a pass before an
     /// admission reserve can block on cursor-gated slot credits.
     pub(in crate::distributed::remote_db::write_core) fn cursor_wake_k(&self) -> usize {

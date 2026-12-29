@@ -147,8 +147,8 @@ impl ClientWorker {
                     partition,
                 };
                 let worker_wake_fd = std::os::fd::AsRawFd::as_raw_fd(&*thread_wake);
-                // The per-stream extent queue belongs to this thread alone (plan
-                // Amendment 14): it reserves on submission and drops extents only
+                // The per-stream extent queue belongs to this thread alone: it
+                // reserves on submission and drops extents only
                 // on a cold `DrainTo`, so it needs no lock.
                 let mut allocations = ExtentQueue::new(
                     allocations,
@@ -326,7 +326,7 @@ impl ClientWorker {
                             break;
                         }
                         // Submit the next READY frame before the harvested
-                        // receipts publish (F1a). Publication runs on this thread
+                        // receipts publish. Publication runs on this thread
                         // and orders by `BatchVersion.sequence`, not by submit
                         // order, so frame N+1 may reach the owner WAL while N is
                         // still unpublished: the state any frame is in before its
@@ -435,8 +435,7 @@ impl ClientWorker {
                             // A frame at its member cap cannot grow even when
                             // no further group is queued to prove it.
                             frame_full |= count >= budget.max_batches();
-                            // S6 adaptive seal (design note §5.5-§5.6).
-                            // `unresolved` counts this owner's READY groups
+                            // Adaptive seal. `unresolved` counts this owner's READY groups
                             // plus the members of every frame still in
                             // flight: the caller occupancy the coalescing
                             // bound divides by `p_min`. The bound is
@@ -574,7 +573,7 @@ impl ClientWorker {
                             }
                         }
                         // Publish the harvested receipts, after the submission
-                        // F1a moved in front of it.
+                        // above.
                         if let Err(error) =
                             release_leased_replies(&mut released, client.drain_released_members())
                         {
@@ -635,7 +634,7 @@ impl ClientWorker {
                         }
                         if submitted_frame {
                             // This turn's frame is out and the harvested receipts
-                            // of its predecessor are published (F1a); the next
+                            // of its predecessor are published; the next
                             // iteration harvests before submitting again, as one
                             // frame per turn did before. A deferred frame falls
                             // through to the wait below instead of spinning.

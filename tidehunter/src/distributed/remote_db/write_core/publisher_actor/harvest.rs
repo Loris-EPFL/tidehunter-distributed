@@ -21,8 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl PublisherHandle {
-    /// Publishes one harvested frame on the calling thread (parallel mode):
-    /// the design's harvester, steps 1-9 per sequence. Each receipt is
+    /// Publishes one harvested frame on the calling thread. Each receipt is
     /// validated (Ready->Durable), fencing admission runs against the cold
     /// ArcSwap snapshot, a bounded CAS claims the generation
     /// (Durable->Inserting), the row inserts, a second CAS releases it
@@ -203,10 +202,9 @@ impl PublisherHandle {
     /// "deferred behind the barrier", "held back for the tracker's range
     /// re-arm" and "lost the claim" alike.
     ///
-    /// Parallel publication does not finalize the generation here: the
-    /// tracker's cursor calls `complete_resolve` at its crossing, so the
-    /// FINALIZED bit — and with it ring-slot reuse — stays behind the cursor
-    /// (advisory 2026-12-08).
+    /// The generation is not finalized here: the tracker's cursor calls
+    /// `complete_resolve` at its crossing, so the FINALIZED bit — and with it
+    /// ring-slot reuse — stays behind the cursor.
     ///
     /// `at_barrier` is true only for the tracker's re-arm of a fresh
     /// `DropCells` barrier's own sequence: the contiguous prefix has reached

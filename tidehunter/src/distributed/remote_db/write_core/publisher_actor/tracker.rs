@@ -8,9 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Applies one crossed prefix entry from a caller-supplied pending extent:
 /// the checkpoint-visible state and the extent record, then advances
-/// `published_next`. Parallel publication feeds it the extent taken from the
-/// slot's `pending` field at the cursor crossing; the default pass feeds it
-/// the map entry. The two callers differ only in where the extent lived.
+/// `published_next`. The extent comes from the slot's `pending` field, taken at
+/// the cursor crossing.
 fn apply_crossed_extent(
     state: &mut PublisherState,
     sequence: u64,
@@ -45,14 +44,13 @@ fn apply_crossed_extent(
 /// for the caller's `return_slots`. The scan stops at the first unresolved
 /// sequence; `Inserting` and holes wait for their harvesters.
 ///
-/// Finalizing here — and only here, in parallel mode — is what gates ring
-/// reuse behind the cursor (advisory 2026-12-08, Option 1): `advance()`
+/// Finalizing here, and only here, is what gates ring reuse behind the cursor:
+/// `advance()`
 /// reclaims a slot only once RELEASED and FINALIZED are both set, and the
 /// tracker sets FINALIZED only after it consumed the crossing, so a
 /// producer can never wrap past the tracker. No credits strand: the
 /// `complete_resolve` call that sets FINALIZED is the call that retires and
-/// returns the credit. Ordering rationale: rustguides #ed2df6 (The
-/// Rustonomicon, atomic Release/Acquire hand-offs).
+/// returns the credit.
 pub(super) fn advance_cursor(
     core: &WriteCore,
     state: &mut PublisherState,

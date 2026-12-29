@@ -1,7 +1,7 @@
 //! Worker-local per-stream extent queue behind the native index's replay table.
 //!
-//! The coordinator's index loader needs one number per owner stream (plan
-//! invariant I3/I4): the owner byte offset at which recovery must start
+//! The coordinator's index loader needs one number per owner stream: the owner
+//! byte offset at which recovery must start
 //! replaying that stream. That is the oldest *allocated* extent the index has not
 //! represented yet, or the stream tail when none is outstanding.
 //!

@@ -31,8 +31,7 @@ impl Drop for HarvestGuard<'_> {
     fn drop(&mut self) {
         // Release: the bounded quiescence wait in `drain_and_stop` loads
         // Acquire, so observing zero orders after this harvester's last
-        // slot touch (rustguides #ed2df6, The Rustonomicon: atomic
-        // ordering hand-offs).
+        // slot touch.
         self.0.fetch_sub(1, Ordering::Release);
     }
 }

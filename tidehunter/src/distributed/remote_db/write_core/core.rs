@@ -41,7 +41,7 @@ pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
 
 pub(in crate::distributed::remote_db) struct PublisherState {
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
-    /// Adopted R1 callback starts; they only rise.
+    /// Adopted callback starts; they only rise.
     pub callback_starts: BTreeMap<(u32, u64), u64>,
     pub latest: Option<MutationVersion>,
     pub live_latest: Option<MutationVersion>,
@@ -171,7 +171,7 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub path: PathBuf,
     pub epoch: u64,
     /// Native index stack; publication inserts into it and the loader reads its
-    /// frontiers. No Exact index writer exists any more.
+    /// frontiers.
     pub table: Arc<HybridTable>,
     pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
@@ -448,12 +448,10 @@ impl WriteCore {
         error
     }
 
-    /// The old authority filled the post-publish read cache and installed the
-    /// outcome before any drain could return. Workers do that after dropping
-    /// writer → publisher, so after the published prefix covers `next` this
-    /// also waits, per slot, until each generation below `next` has its
-    /// outcome or has been reused. The outcome is installed before the
-    /// publication tail (dependency removal, cache warm), which
+    /// A publisher installs the outcome after it advanced what a drain reads,
+    /// so after the published prefix covers `next` this also waits, per slot,
+    /// until each generation below `next` has its outcome or has been reused.
+    /// The outcome is installed before the publication tail (cache warm), which
     /// this does not wait for.
     fn wait_published_inner(&self, next: u64) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
@@ -581,9 +579,8 @@ impl WriteCore {
         }
     }
 
-    /// Idempotent completion. It may run from the publication actor, an inline
-    /// worker pass, or, under parallel publication, several harvesters at
-    /// once. That is safe: this path takes only slot, admission and floor leaf
+    /// Idempotent completion. It may run from the publication actor and from
+    /// several harvesters at once. That is safe: this path takes only slot, admission and floor leaf
     /// paths, holds no identity/key/owner/index lock, and each outcome is
     /// installed under the slot lock with its condition predicate (the
     /// resolution CAS and `outcome.is_none()`), so concurrent callers converge
@@ -613,8 +610,8 @@ impl WriteCore {
                 Resolution::Allocated
                 | Resolution::Ready
                 | Resolution::Durable
-                // Parallel publication: a generation that won the claim but
-                // whose harvester then failed must be sweepable, so it cannot
+                // A generation that won the claim but whose harvester then
+                // failed must be sweepable, so it cannot
                 // stay Inserting and block the tracker cursor and slot reuse.
                 // A live mid-insert harvester races this CAS; the winner and
                 // the outcome `is_none` guard decide, and both paths end

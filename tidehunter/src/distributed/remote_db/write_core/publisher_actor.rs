@@ -83,19 +83,19 @@ type CallbackStartSet = BTreeMap<(u32, u64), u64>;
 /// The merge step's answer: `None` when the proposal changes nothing.
 type PreparedStarts = Result<Option<(AuthorityManifest, CallbackStartSet)>, LocalDbError>;
 
-/// A cold fencing snapshot the tracker stores for harvester admission under
-/// parallel publication. Harvesters load it lock-free (ArcSwap) and run the
-/// same [`stream_positions::admit_stream`] check the publication pass runs;
-/// the tracker swaps it on fence/trim changes. It is stale only between those
-/// cold changes (design §7), so the stream bound is approximate while the
-/// retained-generation fencing check is exact.
+/// A cold fencing snapshot the tracker stores for harvester admission.
+/// Harvesters load it lock-free (ArcSwap) and run
+/// `stream_positions::admit_stream` against it; the tracker swaps it on
+/// fence/trim changes. It is stale only between those cold changes, so the
+/// stream bound is approximate while the retained-generation fencing check is
+/// exact.
 pub(in crate::distributed::remote_db) struct FencingSnapshot {
     pub retained_epochs: Vec<Vec<u64>>,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
 }
 
 /// One harvested frame handed to [`PublisherHandle::publish_one`] on the
-/// harvesting thread under parallel publication. The receipts move: the
+/// harvesting thread. The receipts move: the
 /// harvester owns the frame until publication consumes it.
 pub(in crate::distributed::remote_db) struct HarvestContext {
     /// The owner that harvested the frame.
@@ -231,7 +231,7 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     crossed: CacheLine<AtomicU64>,
     /// The backlog that wakes the tracker: capacity/4, at least 1.
     cursor_wake_k: usize,
-    /// Parallel publication only: the tracker's park state
+    /// The tracker's park state
     /// (`PARK_STATE_LINGERING` / `PARK_STATE_INDEFINITELY`). A harvester CAS-es
     /// it from INDEFINITELY to LINGERING to wake a parked tracker once. SeqCst:
     /// the tracker stores PARKED_INDEFINITELY before its final published_seq
@@ -240,17 +240,17 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// PARKED_INDEFINITELY (Dekker store-then-load under one total order;
     /// Rustonomicon, happens-before).
     park_state: CacheLine<AtomicUsize>,
-    /// Parallel publication only: the linger window. After a pass that left the
+    /// The linger window. After a pass that left the
     /// backlog empty the tracker parks with this timeout before committing to
     /// an indefinite park, bounding floor/cut/checkpoint staleness on an idle
     /// database. Zero parks immediately (the pre-linger behaviour).
     linger: Duration,
-    /// Parallel publication only: a monotonically increasing count of the
+    /// A monotonically increasing count of the
     /// batches the harvesters have published. Each harvester bumps it with
     /// SeqCst after its `Published` transition, so it never decreases when a
     /// pass crosses the batches.
     published_seq: CacheLine<AtomicU64>,
-    /// Parallel publication only: the `published_seq` value the tracker read
+    /// The `published_seq` value the tracker read
     /// just before its last pass started. The linger park wakes only while
     /// `published_seq` differs from this. A monotonic counter cannot absorb a
     /// publish that lands mid-pass the way a backlog snapshot can, and a hole
@@ -259,7 +259,7 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// SeqCst pairs with the harvesters' increments (Rustonomicon,
     /// happens-before).
     seq_at_pass_start: CacheLine<AtomicU64>,
-    /// Parallel publication only: the number of cold consumers currently
+    /// The number of cold consumers currently
     /// waiting on publication state (published floor, settled charges,
     /// durable cut, checkpoint capture, shutdown drain). A harvester that
     /// publishes while this is nonzero wakes the tracker immediately instead

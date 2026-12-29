@@ -60,7 +60,7 @@ pub(crate) struct WorkerAccounting {
     /// A cap hit is not a loss: the queue merges the extent into its newest
     /// entry, so recovery may re-read more. The counter exists to
     /// tell "the index is a whole snapshot interval behind the owners" (sustained
-    /// growth) apart from a single wide burst, and S12 reads it through
+    /// growth) apart from a single wide burst; it is read through
     /// `PipelineStats::allocation_cap_hits`.
     pub(crate) cap_hits: AtomicU64,
     /// Empty outside tests. Pushed by the forming worker only; tests read it

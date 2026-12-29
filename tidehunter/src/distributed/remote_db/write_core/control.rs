@@ -181,9 +181,8 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn capture_publisher(
         &self,
     ) -> Result<CaptureView, LocalDbError> {
-        // Parallel publication: register as a cold waiter, so harvesters
-        // publishing during the round trip wake the tracker; the guard is a
-        // no-op in default mode.
+        // Registered as a cold waiter, so harvesters publishing during the
+        // round trip wake the tracker.
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         self.publisher
             .request(|reply| ControlMsg::Capture { reply })
@@ -303,11 +302,9 @@ impl WriteCore {
         self: &Arc<Self>,
         after_seal: impl FnOnce(&Self) -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
-        // A repeated shutdown returns Ok after a successful one, exactly as the
-        // pre-cutover authority did. After a failed one it reports the failure
-        // again: the old engine returned early without stopping, so its retry
-        // failed too. Every failed teardown fail-stops the core (or poisoned
-        // reads), which shutdown_result reports.
+        // A repeated shutdown returns Ok after a successful one. After a failed
+        // one it reports the failure again: every failed teardown fail-stops
+        // the core (or poisons reads), which shutdown_result reports.
         if self.stopped.load(Ordering::Acquire) {
             return self.shutdown_result();
         }

@@ -454,8 +454,8 @@ impl WriteCore {
                 continue;
             }
             let owners = [(plan.owner, self.clients[plan.owner].queue.as_ref())];
-            // Option D: the owner-ordering stage is the caller's own allocation
-            // in the owner-order critical section.
+            // The owner-ordering stage is the caller's own allocation in the
+            // owner-order critical section.
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
             // releases, so no higher batch with a row in the dropped cells can
