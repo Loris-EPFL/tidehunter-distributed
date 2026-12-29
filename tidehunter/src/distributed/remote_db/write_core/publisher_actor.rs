@@ -133,9 +133,6 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
     Capture {
         reply: mpsc::SyncSender<CaptureView>,
     },
-    Frontier {
-        reply: mpsc::SyncSender<Option<MutationVersion>>,
-    },
     /// The exclusive published prefix, for a test that compares it with the
     /// floor (a scalar, so it does not clone the capture view).
     #[cfg(test)]
@@ -1620,9 +1617,6 @@ impl PublisherActor {
                         // capture_replies below), so the checkpoint sees the
                         // cut it advanced.
                         capture_replies.push(reply);
-                    }
-                    ControlMsg::Frontier { reply } => {
-                        let _ = reply.send(state.latest);
                     }
                     #[cfg(test)]
                     ControlMsg::PublishedNext { reply } => {

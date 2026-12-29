@@ -1,5 +1,4 @@
 use super::super::{AuthorityWriteStats, LocalDbError, PipelineStats, failure_context, receive};
-use super::completion::DrainStop;
 use super::core::WriteCore;
 use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
@@ -310,15 +309,6 @@ impl WriteCore {
             .sum();
         for worker in &self.clients {
             let accounting = &worker.accounting;
-            let stop =
-                |reason: DrainStop| accounting.drain_stops[reason as usize].load(Ordering::Relaxed);
-            stats.owner_drains += accounting.drains.load(Ordering::Relaxed);
-            stats.owner_drain_batches += accounting.drain_batches.load(Ordering::Relaxed);
-            stats.owner_drain_stop_empty += stop(DrainStop::Empty);
-            stats.owner_drain_stop_allocated += stop(DrainStop::Allocated);
-            stats.owner_drain_stop_fence += stop(DrainStop::Fence);
-            stats.owner_drain_stop_limit += stop(DrainStop::Limit);
-            stats.owner_drain_stop_credit += stop(DrainStop::Credit);
             // Extents merged into the newest queue entry at the cap. Not a loss:
             // the replay start stays at or below them, only coarser. The queue
             // holds one entry per batch and is sized in 4 KiB frames, so small

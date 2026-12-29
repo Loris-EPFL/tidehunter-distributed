@@ -438,16 +438,6 @@ impl Db {
         }
     }
 
-    /// Upper mutation version of the remote published cut (the logical
-    /// frontier); `None` before the first publication and for the native
-    /// backend. Benchmark observation only.
-    pub fn published_frontier(&self) -> Result<Option<super::types::MutationVersion>> {
-        match &self.backend {
-            Backend::Remote(remote) => remote.db.published_frontier().map_err(remote_error),
-            Backend::Native(_) => Ok(None),
-        }
-    }
-
     /// Final benchmark/owner teardown. Unlike ordinary close this destroys the
     /// live target's exported namespaces and is not a reopen operation.
     pub fn shutdown_live_target_final(

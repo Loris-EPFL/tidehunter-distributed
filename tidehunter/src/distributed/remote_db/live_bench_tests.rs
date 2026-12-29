@@ -1130,18 +1130,6 @@ fn owner_sample(nodes: &[Arc<StorageNode>]) -> Vec<(PartitionStats, u64, u64)> {
         })
         .collect()
 }
-fn pipeline_delta(after: PipelineStats, before: PipelineStats) -> Value {
-    json!({
-        "owner_drains": after.owner_drains - before.owner_drains,
-        "owner_drain_batches": after.owner_drain_batches - before.owner_drain_batches,
-        "owner_drain_stop_empty": after.owner_drain_stop_empty - before.owner_drain_stop_empty,
-        "owner_drain_stop_allocated": after.owner_drain_stop_allocated - before.owner_drain_stop_allocated,
-        "owner_drain_stop_fence": after.owner_drain_stop_fence - before.owner_drain_stop_fence,
-        "owner_drain_stop_limit": after.owner_drain_stop_limit - before.owner_drain_stop_limit,
-        "owner_drain_stop_credit": after.owner_drain_stop_credit - before.owner_drain_stop_credit,
-    })
-}
-
 /// One attribution case: two owners like the G35 fleet shape, leased writes to
 /// buffered local WAL files (`C-buf`).
 #[allow(clippy::too_many_lines)]
@@ -1201,7 +1189,6 @@ fn overhead_case(
     let idle_after = probe.sample();
     let live_before = live.snapshot().counts;
     let owners_before = owner_sample(&fixture.nodes);
-    let pipeline_before = db.pipeline_stats();
     let threads_before = thread_writes();
     let prewrite_bytes = || -> u64 {
         fixture
@@ -1220,7 +1207,6 @@ fn overhead_case(
     let disk_end = probe.sample();
     let live_end = live.snapshot().counts;
     let owners_end = owner_sample(&fixture.nodes);
-    let pipeline_end = db.pipeline_stats();
     // Deferred background persistence and journal work after the API window.
     thread::sleep(idle);
     let disk_tail = probe.sample();
@@ -1285,7 +1271,6 @@ fn overhead_case(
         "disk_window": window, "disk_with_tail": total,
         "owner_window": owner_delta(&owners_end, &owners_before),
         "owner_with_tail": owner_delta(&owners_tail, &owners_before),
-        "pipeline": pipeline_delta(pipeline_end, pipeline_before),
         "live": live_delta,
         "prewrite_bytes_with_tail": prewrite_in_window,
         "thread_write_bytes_with_tail": thread_delta(&threads_tail, &threads_before),

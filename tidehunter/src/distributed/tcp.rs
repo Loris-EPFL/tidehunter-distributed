@@ -7,8 +7,7 @@
 //! The trusted mode omits application authentication and encryption; deployment
 //! isolation is required. WAL integrity, fencing and durability checks remain.
 //! It is always an explicit opt-in (`Transport::TcpTrusted`), never a default,
-//! fallback or downgrade, and receipts record `Transport::security_label()`.
-//! Fair experiments never compare across the two security classes.
+//! fallback or downgrade.
 
 mod capacity;
 pub mod checkpoint;

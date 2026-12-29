@@ -705,19 +705,6 @@ impl ConcurrentRemoteDatabase {
         self.database.database_id()
     }
 
-    /// Upper mutation version of the published cut (the logical frontier);
-    /// `None` before the first publication. Benchmark observation only.
-    pub fn published_frontier(
-        &self,
-    ) -> Result<Option<crate::distributed::types::MutationVersion>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.database.core.publisher.request(|reply| {
-            crate::distributed::remote_db::write_core::publisher_actor::ControlMsg::Frontier {
-                reply,
-            }
-        })
-    }
-
     pub fn live_nvmeof_stats(&self) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
         self.live_metrics.as_ref().map(|metrics| metrics.snapshot())
     }

@@ -619,12 +619,6 @@ fn empty_write_batch_is_ok_without_a_write() {
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     let _empty =
         on_owner(0, || db.write_batch(Vec::new())).expect("an empty batch is a successful no-op");
-    assert!(
-        db.published_frontier()
-            .expect("frontier observation")
-            .is_none(),
-        "an empty batch publishes nothing"
-    );
     let written = on_owner(0, || db.write_batch(vec![put(0, 1)])).expect("the next write succeeds");
     assert_eq!(
         written.sequence, 0,

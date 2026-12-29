@@ -80,9 +80,7 @@ pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
 pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
-pub use coordinator_io::{
-    CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot, diagnostics_clock_ns,
-};
+pub use coordinator_io::{CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot};
 pub use durable_cut::{DurableCutStats, RecoveredCut, RecoveryReason};
 mod archive_retirement;
 mod fencing_generations;
@@ -1289,15 +1287,6 @@ pub struct PipelineStats {
     pub concurrent_pending_peak: usize,
     pub concurrent_queued_peak: usize,
     pub concurrent_queue_bytes_peak: usize,
-    /// Owner-worker drains that took a batch or stopped at a nonempty head,
-    /// the batches they took, and why each stopped.
-    pub owner_drains: u64,
-    pub owner_drain_batches: u64,
-    pub owner_drain_stop_empty: u64,
-    pub owner_drain_stop_allocated: u64,
-    pub owner_drain_stop_fence: u64,
-    pub owner_drain_stop_limit: u64,
-    pub owner_drain_stop_credit: u64,
     /// Owner-worker extent-queue cap hits: passes that merged the neighbouring
     /// entries of a full queue, which makes the snapshot's replay table coarser.
     pub allocation_cap_hits: u64,
