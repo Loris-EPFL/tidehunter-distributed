@@ -156,7 +156,6 @@ impl Case {
             &config,
             1,
             clients,
-            &mut RecoveryStats::default(),
             Arc::new(std::sync::OnceLock::new()),
         )?);
         let shape = Arc::new(KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"));
@@ -544,7 +543,6 @@ impl MultiOwnerCase {
                 &config,
                 1,
                 clients,
-                &mut RecoveryStats::default(),
                 Arc::new(std::sync::OnceLock::new()),
             )
             .expect("read service"),

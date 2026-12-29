@@ -415,7 +415,7 @@ fn checkpoint_restores_overwrite_and_delete_tail() {
     fail_stop_without_checkpoint(db);
 
     let mut db = fixture.open();
-    assert!(db.recovery_stats().checkpoint_loaded);
+    assert!(db.region_loaded());
     assert_eq!(
         db.recovery_stats().tail_batches,
         2,
@@ -432,7 +432,7 @@ fn checkpoint_restores_overwrite_and_delete_tail() {
     db.shutdown().unwrap();
     drop(db);
     let mut db = fixture.open();
-    assert!(db.recovery_stats().checkpoint_loaded);
+    assert!(db.region_loaded());
     // Shutdown runs one ordinary cadence pass (`WriteCore::shutdown` calls
     // `snapshot_table`, never the forced pass): it flushes only the cells that
     // are stale by value-byte distance, so the stored region still names the
@@ -482,7 +482,7 @@ fn checkpoint_is_not_adopted_until_every_required_shard_is_fenced() {
     );
     let mut db = fixture.open();
     assert_eq!(db.epoch(), 3);
-    assert!(db.recovery_stats().checkpoint_loaded);
+    assert!(db.region_loaded());
     assert_eq!(
         db.get(KeySpace(0), &1u32.to_be_bytes())
             .unwrap()

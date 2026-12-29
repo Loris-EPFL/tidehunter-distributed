@@ -1341,8 +1341,7 @@ fn an_overwrite_during_a_durable_relocation_copy_survives_reopen() {
 /// re-reads at most that last fragment (a handful of batches, never the 300
 /// the stream holds). Prints the row, the end and the count.
 ///
-/// Negative control (mutation run): the row is
-/// missing, the open counts `old_generation_replayed_from_zero`, replays all
+/// Negative control (mutation run): the row is missing, the open replays all
 /// 300 batches, and the bound fails.
 #[test]
 fn an_older_generation_adds_at_most_its_last_fragment_to_the_replay() {

@@ -57,6 +57,11 @@ impl RemoteDatabase {
     pub(crate) fn epoch(&self) -> u64 {
         self.core.epoch
     }
+    /// The open loaded a stored control region.
+    pub(crate) fn region_loaded(&self) -> bool {
+        !self.core.table.opened_fronts().is_empty()
+    }
+
 
     pub(crate) fn validate_cached_read(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()

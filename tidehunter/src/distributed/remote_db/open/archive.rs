@@ -104,7 +104,10 @@ pub(super) fn plan_archives(
         crate::parallelism::available(),
     )
     .map_err(|error| LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string()))?;
-    stats.archive_geometry = plans.first().map(|plan| plan.geometry);
+    #[cfg(test)]
+    {
+        stats.archive_geometry = plans.first().map(|plan| plan.geometry);
+    }
     let controller_end = plans.first().map_or(u64::MAX, |plan| {
         plan.writer_subsystems
             .saturating_mul(FILES_PER_SUBSYSTEM)

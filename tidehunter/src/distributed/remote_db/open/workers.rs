@@ -111,25 +111,18 @@ pub(super) fn start_reads(
     prepared: transports::ReadSetup,
     share_archive: impl Fn(usize, &mut Client),
     nvme_tcp: bool,
-    metrics: &LiveNvmeMetrics,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
-    stats: &mut RecoveryStats,
 ) -> Result<ReadService, LocalDbError> {
-    let connection_started = Instant::now();
-    let mut prepared = prepared.finish()?;
-    stats.read_lane_wait_ns = elapsed(connection_started);
-    stats.read_lane_setup_ns = prepared.elapsed_ns;
-    stats.controller_connect_ns = metrics.controller_connect_ns();
+    let mut clients = prepared.finish()?;
     // After the connects of this open: the first one loads `nvme_tcp`.
     if nvme_tcp
         && let Some(warning) = bound_nvme_tcp_warning(std::fs::read_to_string(NVME_TCP_WQ_UNBOUND))
     {
         eprintln!("{warning}");
     }
-    stats.created_connections += prepared.clients.len() as u64;
     let lanes_per_owner = RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
-    for (index, client) in prepared.clients.iter_mut().enumerate() {
+    for (index, client) in clients.iter_mut().enumerate() {
         share_archive(index / lanes_per_owner, client);
     }
-    ReadService::from_clients(config, epoch, prepared.clients, stats, first_failure)
+    ReadService::from_clients(config, epoch, clients, first_failure)
 }

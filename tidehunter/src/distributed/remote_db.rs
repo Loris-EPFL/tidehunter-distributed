@@ -91,7 +91,10 @@ pub(crate) use relocation::RelocationReport;
 pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
 pub use coordinator_io::{CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot};
-pub use durable_cut::{DurableCutStats, RecoveredCut, RecoveryReason};
+pub use durable_cut::DurableCutStats;
+#[cfg(test)]
+use durable_cut::RecoveredCut;
+use durable_cut::RecoveryReason;
 mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
