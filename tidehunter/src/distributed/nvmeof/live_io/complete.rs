@@ -283,7 +283,9 @@ impl LiveIo {
         // not the data. Writes keep the late rule because an acknowledgement
         // time is part of their contract.
         let read_complete = !req.write && req.error.is_none() && req.cancelled_at.is_none();
-        let timed_out = !read_complete && clock() >= req.deadline;
+        // One reading: the instant judged is the instant reported.
+        let completed_at = clock();
+        let timed_out = !read_complete && completed_at >= req.deadline;
         if timed_out {
             self.stats.timeouts += 1;
         }
@@ -309,7 +311,7 @@ impl LiveIo {
         };
         let completion = LiveCompletion {
             id,
-            completed_at: clock(),
+            completed_at,
             result,
             errno,
             failed_fd,
