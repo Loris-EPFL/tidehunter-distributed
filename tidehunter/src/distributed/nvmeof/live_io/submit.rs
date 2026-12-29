@@ -11,25 +11,7 @@ impl LiveIo {
         deadline: Instant,
         now: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, now, false)
-    }
-
-    pub(super) fn submit_planned(
-        &mut self,
-        id: u64,
-        plan: ReadPlan,
-        deadline: Instant,
-        now: Instant,
-        submit_now: bool,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let outcome = self.submit(id, plan.reads, None, deadline, now)?;
-        if submit_now && outcome == LiveSubmitOutcome::Submitted {
-            // Start the I/O now: a lane keeps several requests in flight and
-            // must not wait for its next progress call to submit. A deferred
-            // caller leaves the SQE for its waiting enter instead.
-            let _ = self.flush_submissions();
-        }
-        Ok(outcome)
+        self.submit(id, plan.reads, None, deadline, now)
     }
 
     /// Re-admits blocks that dropped member slices returned. Lent blocks left

@@ -25,7 +25,11 @@ impl LiveIo {
         deadline: Instant,
         defer: bool,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), !defer)
+        if defer {
+            self.submit_planned_direct(id, plan, deadline, Instant::now())
+        } else {
+            self.submit_planned_reads(id, plan, deadline)
+        }
     }
 
     /// Bytes currently held by idle blocks in this ring's cache.
@@ -135,7 +139,12 @@ impl LiveIo {
         plan: ReadPlan,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), true)
+        let outcome = self.submit_planned_direct(id, plan, deadline, Instant::now())?;
+        if outcome == LiveSubmitOutcome::Submitted {
+            // Start the I/O now, without waiting for the next progress call.
+            let _ = self.flush_submissions();
+        }
+        Ok(outcome)
     }
 
     /// Plan and submit one read against this queue's own namespace.
@@ -283,6 +292,6 @@ impl LiveIo {
         plan: ReadPlan,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), false)
+        self.submit_planned_direct(id, plan, deadline, Instant::now())
     }
 }
