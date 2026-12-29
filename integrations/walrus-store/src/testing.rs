@@ -16,7 +16,7 @@ use tidehunter::distributed::tcp::{
 };
 use tidehunter::metrics::Metrics;
 
-use crate::{Error, RemoteDatabaseConfig, Result, other_error};
+use crate::{Error, RemoteDatabaseConfig, Result, StoreConfig, other_error};
 
 const MIB: usize = 1024 * 1024;
 /// Above the largest Walrus sliver with 1,000 shards, 43.7 MB.
@@ -53,6 +53,12 @@ impl LocalCluster {
     /// Start `owners` storage servers below `dir`. Close the store that used a
     /// previous cluster first; `owners` must not change for one `dir`.
     pub fn start(dir: &Path, owners: u16) -> Result<Self> {
+        Self::start_sized(dir, owners, MAX_BATCH_BYTES)
+    }
+
+    /// [`Self::start`] with batches, and so values, of at most `max_batch_bytes`.
+    /// A server's log files are two to four times that.
+    pub fn start_sized(dir: &Path, owners: u16, max_batch_bytes: usize) -> Result<Self> {
         if !(1..=MAX_OWNERS).contains(&owners) {
             return Err(error("1 to 16 owners"));
         }
@@ -73,7 +79,10 @@ impl LocalCluster {
                 }
             }
         }
-        let config = failed.map_or_else(|| Self::coordinator_config(owners, endpoints), Err);
+        let config = failed.map_or_else(
+            || Self::coordinator_config(owners, endpoints, max_batch_bytes),
+            Err,
+        );
         match config {
             Ok(config) => Ok(Self {
                 stop,
@@ -141,16 +150,18 @@ impl LocalCluster {
     fn coordinator_config(
         owners: u16,
         endpoints: Vec<serde_json::Value>,
+        max_batch_bytes: usize,
     ) -> Result<RemoteDatabaseConfig> {
-        let group = MAX_BATCH_BYTES + 4096;
+        let group = max_batch_bytes + 4096;
         let frame = (group + 8).next_multiple_of(4096);
+        let fragment = frame.next_power_of_two();
         let config: RemoteDatabaseConfig = serde_json::from_value(json!({
             "storage": {
                 "partitions": (0..owners).collect::<Vec<_>>(),
-                "batch_limits": {"max_operations": 4096, "max_encoded_bytes": MAX_BATCH_BYTES},
+                "batch_limits": {"max_operations": 4096, "max_encoded_bytes": max_batch_bytes},
                 "group_limits": {"max_batches": 32, "max_encoded_bytes": group},
-                "fragment_bytes": 64 * MIB,
-                "wal_file_bytes": 128 * MIB,
+                "fragment_bytes": fragment,
+                "wal_file_bytes": 2 * fragment,
                 "max_batches_per_partition": 4096,
                 "max_reference_metadata_bytes": 16 * MIB,
             },
@@ -176,9 +187,9 @@ impl LocalCluster {
         Ok(config)
     }
 
-    /// The coordinator configuration that reaches these servers.
-    pub fn config(&self) -> RemoteDatabaseConfig {
-        self.config.clone()
+    /// The configuration of a store on these servers.
+    pub fn config(&self) -> StoreConfig {
+        self.config.clone().into()
     }
 }
 

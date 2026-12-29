@@ -13,17 +13,49 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tidehunter::db::{DbError, DbResult};
 pub use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 pub use tidehunter::minibytes::Bytes;
 
+use crate::reclaim::Reclaim;
+
+mod reclaim;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 #[cfg(test)]
 mod tests;
+
+/// What a node needs to open its store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConfig {
+    /// The storage servers and the engine's settings. Its
+    /// `index.relocation_max_reclaim_pct` is the share of each server's log that
+    /// one relocation pass frees at most (default 5).
+    pub database: RemoteDatabaseConfig,
+    /// How often the store asks for a relocation pass while deleted values may
+    /// still take space; 0 never.
+    #[serde(default = "default_relocation_interval_secs")]
+    pub relocation_interval_secs: u64,
+}
+
+fn default_relocation_interval_secs() -> u64 {
+    60
+}
+
+impl From<RemoteDatabaseConfig> for StoreConfig {
+    fn from(database: RemoteDatabaseConfig) -> Self {
+        Self {
+            database,
+            relocation_interval_secs: default_relocation_interval_secs(),
+        }
+    }
+}
 
 /// Walrus blob identifier: a hash, so keys spread evenly.
 pub type BlobId = [u8; 32];
@@ -73,6 +105,8 @@ pub struct SliverKey {
 const PRIMARY: &str = "primary_slivers";
 const SECONDARY: &str = "secondary_slivers";
 const METADATA: &str = "metadata";
+/// Records that let a relocation pass work on a quiet node; see `reclaim`.
+const TICKS: &str = "reclaim_ticks";
 
 /// `shard (big endian) || blob id`. The shard comes first, so that one shard
 /// is a contiguous key range that can be dropped as whole cells.
@@ -114,6 +148,7 @@ fn key_shape() -> KeyShape {
         );
     }
     shape.add_key_space(METADATA, 32, MUTEXES, KeyType::uniform(1));
+    shape.add_key_space(TICKS, reclaim::TICK_KEY.len(), 1, KeyType::uniform(1));
     shape.build()
 }
 
@@ -124,6 +159,8 @@ fn other_error(message: String) -> Error {
 /// Sliver and metadata tables of one storage node. One process holds it: the
 /// database has one coordinator.
 pub struct Store {
+    /// Before `db`, so that its thread ends before the database closes.
+    reclaim: Reclaim,
     db: Arc<sui::Db>,
     primary: KeySpace,
     secondary: KeySpace,
@@ -135,14 +172,14 @@ pub struct Store {
 impl Store {
     /// Open the database whose coordinator directory is `path` against the
     /// storage servers of `config`.
-    pub fn open(path: &Path, config: RemoteDatabaseConfig) -> Result<Self> {
+    pub fn open(path: &Path, config: StoreConfig) -> Result<Self> {
         Self::open_with(path, config, sui::Db::open_remote)
     }
 
     /// [`Self::open`] against [`testing::LocalCluster`]: ordinary files instead
     /// of NVMe-oF targets.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn open_local_fixture(path: &Path, config: RemoteDatabaseConfig) -> Result<Self> {
+    pub fn open_local_fixture(path: &Path, config: StoreConfig) -> Result<Self> {
         Self::open_with(path, config, |path, shape, config| {
             sui::Db::open_remote_with_local_live_fixture(path, shape, config, true)
         })
@@ -150,12 +187,17 @@ impl Store {
 
     fn open_with(
         path: &Path,
-        config: RemoteDatabaseConfig,
+        config: StoreConfig,
         open: impl FnOnce(&Path, KeyShape, RemoteDatabaseConfig) -> DbResult<Arc<sui::Db>>,
     ) -> Result<Self> {
-        let max_batch_bytes = config.storage.batch_limits.max_encoded_bytes;
-        let max_batch_operations = config.storage.batch_limits.max_operations as usize;
-        let db = open(path, key_shape(), config)?;
+        let StoreConfig {
+            database,
+            relocation_interval_secs,
+        } = config;
+        let max_batch_bytes = database.storage.batch_limits.max_encoded_bytes;
+        let max_batch_operations = database.storage.batch_limits.max_operations as usize;
+        let reclaim_percent = database.index.relocation_max_reclaim_pct;
+        let db = open(path, key_shape(), database)?;
         let keyspace = |name: &str| {
             db.try_ks(name).ok_or_else(|| {
                 other_error(format!("walrus store: the database has no keyspace {name}"))
@@ -166,7 +208,14 @@ impl Store {
             keyspace(SECONDARY)?,
             keyspace(METADATA)?,
         );
+        let reclaim = Reclaim::start(
+            &db,
+            keyspace(TICKS)?,
+            Duration::from_secs(relocation_interval_secs),
+            reclaim_percent,
+        )?;
         Ok(Self {
+            reclaim,
             db,
             primary,
             secondary,
@@ -178,6 +227,7 @@ impl Store {
 
     /// Stop the database's threads and release the coordinator directory.
     pub fn close(self) -> Result<()> {
+        drop(self.reclaim);
         Ok(self.db.wait_for_background_threads_to_finish()?)
     }
 
@@ -281,7 +331,9 @@ impl Store {
     }
 
     pub fn delete_metadata(&self, blob_id: &BlobId) -> Result<()> {
-        Ok(self.db.remove(self.metadata, blob_id.to_vec())?)
+        self.db.remove(self.metadata, blob_id.to_vec())?;
+        self.reclaim.deleted();
+        Ok(())
     }
 
     /// Delete both slivers of a blob in one shard.
@@ -290,7 +342,9 @@ impl Store {
         let mut batch = self.db.write_batch();
         batch.delete(self.primary, key.to_vec());
         batch.delete(self.secondary, key.to_vec());
-        Ok(batch.commit()?)
+        batch.commit()?;
+        self.reclaim.deleted();
+        Ok(())
     }
 
     /// Delete the metadata of one blob and its sliver pairs in `shards`, as one
@@ -309,7 +363,9 @@ impl Store {
             batch.delete(self.secondary, key.to_vec());
             operations += 2;
         }
-        Ok(batch.commit()?)
+        batch.commit()?;
+        self.reclaim.deleted();
+        Ok(())
     }
 
     /// Delete every sliver of a shard, durable when this returns. The caller
@@ -319,14 +375,18 @@ impl Store {
         for table in [self.primary, self.secondary] {
             self.db.drop_cells_in_range(table, &first, &last)?;
         }
-        Ok(self.db.flush()?)
+        self.db.flush()?;
+        self.reclaim.deleted();
+        Ok(())
     }
 
     /// Delete all metadata.
     pub fn clear_metadata(&self) -> Result<()> {
         self.db
             .drop_cells_in_range(self.metadata, &[0; 32], &[u8::MAX; 32])?;
-        Ok(self.db.flush()?)
+        self.db.flush()?;
+        self.reclaim.deleted();
+        Ok(())
     }
 
     /// Number of slivers of one shard and axis. It scans the shard.

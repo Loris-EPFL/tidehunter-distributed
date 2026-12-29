@@ -1,4 +1,6 @@
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::testing::LocalCluster;
 use crate::{Axis, BlobId, SliverKey, Store};
@@ -143,6 +145,122 @@ fn the_largest_sliver_and_a_split_bulk_write_survive_a_restart() {
     for key in keys(1) {
         assert_sliver(&store, key, PART);
     }
+    store.close().expect("close");
+    drop(cluster);
+}
+
+/// Bytes allocated on disk below the storage servers' directories.
+fn server_bytes(dir: &Path) -> u64 {
+    fn allocated(path: &Path) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            // Deleted between the listing and here.
+            return 0;
+        };
+        let below = if meta.is_dir() {
+            std::fs::read_dir(path)
+                .expect("read a server directory")
+                .map(|entry| allocated(&entry.expect("directory entry").path()))
+                .sum()
+        } else {
+            0
+        };
+        meta.blocks() * 512 + below
+    }
+    (0..OWNERS)
+        .map(|owner| allocated(&dir.join(format!("cluster/owner-p{owner}"))))
+        .sum()
+}
+
+/// Expired blobs are deleted on a nearly quiet node: the servers give back at
+/// least half of their bytes, and every remaining value stays, byte for byte.
+#[test]
+fn deleted_blobs_give_their_space_back() {
+    const LEN: usize = 64 * 1024;
+    const BLOBS: u8 = 200;
+    let dir = temp();
+    // Batches of 1 MiB, so log files of 4 MiB: many whole files die.
+    let start = || {
+        let cluster = LocalCluster::start_sized(&dir.path().join("cluster"), OWNERS, 1024 * 1024)
+            .expect("cluster");
+        let mut config = cluster.config();
+        config.relocation_interval_secs = 1;
+        config.database.index.relocation_max_reclaim_pct = 50;
+        let store = Store::open_local_fixture(&dir.path().join("coordinator"), config)
+            .expect("open the store");
+        (cluster, store)
+    };
+    let (cluster, store) = start();
+    store
+        .put_slivers(keys(BLOBS).map(|key| (key, value(key, LEN))))
+        .expect("bulk put");
+    for index in 0..BLOBS {
+        store
+            .put_metadata(&blob(index), vec![index; 1000])
+            .expect("metadata");
+    }
+    let full = server_bytes(dir.path());
+    let expired = |index: u8| !index.is_multiple_of(4);
+    for index in (0..BLOBS).filter(|&index| expired(index)) {
+        store.delete_blob(&blob(index), &SHARDS).expect("delete");
+    }
+
+    // A node that is quiet except for an upload now and then, to another shard.
+    let upload = |index: u32| {
+        let mut blob_id = [0xEE; 32];
+        blob_id[..4].copy_from_slice(&index.to_be_bytes());
+        SliverKey {
+            shard: 5,
+            axis: Axis::Primary,
+            blob_id,
+        }
+    };
+    let deleted = (0..BLOBS).filter(|&index| expired(index)).count() * 2 * SHARDS.len() * LEN;
+    // Not a share of the whole: it includes the files allocated ahead.
+    let target = full - deleted as u64 / 2;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut uploads = 0;
+    let mut now = full;
+    while now > target && Instant::now() < deadline {
+        store
+            .put_sliver(upload(uploads), value(upload(uploads), 4096))
+            .expect("upload");
+        uploads += 1;
+        std::thread::sleep(Duration::from_millis(500));
+        now = server_bytes(dir.path());
+    }
+    println!("server bytes {full} -> {now} after {uploads} uploads, deleted {deleted}");
+    assert!(
+        now <= target,
+        "server bytes {full} -> {now}, deleted {deleted}"
+    );
+
+    let check = |store: &Store| {
+        for key in keys(BLOBS) {
+            if expired(key.blob_id[31]) {
+                assert!(!store.contains_sliver(key).expect("contains"), "{key:?}");
+            } else {
+                assert_sliver(store, key, LEN);
+            }
+        }
+        for index in 0..BLOBS {
+            let found = store.metadata(&blob(index)).expect("metadata");
+            match found {
+                None => assert!(expired(index), "metadata {index} is lost"),
+                Some(found) => {
+                    assert!(!expired(index), "metadata {index} came back");
+                    assert_eq!(found[..], [index; 1000]);
+                }
+            }
+        }
+        for index in 0..uploads {
+            assert_sliver(store, upload(index), 4096);
+        }
+    };
+    check(&store);
+    store.close().expect("close");
+    drop(cluster);
+    let (cluster, store) = start();
+    check(&store);
     store.close().expect("close");
     drop(cluster);
 }

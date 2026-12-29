@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 tidehunter = { path = "../../tidehunter", features = ["experimental-distributed"] }
+serde = { version = "1.0.208", features = ["derive"] }
 serde_json = { version = "1.0.140", optional = true }
 
 [features]
