@@ -250,15 +250,6 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// SeqCst after its `Published` transition, so it never decreases when a
     /// pass crosses the batches.
     published_seq: CacheLine<AtomicU64>,
-    /// The `published_seq` value the tracker read
-    /// just before its last pass started. The linger park wakes only while
-    /// `published_seq` differs from this. A monotonic counter cannot absorb a
-    /// publish that lands mid-pass the way a backlog snapshot can, and a hole
-    /// no pass can cross stops the spinning once a pass re-baselines this to
-    /// the current value. Written by the tracker thread before each pass;
-    /// SeqCst pairs with the harvesters' increments (Rustonomicon,
-    /// happens-before).
-    seq_at_pass_start: CacheLine<AtomicU64>,
     /// The number of cold consumers currently
     /// waiting on publication state (published floor, settled charges,
     /// durable cut, checkpoint capture, shutdown drain). A harvester that

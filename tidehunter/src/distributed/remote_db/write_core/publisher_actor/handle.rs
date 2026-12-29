@@ -55,7 +55,6 @@ impl PublisherHandle {
             park_state: CacheLine(AtomicUsize::new(PARK_STATE_LINGERING)),
             linger: Duration::from_micros(config.tracker_linger_us),
             published_seq: CacheLine(AtomicU64::new(0)),
-            seq_at_pass_start: CacheLine(AtomicU64::new(0)),
             cold_waiters: AtomicUsize::new(0),
             control_wake: control.clone(),
         });
@@ -173,6 +172,8 @@ impl PublisherHandle {
     /// Drains, publishes the residue, fails the floor and joins. Idempotent;
     /// the only path that stops the thread.
     pub(in crate::distributed::remote_db) fn stop_and_join(&self) {
+        // Only one caller stops the thread. Nothing pairs with this swap, so it
+        // needs no more than the one winner; the path is cold.
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
