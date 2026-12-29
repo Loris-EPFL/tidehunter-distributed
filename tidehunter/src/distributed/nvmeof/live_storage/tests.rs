@@ -1,5 +1,23 @@
 //! Parsing of archive shard names: production only builds them, tests check them.
-use super::archive_shard_nqn;
+use super::*;
+
+mod archive_names;
+mod export_names;
+
+impl LiveReadPin {
+    /// A pin built without a record lease.
+    pub(crate) fn new(
+        segment: LiveWalSegment,
+        file_pin: Arc<std::sync::atomic::AtomicUsize>,
+        log_pins: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            segment,
+            file_pin,
+            log_pins,
+        }
+    }
+}
 
 /// Parse the archive epoch from an archive shard NQN of `database` and
 /// `partition`, or `None` when the NQN is not an archive shard of that scope.

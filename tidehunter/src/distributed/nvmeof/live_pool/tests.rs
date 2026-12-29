@@ -1,3 +1,5 @@
+mod access;
+
 use super::super::NvmeofTransport;
 use super::*;
 use crate::distributed::nvmeof::live_connect::RegistryMode;
@@ -373,10 +375,8 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
         instance: 0,
         resolver: local_resolver(dir.path()),
         namespaces: Mutex::new(HashMap::new()),
-        local_fixture: false,
-        local_targets: None,
-        #[cfg(test)]
-        controller_lost_override: std::sync::atomic::AtomicU8::new(0),
+        fixture: Default::default(),
+        hooks: Default::default(),
     });
     assert!(idle(&lease));
     let external = lease.clone();
@@ -417,10 +417,8 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
         instance: 0,
         resolver: local_resolver(dir),
         namespaces: Mutex::new(HashMap::new()),
-        local_fixture: false,
-        local_targets: None,
-        #[cfg(test)]
-        controller_lost_override: std::sync::atomic::AtomicU8::new(0),
+        fixture: Default::default(),
+        hooks: Default::default(),
     });
     let mut identity = Identity {
         target: target.clone(),
@@ -1435,8 +1433,7 @@ fn ambiguous_connect_rejection_keeps_the_intent_until_the_next_connect() {
         ),
         "an ambiguous rejection quarantines the entry"
     );
-    pool.inject_connect_rejected
-        .store(1, std::sync::atomic::Ordering::Relaxed);
+    pool.fail_next_connect_rejected_for_test();
     let error = match pool.acquire_shared(
         &target,
         HOST,
@@ -1864,10 +1861,8 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
             instance: 0,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
-            local_fixture: false,
-            local_targets: None,
-            #[cfg(test)]
-            controller_lost_override: std::sync::atomic::AtomicU8::new(0),
+            fixture: Default::default(),
+            hooks: Default::default(),
         });
         let mut identity = Identity {
             target: target.clone(),

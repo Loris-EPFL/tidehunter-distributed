@@ -28,8 +28,7 @@ impl LiveTargetManager {
             fixture,
             expected,
             false,
-            #[cfg(test)]
-            None,
+            hooks::Hooks::default(),
         )?;
         manager.shutdown()?;
         if !manager.exports.is_empty() || !manager.pins.is_empty() {

@@ -3440,7 +3440,7 @@ pub(super) mod live_fencing {
             drop(log);
             fence(&node, 2).unwrap();
             assert_eq!(
-                node.with_live_target(|target| target.drains),
+                node.with_live_target(|target| target.hooks.drains),
                 2,
                 "lapsed={lapsed}"
             );

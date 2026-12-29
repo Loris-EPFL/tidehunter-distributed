@@ -15,6 +15,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg_attr(test, path = "live_pool/tests/hooks.rs")]
+mod hooks;
+#[cfg_attr(
+    any(test, feature = "test-utils"),
+    path = "live_pool/local_fixture_enabled.rs"
+)]
+mod local_fixture;
 mod rdma;
 pub(crate) use rdma::{
     ControllerResourceBudget, controller_resources, local_address_to, probe_rdma_budget,
@@ -163,16 +170,8 @@ pub struct LiveControllerLease {
     // Cold-path lock only, never held while a member is resolved or opened.
     // In-flight reads hold an Arc and never take this lock.
     namespaces: Mutex<LeaseNamespaces>,
-    #[cfg(any(test, feature = "test-utils"))]
-    local_fixture: bool,
-    /// Shared fixture namespace paths, so a lazily attached sibling file of a
-    /// local subsystem can resolve its own namespace without a kernel target.
-    #[cfg(any(test, feature = "test-utils"))]
-    local_targets: Option<Arc<Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>>>,
-    /// Test override of the liveness probe: 0 uses the real probe, 1 reports
-    /// lost, 2 reports live. A local-file fixture has no kernel controller.
-    #[cfg(test)]
-    controller_lost_override: std::sync::atomic::AtomicU8,
+    fixture: local_fixture::LeaseFixture,
+    hooks: hooks::LeaseHooks,
 }
 impl LiveControllerLease {
     /// The namespace this controller was connected and verified with. Under a
@@ -199,28 +198,13 @@ impl LiveControllerLease {
     /// connected with ([`Self::binding`]), and the controller goes on serving
     /// the others.
     pub(crate) fn controller_lost(&self) -> bool {
-        #[cfg(test)]
-        match self
-            .controller_lost_override
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            1 => return true,
-            2 => return false,
-            _ => {}
+        if let Some(lost) = self.hooks.lost_override() {
+            return lost;
         }
-        #[cfg(any(test, feature = "test-utils"))]
-        if self.local_fixture {
+        if self.fixture.is_local() {
             return false;
         }
         self.resolver.lost()
-    }
-    /// Test only: drive the liveness probe without a kernel controller.
-    #[cfg(test)]
-    pub(crate) fn force_controller_lost(&self, lost: bool) {
-        self.controller_lost_override.store(
-            if lost { 1 } else { 2 },
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
 
     /// Forget a cached member handle after a read on it failed: the next
@@ -245,42 +229,8 @@ impl LiveControllerLease {
         if let Some((namespace, binding)) = self.open_namespaces()?.get(&key) {
             return Ok((namespace.clone(), binding.clone()));
         }
-        // The ordinary-file fixture has no kernel controller to resolve a
-        // member on; the connect path named the member's file directly.
-        #[cfg(any(test, feature = "test-utils"))]
-        if self.local_fixture {
-            if Instant::now() >= deadline {
-                return Err(timeout());
-            }
-            let path = if nsid == self.binding.nsid {
-                Some(self.binding.namespace_path.clone())
-            } else {
-                self.local_targets.as_ref().and_then(|targets| {
-                    targets
-                        .lock()
-                        .ok()
-                        .and_then(|targets| targets.get(&(self.binding.nqn.clone(), nsid)).cloned())
-                })
-            };
-            let Some(path) = path else {
-                return Err(invalid("local fixture namespace is not registered"));
-            };
-            let mut namespace = LiveNamespace::open_local_file(
-                &path,
-                self.binding.bytes,
-                self.binding.block_size,
-                access,
-            )?;
-            namespace.controller_lease = Some(self.pin.clone());
-            let namespace = Arc::new(namespace);
-            let binding = LiveNamespaceBinding {
-                namespace_path: path.to_path_buf(),
-                nsid,
-                uuid,
-                access,
-                ..self.binding.clone()
-            };
-            return self.keep_namespace(key, namespace, binding);
+        if let Some(opened) = self.open_fixture_namespace(nsid, uuid, access, deadline)? {
+            return Ok(opened);
         }
         let binding = self
             .resolver
@@ -327,9 +277,6 @@ pub struct LivePoolTimings {
 /// NQN across up to 1024 files, and the kernel groups every controller of a
 /// subsystem under one `nvme-subsysN`. Namespaces resolve through that lease.
 type PoolKey = String;
-/// Fixture-only export path by subsystem NQN and namespace.
-#[cfg(any(test, feature = "test-utils"))]
-type LocalTargetKey = (String, u32);
 
 fn idle(lease: &Arc<LiveControllerLease>) -> bool {
     // A setup caller holds an external lease while resolving a namespace.
@@ -344,37 +291,6 @@ fn idle(lease: &Arc<LiveControllerLease>) -> bool {
         .values()
         .all(|(namespace, _)| Arc::strong_count(namespace) == 1)
         && Arc::strong_count(&lease.pin) == namespaces.len() + 1
-}
-/// Local-file fixture member of a shared lease, keyed like `namespace`.
-#[cfg(any(test, feature = "test-utils"))]
-fn cache_local_member(
-    lease: &LiveControllerLease,
-    target: &LiveConnectTarget,
-    access: LiveNamespaceAccess,
-    path: &std::path::Path,
-) -> io::Result<()> {
-    let mut namespace =
-        LiveNamespace::open_local_file(path, target.bytes, target.block_size, access)?;
-    namespace.controller_lease = Some(lease.pin.clone());
-    let binding = LiveNamespaceBinding {
-        namespace_path: path.to_owned(),
-        transport: target.transport,
-        nqn: target.nqn.clone(),
-        uuid: target.uuid,
-        nsid: target.nsid,
-        bytes: target.bytes,
-        block_size: target.block_size,
-        access,
-    };
-    lease
-        .namespaces
-        .lock()
-        .map_err(|_| invalid("namespace map poisoned"))?
-        .insert(
-            (target.nsid, access == LiveNamespaceAccess::ReadWrite),
-            (Arc::new(namespace), binding),
-        );
-    Ok(())
 }
 /// Why a connect outcome remains quarantined. The next connect clears a
 /// completed one, and one whose durable intent can be read again; an outcome
@@ -445,10 +361,7 @@ struct State {
     // One cold metadata connection per configured owner, independent of entry
     // count. Entry creation/eviction never borrows a caller's Client lock.
     closing: bool,
-    /// Park events on a `Pending` or `Closing` entry (a re-park counts again). Test
-    /// barrier only, see `LiveControllerPool::wait_parked_waiters`.
-    #[cfg(test)]
-    parked_waiters: u64,
+    hooks: hooks::StateHooks,
 }
 pub struct LiveControllerPool {
     registry: LiveConnectionRegistry,
@@ -466,119 +379,10 @@ pub struct LiveControllerPool {
     adopt_budget: Mutex<Option<Option<ControllerResourceBudget>>>,
     state: Mutex<State>,
     changed: Condvar,
-    #[cfg(any(test, feature = "test-utils"))]
-    local_targets: Arc<Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>>,
-    /// Test only: the next connects report a controller the kernel stopped,
-    /// exactly as a first-connect verify does. A count keeps a retry budget
-    /// observable: the pool must consume exactly one per lost connect.
-    #[cfg(test)]
-    fail_next_connect_lost: std::sync::atomic::AtomicU32,
-    /// Test only: every connect attempt, lost or not. A retry-budget test
-    /// reads it to prove the number of page attempts, independent of how many
-    /// fixture losses were armed.
-    #[cfg(test)]
-    connect_attempts: std::sync::atomic::AtomicU32,
-    /// Test only: the next connect returns a definitive target rejection
-    /// (`ConnectionReset`) before any fixture or kernel connect runs.
-    #[cfg(test)]
-    inject_connect_rejected: std::sync::atomic::AtomicU32,
+    fixture: local_fixture::LocalFixture,
+    hooks: hooks::PoolHooks,
 }
 impl LiveControllerPool {
-    /// Local-file pool fixture. It does not create or qualify a kernel controller.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn cache_local_shared_namespace(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        path: &std::path::Path,
-    ) -> io::Result<()> {
-        let existing = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| invalid("controller pool poisoned"))?;
-            match state.entries.get(&target.nqn) {
-                Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
-                _ => None,
-            }
-        };
-        if let Some(lease) = existing {
-            return cache_local_member(&lease, target, LiveNamespaceAccess::ReadShared, path);
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| invalid("fixture path has no parent"))?;
-        let controller = LiveController::deleted_for_test(&self.registry, parent, target)?;
-        let lease = Arc::new(LiveControllerLease {
-            binding: LiveNamespaceBinding {
-                namespace_path: path.to_owned(),
-                transport: target.transport,
-                nqn: target.nqn.clone(),
-                uuid: target.uuid,
-                nsid: target.nsid,
-                bytes: target.bytes,
-                block_size: target.block_size,
-                access: LiveNamespaceAccess::ReadShared,
-            },
-            pin: Arc::new(()),
-            instance: 0,
-            resolver: controller.resolver(),
-            namespaces: Mutex::new(HashMap::new()),
-            local_fixture: true,
-            local_targets: Some(Arc::clone(&self.local_targets)),
-            #[cfg(test)]
-            controller_lost_override: std::sync::atomic::AtomicU8::new(0),
-        });
-        cache_local_member(&lease, target, LiveNamespaceAccess::ReadShared, path)?;
-        let mut identity = Identity {
-            target: target.clone(),
-            host_nqn: host_nqn.to_owned(),
-            host_id,
-            access: LiveNamespaceAccess::ReadWrite,
-            serving: true,
-            file: None,
-        };
-        identity.target.nsid = 0;
-        identity.target.uuid = [0; 16];
-        self.state
-            .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?
-            .entries
-            .insert(
-                target.nqn.clone(),
-                Entry::Ready {
-                    identity,
-                    lease,
-                    controller,
-                    usable: true,
-                    last_used: 0,
-                },
-            );
-        Ok(())
-    }
-
-    /// Local-file fixture: one more member of an already cached shared lease.
-    #[cfg(test)]
-    pub(crate) fn cache_local_member_for_test(
-        &self,
-        target: &LiveConnectTarget,
-        access: LiveNamespaceAccess,
-        path: &std::path::Path,
-    ) -> io::Result<()> {
-        let lease = match self
-            .state
-            .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?
-            .entries
-            .get(&target.nqn)
-        {
-            Some(Entry::Ready { lease, .. }) => lease.clone(),
-            _ => return Err(invalid("fixture controller absent")),
-        };
-        cache_local_member(&lease, target, access, path)
-    }
-
     pub(crate) fn raise_capacity(&self, controllers: usize) {
         // Relaxed: raised during open, before the threads that read it start.
         self.capacity.fetch_max(controllers, Ordering::Relaxed);
@@ -605,18 +409,11 @@ impl LiveControllerPool {
                 entries: HashMap::new(),
                 clock: 0,
                 closing: false,
-                #[cfg(test)]
-                parked_waiters: 0,
+                hooks: Default::default(),
             }),
             changed: Condvar::new(),
-            #[cfg(any(test, feature = "test-utils"))]
-            local_targets: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(test)]
-            fail_next_connect_lost: std::sync::atomic::AtomicU32::new(0),
-            #[cfg(test)]
-            connect_attempts: std::sync::atomic::AtomicU32::new(0),
-            #[cfg(test)]
-            inject_connect_rejected: std::sync::atomic::AtomicU32::new(0),
+            fixture: Default::default(),
+            hooks: Default::default(),
         })
     }
 
@@ -809,35 +606,6 @@ impl LiveControllerPool {
         result
     }
 
-    /// Test only: the next connect fails with the typed lost-controller error,
-    /// as a first connect that verifies a controller the kernel stopped does.
-    #[cfg(test)]
-    pub(crate) fn fail_next_connect_lost(&self) {
-        self.fail_next_connect_lost
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Test only: how many connects this pool attempted.
-    #[cfg(test)]
-    pub(crate) fn connect_attempts(&self) -> u32 {
-        self.connect_attempts
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Test only: arm one definitive target rejection on the next connect.
-    #[cfg(test)]
-    pub(crate) fn fail_next_connect_rejected_for_test(&self) {
-        self.fail_connects_rejected_for_test(1);
-    }
-
-    /// Test only: arm a definitive target rejection on each of the next
-    /// `count` connects; replaces what is still armed.
-    #[cfg(test)]
-    pub(crate) fn fail_connects_rejected_for_test(&self, count: u32) {
-        self.inject_connect_rejected
-            .store(count, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Retire every durable intent whose target NQN matches `predicate` and
     /// its matching controllers, regardless of ownership. The coordinator
     /// calls this at open before any new archive controller connects, so
@@ -885,61 +653,6 @@ impl LiveControllerPool {
         }
     }
 
-    /// The queue geometry the cached controller of `nqn` was connected with.
-    #[cfg(test)]
-    pub(crate) fn cached_geometry_for_test(
-        &self,
-        nqn: &str,
-    ) -> Option<crate::distributed::nvmeof::LiveQueueGeometry> {
-        match self.state.lock().ok()?.entries.get(nqn) {
-            Some(Entry::Ready { identity, .. }) => Some(identity.target.geometry),
-            _ => None,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn register_local_namespace(
-        &self,
-        nqn: &str,
-        nsid: u32,
-        path: std::path::PathBuf,
-    ) -> io::Result<()> {
-        self.local_targets
-            .lock()
-            .map_err(|_| invalid("local target map poisoned"))?
-            .insert((nqn.to_owned(), nsid), path);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn register_local_target(
-        &self,
-        target: &LiveConnectTarget,
-        access: LiveNamespaceAccess,
-        path: std::path::PathBuf,
-    ) -> io::Result<()> {
-        // A poisoned map holds only fixture paths; recover it rather than panic.
-        self.local_targets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((target.nqn.clone(), target.nsid), path.clone());
-        // A subsystem lease already serving another file resolves this member
-        // through its own map, not the kernel.
-        let lease = self
-            .state
-            .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?
-            .entries
-            .get(&target.nqn)
-            .and_then(|entry| match entry {
-                Entry::Ready { lease, .. } => Some(lease.clone()),
-                _ => None,
-            });
-        match lease {
-            Some(lease) => cache_local_member(&lease, target, access, &path),
-            None => Ok(()),
-        }
-    }
 
     #[allow(clippy::too_many_arguments)]
     fn connect(
@@ -951,58 +664,11 @@ impl LiveControllerPool {
         owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<(LiveController, LiveNamespaceBinding)> {
-        #[cfg(test)]
-        self.connect_attempts
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(test)]
-        if self
-            .inject_connect_rejected
-            .fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |armed| armed.checked_sub(1),
-            )
-            .is_ok()
-        {
-            return Err(super::live_connect::definitive_rejection_for_test());
+        if let Some(error) = self.hooks.before_connect() {
+            return Err(error);
         }
-        // Exactly one armed loss per connect: a retry budget must be able to
-        // spend several without swallowing the rest.
-        #[cfg(test)]
-        if self
-            .fail_next_connect_lost
-            .fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |armed| armed.checked_sub(1),
-            )
-            .is_ok()
-        {
-            return Err(crate::distributed::nvmeof::live_namespace::controller_lost_error());
-        }
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(path) = self
-            .local_targets
-            .lock()
-            .map_err(|_| invalid("local target map poisoned"))?
-            .get(&(target.nqn.clone(), target.nsid))
-        {
-            let parent = path
-                .parent()
-                .ok_or_else(|| invalid("local target has no parent"))?;
-            return Ok((
-                LiveController::deleted_for_test(&self.registry, parent, target)?,
-                LiveNamespaceBinding {
-                    namespace_path: path.clone(),
-                    transport: target.transport,
-                    nqn: target.nqn.clone(),
-                    uuid: target.uuid,
-                    nsid: target.nsid,
-                    bytes: target.bytes,
-                    block_size: target.block_size,
-                    access,
-                },
-            ));
+        if let Some(connected) = self.fixture.connect(&self.registry, target, access)? {
+            return Ok(connected);
         }
         self.registry.connect(
             target,
@@ -1011,48 +677,6 @@ impl LiveControllerPool {
             access,
             owner_incarnation,
             deadline,
-        )
-    }
-
-    /// Must run on a bounded setup worker, never the reactor. Existing in-flight
-    /// requests for this exact target wait for the one shared connection.
-    #[cfg(test)]
-    pub(crate) fn get_or_connect(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        access: LiveNamespaceAccess,
-        deadline: Instant,
-    ) -> io::Result<(Arc<LiveControllerLease>, LivePoolAcquisition)> {
-        self.acquire_inner(target, host_nqn, host_id, access, None, deadline, None)
-            .map(|(lease, acquisition, _)| (lease, acquisition))
-    }
-    /// `get_or_connect` that also reports the blocking connect and eviction
-    /// durations. The pool lock is held only for map operations: a controller
-    /// connect or delete never runs under it.
-    #[cfg(test)]
-    pub(crate) fn acquire(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        access: LiveNamespaceAccess,
-        owner_incarnation: Option<[u8; 16]>,
-        deadline: Instant,
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            owner_incarnation,
-            deadline,
-            None,
         )
     }
 
@@ -1261,11 +885,7 @@ impl LiveControllerPool {
                     let remaining = deadline
                         .checked_duration_since(Instant::now())
                         .ok_or_else(timeout)?;
-                    #[cfg(test)]
-                    {
-                        state.parked_waiters += 1;
-                        self.changed.notify_all();
-                    }
+                    state.hooks.parked(&self.changed);
                     let (next, wait) = self
                         .changed
                         .wait_timeout(state, remaining)
@@ -1402,16 +1022,8 @@ impl LiveControllerPool {
                     instance: controller.instance(),
                     resolver: controller.resolver(),
                     namespaces: Mutex::new(HashMap::new()),
-                    #[cfg(any(test, feature = "test-utils"))]
-                    local_fixture: self
-                        .local_targets
-                        .lock()
-                        .map_err(|_| invalid("local target map poisoned"))?
-                        .contains_key(&(target.nqn.clone(), target.nsid)),
-                    #[cfg(any(test, feature = "test-utils"))]
-                    local_targets: Some(Arc::clone(&self.local_targets)),
-                    #[cfg(test)]
-                    controller_lost_override: std::sync::atomic::AtomicU8::new(0),
+                    fixture: self.fixture.lease(target)?,
+                    hooks: Default::default(),
                 });
                 let last_used = state.clock;
                 state.entries.insert(
@@ -1528,115 +1140,6 @@ impl LiveControllerPool {
         }
         self.notify_changed();
         Ok((state, result))
-    }
-    #[cfg(test)]
-    pub(crate) fn entry_keys(&self) -> Vec<String> {
-        self.state
-            .lock()
-            .map(|state| state.entries.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    fn identity_for_test(
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-    ) -> Identity {
-        let mut identity = Identity {
-            target: target.clone(),
-            host_nqn: host_nqn.to_owned(),
-            host_id,
-            access: LiveNamespaceAccess::ReadWrite,
-            serving: false,
-            file: None,
-        };
-        identity.target.nsid = 0;
-        identity.target.uuid = [0; 16];
-        identity
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_pending_for_test(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-    ) {
-        let identity = Self::identity_for_test(target, host_nqn, host_id);
-        self.state
-            .lock()
-            .expect("pool lock")
-            .entries
-            .insert(identity.target.nqn.clone(), Entry::Pending(identity));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_quarantined_for_test(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-    ) {
-        let identity = Self::identity_for_test(target, host_nqn, host_id);
-        self.state.lock().expect("pool lock").entries.insert(
-            identity.target.nqn.clone(),
-            Entry::Quarantined {
-                cause: QuarantineCause::Completed,
-                late: None,
-                identity,
-            },
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_entries_for_test(&self) {
-        self.state.lock().expect("pool lock").entries.clear();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn hold_entry_lease(&self, key: &str) -> Option<Arc<LiveControllerLease>> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|state| match state.entries.get(key) {
-                Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
-                _ => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_closing(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.closing)
-            .unwrap_or(false)
-    }
-
-    /// Test barrier: block until `count` park events happened on a `Pending` or `Closing`
-    /// entry. The count rises under the pool lock right before a caller parks, so a test
-    /// that sees it knows a caller is parked. A caller that wakes and parks again counts
-    /// again, so a test with more than one waiter must not read the count as a number of
-    /// distinct callers. Panics with a message if `deadline` (a hang guard, never a
-    /// premise) passes first.
-    #[cfg(test)]
-    fn wait_parked_waiters(&self, count: u64, deadline: Instant) {
-        let mut state = self.state.lock().expect("pool lock");
-        while state.parked_waiters < count {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .unwrap_or_default();
-            assert!(
-                !remaining.is_zero(),
-                "parked waiters stayed below {count} (now {}) before the hang-guard deadline",
-                state.parked_waiters
-            );
-            state = self
-                .changed
-                .wait_timeout(state, remaining)
-                .expect("pool lock")
-                .0;
-        }
     }
     /// Disconnects every tracked controller, with `per_controller` for each.
     /// All accepted I/O must be drained, all namespace descriptors dropped and

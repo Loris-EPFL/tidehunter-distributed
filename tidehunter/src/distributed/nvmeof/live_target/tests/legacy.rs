@@ -24,7 +24,13 @@ fn legacy_journal_is_refused() {
         commissioning_port_id: 43,
         commissioning_service: 4421,
     };
-    let error = match LiveTargetManager::open_inner(config, configfs, true, None, None) {
+    let error = match LiveTargetManager::open_inner(
+        config,
+        configfs,
+        true,
+        None,
+        hooks::Hooks::default(),
+    ) {
         Ok(_) => panic!("a legacy target journal was accepted"),
         Err(error) => error,
     };

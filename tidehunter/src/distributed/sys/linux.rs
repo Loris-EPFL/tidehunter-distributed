@@ -7,6 +7,10 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "tests/ring.rs"]
+mod tests;
+
 /// Whether the kernel reports `IORING_FEAT_EXT_ARG`.
 ///
 /// This is a kernel property, not a ring option, so one probe serves every
@@ -235,20 +239,6 @@ impl Ring {
             wait_nr as usize,
             &types::SubmitArgs::new().timespec(&timespec),
         )
-    }
-
-    /// Enter once for the first `count` queued entries only, as a kernel that
-    /// takes part of a submission does.
-    #[cfg(test)]
-    pub(crate) fn submit_first(&mut self, count: u32) -> io::Result<usize> {
-        // SAFETY: the entries were queued by `push`, which published them and
-        // whose caller keeps their buffers and descriptors valid until
-        // completion; no argument pointer is passed.
-        unsafe {
-            self.ring
-                .submitter()
-                .enter::<libc::sigset_t>(count, 0, 0, None)
-        }
     }
 
     /// Submit queued entries.

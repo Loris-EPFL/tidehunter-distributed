@@ -33,14 +33,20 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[path = "live_target/reconcile.rs"]
+#[cfg_attr(
+    any(test, feature = "test-utils"),
+    path = "live_target/fixture_enabled.rs"
+)]
+mod fixture;
+#[cfg_attr(test, path = "live_target/tests/hooks.rs")]
+mod hooks;
 mod reconcile;
 use reconcile::configfs_entries;
 pub(crate) use reconcile::verify_live_epoch_sizes;
-#[path = "live_target/retirement.rs"]
 mod retirement;
-#[path = "live_target/teardown.rs"]
 mod teardown;
+#[cfg(test)]
+pub(crate) use hooks::{CommissioningDouble, ConfigfsHook};
 
 const CONFIGFS: &str = "/sys/kernel/config/nvmet";
 /// In-capsule limit of the RDMA port, the kernel's maximum. A write up to this
@@ -107,42 +113,13 @@ struct Export {
     readonly: bool,
 }
 
-/// Crash cut of one configfs mutation, for fixture tests. The hook runs before
-/// the mutation and an error is returned as if the process died there.
-#[cfg(test)]
-pub(crate) type ConfigfsHook = Box<dyn FnMut(usize) -> io::Result<()> + Send>;
-
-/// Test double for the commissioning controller: it stands in for the fabrics
-/// connect and the admin queue, so a fixture test drives the kernel
-/// write-protect sequence without root or a real target.
-#[cfg(test)]
-pub(crate) trait CommissioningDouble: Send {
-    /// The fabrics connect of the controller that fences the subsystem.
-    fn connect(
-        &mut self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        deadline: Instant,
-    ) -> io::Result<()>;
-    /// Write-protect one namespace through the controller's admin queue.
-    fn set_read_only_member(
-        &mut self,
-        nsid: u32,
-        uuid: [u8; 16],
-        deadline: Instant,
-    ) -> io::Result<()>;
-    /// Give the controller back.
-    fn disconnect(&mut self, deadline: Instant) -> io::Result<()>;
-}
-
 /// One owned controller that fences a subsystem: the kernel controller of the
 /// commissioning registry, or the test double that replaces it. One body
 /// drives both, so the order `connect`, per-namespace write protection,
 /// `disconnect` is the sequence under test.
 enum CommissioningController {
     Live(LiveController),
-    #[cfg(test)]
-    Double(Box<dyn CommissioningDouble>),
+    Double(hooks::Double),
 }
 
 impl CommissioningController {
@@ -154,7 +131,6 @@ impl CommissioningController {
     ) -> io::Result<()> {
         match self {
             Self::Live(controller) => controller.set_read_only_member(nsid, uuid, deadline),
-            #[cfg(test)]
             Self::Double(double) => double.set_read_only_member(nsid, uuid, deadline),
         }
     }
@@ -162,15 +138,13 @@ impl CommissioningController {
     fn settle_namespace(&mut self, deadline: Instant) -> io::Result<()> {
         match self {
             Self::Live(controller) => controller.settle_namespace(deadline),
-            #[cfg(test)]
-            Self::Double(_) => Ok(()),
+            Self::Double(double) => double.settle_namespace(deadline),
         }
     }
 
     fn disconnect(&mut self, deadline: Instant) -> io::Result<()> {
         match self {
             Self::Live(controller) => controller.disconnect(deadline),
-            #[cfg(test)]
             Self::Double(double) => double.disconnect(deadline),
         }
     }
@@ -204,19 +178,7 @@ pub struct LiveTargetManager {
     _lock: DbLock,
     // Held next to `_lock` for the whole manager lifetime.
     _scope_lock: File,
-    #[cfg(test)]
-    configfs_hook: std::sync::Mutex<Option<ConfigfsHook>>,
-    #[cfg(test)]
-    configfs_steps: std::cell::Cell<usize>,
-    #[cfg(test)]
-    commission_groups: std::cell::Cell<u64>,
-    /// Namespaces drained so far.
-    #[cfg(test)]
-    pub(crate) drains: u64,
-    /// Test controller that replaces the fabrics connect and admin queue, so a
-    /// fixture drives the kernel write-protect sequence.
-    #[cfg(test)]
-    commissioning_double: Option<Box<dyn CommissioningDouble>>,
+    pub(crate) hooks: hooks::Hooks,
 }
 
 fn invalid(s: &'static str) -> io::Error {
@@ -368,35 +330,6 @@ fn check_configfs() -> io::Result<()> {
 }
 
 impl LiveTargetManager {
-    /// Ordinary-file fixture: no kernel target proves target I/O drain.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn open_fixture(config: LiveTargetConfig, configfs: PathBuf) -> io::Result<Self> {
-        Self::open_inner(
-            config,
-            configfs,
-            true,
-            None,
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn open_existing_fixture(
-        config: LiveTargetConfig,
-        configfs: PathBuf,
-        expected: LiveTargetIdentity,
-    ) -> io::Result<Self> {
-        Self::open_inner(
-            config,
-            configfs,
-            true,
-            Some(expected),
-            #[cfg(test)]
-            None,
-        )
-    }
-
     pub fn open(config: LiveTargetConfig) -> io::Result<Self> {
         check_configfs()?;
         check_path(&config.state_dir, true)?;
@@ -405,8 +338,7 @@ impl LiveTargetManager {
             PathBuf::from(CONFIGFS),
             false,
             None,
-            #[cfg(test)]
-            None,
+            hooks::Hooks::default(),
         )
     }
     /// Reopen an already registered node; absence or replacement is fatal.
@@ -421,28 +353,17 @@ impl LiveTargetManager {
             PathBuf::from(CONFIGFS),
             false,
             Some(expected),
-            #[cfg(test)]
-            None,
+            hooks::Hooks::default(),
         )
     }
-    /// `configfs_hook` (tests only) runs before the first configfs mutation,
-    /// so crash cuts cover the commissioning steps of opening as well.
     fn open_inner(
         config: LiveTargetConfig,
         configfs: PathBuf,
         fixture: bool,
         expected: Option<LiveTargetIdentity>,
-        #[cfg(test)] configfs_hook: Option<ConfigfsHook>,
+        hooks: hooks::Hooks,
     ) -> io::Result<Self> {
-        Self::open_inner_mode(
-            config,
-            configfs,
-            fixture,
-            expected,
-            true,
-            #[cfg(test)]
-            configfs_hook,
-        )
+        Self::open_inner_mode(config, configfs, fixture, expected, true, hooks)
     }
     /// `setup = false` reconciles the scope but never creates the host, ports
     /// or commissioning objects again.
@@ -452,7 +373,7 @@ impl LiveTargetManager {
         fixture: bool,
         expected: Option<LiveTargetIdentity>,
         setup: bool,
-        #[cfg(test)] configfs_hook: Option<ConfigfsHook>,
+        hooks: hooks::Hooks,
     ) -> io::Result<Self> {
         validate_config(&config)?;
         let scope = owner_scope(&config.host_nqn)?.to_owned();
@@ -573,16 +494,7 @@ impl LiveTargetManager {
             commissioning: None,
             _lock: lock,
             _scope_lock: scope_lock,
-            #[cfg(test)]
-            configfs_hook: std::sync::Mutex::new(configfs_hook),
-            #[cfg(test)]
-            configfs_steps: std::cell::Cell::new(0),
-            #[cfg(test)]
-            commission_groups: std::cell::Cell::new(0),
-            #[cfg(test)]
-            drains: 0,
-            #[cfg(test)]
-            commissioning_double: None,
+            hooks,
         };
         // Disconnect local controllers of a previous process before any
         // namespace is drained or removed.
@@ -605,12 +517,6 @@ impl LiveTargetManager {
         }
         Ok(manager)
     }
-    /// Caller must durably bind this identity to the node before export.
-    #[cfg(test)]
-    pub(crate) fn config(&self) -> &LiveTargetConfig {
-        &self.config
-    }
-
     /// The transport and address the target exports over.
     pub(crate) fn export(&self) -> (NvmeofTransport, &str) {
         (self.config.transport, &self.config.address)
@@ -623,42 +529,6 @@ impl LiveTargetManager {
             directory_inode: meta.ino(),
             registry_id: self.registry_id,
         })
-    }
-    /// Install a test hook that runs before every fixture configfs mutation.
-    #[cfg(test)]
-    pub(crate) fn set_configfs_hook(&self, hook: ConfigfsHook) {
-        *self
-            .configfs_hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
-    }
-    /// Replace the commissioning controller with a test double. A fixture with
-    /// a double runs the kernel write-protect sequence the double records,
-    /// instead of writing the ordinary-file `write_protect` attribute.
-    #[cfg(test)]
-    pub(crate) fn set_commissioning_double(&mut self, double: Box<dyn CommissioningDouble>) {
-        self.commissioning_double = Some(double);
-    }
-    fn configfs_step(&self) -> io::Result<()> {
-        #[cfg(test)]
-        {
-            if !self.fixture {
-                return Ok(());
-            }
-            let index = self.configfs_steps.get();
-            self.configfs_steps.set(index.saturating_add(1));
-            return match self
-                .configfs_hook
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-            {
-                Some(hook) => hook(index),
-                None => Ok(()),
-            };
-        }
-        #[cfg(not(test))]
-        Ok(())
     }
     fn commissioning_host(&self) -> String {
         format!("{}commission", self.scope)
@@ -675,19 +545,17 @@ impl LiveTargetManager {
     }
     fn create_dir(&self, relative: &Path) -> io::Result<PathBuf> {
         let full = self.full(relative)?;
-        self.configfs_step()?;
+        self.hooks.configfs_step(self.fixture)?;
         fs::create_dir(&full).map_err(|e| path_error("create configfs directory", &full, e))?;
         // configfs creates a directory's attributes with the directory. The
         // fixture models that before any later step.
-        if self.fixture {
-            self.fixture_attributes(relative)?;
-        }
+        self.fixture_attributes(relative)?;
         Ok(full)
     }
     fn create_link(&self, relative: &Path, destination: &Path) -> io::Result<()> {
         let full = self.full(relative)?;
         let target = self.full(destination)?;
-        self.configfs_step()?;
+        self.hooks.configfs_step(self.fixture)?;
         symlink(&target, &full).map_err(|e| path_error("create configfs link", &full, e))
     }
     fn link_if_absent(&self, relative: &Path, destination: &Path) -> io::Result<()> {
@@ -702,7 +570,7 @@ impl LiveTargetManager {
     }
     fn remove_link(&self, relative: &Path) -> io::Result<()> {
         let full = self.full(relative)?;
-        self.configfs_step()?;
+        self.hooks.configfs_step(self.fixture)?;
         fs::remove_file(&full).map_err(|e| path_error("remove configfs link", &full, e))
     }
     fn remove_link_if_present(&self, relative: &Path) -> io::Result<()> {
@@ -717,31 +585,14 @@ impl LiveTargetManager {
         let full = self.full(relative)?;
         // Fail before the fixture child cleanup, so a crash leaves a complete
         // object that the next scan can recognize instead of an empty shell.
-        self.configfs_step()?;
-        if self.fixture {
-            self.fixture_remove_attributes(relative)?;
-        }
+        self.hooks.configfs_step(self.fixture)?;
+        self.fixture_remove_attributes(relative)?;
         fs::remove_dir(&full).map_err(|e| path_error("remove configfs directory", &full, e))
     }
     fn put(&self, relative: &Path, value: &str) -> io::Result<()> {
         let path = self.full(relative)?;
-        self.configfs_step()?;
-        // Only the write-protection marker is a fixture-created attribute;
-        // every other attribute must already exist, as in configfs.
-        if self.fixture
-            && relative
-                .file_name()
-                .is_some_and(|name| name == "write_protect")
-        {
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&path)
-                .map_err(|e| path_error("create target attribute", &path, e))?;
-        }
+        self.hooks.configfs_step(self.fixture)?;
+        self.fixture_write_protect_file(relative, &path)?;
         write_attribute(&path, value)
     }
     fn setup(&mut self) -> io::Result<()> {
@@ -802,7 +653,7 @@ impl LiveTargetManager {
     /// its default and the port still comes up.
     fn raise_inline_data_size(&self, port: &Path) -> io::Result<()> {
         let path = self.full(&port.join("param_inline_data_size"))?;
-        self.configfs_step()?;
+        self.hooks.configfs_step(self.fixture)?;
         if let Err(error) = write_attribute(&path, RDMA_INLINE_DATA_SIZE) {
             eprintln!(
                 "nvmet rdma port {}: keeps the default in-capsule size: {error}",
@@ -1235,9 +1086,8 @@ impl LiveTargetManager {
         let disconnect = controller.disconnect(Instant::now() + Duration::from_secs(20));
         // A test double outlives its failed attempt, so the next one records
         // onto the same expectation.
-        #[cfg(test)]
         if let CommissioningController::Double(double) = controller {
-            self.commissioning_double = Some(double);
+            self.hooks.restore_double(double);
         }
         checked?;
         settled?;
@@ -1252,12 +1102,11 @@ impl LiveTargetManager {
         host_nqn: &str,
         deadline: Instant,
     ) -> io::Result<CommissioningController> {
-        #[cfg(test)]
-        if let Some(mut double) = self.commissioning_double.take() {
+        if let Some(mut double) = self.hooks.take_double() {
             return match double.connect(target, host_nqn, deadline) {
                 Ok(()) => Ok(CommissioningController::Double(double)),
                 Err(error) => {
-                    self.commissioning_double = Some(double);
+                    self.hooks.restore_double(double);
                     Err(error)
                 }
             };
@@ -1309,24 +1158,12 @@ impl LiveTargetManager {
                 .join("subsystems")
                 .join(nqn);
             self.link_if_absent(&private_link, &sub)?;
-            #[cfg(test)]
-            self.commission_groups
-                .set(self.commission_groups.get().saturating_add(1));
+            self.hooks.commission_group();
             let mut failure = None;
             // A fixture writes the ordinary-file attribute that stands in for
             // the kernel policy. A fixture with a commissioning double instead
             // runs the kernel sequence, with the double in place of the target.
-            let fixture_attribute = {
-                #[cfg(test)]
-                {
-                    self.fixture && self.commissioning_double.is_none()
-                }
-                #[cfg(not(test))]
-                {
-                    self.fixture
-                }
-            };
-            if fixture_attribute {
+            if self.hooks.protects_by_attribute(self.fixture) {
                 for binding in group {
                     if let Err(error) = self.put(
                         &sub.join(format!("namespaces/{}", binding.nsid))
@@ -1429,10 +1266,7 @@ impl LiveTargetManager {
             return Err(invalid("target manager is quarantined"));
         }
         let result = bindings.iter().try_for_each(|binding| {
-            #[cfg(test)]
-            {
-                self.drains += 1;
-            }
+            self.hooks.drain();
             let enable = PathBuf::from("subsystems")
                 .join(&binding.nqn)
                 .join(format!("namespaces/{}/enable", binding.nsid));
@@ -1972,14 +1806,6 @@ impl LiveTargetManager {
         }
         Ok(directory.join(name))
     }
-    /// The scope-lock descriptor. Test-only: a case models a forked child's
-    /// inherited copy (`dup`) to prove that the copy alone refuses the reopen.
-    #[cfg(test)]
-    pub(crate) fn scope_lock_descriptor_for_test(&self) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
-        self._scope_lock.as_raw_fd()
-    }
-
     /// Bounded path-keyed lookup of an exact retained WAL identity for owner GC.
     pub fn sealed_file(&self, wal_path: &Path) -> io::Result<Option<LiveFileIdentity>> {
         let path = self.marker_path(wal_path)?;
@@ -2160,7 +1986,8 @@ impl LiveTargetManager {
             .sync_all()?;
         let marker = self.marker_path(&file.path)?;
         let result = self
-            .configfs_step()
+            .hooks
+            .configfs_step(self.fixture)
             .and_then(|()| fs::remove_file(marker))
             .and_then(|()| self.sealed_directory.sync_all());
         if let Err(error) = &result {
@@ -2195,49 +2022,6 @@ impl LiveTargetManager {
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
-    }
-    // Ordinary filesystem attributes are exclusively a unit-test model. They
-    // do not model kernel I/O or provide evidence of target drain semantics.
-    fn fixture_attributes(&self, rel: &Path) -> io::Result<()> {
-        let p = self.full(rel)?;
-        let parts: Vec<_> = rel
-            .components()
-            .map(|p| p.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        if parts.len() == 2 && parts[0] == "ports" {
-            fs::create_dir(p.join("subsystems"))?;
-            for name in ["addr_trtype", "addr_adrfam", "addr_traddr", "addr_trsvcid"] {
-                fs::write(p.join(name), "")?;
-            }
-            fs::write(p.join("param_inline_data_size"), "-1")?;
-        } else if parts.len() == 2 && parts[0] == "subsystems" {
-            fs::create_dir(p.join("namespaces"))?;
-            fs::create_dir(p.join("allowed_hosts"))?;
-            fs::write(p.join("attr_allow_any_host"), "0")?;
-        } else if parts.len() == 4 && parts[0] == "subsystems" && parts[2] == "namespaces" {
-            for name in ["device_path", "device_uuid", "buffered_io", "enable"] {
-                fs::write(p.join(name), if name == "enable" { "0" } else { "" })?;
-            }
-        }
-        Ok(())
-    }
-    fn fixture_remove_attributes(&self, rel: &Path) -> io::Result<()> {
-        let p = self.full(rel)?;
-        if fs::symlink_metadata(&p)?.file_type().is_symlink() {
-            return Ok(());
-        }
-        for entry in fs::read_dir(p)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                self.fixture_remove_attributes(&rel.join(entry.file_name()))?;
-                fs::remove_dir(entry.path())?;
-            } else if entry.file_type()?.is_file() {
-                fs::remove_file(entry.path())?;
-            } else {
-                return Err(invalid("unexpected fixture object"));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -2364,23 +2148,12 @@ fn create_target_id(
     }
 }
 
-/// Test hook: each path fails its next sync before a marker.
-#[cfg(test)]
-static FAIL_MARKED_SYNC: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
-
 /// A sealed marker records its file's size, so the file and its name are durable
 /// before the marker is: a power loss never leaves a marker that its own file
 /// fails. A retired file or directory is unlinked already and has nothing left
 /// to sync.
 fn sync_if_present(path: &Path, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
-    #[cfg(test)]
-    {
-        let mut failing = FAIL_MARKED_SYNC.lock();
-        if let Some(index) = failing.iter().position(|failed| failed == path) {
-            failing.swap_remove(index);
-            return Err(io::Error::other("injected sync failure"));
-        }
-    }
+    hooks::Hooks::before_marked_sync(path)?;
     match File::open(path) {
         Ok(file) => sync(&file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2453,9 +2226,4 @@ fn open_sealed_directory(path: &Path, fixture: bool) -> io::Result<File> {
 }
 
 #[cfg(test)]
-#[path = "live_target_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "live_target_legacy_tests.rs"]
-mod legacy_tests;

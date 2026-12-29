@@ -13,14 +13,11 @@ mod imp;
 
 pub(crate) use imp::*;
 
-/// Whether a `poll`-family result reports `POLLIN` on the awaited descriptor.
-///
-/// A timeout (`result` 0), an interrupt and an error event leave the eventfd
-/// counter empty, so only `POLLIN` justifies the drain read.
 #[cfg(test)]
-pub(crate) fn poll_reported_readable(result: libc::c_int, revents: libc::c_short) -> bool {
-    result > 0 && revents & libc::POLLIN != 0
-}
+#[path = "tests/poll.rs"]
+mod poll;
+#[cfg(test)]
+pub(crate) use poll::poll_reported_readable;
 
 /// One submission of the live data plane. Raw buffer pointers must stay valid
 /// until the operation's completion (see [`Ring::push`]).

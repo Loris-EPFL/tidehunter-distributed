@@ -1,6 +1,7 @@
 //! These tests exercise the configfs ownership and recovery state machine only;
 //! ordinary files are not evidence that a kernel nvmet namespace drains target
 //! I/O.
+use super::hooks::FAIL_MARKED_SYNC;
 use super::*;
 use crate::distributed::tcp::host_identity::effective_host_nqn;
 use std::sync::Arc;
@@ -8,6 +9,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tempdir::TempDir;
+
+mod legacy;
 
 impl LiveTargetManager {
     /// Seal and remove one export. The subsystem goes with its last namespace.
@@ -118,7 +121,13 @@ impl Fixture {
         }
     }
     fn open(&self) -> io::Result<LiveTargetManager> {
-        LiveTargetManager::open_inner(self.config.clone(), self.configfs.clone(), true, None, None)
+        LiveTargetManager::open_inner(
+            self.config.clone(),
+            self.configfs.clone(),
+            true,
+            None,
+            hooks::Hooks::default(),
+        )
     }
     fn open_with(&self, hook: ConfigfsHook) -> io::Result<LiveTargetManager> {
         LiveTargetManager::open_inner(
@@ -126,7 +135,7 @@ impl Fixture {
             self.configfs.clone(),
             true,
             None,
-            Some(hook),
+            hooks::Hooks::with_configfs_hook(hook),
         )
     }
     fn open_existing(&self, identity: LiveTargetIdentity) -> io::Result<LiveTargetManager> {
@@ -135,7 +144,7 @@ impl Fixture {
             self.configfs.clone(),
             true,
             Some(identity),
-            None,
+            hooks::Hooks::default(),
         )
     }
     fn scope(&self) -> String {
@@ -777,7 +786,7 @@ fn write_protect_commissions_one_controller_per_subsystem() {
     let nqn = second.nqn.clone();
     manager.write_protect(&[first, second]).unwrap();
     assert_eq!(
-        manager.commission_groups.get(),
+        manager.hooks.commission_groups.get(),
         1,
         "one commissioning controller serves every namespace of the subsystem"
     );
@@ -876,7 +885,7 @@ fn write_protect_is_not_blocked_by_another_host_controller_on_the_subsystem() {
         "write protection must not remove another host's controller claim"
     );
     assert_eq!(
-        manager.commission_groups.get(),
+        manager.hooks.commission_groups.get(),
         1,
         "one commissioning controller serves the subsystem"
     );

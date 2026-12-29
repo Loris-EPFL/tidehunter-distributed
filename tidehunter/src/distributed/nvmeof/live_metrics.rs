@@ -103,13 +103,6 @@ macro_rules! counter_fields {
         }
 
         impl LiveNvmeCounters {
-            /// Copy of every counter of this producer, for test deltas; the
-            /// snapshot is not a barrier.
-            #[cfg(test)]
-            pub(crate) fn counts(&self) -> LiveNvmeCounts {
-                self.snapshot()
-            }
-
             fn snapshot(&self) -> LiveNvmeCounts {
                 LiveNvmeCounts {
                     $($name: self.$name.load(Ordering::Relaxed),)+
@@ -600,13 +593,6 @@ impl LiveNvmeCounters {
         // Relaxed: independent wait evidence, not queue-state publication.
         self.leased_worker_spin_skips
             .fetch_add(1, Ordering::Relaxed);
-    }
-    /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
-    #[cfg(test)]
-    pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
-        // Relaxed: independent wait evidence, not queue-state publication.
-        self.leased_worker_wait_polls
-            .fetch_add(polls, Ordering::Relaxed);
     }
     /// One packed page write: `bytes` is the range submitted to the owner
     /// namespace, a whole number of exported blocks. It is not a device delta.

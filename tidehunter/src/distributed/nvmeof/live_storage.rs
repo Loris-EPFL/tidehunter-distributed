@@ -240,22 +240,6 @@ pub(crate) struct LiveReadPin {
     log_pins: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[cfg(test)]
-impl LiveReadPin {
-    /// Test-only constructor for a pin built without a record lease.
-    pub(crate) fn new(
-        segment: LiveWalSegment,
-        file_pin: Arc<std::sync::atomic::AtomicUsize>,
-        log_pins: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
-        Self {
-            segment,
-            file_pin,
-            log_pins,
-        }
-    }
-}
-
 impl Drop for LiveReadPin {
     fn drop(&mut self) {
         // Release publishes the end of this pin to both retirement checks.
@@ -310,10 +294,6 @@ pub fn extend_live_receipt_digest(previous: u32, frame_crc: u32) -> u32 {
 }
 
 #[cfg(test)]
-mod archive_name_tests;
+mod tests;
 #[cfg(test)]
-mod export_name_tests;
-#[cfg(test)]
-mod test_access;
-#[cfg(test)]
-pub use test_access::parse_archive_shard_epoch;
+pub use tests::parse_archive_shard_epoch;
