@@ -81,10 +81,12 @@ impl Db {
                 error(format!("priority relocation request at open: {cause:?}"))
             })?;
         }
+        let cut_below_confirmed = db.recovery_stats().cut_below_confirmed;
         Ok(Self::new(
             Backend::Remote(Remote {
                 relocator,
                 db,
+                cut_below_confirmed,
                 write_commit_errors: AtomicU64::new(0),
                 latched_skips: Arc::new(AtomicU64::new(0)),
                 iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),

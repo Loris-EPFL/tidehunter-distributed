@@ -283,6 +283,7 @@ impl Db {
                 "write_commit_errors",
                 remote.write_commit_errors.load(Ordering::Relaxed),
             );
+            set("recovery_cut_below_confirmed", remote.cut_below_confirmed);
             remote.db.visit_read_counters(&mut set);
             set(
                 "iterator_latched_skips",

@@ -120,6 +120,10 @@ struct Remote {
     db: Arc<ConcurrentRemoteDatabase>,
     /// Failed commits; `Db::operations` counts every one.
     write_commit_errors: AtomicU64,
+    /// `RecoveryStats::cut_below_confirmed` of this open, reported as
+    /// `recovery_cut_below_confirmed`: non-zero means confirmed writes are
+    /// lost.
+    cut_below_confirmed: u64,
     /// Entries skipped by held-checkpoint iterators after a bounded re-resolve
     /// (see `iter`), reported as `iterator_latched_skips`: a rise means a latch
     /// may have failed to keep a row. Tombstones are not counted.
