@@ -1,7 +1,7 @@
 //! The points where tests perturb the grant cache. Every hook is empty in this
 //! file and has no size; a test build takes `tests/hooks.rs`.
 
-use super::{Client, OwnerPins, PinKey, PinReady, TcpError};
+use super::{Client, OwnerPins, PinKey, Pinned, TcpError};
 use std::sync::Arc;
 
 /// Hooks of one grant cache.
@@ -23,7 +23,7 @@ impl CacheHooks {
         _pins: &Arc<OwnerPins>,
         _key: PinKey,
         _file_bytes: u64,
-    ) -> Option<PinReady> {
+    ) -> Option<Pinned> {
         None
     }
 }

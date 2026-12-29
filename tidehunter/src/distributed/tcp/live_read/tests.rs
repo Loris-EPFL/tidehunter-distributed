@@ -80,12 +80,10 @@ fn direct_control_cache_with_grant(
             subsystem: 0,
             files_per_subsystem: 1,
             file_bytes: 8192,
-            slots: vec![None],
             archive_slots: None,
         },
         authority: 1,
         session: 1,
-        active: 0,
         last_used: 0,
         broken: false,
         hooks: Default::default(),
@@ -191,7 +189,7 @@ fn the_archive_prefetch_of_an_open_retries_refused_connects() {
     cache.set_grant_capacity(4);
     pool.fail_connects_rejected_for_test(2);
     cache
-        .prefetch_archive_grants(&mut fixture.client, 1, Duration::from_secs(30))
+        .prefetch_archive_grants(&fixture.client, 1, Duration::from_secs(30))
         .expect("the open retries the refused connects");
     assert_eq!(pool.connect_attempts(), 3, "two refusals, then the connect");
 }
@@ -252,7 +250,6 @@ fn a_file_read_since_the_last_release_is_passed_over() {
         .collect();
     let mut cache = direct_control_cache_with_grant(&mut fixture, &slots[0]);
     cache.grants[0].scope.files_per_subsystem = 3;
-    cache.grants[0].scope.slots = vec![None; 3];
     cache.files.insert((1, 1), Arc::clone(&slots[1]));
     cache.files.insert((1, 2), Arc::clone(&slots[2]));
     let attached = |cache: &LiveReadCache| {
@@ -279,7 +276,6 @@ fn a_reattached_file_outlives_later_files_that_were_not_read() {
         .collect();
     let mut cache = direct_control_cache_with_grant(&mut fixture, &slots[0]);
     cache.grants[0].scope.files_per_subsystem = 3;
-    cache.grants[0].scope.slots = vec![None; 3];
     cache.files.insert((1, 1), Arc::clone(&slots[1]));
     cache.files.insert((1, 2), Arc::clone(&slots[2]));
     cache.release_one_idle_slot(None);
@@ -456,12 +452,10 @@ fn a_full_grant_cache_goes_over_its_capacity_rather_than_refuse() {
                 subsystem,
                 files_per_subsystem: 1,
                 file_bytes: 8192,
-                slots: vec![None],
                 archive_slots: None,
             },
             authority: 1,
             session: 1,
-            active: 0,
             last_used: 0,
             broken: false,
             hooks: Default::default(),

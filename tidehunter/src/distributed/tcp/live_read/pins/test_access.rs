@@ -43,7 +43,7 @@ impl OwnerPins {
                 PinEntry {
                     token: [0; 16],
                     session: 0,
-                    location,
+                    location: Arc::new(location),
                     refs: 1,
                     last_used: self.tick(),
                 },

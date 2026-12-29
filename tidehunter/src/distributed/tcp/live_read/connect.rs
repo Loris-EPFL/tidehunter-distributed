@@ -1,6 +1,6 @@
 //! The connect budget and the typed errors of a grant.
 
-use super::TcpError;
+use super::{Opened, TcpError, namespace_open_error};
 use crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection;
 use std::io;
 use std::time::{Duration, Instant};
@@ -39,6 +39,31 @@ pub(super) fn failed_io(error: io::Error) -> ConnectError {
 /// broken ring, so the caller may retry the read.
 pub(super) fn pool_deadline(error: io::Error) -> TcpError {
     TcpError::with_kind(io::ErrorKind::TimedOut, error.to_string())
+}
+
+/// What a connect for a read that produced no grant means for the read: wait
+/// for the pool while the budget lasts, else fail.
+pub(super) fn connect_failure(error: ConnectError, deadline: Instant) -> Result<Opened, TcpError> {
+    match error {
+        ConnectError::PoolFull(_) if Instant::now() < deadline => Ok(Opened::Retry),
+        ConnectError::PoolFull(error) => Err(pool_deadline(error)),
+        // The pool's RDMA resource bound is a capacity condition: the read
+        // fails with its kind.
+        ConnectError::BudgetExhausted(error) => {
+            Err(TcpError::with_kind(error.kind(), error.to_string()))
+        }
+        ConnectError::Failed(error) => Err(error),
+    }
+}
+
+/// The error of a namespace that did not open. A deadline stays one: it says
+/// nothing about the namespace.
+pub(super) fn namespace_error(error: io::Error) -> TcpError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        TcpError::with_kind(error.kind(), error.to_string())
+    } else {
+        namespace_open_error(error)
+    }
 }
 
 /// The one connect deadline of a request, counted from its first attempt: the

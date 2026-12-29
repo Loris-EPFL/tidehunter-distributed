@@ -1,7 +1,7 @@
 //! The injections behind the hooks of the grant cache.
 
 use super::local_fixture::FixturePath;
-use super::{Client, OwnerPins, PinKey, PinLocation, PinReady, TcpError};
+use super::{Client, OwnerPins, PinKey, PinLocation, Pinned, TcpError};
 use crate::distributed::nvmeof::NvmeofTransport;
 use std::io;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ impl CacheHooks {
         pins: &Arc<OwnerPins>,
         key: PinKey,
         file_bytes: u64,
-    ) -> Option<PinReady> {
+    ) -> Option<Pinned> {
         if !client.synthetic_permanent_pin {
             return None;
         }
@@ -41,7 +41,7 @@ impl CacheHooks {
             path: FixturePath::default(),
         };
         let lease = pins.acquire_synthetic(key, location.clone());
-        Some(PinReady::Ready { location, lease })
+        Some((Arc::new(location), lease))
     }
 }
 
