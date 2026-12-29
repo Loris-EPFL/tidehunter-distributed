@@ -603,7 +603,7 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
     let deadline = Instant::now() + Duration::from_secs(10);
     for (index, value) in [11u8, 22].into_iter().enumerate() {
         let plan = io.plan_read_request_at(slots[index], &[(17, 13)]).unwrap();
-        io.submit_planned_reads_at(index as u64, slots[index], plan, deadline, None)
+        io.submit_planned_reads_at(index as u64, slots[index], plan, deadline)
             .unwrap();
         let LiveIoResult::Reads(records) = completion(&mut io).result.unwrap() else {
             panic!("expected reads")
@@ -946,7 +946,7 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
         .plan_reads(io.namespace.as_ref().unwrap().bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
-        io.submit(0, reads, None, deadline, Instant::now(), None)
+        io.submit(0, reads, None, deadline, Instant::now())
             .unwrap(),
         LiveSubmitOutcome::Submitted
     );
@@ -979,7 +979,7 @@ fn deferred_read_wait_carries_its_submission_in_one_enter() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(20, 16)]).unwrap();
     assert_eq!(
-        io.submit_planned_reads_traced_deferred(1, plan, deadline, None)
+        io.submit_planned_reads_deferred(1, plan, deadline)
             .unwrap(),
         LiveSubmitOutcome::Submitted
     );
@@ -1020,7 +1020,7 @@ fn deferred_read_wait_timeout_is_not_a_submission_error() {
     let before = io.stats();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(0, 8)]).unwrap();
-    io.submit_planned_reads_traced_deferred(1, plan, deadline, None)
+    io.submit_planned_reads_deferred(1, plan, deadline)
         .unwrap();
     assert!(io.wait(Duration::ZERO).is_ok());
     assert_eq!(io.stats().enters - before.enters, 1);
@@ -1048,7 +1048,7 @@ fn refused_merged_enter_is_a_submission_error() {
     let before = io.stats();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = io.plan_read_request(&[(0, 8)]).unwrap();
-    io.submit_planned_reads_traced_deferred(7, plan, deadline, None)
+    io.submit_planned_reads_deferred(7, plan, deadline)
         .unwrap();
     io.override_enter_result(libc::EIO);
     let error = io
@@ -1468,7 +1468,7 @@ fn a_planned_read_carries_the_credit_and_submits_its_blocks() {
         "the merged block charges its span plus alignment slack"
     );
     let (slots, bytes) = (plan.slots(), plan.bytes());
-    io.submit_planned_reads_traced(1, plan, Instant::now() + Duration::from_secs(10), None)
+    io.submit_planned_reads(1, plan, Instant::now() + Duration::from_secs(10))
         .unwrap();
     assert_eq!(
         io.outstanding(),
@@ -1495,9 +1495,9 @@ fn deferred_planned_reads_share_one_ring_enter() {
     let first_plan = io.plan_read_request(&[(20, 8)]).unwrap();
     let second_plan = io.plan_read_request(&[(4100, 8)]).unwrap();
     let before = io.stats();
-    io.submit_planned_reads_traced_or_deferred(1, first_plan, deadline, None, true)
+    io.submit_planned_reads_or_deferred(1, first_plan, deadline, true)
         .unwrap();
-    io.submit_planned_reads_traced_or_deferred(2, second_plan, deadline, None, true)
+    io.submit_planned_reads_or_deferred(2, second_plan, deadline, true)
         .unwrap();
     assert_eq!(
         io.stats().enters,
@@ -1929,7 +1929,7 @@ fn direct_read_ring_reads_two_namespaces_in_one_submit_and_wait() {
     assert_eq!(plan.slots(), 2, "two namespaces need two SQEs");
     let deadline = Instant::now() + PROGRESS_CAP;
     assert_eq!(
-        ring.submit_planned_direct(7, plan, deadline, Instant::now(), None)
+        ring.submit_planned_direct(7, plan, deadline, Instant::now())
             .unwrap(),
         LiveSubmitOutcome::Submitted
     );
@@ -1982,7 +1982,7 @@ fn direct_read_completion_names_the_failed_descriptor() {
         ])
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    ring.submit_planned_direct(9, plan, deadline, Instant::now(), None)
+    ring.submit_planned_direct(9, plan, deadline, Instant::now())
         .unwrap();
     let _ = ring.submit_and_wait_reads(2, PROGRESS_CAP);
     let completions = ring.progress().unwrap();
@@ -2017,7 +2017,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     let small = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), bytes as u64, 64, 512)])
         .unwrap();
-    ring.submit_planned_direct(1, small, deadline, Instant::now(), None)
+    ring.submit_planned_direct(1, small, deadline, Instant::now())
         .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
@@ -2035,7 +2035,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     let large = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), bytes as u64, 0, large_len)])
         .unwrap();
-    ring.submit_planned_direct(2, large, deadline, Instant::now(), None)
+    ring.submit_planned_direct(2, large, deadline, Instant::now())
         .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
@@ -2075,7 +2075,7 @@ fn direct_read_ring_retries_an_eagain_submit() {
     let plan = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 8192, 0, 512)])
         .unwrap();
-    ring.submit_planned_direct(1, plan, deadline, Instant::now(), None)
+    ring.submit_planned_direct(1, plan, deadline, Instant::now())
         .unwrap();
     ring.override_enter_result(libc::EAGAIN);
     assert!(
@@ -2127,7 +2127,7 @@ fn direct_read_ring_retries_a_merged_range_after_eio() {
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 16384, 0, 16384)])
         .unwrap();
     ring.override_completion_result(3, -libc::EIO);
-    ring.submit_planned_direct(3, plan, deadline, Instant::now(), None)
+    ring.submit_planned_direct(3, plan, deadline, Instant::now())
         .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let mut done = None;

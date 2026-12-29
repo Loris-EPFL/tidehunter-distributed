@@ -91,33 +91,15 @@ fn commits_go_on_while_a_flush_waits_for_the_durable_cut() {
 }
 
 #[test]
-fn the_commit_stage_is_timed_only_while_a_write_profile_is_armed() {
-    let fixture = one_owner("sui-commit-timers");
+fn every_remote_commit_is_counted() {
+    let fixture = one_owner("sui-commit-count");
     let db = open(&fixture);
     let ks = db.ks("root");
-    let insert = |key: u32| {
+    for key in 0..3u32 {
         db.insert(ks, key.to_be_bytes().to_vec(), vec![1])
             .expect("commit");
-    };
-    insert(1);
-    let idle = counters(&db);
-    assert_eq!(idle["write_commit_calls"], 1, "every commit is counted");
-    assert_eq!(idle["write_commit_ns"], 0, "no clock while disarmed");
-
-    db.arm_write_profile(16).expect("arm");
-    insert(2);
-    let armed = counters(&db);
-    assert_eq!(armed["write_commit_calls"], 2);
-    assert!(armed["write_commit_ns"] > 0, "an armed commit is timed");
-
-    db.finish_write_profile().expect("disarm");
-    insert(3);
-    let disarmed = counters(&db);
-    assert_eq!(disarmed["write_commit_calls"], 3);
-    assert_eq!(
-        disarmed["write_commit_ns"], armed["write_commit_ns"],
-        "no clock after the disarm",
-    );
+    }
+    assert_eq!(counters(&db)["write_commit_calls"], 3);
     db.wait_for_background_threads_to_finish()
         .expect("shutdown");
 }

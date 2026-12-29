@@ -1127,7 +1127,6 @@ impl Client {
 }
 
 struct ServerPending {
-    partition: u32,
     deadline: Instant,
     /// Request kind code and owner timeout, kept only to name an expired deadline.
     kind: u64,
@@ -1588,16 +1587,9 @@ pub(super) fn serve_session(
                 if let Some(profile) = diagnostics.as_mut() {
                     profile.requests += u64::from(measured);
                 }
-                super::super::owner_events::record(
-                    super::super::owner_events::OwnerEventKind::ControlReceived,
-                    node.control_context.partition.partition,
-                    envelope.id,
-                    request_kind_code(&envelope.body),
-                );
                 pending.insert(
                     envelope.id,
                     ServerPending {
-                        partition: node.control_context.partition.partition,
                         deadline,
                         kind: request_kind_code(&envelope.body),
                         timeout: envelope.body.timeout(limits.io_timeout),

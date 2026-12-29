@@ -7,6 +7,22 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+fn monotonic_now_ns() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is a valid stack out-pointer; the return code is checked.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    assert_eq!(
+        result,
+        0,
+        "CLOCK_MONOTONIC failed: {}",
+        std::io::Error::last_os_error()
+    );
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}
+
 mod counters;
 #[cfg(test)]
 mod distributed_sample_tests;
@@ -357,7 +373,7 @@ impl WriteTimeline {
         let Some(owner) = self.owners.iter().find(|counters| counters.owner == owner) else {
             return;
         };
-        let second = super::owner_events::monotonic_now_ns()
+        let second = monotonic_now_ns()
             .saturating_sub(self.blocks.origin_ns.load(Ordering::Relaxed))
             / 1_000_000_000;
         let counter = &owner.queues
@@ -414,7 +430,7 @@ impl WriteTimeline {
                 + 1;
             self.waits.reset();
             let origin = Instant::now();
-            let origin_monotonic_ns = super::owner_events::monotonic_now_ns();
+            let origin_monotonic_ns = monotonic_now_ns();
             self.blocks.reset(origin_monotonic_ns);
             self.sample_every
                 .store(sample_every as u64, Ordering::Relaxed);
@@ -605,7 +621,7 @@ impl WriteTimeline {
     ) {
         let Some(started) = started else { return };
         let ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let second = super::owner_events::monotonic_now_ns()
+        let second = monotonic_now_ns()
             .saturating_sub(self.blocks.origin_ns.load(Ordering::Relaxed))
             / 1_000_000_000;
         let bucket = &self.blocks.buckets

@@ -90,7 +90,6 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let mut charge = 64usize;
     let mut batches = FrameBatches::new();
     let mut sequences = SmallVec::<[u64; 1]>::new();
-    let mut sampled = false;
     let mut rejected = false;
     let mut credit_blocked = false;
     let mut stop = DrainStop::Limit;
@@ -148,7 +147,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
             charge = next_charge;
             true
         });
-        let Some((sequence, batch, batch_sampled)) = next else {
+        let Some((sequence, batch)) = next else {
             stop = if credit_blocked {
                 DrainStop::Credit
             } else if rejected {
@@ -165,7 +164,6 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
         };
         sequences.push(sequence);
         batches.push(batch);
-        sampled |= batch_sampled;
     }
     // A geometry rejection with nothing taken can never fit any group. An empty
     // queue with nothing taken is a poll, not a drain.
@@ -194,7 +192,6 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
         Arc::clone(completion),
         charge,
         Arc::clone(accounting),
-        sampled,
     );
     Ok(GroupDrain::Ready(WorkerItem::Append(batches, result)))
 }

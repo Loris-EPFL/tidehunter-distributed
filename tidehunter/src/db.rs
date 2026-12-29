@@ -29,8 +29,6 @@ use crate::position_cache::{CacheOutcome, PositionCache};
 use crate::relocation::updates::RelocationUpdates;
 use crate::relocation::{RelocationCommand, RelocationDriver, RelocationStrategy, Relocator};
 use crate::state_snapshot::{self, PendingSnapshot};
-#[cfg(feature = "experimental-distributed")]
-pub use crate::wal::ValueWalPersistenceProfile;
 use crate::wal::layout::{WalKind, WalLayout};
 use crate::wal::position::{IndexCut, LastProcessed, WalFileId, WalPosition};
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
@@ -49,25 +47,6 @@ use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounded benchmark-only timing for the native scalar mutation path.
-/// `wal_append_ns` covers the native value-WAL append; `index_apply_ns` covers
-/// the subsequent in-memory index/cache update. The stages are sequential here.
-#[cfg(feature = "experimental-distributed")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NativeWriteStages {
-    pub selected_operations: u64,
-    pub wal_append_ns: u64,
-    pub wal_append_errors: u64,
-    pub index_apply_ns: u64,
-    pub index_apply_errors: u64,
-}
-
-#[cfg(feature = "experimental-distributed")]
-impl NativeWriteStages {
-    fn elapsed(start: Instant) -> u64 {
-        start.elapsed().as_nanos().min(u64::MAX as u128) as u64
-    }
-}
 pub struct Db {
     /// Canonicalized database directory; used to rewrite the keyspace
     /// registry when a keyspace is destroyed.
@@ -214,22 +193,6 @@ impl Db {
     ) -> DbResult<Arc<Self>> {
         let lock = DbLock::acquire(path, config.open_lock_retry_timeout)?;
         Self::open_locked(path, lock, key_shape, config, metrics)
-    }
-
-    /// Open a benchmark database only when its persisted WAL geometry matches.
-    /// A path without a config witness must be empty apart from the lock file.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn open_for_benchmark(
-        path: &Path,
-        key_shape: KeyShape,
-        config: Arc<Config>,
-        metrics: Arc<Metrics>,
-    ) -> DbResult<Arc<Self>> {
-        config.validate();
-        let path = path.canonicalize()?;
-        let lock = DbLock::acquire(&path, config.open_lock_retry_timeout)?;
-        Self::check_benchmark_wal_geometry(&path, &config)?;
-        Self::open_locked(&path, lock, key_shape, config, metrics)
     }
 
     /// [`Self::open`] with the database's lock already held: a state-snapshot
@@ -650,37 +613,6 @@ impl Db {
         path.join("config.yaml")
     }
 
-    /// Check the benchmark's persisted layout under the database lock.
-    #[cfg(feature = "experimental-distributed")]
-    fn check_benchmark_wal_geometry(path: &Path, config: &Config) -> DbResult<()> {
-        if Self::config_file_path(path).exists() {
-            let stored = Self::load_config(path)?;
-            if stored.frag_size != config.frag_size || stored.wal_file_size != config.wal_file_size
-            {
-                return Err(DbError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "WAL geometry mismatch: stored fragment/file sizes {}/{}, requested {}/{}",
-                        stored.frag_size,
-                        stored.wal_file_size,
-                        config.frag_size,
-                        config.wal_file_size
-                    ),
-                )));
-            }
-        } else {
-            for entry in std::fs::read_dir(path)? {
-                if entry?.file_name() != "LOCK" {
-                    return Err(DbError::Io(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "benchmark database has no WAL geometry witness and is not empty",
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Create config file if it doesn't exist.
     fn maybe_create_config_file(path: &Path, config: &Config) -> DbResult<()> {
         let config_file_path = Self::config_file_path(path);
@@ -833,88 +765,6 @@ impl Db {
         let control_region = ControlRegion::read_or_create(&path, key_shape);
         let control_region_store = ControlRegionStore::new(path, &control_region);
         Ok((control_region_store, control_region))
-    }
-
-    /// Execute the same scalar insert path as [`Db::insert`], collecting
-    /// bounded benchmark-only append/index stage clocks into the caller's
-    /// profile. Ordinary inserts never instantiate a profile or read a clock.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn insert_profiled_for_benchmark(
-        &self,
-        ks: KeySpace,
-        k: impl Into<Bytes>,
-        v: impl Into<Bytes>,
-        profile: &mut NativeWriteStages,
-    ) -> DbResult<()> {
-        let context = self.ks_context(ks);
-        let _timer = context.db_op_timer(DbOpKind::Insert);
-        let k = k.into();
-        let v = v.into();
-        context.ks_config.check_key(&k);
-        let write =
-            PreparedWalWrite::new(&WalEntry::Record(context.id(), k.clone(), v.clone(), false));
-        context.inc_wal_written(WalEntryKind::Record, write.len() as u64);
-        profile.selected_operations += 1;
-        let append_started = Instant::now();
-        let guard = self.wal_writer.write(&write);
-        profile.wal_append_ns += NativeWriteStages::elapsed(append_started);
-        let guard = match guard {
-            Ok(guard) => guard,
-            Err(error) => {
-                profile.wal_append_errors += 1;
-                return Err(error.into());
-            }
-        };
-        self.metrics
-            .wal_written_bytes
-            .set(guard.wal_position().offset() as i64);
-        let full_key = k.clone();
-        let reduced_key = context.ks_config.reduced_key_bytes(k);
-        let index_started = Instant::now();
-        let result = self
-            .large_table
-            .insert(context, reduced_key, full_key, guard, &v, self);
-        profile.index_apply_ns += NativeWriteStages::elapsed(index_started);
-        if result.is_err() {
-            profile.index_apply_errors += 1;
-        }
-        result
-    }
-
-    /// Benchmark-profiled counterpart to [`Db::remove`], with clocks only for
-    /// explicitly selected diagnostic operations.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn remove_profiled_for_benchmark(
-        &self,
-        ks: KeySpace,
-        k: impl Into<Bytes>,
-        profile: &mut NativeWriteStages,
-    ) -> DbResult<()> {
-        let context = self.ks_context(ks);
-        let _timer = context.db_op_timer(DbOpKind::Remove);
-        let k = k.into();
-        context.ks_config.check_key(&k);
-        let write = PreparedWalWrite::new(&WalEntry::Remove(context.id(), k.clone()));
-        context.inc_wal_written(WalEntryKind::Tombstone, write.len() as u64);
-        profile.selected_operations += 1;
-        let append_started = Instant::now();
-        let guard = self.wal_writer.write(&write);
-        profile.wal_append_ns += NativeWriteStages::elapsed(append_started);
-        let guard = match guard {
-            Ok(guard) => guard,
-            Err(error) => {
-                profile.wal_append_errors += 1;
-                return Err(error.into());
-            }
-        };
-        let reduced_key = context.ks_config.reduced_key_bytes(k);
-        let index_started = Instant::now();
-        let result = self.large_table.remove(context, reduced_key, guard, self);
-        profile.index_apply_ns += NativeWriteStages::elapsed(index_started);
-        if result.is_err() {
-            profile.index_apply_errors += 1;
-        }
-        result
     }
 
     /// Checks `Config::wal_generations` against the side-WAL state of the
@@ -2535,93 +2385,6 @@ impl Db {
     pub fn persist_value_wal_for_benchmark(&self) -> DbResult<()> {
         self.wal.persist_registered_files()?;
         Ok(())
-    }
-
-    /// Observe the conservative benchmark barrier's current file inventory
-    /// outside timed operations, without inspecting or faulting WAL pages.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn registered_value_wal_files_for_benchmark(&self) -> usize {
-        self.wal.registered_file_count()
-    }
-
-    /// Observe the registered Value-WAL file count and total logical file length
-    /// at a benchmark boundary, without reading or faulting WAL contents.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn value_wal_inventory_for_benchmark(&self) -> std::io::Result<(usize, u64)> {
-        self.wal.registered_file_inventory()
-    }
-
-    /// Sample the native benchmark barrier's file and namespace persistence.
-    /// This has the same durability scope as `persist_value_wal_for_benchmark`,
-    /// including failed attempts, and does not time ordinary native writes.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn persist_value_wal_profiled_for_benchmark(
-        &self,
-        profile: &mut ValueWalPersistenceProfile,
-    ) -> DbResult<()> {
-        self.wal.persist_registered_files_profiled(profile)?;
-        Ok(())
-    }
-
-    /// Explicit Linux measurement hook. Use with completed writes and disabled
-    /// application caches. Eviction is advisory; verify physical I/O separately.
-    /// # Errors
-    /// Returns errors from file sync, cache advice or Linux process counters.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn read_evidence_for_benchmark(
-        &self,
-        evict: bool,
-    ) -> std::io::Result<crate::read_probe::ReadEvidence> {
-        self.wal.read_evidence_for_benchmark(evict)
-    }
-
-    /// Diagnostic only: the same native lookup/record helpers and cache refill
-    /// rules as get. Ordinary gets do not execute these extra clocks.
-    /// # Errors
-    /// Returns the same index and WAL errors as [`Self::get`].
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn get_profiled_for_benchmark(
-        &self,
-        ks: KeySpace,
-        k: &[u8],
-    ) -> DbResult<(Option<Bytes>, crate::read_probe::NativeReadProfile)> {
-        use std::time::Instant;
-        let context = self.ks_context(ks);
-        let _timer = context.db_op_timer(DbOpKind::Get);
-        let began = Instant::now();
-        let reduced_key = context.ks_config.reduce_key(k);
-        let found = self.large_table.get(context, reduced_key.as_ref(), self)?;
-        let mut profile = crate::read_probe::NativeReadProfile {
-            index_ns: u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            ..Default::default()
-        };
-        let value = match found {
-            GetResult::Value(full_key, value) => {
-                profile.value_cache_hit = true;
-                if context.ks_config.need_check_index_key() && full_key.as_ref() != k {
-                    None
-                } else {
-                    Some(value)
-                }
-            }
-            GetResult::WalPosition(position) => {
-                let began = Instant::now();
-                let value = self.read_record_check_key(context, k, position)?;
-                profile.wal_and_decode_ns =
-                    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                if let Some(value) = &value {
-                    self.large_table.update_lru(
-                        context,
-                        reduced_key.to_vec().into(),
-                        Bytes::from(k.to_vec()),
-                        value.clone(),
-                    );
-                }
-                value
-            }
-            GetResult::NotFound => None,
-        };
-        Ok((value, profile))
     }
 
     pub fn rebuild_control_region(&self) -> DbResult<u64> {

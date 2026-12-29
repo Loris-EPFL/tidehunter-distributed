@@ -594,11 +594,9 @@ impl Actor {
         }
         match Arc::try_unwrap(node) {
             Ok(node) => {
-                if self.core.r1_events.is_some() {
-                    node.finish_r1_events()
-                } else {
-                    Ok(())
-                }
+                // The database is closed here, before the drop goes on.
+                drop(node);
+                Ok(())
             }
             Err(shared) => {
                 self.closing.insert(*database, shared);

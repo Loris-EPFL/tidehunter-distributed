@@ -12,7 +12,7 @@ use super::super::native_publication::member_positions;
 // Private implementation shares its parent's internal types.
 use super::*;
 use crate::lock_metrics::ProbedMutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
     Charge as WriteGrant, OwnerCharge,
 };
@@ -638,12 +638,6 @@ impl Admission {
         result
     }
 
-    /// No request holds a charge.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(super) fn drained(&self) -> bool {
-        self.ledger.held().0 == 0
-    }
-
     pub(in crate::distributed::remote_db) fn notify_lifecycle(&self) {
         let _queues = self.queue.lock();
         self.drained.notify_all();
@@ -692,14 +686,11 @@ pub struct ConcurrentRemoteDatabase {
     pub(super) reader: Arc<ValueReader>,
     pub(super) reads: Arc<ReadService>,
     pub(super) cache: Arc<ReadCache>,
-    write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     live_metrics: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub(crate) write_timeline: Arc<WriteTimeline>,
     pub(super) shape: KeyShape,
     pub(super) config: RemoteDatabaseConfig,
     pub(super) epoch: u64,
-    pub(super) read_resolve_ns: AtomicU64,
-    pub(super) value_read_ns: AtomicU64,
     io_clients: Vec<(u32, ControlHandle)>,
 }
 
@@ -962,14 +953,11 @@ impl ConcurrentRemoteDatabase {
             reader: Arc::clone(&database.reader),
             reads: Arc::clone(&core.reads),
             cache: Arc::clone(&core.read_cache),
-            write_profile: Arc::clone(&core.write_profile),
             live_metrics: core.live_metrics.clone(),
             write_timeline: Arc::clone(&core.write_timeline),
             shape: core.shape.clone(),
             config: core.config.clone(),
             epoch: core.epoch,
-            read_resolve_ns: AtomicU64::new(0),
-            value_read_ns: AtomicU64::new(0),
             io_clients: core
                 .config
                 .endpoints
@@ -1241,25 +1229,19 @@ impl ConcurrentRemoteDatabase {
         self.cache.stats()
     }
     pub fn stats(&self) -> LocalDbStats {
-        let mut stats = self.database.core.database_stats();
-        stats.read_resolve_ns += self.read_resolve_ns.load(Ordering::Relaxed);
-        stats.read_resolve_ns_available = self.read_profile_enabled();
-        stats.value_read_ns += self.value_read_ns.load(Ordering::Relaxed);
-        stats
+        self.database.core.stats.database()
     }
     pub fn pipeline_stats(&self) -> PipelineStats {
         self.database.core.pipeline_stats()
     }
 
     /// Visit one local-only snapshot of write owner, checkpoint, and cache metrics.
-    /// This performs no diagnostic RPC and does not enable sampled profiling.
+    /// This performs no diagnostic RPC.
     pub fn visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) {
-        let write_profile = *self.write_profile.lock();
         visit(WriteMetricsSnapshot {
             authority: self.database.core.authority_write_stats(),
             pipeline: self.pipeline_stats(),
             read_cache: self.cache.stats(),
-            write_profile,
         });
     }
     /// Bounded metrics snapshot; lock contention makes the whole snapshot unavailable.
@@ -1269,7 +1251,6 @@ impl ConcurrentRemoteDatabase {
         let stored = self.database.core.stats.write();
         let mut pipeline = self.database.core.stats.pipeline();
         let (requests, bytes) = self.admission.pipeline_peaks();
-        let profile = *self.write_profile.try_lock()?;
         pipeline.concurrent_pending_peak = requests;
         pipeline.concurrent_queue_bytes_peak = bytes;
         pipeline.concurrent_queued_peak = requests;
@@ -1284,7 +1265,6 @@ impl ConcurrentRemoteDatabase {
             authority: stored,
             pipeline,
             read_cache: self.cache.stats(),
-            write_profile: profile,
         };
         visit(snapshot);
         Some(())
@@ -1293,15 +1273,7 @@ impl ConcurrentRemoteDatabase {
         Some(self.cache.stats())
     }
     pub fn try_stats(&self) -> Option<LocalDbStats> {
-        let core = &self.database.core;
-        let mut stats = core.stats.database();
-        // Relaxed diagnostic counters; see WriteCore::database_stats.
-        stats.read_resolve_ns += core.read_resolve_ns.load(Ordering::Relaxed)
-            + self.read_resolve_ns.load(Ordering::Relaxed);
-        stats.read_resolve_ns_available = self.read_profile_enabled();
-        stats.value_read_ns +=
-            core.value_read_ns.load(Ordering::Relaxed) + self.value_read_ns.load(Ordering::Relaxed);
-        Some(stats)
+        Some(self.database.core.stats.database())
     }
     pub fn try_per_keyspace_read_cache_stats(
         &self,
@@ -1327,39 +1299,6 @@ impl ConcurrentRemoteDatabase {
     pub fn durable_cut_stats(&self) -> super::DurableCutStats {
         self.database.core.durable_cut_stats()
     }
-    /// Request advisory mapped-WAL eviction on every owner at a quiescent boundary.
-    /// The owner control handler visits all retained source epochs, not just the
-    /// current writer epoch. Callers must exclude concurrent reads and writes.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn evict_mapped_wal_for_benchmark(
-        &self,
-    ) -> Result<Vec<(u32, crate::read_probe::ReadEvidence)>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.reads.ensure_idle()?;
-        // The reply can wake its caller just before the owner drops its credit.
-        // Wait for that bounded retirement rather than spuriously failing.
-        let deadline = Instant::now() + self.config.timeout;
-        self.admission
-            .wait_until(deadline, || self.admission.drained(), || Ok(()))
-            .map_err(|_| LocalDbError::new("writes did not drain before mapped-WAL eviction"))?;
-        if self.config.read_cache_bytes != 0 {
-            return Err(LocalDbError::new(
-                "mapped-WAL eviction requires disabled coordinator read cache",
-            ));
-        }
-        let epoch = self.epoch;
-        let result = self
-            .io_clients
-            .iter()
-            .map(|(partition, client)| {
-                client
-                    .control(move |client| client.read_evidence_for_benchmark(epoch, true))
-                    .map(|evidence| (*partition, evidence))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.ensure_healthy()?;
-        Ok(result)
-    }
     /// # Errors
     /// Returns write-owner, transport, or shutdown failures after joining progress.
     pub fn shutdown(mut self) -> Result<(), LocalDbError> {
@@ -1379,16 +1318,6 @@ impl ConcurrentRemoteDatabase {
             targets,
         })
     }
-    /// Arm a fresh bounded profile after warm-up has drained.
-    pub fn arm_write_profile(&self, limit: usize) -> Result<(), LocalDbError> {
-        self.database.core.arm_write_profile(limit)
-    }
-    /// Drain admitted writes and finalize any partial opt-in storage write profiles.
-    /// This is the only call apart from the configured sample boundary that may
-    /// perform profile-control RPCs; the metrics visitor remains local-only.
-    pub fn finish_write_profile(&self) -> Result<(), LocalDbError> {
-        self.database.core.finish_write_profile()
-    }
     fn stop(&mut self) -> Result<(), LocalDbError> {
         self.database.shutdown()
     }
@@ -1404,9 +1333,6 @@ mod tests;
 
 #[cfg(test)]
 mod get_many_geometry_tests;
-
-#[cfg(test)]
-mod trace_tests;
 
 /// Where one relocation copy landed: the member frame address and the CRC-32 of
 /// its payload, which the pass compares with the indexed CRC of the source.

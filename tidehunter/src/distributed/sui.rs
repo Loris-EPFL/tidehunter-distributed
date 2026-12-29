@@ -36,7 +36,6 @@ mod drop_cells;
 mod iter;
 #[cfg(test)]
 pub(crate) use iter::ScalarTestFault;
-pub(crate) mod kv_capture;
 mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
@@ -85,11 +84,6 @@ struct StageTimer<'a> {
     failed: bool,
 }
 impl Stage {
-    fn reset(&self) {
-        self.ns.store(0, Ordering::Relaxed);
-        self.calls.store(0, Ordering::Relaxed);
-        self.errors.store(0, Ordering::Relaxed);
-    }
     fn record(&self, ns: u64, failed: bool) {
         self.ns.fetch_add(ns, Ordering::Relaxed);
         if failed {
@@ -108,21 +102,6 @@ impl Stage {
         &self,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        self.run_sampled(true, f)
-    }
-    /// Run `f` under a stage timer only while `sampled` holds.
-    ///
-    /// A disarmed sample costs one caller-side load: no clock, no counter and
-    /// no `Drop`. `run_if` kept the call and error counts, which is what made
-    /// the read profile keep recording after its sample was spent.
-    fn run_sampled<T, E>(
-        &self,
-        sampled: bool,
-        f: impl FnOnce() -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        if !sampled {
-            return f();
-        }
         let mut timer = self.start();
         let result = f();
         timer.failed = result.is_err();
@@ -144,9 +123,7 @@ impl Drop for StageTimer<'_> {
 /// Shards of the [`ArmGate`]; more committing threads than this share shards.
 const ARM_GATE_SHARDS: usize = 16;
 
-/// Which diagnostic write sample is armed; the commit stage timers record only
-/// while one is.
-const WRITE_PROFILE_ARMED: u8 = 1;
+/// The write timeline is armed; the commit stage timers record only while it is.
 const WRITE_TIMELINE_ARMED: u8 = 2;
 
 static NEXT_ARM_SHARD: AtomicUsize = AtomicUsize::new(0);
@@ -193,245 +170,11 @@ macro_rules! visit_stages {
     };
 }
 
-#[derive(Default)]
-struct NativeWriteProfile {
-    limit: AtomicU64,
-    remaining: AtomicU64,
-    barrier: Stage,
-    file_calls: AtomicU64,
-    file_successes: AtomicU64,
-    file_ns: AtomicU64,
-    namespace_calls: AtomicU64,
-    namespace_successes: AtomicU64,
-    namespace_ns: AtomicU64,
-}
-impl NativeWriteProfile {
-    fn select(&self) -> bool {
-        self.remaining.load(Ordering::Relaxed) != 0
-            && self
-                .remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-    }
-    fn record(&self, profile: crate::db::ValueWalPersistenceProfile) {
-        self.file_calls
-            .fetch_add(profile.file_calls, Ordering::Relaxed);
-        self.file_successes
-            .fetch_add(profile.file_successes, Ordering::Relaxed);
-        self.file_ns.fetch_add(profile.file_ns, Ordering::Relaxed);
-        self.namespace_calls
-            .fetch_add(profile.namespace_calls, Ordering::Relaxed);
-        self.namespace_successes
-            .fetch_add(profile.namespace_successes, Ordering::Relaxed);
-        self.namespace_ns
-            .fetch_add(profile.namespace_ns, Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn visit_write_connection_profile(
-    set: &mut impl FnMut(&'static str, u64),
-    profile: super::tcp::ConnectionProfile,
-) {
-    macro_rules! fields {
-        ($prefix:literal, $value:expr; $($field:ident),+ $(,)?) => {
-            $(set(concat!($prefix, stringify!($field)), $value.$field as u64);)+
-        };
-    }
-    macro_rules! work {
-        ($prefix:literal, $value:expr) => {
-            fields!($prefix, $value; ns, calls, bytes, errors);
-        };
-    }
-    fields!(
-        "write_profile_connection_",
-        profile;
-        requests,
-        receive_frame_including_idle_ns,
-        request_decode_ns,
-        handler_ns,
-        response_encode_ns,
-        response_send_ns,
-        read_response_recheck_wait_ns,
-        read_response_recheck_ns,
-        read_response_recheck_samples,
-        read_response_recheck_errors,
-        control_queue_ns,
-        control_queue_samples,
-        control_execution_ns,
-        control_execution_samples,
-    );
-    fields!(
-        "write_profile_client_",
-        profile.client;
-        request_encode_ns,
-        exchange_ns,
-        request_send_ns,
-        response_header_ns,
-        response_body_ns,
-        response_decode_ns,
-        record_verify_ns,
-        requests,
-    );
-    fields!(
-        "write_profile_client_socket_",
-        profile.client.socket;
-        read_ns,
-        write_ns,
-        timeout_setup_ns,
-        read_calls,
-        write_calls,
-        timeout_sets,
-        read_bytes,
-        write_bytes,
-    );
-    fields!(
-        "write_profile_server_socket_",
-        profile.socket;
-        read_ns,
-        write_ns,
-        timeout_setup_ns,
-        read_calls,
-        write_calls,
-        timeout_sets,
-        read_bytes,
-        write_bytes,
-    );
-    fields!(
-        "write_profile_client_transport_",
-        profile.client_transport;
-        frame_gate_stalls,
-        frames_submitted,
-        output_frames,
-        peak_output_frames,
-        output_bytes,
-        peak_output_bytes,
-        retained_reply_credit_bytes,
-        peak_retained_reply_credit_bytes,
-        output_queue_ns,
-        output_queue_samples,
-        output_submit_ns,
-        output_submit_samples,
-    );
-    work!(
-        "write_profile_client_transport_frame_encode_",
-        profile.client_transport.frame_encode
-    );
-    work!(
-        "write_profile_client_transport_frame_decode_",
-        profile.client_transport.frame_decode
-    );
-    work!(
-        "write_profile_client_transport_plaintext_write_",
-        profile.client_transport.plaintext_write
-    );
-    work!(
-        "write_profile_client_transport_plaintext_read_",
-        profile.client_transport.plaintext_read
-    );
-    work!(
-        "write_profile_client_transport_plaintext_buffer_resize_",
-        profile.client_transport.plaintext_buffer_resize
-    );
-    work!(
-        "write_profile_client_transport_tls_write_",
-        profile.client_transport.tls_write
-    );
-    work!(
-        "write_profile_client_transport_tls_read_",
-        profile.client_transport.tls_read
-    );
-    work!(
-        "write_profile_client_transport_tls_process_",
-        profile.client_transport.tls_process
-    );
-    fields!(
-        "write_profile_transport_",
-        profile.transport;
-        frame_gate_stalls,
-        frames_submitted,
-        output_frames,
-        peak_output_frames,
-        output_bytes,
-        peak_output_bytes,
-        retained_reply_credit_bytes,
-        peak_retained_reply_credit_bytes,
-        output_queue_ns,
-        output_queue_samples,
-        output_submit_ns,
-        output_submit_samples,
-    );
-    work!(
-        "write_profile_transport_frame_encode_",
-        profile.transport.frame_encode
-    );
-    work!(
-        "write_profile_transport_frame_decode_",
-        profile.transport.frame_decode
-    );
-    work!(
-        "write_profile_transport_plaintext_write_",
-        profile.transport.plaintext_write
-    );
-    work!(
-        "write_profile_transport_plaintext_read_",
-        profile.transport.plaintext_read
-    );
-    work!(
-        "write_profile_transport_plaintext_buffer_resize_",
-        profile.transport.plaintext_buffer_resize
-    );
-    work!(
-        "write_profile_transport_tls_write_",
-        profile.transport.tls_write
-    );
-    work!(
-        "write_profile_transport_tls_read_",
-        profile.transport.tls_read
-    );
-    work!(
-        "write_profile_transport_tls_process_",
-        profile.transport.tls_process
-    );
-    fields!(
-        "write_profile_polling_",
-        profile.polling;
-        progress_sweeps,
-        idle_wait_calls,
-        idle_wait_ns,
-        scheduler_yields,
-        busy_spin_hints,
-        request_first_poll_gap_ns,
-        request_first_poll_gap_max_ns,
-        request_first_poll_samples,
-    );
-    fields!(
-        "write_profile_storage_",
-        profile.storage_write;
-        persist_calls,
-        persist_errors,
-        persist_noops,
-        persisted_receipts,
-        persist_total_ns,
-        persist_serialization_lock_wait_ns,
-        persist_state_lock_wait_ns,
-        persist_validation_ns,
-        persist_wal_file_ns,
-        persist_namespace_ns,
-        persist_publication_ns,
-        file_persist_calls,
-        file_persist_successes,
-        namespace_persist_calls,
-        namespace_persist_successes,
-        durable_publications,
-    );
-}
-
 pub struct Db {
     backend: Backend,
     shape: KeyShape,
     /// Declared keyspaces resolved by name against the canonical registry.
     exposed: Option<HashMap<String, KeySpace>>,
-    capture_id: u64,
     /// Engine `db_op` and `write_batch_times` handles of the remote backend;
     /// `None` on native, whose `Db` records them itself.
     engine_ops: Option<EngineOpMetrics>,
@@ -441,7 +184,6 @@ pub struct Db {
     write_armed: AtomicU8,
     write_gate_wait: Stage,
     durable_native: AtomicBool,
-    native_write_profile: NativeWriteProfile,
     /// Remote commits; every writer adds, so it is split per thread.
     operations: ShardedCounter,
     /// Read by the Sui metrics sampler. Every read adds to both, so each is
@@ -463,10 +205,7 @@ struct Remote {
     relocator: relocation::RemoteRelocator,
     /// Shared only with the relocation worker, which `relocator` joins.
     db: Arc<ConcurrentRemoteDatabase>,
-    scalar_read: Stage,
-    bulk_read: Stage,
     write_commit: Stage,
-    profile: super::remote_db::ReadProfileMonitor,
     /// Entries skipped by held-checkpoint iterators after a bounded re-resolve
     /// (see `iter`), reported as `iterator_latched_skips`: a rise means a latch
     /// may have failed to keep a row. Tombstones are not counted.
@@ -662,45 +401,27 @@ impl EngineOpMetrics {
     }
 }
 
-/// The remote batch read of the Sui adapter: one trace, one batched owner
-/// fetch. Shared by `multi_get` and `multi_exists`, so only the Sui entry
-/// point records the engine op metric and the internal use is not counted
-/// twice.
+/// The remote batch read of the Sui adapter: one batched owner fetch. The
+/// caller records the engine op metric.
 fn remote_multi_get<K: AsRef<[u8]>>(
     remote: &Remote,
     ks: KeySpace,
     keys: &[K],
-    caller_id: Option<u64>,
 ) -> Vec<Result<Option<Bytes>>> {
     // An empty page has nothing to resolve and no owner to contact: answer it
-    // before the trace, the stage timer and the output vector exist.
+    // before the output vector exists.
     if keys.is_empty() {
         return Vec::new();
     }
-    let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
     // One call for any key count: the table pages internally at the value
     // reader's bounded window, so no separate large-read path exists.
-    let values = remote
-        .bulk_read
-        .run_sampled(remote.db.read_profile_timing(), || {
-            if let Some(trace) = trace.as_ref() {
-                remote.db.traced_get_many(ks, keys, Some(trace))
-            } else {
-                remote.db.get_many(ks, keys)
-            }
-        });
-    let output: Vec<_> = match values {
+    match remote.db.get_many(ks, keys) {
         Ok(values) => values
             .into_iter()
             .map(|value| value.map_err(remote_error))
             .collect(),
         Err(e) => keys.iter().map(|_| Err(remote_error_copy(&e))).collect(),
-    };
-    if let Some(trace) = trace {
-        trace.event("api_finished");
-        trace.finish(output.iter().all(Result::is_ok));
     }
-    output
 }
 
 /// Presence page of the Sui adapter without the value-cache refill of
@@ -713,12 +434,7 @@ fn remote_contains_many<K: AsRef<[u8]>>(
     if keys.is_empty() {
         return Vec::new();
     }
-    let values = remote
-        .bulk_read
-        .run_sampled(remote.db.read_profile_timing(), || {
-            remote.db.contains_many(ks, keys)
-        });
-    match values {
+    match remote.db.contains_many(ks, keys) {
         Ok(values) => values
             .into_iter()
             .map(|value| value.map_err(remote_error))
@@ -814,8 +530,7 @@ impl Db {
     ) -> Result<Arc<Self>> {
         let db = NativeDb::open(path, shape, config, metrics)?;
         let shape = NativeDb::load_key_shape(path)?;
-        let capture_id = kv_capture::open(path, &shape, None).map_err(DbError::from)?;
-        Ok(Self::new(Backend::Native(db), shape, capture_id, None))
+        Ok(Self::new(Backend::Native(db), shape, None))
     }
     /// Opens a coordinated remote database with metrics built from the index
     /// configuration, as native `Db::open` is given them by its caller: the
@@ -901,18 +616,11 @@ impl Db {
             RemoteDatabaseConfig,
         ) -> std::result::Result<RemoteDatabase, super::storage::LocalDbError>,
     ) -> Result<Arc<Self>> {
-        // Before capture: a refused open must not create capture files.
-        if let Some(unavailable) = super::sys::route_unavailable() {
-            return Err(error(unavailable));
-        }
         let mut db = open(path, &shape, config).map_err(remote_error)?;
         let shape = db.key_shape().clone();
         let exposed = db.exposed_keyspaces().clone();
-        let capture_id =
-            kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
         db.configure_sui_read_cache();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
-        let profile = db.read_profile_monitor();
         let relocator =
             relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(DbError::from)?;
         // The retained-generation table is at or above 75 % of its bound: ask
@@ -933,22 +641,17 @@ impl Db {
             Backend::Remote(Remote {
                 relocator,
                 db,
-                scalar_read: Stage::default(),
-                bulk_read: Stage::default(),
                 write_commit: Stage::default(),
-                profile,
                 latched_skips: Arc::new(AtomicU64::new(0)),
                 iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),
             }),
             shape,
-            capture_id,
             Some(exposed),
         ))
     }
     fn new(
         backend: Backend,
         shape: KeyShape,
-        capture_id: u64,
         exposed: Option<HashMap<String, KeySpace>>,
     ) -> Arc<Self> {
         let engine_ops = match &backend {
@@ -962,14 +665,12 @@ impl Db {
             backend,
             shape,
             exposed,
-            capture_id,
             engine_ops,
             writes: RwLock::new(()),
             commits: ArmGate::default(),
             write_armed: AtomicU8::new(0),
             write_gate_wait: Stage::default(),
             durable_native: AtomicBool::new(false),
-            native_write_profile: NativeWriteProfile::default(),
             operations: ShardedCounter::new(),
             read_calls: ShardedCounter::new(),
             read_keys: ShardedCounter::new(),
@@ -1021,48 +722,6 @@ impl Db {
             stage.errors.fetch_add(1, Ordering::Relaxed);
         }
         result
-    }
-    /// Select the first N native foreground durability barriers; zero adds no clocks.
-    /// Configure before serving. Maintenance/audit persistence is not sampled.
-    pub fn set_native_write_profile_limit(&self, limit: u64) {
-        self.native_write_profile
-            .limit
-            .store(limit, Ordering::Relaxed);
-        self.native_write_profile
-            .remaining
-            .store(limit, Ordering::Relaxed);
-    }
-    /// Arm a new bounded write sample after warm-up. Remote owners activate
-    /// their append-connection profilers only after the barrier is acknowledged.
-    pub fn arm_write_profile(&self, limit: usize) -> Result<()> {
-        if limit > 65_536 {
-            return Err(error("write profile limit exceeds 65536"));
-        }
-        match &self.backend {
-            Backend::Native(_) => {
-                let _gate = self.write_gate();
-                let profile = &self.native_write_profile;
-                profile.limit.store(limit as u64, Ordering::Relaxed);
-                profile.remaining.store(limit as u64, Ordering::Relaxed);
-                profile.barrier.reset();
-                for counter in [
-                    &profile.file_calls,
-                    &profile.file_successes,
-                    &profile.file_ns,
-                    &profile.namespace_calls,
-                    &profile.namespace_successes,
-                    &profile.namespace_ns,
-                ] {
-                    counter.store(0, Ordering::Relaxed);
-                }
-            }
-            Backend::Remote(remote) => {
-                self.switch_sample(WRITE_PROFILE_ARMED, limit != 0, || {
-                    remote.db.arm_write_profile(limit)
-                })?;
-            }
-        }
-        Ok(())
     }
     /// Arms or disarms one remote write sample while no commit holds a shard.
     /// A failed switch keeps the state the sample had.
@@ -1118,43 +777,6 @@ impl Db {
         export.map_err(remote_error)
     }
 
-    /// Set before serving; zero disables extra actor/protocol diagnostic clocks.
-    pub fn set_read_profile_limit(&self, limit: u64) {
-        if let Backend::Remote(remote) = &self.backend {
-            remote.db.set_read_profile_limit(limit);
-        }
-    }
-    /// Snapshot best-effort caller-local traces; aggregate samples remain independent.
-    pub fn read_trace_snapshot(&self) -> Option<super::remote_db::ReadTraceSnapshot> {
-        match &self.backend {
-            Backend::Remote(remote) => Some(remote.db.read_trace_snapshot()),
-            Backend::Native(_) => None,
-        }
-    }
-    /// Snapshot sampled owner spans by configured partition without network I/O.
-    /// Native backends have no remote owner partitions.
-    pub fn visit_read_profile_partitions(&self, mut set: impl FnMut(u32, &'static str, u64)) {
-        if let Backend::Remote(remote) = &self.backend {
-            remote.profile.visit_partitions(&mut set);
-        }
-    }
-    /// Drain admitted remote writes and finalize finite per-connection profile
-    /// samples before a local metrics snapshot is collected.
-    pub fn finish_write_profile(&self) -> Result<()> {
-        match &self.backend {
-            // Waits for a durable native commit still recording its sample.
-            Backend::Native(_) => {
-                let _gate = self.write_gate();
-            }
-            Backend::Remote(remote) => {
-                let _gate = self.commits.arm();
-                let finished = remote.db.finish_write_profile();
-                self.set_write_armed(WRITE_PROFILE_ARMED, false);
-                finished.map_err(remote_error)?;
-            }
-        }
-        Ok(())
-    }
     /// Refresh the cold memory-gauge snapshot when its configured interval
     /// elapsed. A cold reporter thread calls this; there is no data-path work.
     pub fn refresh_memory_stats_if_due(&self) -> bool {
@@ -1189,67 +811,11 @@ impl Db {
     pub fn visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) {
         self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
-        let profile = &self.native_write_profile;
-        set(
-            "native_profile_limit",
-            profile.limit.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_available",
-            u64::from(matches!(&self.backend, Backend::Native(_))),
-        );
-        set(
-            "native_profile_barrier_calls",
-            profile.barrier.calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_errors",
-            profile.barrier.errors.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_ns",
-            profile.barrier.ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_calls",
-            profile.file_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_successes",
-            profile.file_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_ns",
-            profile.file_ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_calls",
-            profile.namespace_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_successes",
-            profile.namespace_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_ns",
-            profile.namespace_ns.load(Ordering::Relaxed),
-        );
         set(
             "remote_timing_available",
             u64::from(self.native().is_none()),
         );
-        set("read_profile_enabled", 0);
-        set("read_profile_server_available", 0);
-        set("read_profile_transport_progress_available", 0);
-        set("scalar_read_ns_available", 0);
-        set("bulk_read_ns_available", 0);
-        set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
-            let read_timing_available = u64::from(remote.db.read_profile_enabled());
-            set("scalar_read_ns_available", read_timing_available);
-            set("bulk_read_ns_available", read_timing_available);
-            set("read_index_ns_available", read_timing_available);
-            visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
                 remote.write_commit.ns.load(Ordering::Relaxed),
@@ -1267,7 +833,7 @@ impl Db {
                 "write_commit_errors",
                 remote.write_commit.errors.load(Ordering::Relaxed),
             );
-            remote.profile.visit(&mut set);
+            remote.db.visit_read_counters(&mut set);
             set(
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
@@ -1299,11 +865,8 @@ impl Db {
             remote.db.visit_write_metrics(|snapshot| {
                 coordinator_evidence::visit_coordinator_io(&mut set);
                 let authority = snapshot.authority;
-                set("write_authority_prepare_ns", authority.authority_prepare_ns);
-                set("write_authority_admit_ns", authority.authority_admit_ns);
                 set("write_authority_windows", authority.authority_windows);
                 set("write_authority_batches", authority.authority_batches);
-                set("write_storage_wait_ns", authority.storage_wait_ns);
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
                 set("write_concurrent_admitted", pipeline.concurrent_admitted);
@@ -1327,112 +890,17 @@ impl Db {
                 set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
                 set("cache_admitted_bytes", cache.admitted_bytes);
                 set("cache_entries", cache.entries as u64);
-                let write_profile = snapshot.write_profile;
-                set(
-                    "write_profile_limit",
-                    write_profile.limit_per_connection as u64,
-                );
-                set(
-                    "write_profile_expected_connections",
-                    write_profile.expected_connections as u64,
-                );
-                set(
-                    "write_profile_captured_connections",
-                    write_profile.captured_connections as u64,
-                );
-                set(
-                    "write_profile_activation_errors",
-                    write_profile.profile_activation_errors,
-                );
-                set(
-                    "write_profile_capture_errors",
-                    write_profile.profile_capture_errors,
-                );
-                set(
-                    "write_profile_sampled_requests",
-                    write_profile.sampled_requests,
-                );
-                set(
-                    "write_profile_available",
-                    u64::from(
-                        write_profile.limit_per_connection != 0
-                            && write_profile.expected_connections != 0
-                            && write_profile.captured_connections
-                                == write_profile.expected_connections
-                            && write_profile.profile_activation_errors == 0
-                            && write_profile.profile_capture_errors == 0,
-                    ),
-                );
-                if write_profile.limit_per_connection != 0 {
-                    visit_write_connection_profile(&mut set, write_profile.profile);
-                }
             });
         }
     }
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
         self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
-        let profile = &self.native_write_profile;
-        set(
-            "native_profile_limit",
-            profile.limit.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_available",
-            u64::from(matches!(&self.backend, Backend::Native(_))),
-        );
-        set(
-            "native_profile_barrier_calls",
-            profile.barrier.calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_errors",
-            profile.barrier.errors.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_ns",
-            profile.barrier.ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_calls",
-            profile.file_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_successes",
-            profile.file_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_ns",
-            profile.file_ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_calls",
-            profile.namespace_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_successes",
-            profile.namespace_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_ns",
-            profile.namespace_ns.load(Ordering::Relaxed),
-        );
         set(
             "remote_timing_available",
             u64::from(self.native().is_none()),
         );
-        set("read_profile_enabled", 0);
-        set("read_profile_server_available", 0);
-        set("read_profile_transport_progress_available", 0);
-        set("scalar_read_ns_available", 0);
-        set("bulk_read_ns_available", 0);
-        set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
-            let read_timing_available = u64::from(remote.db.read_profile_enabled());
-            set("scalar_read_ns_available", read_timing_available);
-            set("bulk_read_ns_available", read_timing_available);
-            set("read_index_ns_available", read_timing_available);
-            visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
                 remote.write_commit.ns.load(Ordering::Relaxed),
@@ -1450,7 +918,7 @@ impl Db {
                 "write_commit_errors",
                 remote.write_commit.errors.load(Ordering::Relaxed),
             );
-            remote.profile.visit(&mut set);
+            remote.db.visit_read_counters(&mut set);
             set(
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
@@ -1482,11 +950,8 @@ impl Db {
             remote.db.try_visit_write_metrics(|snapshot| {
                 coordinator_evidence::visit_coordinator_io(&mut set);
                 let authority = snapshot.authority;
-                set("write_authority_prepare_ns", authority.authority_prepare_ns);
-                set("write_authority_admit_ns", authority.authority_admit_ns);
                 set("write_authority_windows", authority.authority_windows);
                 set("write_authority_batches", authority.authority_batches);
-                set("write_storage_wait_ns", authority.storage_wait_ns);
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
                 set("write_concurrent_admitted", pipeline.concurrent_admitted);
@@ -1510,45 +975,6 @@ impl Db {
                 set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
                 set("cache_admitted_bytes", cache.admitted_bytes);
                 set("cache_entries", cache.entries as u64);
-                let write_profile = snapshot.write_profile;
-                set(
-                    "write_profile_limit",
-                    write_profile.limit_per_connection as u64,
-                );
-                set(
-                    "write_profile_expected_connections",
-                    write_profile.expected_connections as u64,
-                );
-                set(
-                    "write_profile_captured_connections",
-                    write_profile.captured_connections as u64,
-                );
-                set(
-                    "write_profile_activation_errors",
-                    write_profile.profile_activation_errors,
-                );
-                set(
-                    "write_profile_capture_errors",
-                    write_profile.profile_capture_errors,
-                );
-                set(
-                    "write_profile_sampled_requests",
-                    write_profile.sampled_requests,
-                );
-                set(
-                    "write_profile_available",
-                    u64::from(
-                        write_profile.limit_per_connection != 0
-                            && write_profile.expected_connections != 0
-                            && write_profile.captured_connections
-                                == write_profile.expected_connections
-                            && write_profile.profile_activation_errors == 0
-                            && write_profile.profile_capture_errors == 0,
-                    ),
-                );
-                if write_profile.limit_per_connection != 0 {
-                    visit_write_connection_profile(&mut set, write_profile.profile);
-                }
             })?;
         }
         Some(())
@@ -1612,12 +1038,6 @@ impl Db {
         }
     }
     pub fn get(&self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::GET, 1) {
-            let result = self.get(ks, key);
-            kv_capture::read(&call, ks, key, &result, 0);
-            call.finish(result.is_ok());
-            return result;
-        }
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
@@ -1627,60 +1047,18 @@ impl Db {
                     .engine_ops
                     .as_ref()
                     .map(|metrics| metrics.get_timer(ks));
-                self.remote_get(remote, ks, key)
-            }
-        }
-    }
-    pub fn traced_get(&self, ks: KeySpace, key: &[u8], caller_id: u64) -> Result<Option<Bytes>> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::GET, 1) {
-            let result = self.traced_get(ks, key, caller_id);
-            kv_capture::read(&call, ks, key, &result, 0);
-            call.finish(result.is_ok());
-            return result;
-        }
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.read_keys.fetch_add(1, Ordering::Relaxed);
-        match &self.backend {
-            Backend::Native(db) => db.get(ks, key),
-            Backend::Remote(remote) => {
-                let _timer = self
-                    .engine_ops
-                    .as_ref()
-                    .map(|metrics| metrics.get_timer(ks));
-                remote
-                    .scalar_read
-                    .run_sampled(remote.db.read_profile_timing(), || {
-                        remote
-                            .db
-                            .traced_get(ks, key, caller_id)
-                            .map_err(remote_error)
-                    })
-            }
-        }
-    }
-    /// The remote scalar read, without the engine op metric: `traced_get`
-    /// records its op metric once.
-    fn remote_get(&self, remote: &Remote, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
-        remote
-            .scalar_read
-            .run_sampled(remote.db.read_profile_timing(), || {
                 remote.db.get(ks, key).map_err(remote_error)
-            })
+            }
+        }
     }
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::EXISTS, 1) {
-            let result = self.exists(ks, key);
-            kv_capture::exists(&call, ks, key, &result, 0);
-            call.finish(result.is_ok());
-            return result;
-        }
         match &self.backend {
             Backend::Native(db) => {
                 self.read_calls.fetch_add(1, Ordering::Relaxed);
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
                 db.exists(ks, key)
             }
-            Backend::Remote(remote) if !self.shape.ks(ks).need_check_index_key() => {
+            Backend::Remote(remote) => {
                 let _timer = self
                     .engine_ops
                     .as_ref()
@@ -1689,19 +1067,6 @@ impl Db {
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
                 remote.db.contains(ks, key).map_err(remote_error)
             }
-            Backend::Remote(remote) => {
-                let _timer = self
-                    .engine_ops
-                    .as_ref()
-                    .map(|metrics| metrics.exists_timer(ks));
-                self.read_calls.fetch_add(1, Ordering::Relaxed);
-                self.read_keys.fetch_add(1, Ordering::Relaxed);
-                remote
-                    .scalar_read
-                    .run_sampled(remote.db.read_profile_timing(), || {
-                        remote.db.contains(ks, key).map_err(remote_error)
-                    })
-            }
         }
     }
     pub fn multi_get<K: AsRef<[u8]>>(
@@ -1709,38 +1074,10 @@ impl Db {
         ks: KeySpace,
         keys: &[K],
     ) -> Vec<Result<Option<Bytes>>> {
-        self.multi_get_inner(ks, keys, None)
-    }
-
-    pub fn traced_multi_get<K: AsRef<[u8]>>(
-        &self,
-        ks: KeySpace,
-        keys: &[K],
-        caller_id: u64,
-    ) -> Vec<Result<Option<Bytes>>> {
-        self.multi_get_inner(ks, keys, Some(caller_id))
-    }
-
-    fn multi_get_inner<K: AsRef<[u8]>>(
-        &self,
-        ks: KeySpace,
-        keys: &[K],
-        caller_id: Option<u64>,
-    ) -> Vec<Result<Option<Bytes>>> {
         // Sui issues empty `multi_get` pages during catch-up. They are not a
-        // read: skip the capture, the counters and the vector of results.
+        // read: skip the counters and the vector of results.
         if keys.is_empty() {
             return Vec::new();
-        }
-        if let Some(call) =
-            kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_GET, keys.len())
-        {
-            let result = self.multi_get_inner(ks, keys, caller_id);
-            for (position, (key, value)) in keys.iter().zip(&result).enumerate() {
-                kv_capture::read(&call, ks, key.as_ref(), value, position);
-            }
-            call.finish(result.iter().all(Result::is_ok));
-            return result;
         }
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys
@@ -1752,7 +1089,7 @@ impl Db {
             Backend::Remote(remote) => remote,
         };
         let began = Instant::now();
-        let output = remote_multi_get(remote, ks, keys, caller_id);
+        let output = remote_multi_get(remote, ks, keys);
         if let Some(metrics) = &self.engine_ops {
             metrics.observe_gets(ks, keys.len(), began.elapsed().as_micros());
         }
@@ -1760,19 +1097,9 @@ impl Db {
     }
     pub fn multi_exists(&self, ks: KeySpace, keys: &[Vec<u8>]) -> Vec<Result<bool>> {
         // As `multi_get`: an empty page is not a call and has no keys to
-        // count, so it never enters the capture or the per-key counters.
+        // count.
         if keys.is_empty() {
             return Vec::new();
-        }
-        if let Some(call) =
-            kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_EXISTS, keys.len())
-        {
-            let result = self.multi_exists(ks, keys);
-            for (position, (key, value)) in keys.iter().zip(&result).enumerate() {
-                kv_capture::exists(&call, ks, key, value, position);
-            }
-            call.finish(result.iter().all(Result::is_ok));
-            return result;
         }
         if self.shape.ks(ks).need_check_index_key()
             && let Backend::Remote(remote) = &self.backend
@@ -1810,51 +1137,32 @@ impl Db {
         key: impl Into<Bytes>,
         value: impl Into<Bytes>,
     ) -> Result<()> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::PUT, 1) {
-            let key = key.into();
-            let value = value.into();
-            call.member(ks, &key, Some(&value), 1, 0);
-            let result = self.insert(ks, key, value);
-            call.finish(result.is_ok());
-            return result;
-        }
         if let Backend::Native(db) = &self.backend {
             let _guard = self
                 .durable_native
                 .load(Ordering::Relaxed)
                 .then(|| self.write_gate());
             db.insert(ks, key, value)?;
-            return self.native_barrier(true);
+            return self.native_barrier();
         }
         self.commit_one(ks, key.into(), Some(value.into()))
     }
     pub fn remove(self: &Arc<Self>, ks: KeySpace, key: impl Into<Bytes>) -> Result<()> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::DELETE, 1) {
-            let key = key.into();
-            call.member(ks, &key, None, 1, 0);
-            let result = self.remove(ks, key);
-            call.finish(result.is_ok());
-            return result;
-        }
         if let Backend::Native(db) = &self.backend {
             let _guard = self
                 .durable_native
                 .load(Ordering::Relaxed)
                 .then(|| self.write_gate());
             db.remove(ks, key)?;
-            return self.native_barrier(true);
+            return self.native_barrier();
         }
         self.commit_one(ks, key.into(), None)
     }
     /// One remote put, or a delete without `value`: one record committed with
-    /// the gate and capture records of a [`WriteBatch`], and no builder. The
+    /// the gate of a [`WriteBatch`], and no builder. The
     /// builder holds an `Arc<Db>`, so each write would change the count that
     /// all writers share. Its metrics are native's `insert` or `remove`.
     fn commit_one(&self, keyspace: KeySpace, key: Bytes, value: Option<Bytes>) -> Result<()> {
-        let mut capture = kv_capture::Batch::begin(self.capture_id);
-        if let Some(capture) = &mut capture {
-            capture.member(keyspace, &key, value.as_deref());
-        }
         let mutation = match value {
             Some(value) => Mutation::Put {
                 keyspace,
@@ -1878,26 +1186,13 @@ impl Db {
         {
             metrics.record_single(keyspace, delete, bytes);
         }
-        if let Some(capture) = capture {
-            capture.finish(result.is_ok());
-        }
         result
     }
-    fn native_barrier(&self, foreground: bool) -> Result<()> {
+    fn native_barrier(&self) -> Result<()> {
         if self.durable_native.load(Ordering::Relaxed)
             && let Backend::Native(db) = &self.backend
         {
-            if foreground && self.native_write_profile.select() {
-                let mut profile = crate::db::ValueWalPersistenceProfile::default();
-                let result = self
-                    .native_write_profile
-                    .barrier
-                    .run(|| db.persist_value_wal_profiled_for_benchmark(&mut profile));
-                self.native_write_profile.record(profile);
-                result?;
-            } else {
-                db.persist_value_wal_for_benchmark()?;
-            }
+            db.persist_value_wal_for_benchmark()?;
         }
         Ok(())
     }
@@ -1954,24 +1249,8 @@ impl Db {
             native,
             mutations: Vec::new(),
             payload_bytes: 0,
-            capture: kv_capture::Batch::begin(self.capture_id),
         }
     }
-    /// Advisory mapped-WAL eviction at a caller-enforced quiescent benchmark boundary.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn evict_mapped_wal_for_benchmark(
-        &self,
-    ) -> Result<Vec<(u32, crate::read_probe::ReadEvidence)>> {
-        let _guard = self.commits.arm();
-        match &self.backend {
-            Backend::Remote(remote) => remote
-                .db
-                .evict_mapped_wal_for_benchmark()
-                .map_err(remote_error),
-            Backend::Native(_) => Err(error("mapped-WAL owner eviction requires a remote backend")),
-        }
-    }
-
     /// Native: persist the value WAL. Remote: the owners' durability barrier
     /// (`flush_durable`). Neither stores an index root: the hybrid index is
     /// persisted by its own byte-driven snapshot cadence or by
@@ -2013,7 +1292,7 @@ impl Db {
         }
     }
     pub fn iterator(self: &Arc<Self>, ks: KeySpace) -> DbIterator {
-        let iterator = match &self.backend {
+        match &self.backend {
             Backend::Native(db) => db.iterator(ks),
             Backend::Remote(remote) => iter::live_iterator(
                 &remote.db,
@@ -2021,8 +1300,7 @@ impl Db {
                 Arc::clone(&remote.iterator_metrics),
                 ks,
             ),
-        };
-        kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
+        }
     }
     /// Test observation: the live iterator with an explicit read-ahead window.
     #[cfg(test)]
@@ -2031,7 +1309,7 @@ impl Db {
         ks: KeySpace,
         prefetch: usize,
     ) -> DbIterator {
-        let iterator = match &self.backend {
+        match &self.backend {
             Backend::Native(db) => db.iterator(ks),
             Backend::Remote(remote) => iter::live_iterator_with_prefetch(
                 &remote.db,
@@ -2040,8 +1318,7 @@ impl Db {
                 ks,
                 prefetch,
             ),
-        };
-        kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
+        }
     }
     /// A held read view of everything acknowledged so far, as native
     /// `DbCheckpoint`. The remote backend drains the coordinator before it pins
@@ -2049,7 +1326,7 @@ impl Db {
     /// visibility an acknowledgement does not wait for the global floor, so
     /// only the drain puts every acknowledged write below the pinned cut.
     pub fn checkpoint(self: &Arc<Self>) -> Checkpoint {
-        let checkpoint = match &self.backend {
+        match &self.backend {
             Backend::Native(db) => Checkpoint::Native(db.checkpoint()),
             Backend::Remote(remote) => Checkpoint::Remote(iter::RemoteCheckpoint::new(
                 Arc::clone(&remote.db),
@@ -2057,11 +1334,6 @@ impl Db {
                 Arc::clone(&remote.latched_skips),
                 Arc::clone(&remote.iterator_metrics),
             )),
-        };
-        if kv_capture::enabled() {
-            Checkpoint::Captured(Box::new(checkpoint), self.capture_id)
-        } else {
-            checkpoint
         }
     }
     pub fn remote_counters(
@@ -2219,22 +1491,13 @@ impl Db {
         from: &[u8],
         to: &[u8],
     ) -> Result<()> {
-        if let Some(call) =
-            kv_capture::Call::begin(self.capture_id, ks, kv_capture::RANGE_DELETE, 0)
-        {
-            call.bound(from, false);
-            call.bound(to, true);
-            let result = self.drop_cells_in_range(ks, from, to);
-            call.finish(result.is_ok());
-            return result;
-        }
         if let Backend::Native(db) = &self.backend {
             let _guard = self
                 .durable_native
                 .load(Ordering::Relaxed)
                 .then(|| self.write_gate());
             db.drop_cells_in_range(ks, from, to)?;
-            return self.native_barrier(false);
+            return self.native_barrier();
         }
         // One singleton DropCells batch under the commit gate; see
         // `drop_cells::drop_remote_cells`.
@@ -2247,15 +1510,11 @@ pub struct WriteBatch {
     native: Option<crate::batch::WriteBatch>,
     mutations: Vec<Mutation>,
     payload_bytes: usize,
-    capture: Option<kv_capture::Batch>,
 }
 impl WriteBatch {
     pub fn write(&mut self, ks: KeySpace, key: impl Into<Bytes>, value: impl Into<Bytes>) {
         let key = key.into();
         let value = value.into();
-        if let Some(capture) = &mut self.capture {
-            capture.member(ks, &key, Some(&value));
-        }
         self.payload_bytes = self
             .payload_bytes
             .saturating_add(key.len())
@@ -2272,9 +1531,6 @@ impl WriteBatch {
     }
     pub fn delete(&mut self, ks: KeySpace, key: impl Into<Bytes>) {
         let key = key.into();
-        if let Some(capture) = &mut self.capture {
-            capture.member(ks, &key, None);
-        }
         self.payload_bytes = self.payload_bytes.saturating_add(key.len());
         if let Some(batch) = &mut self.native {
             batch.delete(ks, key);
@@ -2286,31 +1542,22 @@ impl WriteBatch {
         self.payload_bytes
     }
     pub fn commit(self) -> Result<()> {
-        let call = kv_capture::Call::begin(self.db.capture_id, KeySpace(0), kv_capture::BATCH, 0);
-        let result = if let Some(batch) = self.native {
+        if let Some(batch) = self.native {
             let _guard = self
                 .db
                 .durable_native
                 .load(Ordering::Relaxed)
                 .then(|| self.db.write_gate());
-            batch.commit().and_then(|()| self.db.native_barrier(true))
+            batch.commit().and_then(|()| self.db.native_barrier())
         } else {
             let _guard = self.db.commit_gate();
             self.db.commit_remote(self.mutations, None)
-        };
-        if let Some(capture) = self.capture {
-            capture.finish(result.is_ok());
         }
-        if let Some(call) = call {
-            call.finish(result.is_ok());
-        }
-        result
     }
 
     /// Commit with a caller-provided measurement identity, distinct from the operation ID.
     pub fn commit_traced(self, caller_sample_id: u64) -> Result<()> {
-        let call = kv_capture::Call::begin(self.db.capture_id, KeySpace(0), kv_capture::BATCH, 0);
-        let result = match &self.db.backend {
+        match &self.db.backend {
             Backend::Remote(remote) => {
                 let sample = remote.db.write_timeline.begin(caller_sample_id);
                 let _guard = self.db.commit_gate();
@@ -2330,30 +1577,19 @@ impl WriteBatch {
                 result
             }
             Backend::Native(_) => Err(error("write timeline requires a remote backend")),
-        };
-        if let Some(capture) = self.capture {
-            capture.finish(result.is_ok());
         }
-        if let Some(call) = call {
-            call.finish(result.is_ok());
-        }
-        result
     }
 }
 
 pub enum Checkpoint {
     Native(Arc<crate::checkpoint::DbCheckpoint>),
     Remote(iter::RemoteCheckpoint),
-    Captured(Box<Checkpoint>, u64),
 }
 impl Checkpoint {
     pub fn iterator(self, ks: KeySpace) -> DbIterator {
         match self {
-            Self::Native(checkpoint) => DbIterator::Index(checkpoint.iterator(ks)),
-            Self::Remote(checkpoint) => DbIterator::Index(checkpoint.iterator(ks)),
-            Self::Captured(checkpoint, db) => {
-                kv_capture::CapturedIterator::wrap(checkpoint.iterator(ks), db, ks)
-            }
+            Self::Native(checkpoint) => checkpoint.iterator(ks),
+            Self::Remote(checkpoint) => checkpoint.iterator(ks),
         }
     }
     /// Test observation: give a remote checkpoint iterator a scalar fallback
@@ -2366,58 +1602,9 @@ impl Checkpoint {
         self
     }
 }
-// One iterator lives per scan on the caller's stack; boxing the native variant
-// would add an allocation to every iterator creation on the read path.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "boxing the native iterator costs an allocation per scan creation"
-)]
-pub enum DbIterator {
-    /// The native iterator over either backend: a native database, or the
-    /// coordinator index of a remote one (see `iter`).
-    Index(crate::iterators::db_iterator::DbIterator),
-    Captured(Box<kv_capture::CapturedIterator>),
-}
-impl DbIterator {
-    pub fn set_lower_bound(&mut self, bound: impl Into<Bytes>) {
-        match self {
-            Self::Index(iter) => iter.set_lower_bound(bound),
-            Self::Captured(iter) => {
-                let bound = bound.into();
-                iter.bound(&bound, false);
-                iter.inner.set_lower_bound(bound);
-            }
-        }
-    }
-    pub fn set_upper_bound(&mut self, bound: impl Into<Bytes>) {
-        match self {
-            Self::Index(iter) => iter.set_upper_bound(bound),
-            Self::Captured(iter) => {
-                let bound = bound.into();
-                iter.bound(&bound, true);
-                iter.inner.set_upper_bound(bound);
-            }
-        }
-    }
-    pub fn reverse(&mut self) {
-        match self {
-            Self::Index(iter) => iter.reverse(),
-            Self::Captured(iter) => {
-                iter.reverse();
-                iter.inner.reverse();
-            }
-        }
-    }
-}
-impl Iterator for DbIterator {
-    type Item = Result<(Bytes, Bytes)>;
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Index(iter) => iter.next(),
-            Self::Captured(iter) => iter.next(),
-        }
-    }
-}
+/// The native iterator over either backend: a native database, or the
+/// coordinator index of a remote one (see `iter`).
+pub use crate::iterators::db_iterator::DbIterator;
 
 #[cfg(test)]
 mod timing_tests;

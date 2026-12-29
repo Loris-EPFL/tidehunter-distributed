@@ -34,15 +34,7 @@ fn submit_one(
     sequence: u64,
 ) -> u64 {
     submitted_id(
-        client
-            .submit_leased_group(
-                1,
-                vec![fixture.page_batch(sequence, 1)],
-                timeline,
-                2,
-                true,
-                false,
-            )
+        client.submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], timeline, 2, true)
             .unwrap(),
     )
 }

@@ -25,8 +25,6 @@ mod outcome_deadline_tests;
 pub(super) mod owner_queue;
 pub(super) mod owner_sender;
 pub(in crate::distributed::remote_db) mod publisher_actor;
-#[cfg(test)]
-mod put_stage_tests;
 mod range;
 #[cfg(test)]
 mod resume_tests;

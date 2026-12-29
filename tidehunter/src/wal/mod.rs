@@ -97,21 +97,6 @@ pub struct Wal {
     populate_maps: bool,
 }
 
-/// Sampled native benchmark barrier work, not isolated device latency.
-/// Counts include failed attempts; nanoseconds cover the same attempts.
-#[cfg(feature = "experimental-distributed")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ValueWalPersistenceProfile {
-    /// Number of files in the registry snapshot used by this profiled barrier.
-    pub registered_files: u64,
-    pub file_calls: u64,
-    pub file_successes: u64,
-    pub file_ns: u64,
-    pub namespace_calls: u64,
-    pub namespace_successes: u64,
-    pub namespace_ns: u64,
-}
-
 pub struct WalIterator {
     wal: Arc<Wal>,
     maps: WalMaps,
@@ -431,26 +416,6 @@ pub(crate) struct WalMemberReadPlan {
 }
 
 impl Wal {
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub(crate) fn read_evidence_for_benchmark(
-        &self,
-        evict: bool,
-    ) -> io::Result<crate::read_probe::ReadEvidence> {
-        let files = self.files.load();
-        if evict {
-            for file in files.files.values() {
-                file.sync_all()?;
-            }
-            self.maps.load().discard_resident_pages_for_benchmark()?;
-        }
-        let mut evidence = crate::read_probe::ReadEvidence::process()?;
-        for file in files.files.values() {
-            let (bytes, resident) = crate::read_probe::file_residency(file, evict)?;
-            evidence.file_bytes += bytes;
-            evidence.resident_bytes += resident;
-        }
-        Ok(evidence)
-    }
     #[doc(hidden)] // Used by tools/tideconsole to open WAL files directly
     pub fn open(
         base_path: &Path,
@@ -1283,26 +1248,6 @@ impl Wal {
         File::open(&files.base_path)?.sync_all()
     }
 
-    /// Cold-path benchmark observation; it does not inspect or fault WAL pages.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn registered_file_count(&self) -> usize {
-        self.files.load().files.len()
-    }
-
-    /// Observe registered file lengths at a diagnostic boundary. Lengths include
-    /// preallocated space and do not represent dirty or physically written bytes.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn registered_file_inventory(&self) -> io::Result<(usize, u64)> {
-        let files = self.files.load_full();
-        let mut bytes = 0_u64;
-        for file in files.files.values() {
-            bytes = bytes.checked_add(file.metadata()?.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "WAL file length sum overflow")
-            })?;
-        }
-        Ok((files.files.len(), bytes))
-    }
-
     /// Persist every file currently registered and its directory entry.
     ///
     /// The experimental partition service serializes append/persist and invokes
@@ -1337,31 +1282,6 @@ impl Wal {
         }
         File::open(&files.base_path)?.sync_all()?;
         Ok(synced)
-    }
-
-    /// Profile the same conservative barrier without adding clocks to its
-    /// unprofiled path. A failing call still contributes its attempted work.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn persist_registered_files_profiled(
-        &self,
-        profile: &mut ValueWalPersistenceProfile,
-    ) -> io::Result<()> {
-        let files = self.files.load_full();
-        profile.registered_files = files.files.len() as u64;
-        for file in files.files.values() {
-            let began = std::time::Instant::now();
-            let result = file.sync_all();
-            profile.file_ns += began.elapsed().as_nanos() as u64;
-            profile.file_calls += 1;
-            profile.file_successes += u64::from(result.is_ok());
-            result?;
-        }
-        let began = std::time::Instant::now();
-        let result = File::open(&files.base_path).and_then(|directory| directory.sync_all());
-        profile.namespace_ns += began.elapsed().as_nanos() as u64;
-        profile.namespace_calls += 1;
-        profile.namespace_successes += u64::from(result.is_ok());
-        result
     }
 
     /// Persist the file containing a completed frame, even if mapping lookahead
