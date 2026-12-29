@@ -52,7 +52,7 @@ impl Client {
         if let Err(error) = self.progress_correlated() {
             self.fail_connection();
             // A write worker's client resumes the leased write path instead of
-            // failing the database for a transport break (W1). Every other
+            // failing the database for a transport break. Every other
             // client keeps the fail-stop contract.
             if self.break_kind(&error).is_some() {
                 // The control session is what failed, so the queue is kept and
@@ -82,7 +82,10 @@ impl Client {
         self.progress_correlated_at(Instant::now())
     }
 
-    pub(in crate::distributed::tcp) fn progress_correlated_at(&mut self, now: Instant) -> Result<(), TcpError> {
+    pub(in crate::distributed::tcp) fn progress_correlated_at(
+        &mut self,
+        now: Instant,
+    ) -> Result<(), TcpError> {
         self.ensure_connection()?;
         if self
             .reactor
@@ -161,7 +164,9 @@ impl Client {
         Ok(true)
     }
 
-    pub(in crate::distributed::tcp) fn take_control(&mut self) -> Option<Result<Response, TcpError>> {
+    pub(in crate::distributed::tcp) fn take_control(
+        &mut self,
+    ) -> Option<Result<Response, TcpError>> {
         let (id, _) = self.reactor.control?;
         if self.reactor.control_result.is_none() || self.stream.output_pending(id) {
             return None;
@@ -181,7 +186,10 @@ impl Client {
     /// with an outstanding request and force sealed recovery. A reply error
     /// still means the owner answered; only an unreceived reply is drained
     /// until the deadline.
-    pub(in crate::distributed::tcp) fn drain_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
+    pub(in crate::distributed::tcp) fn drain_control(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(), TcpError> {
         while let Some((id, _)) = self.reactor.control {
             if self.take_control().is_some() {
                 return Ok(());
@@ -203,7 +211,10 @@ impl Client {
         }
         Ok(())
     }
-    pub(in crate::distributed::tcp) fn exchange_correlated(&mut self, request: &Request) -> Result<Response, TcpError> {
+    pub(in crate::distributed::tcp) fn exchange_correlated(
+        &mut self,
+        request: &Request,
+    ) -> Result<Response, TcpError> {
         self.ensure_connection()?;
         self.injected_fault(request)?;
         if self.reactor.control.is_some() {

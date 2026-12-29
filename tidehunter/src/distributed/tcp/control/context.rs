@@ -66,17 +66,15 @@ pub(in crate::distributed::tcp) struct ControlContext {
     /// Sessions closed on a request deadline, indexed by the stable request
     /// kind code. Index 0 is an undecoded frame or a session that sent no
     /// `Status`.
-    pub(in crate::distributed::tcp) deadline_closes: [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
+    pub(in crate::distributed::tcp) deadline_closes:
+        [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
     pub(in crate::distributed::tcp) hooks: ContextHooks,
 }
 
 impl ControlContext {
     /// The active log of `epoch`. A published stream is read without the
     /// inventory lock; every other case takes it and gets its error.
-    pub(in crate::distributed::tcp) fn active_log(
-        &self,
-        epoch: u64,
-    ) -> Result<Arc<PartitionLog>, TcpError> {
+    pub(super) fn active_log(&self, epoch: u64) -> Result<Arc<PartitionLog>, TcpError> {
         if !self.terminal.load(Ordering::Acquire)
             && let Some(active) = self.active.load().as_deref()
             && active.0 == epoch
@@ -158,7 +156,7 @@ impl ControlContext {
         }
         self.finish_poison_if_quiescent();
     }
-    pub(in crate::distributed::tcp) fn poison_readers(&self) {
+    pub(super) fn poison_readers(&self) {
         let _gate = self.poison_gate.lock();
         self.recoverable_live_failure
             .store(false, Ordering::Release);

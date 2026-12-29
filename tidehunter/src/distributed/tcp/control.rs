@@ -70,7 +70,6 @@ pub(super) const FLUSH_QUEUE: usize = 2 * MAX_COMMANDS + 16;
 // complete the barrier.
 const FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(20);
 
-
 /// Result of one deferred archive teardown worker: on failure it returns the
 /// NQNs that still need teardown so the next retirement retry can repeat it.
 pub(super) type ArchiveRevokeResult = Result<(), (Vec<String>, TcpError)>;
@@ -100,9 +99,9 @@ pub(super) struct ControlWork {
 }
 
 /// Admission answer for one control request.
-// `Full` hands the caller's request back by value for a retry, as the earlier
-// `Result<(), ControlWork>` did. Boxing it would allocate on the backpressure
-// path, and the enum only lives on the stack between admission and the reply.
+// `Full` hands the caller's request back by value for a retry. Boxing it would
+// allocate on the backpressure path, and the enum only lives on the stack
+// between admission and the reply.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Submit {
     /// Queued for the control workers.
@@ -113,7 +112,6 @@ pub(super) enum Submit {
     /// have exited. The request can never run on this owner; it was dropped.
     Stopped,
 }
-
 
 /// Publish a command's reply to its session. The admission must already be retired.
 pub(super) fn deliver(

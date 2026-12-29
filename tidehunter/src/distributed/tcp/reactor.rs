@@ -1,19 +1,9 @@
-//! Exclusive-owner protocol progress. Adapted mechanisms (not copied code):
-//! eRPC §§3.1–3.2, 4.2.2, 4.3; erpc-io/eRPC at
-//! de83dab3eab4a0fb19bfc4881c11d4a6b89ff17d, src/session.h and
-//! src/rpc_impl/{rpc_ev_loop,rpc_resp}.cc. IDs name live slots, not durability.
-//! ReFlex §§3.1/4.1: bounded two-stage progress, never disk waits on this owner.
-//! HERD §4.1.1: advance ready pipeline work without waiting for another arrival.
-//! Page-cache reads and bounded output progress in the same sweep;
-//! cold io_uring/worker execution stays off the network owner.
-//! Adaptive TCP parks only a drained owner on socket readability, never on a
-//! periodic sleep.
-//! Completion and reply submission stay inline; cold I/O stays asynchronous.
-//! Sync durability and inventory try-locks for admission and response epoch
-//! validation remain. Read admission uses atomics, per-session buffer pools,
-//! and a sharded per-device credit lock.
-//! https://www.usenix.org/system/files/nsdi19-kalia.pdf
-//! ReFlex source: papers/parsed/ReFlex-2017.md, §§3.1 and 4.1.
+//! Protocol sessions. One thread owns each connection and drives it with bounded
+//! nonblocking turns: it never waits on disk (control work runs on the control
+//! workers) and an idle session parks on readiness, never on a periodic sleep.
+//! Request IDs name live slots, not durability. The bounded, two-stage progress
+//! follows eRPC (Kalia et al., NSDI '19) and ReFlex (Klimovic et al., ASPLOS
+//! '17); no code is copied.
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::net::Shutdown;
@@ -35,13 +25,13 @@ use hooks::LongPoll;
 pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;
 pub(super) use reply::Envelope;
-use serve::{ServerPending, revalidate_client_peer};
-pub(super) use serve::{WorkCompletion, serve_session};
-pub(super) use session::Session;
 use reply::{
     flush_responses, queue_response, request_charge, request_kind_code, request_kind_name,
     retire_responses,
 };
+use serve::{ServerPending, revalidate_client_peer};
+pub(super) use serve::{WorkCompletion, serve_session};
+pub(super) use session::Session;
 use wait::IdleWait;
 
 pub(super) const TLS_BUFFER_BYTES: usize = 256 * 1024;

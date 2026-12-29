@@ -204,10 +204,7 @@ impl Shared {
     }
 
     /// The log's frontier, creating it and its syncer on the first append.
-    pub(super) fn frontier_for(
-        &self,
-        log: &Arc<PartitionLog>,
-    ) -> Result<Arc<Frontier>, TcpError> {
+    pub(super) fn frontier_for(&self, log: &Arc<PartitionLog>) -> Result<Arc<Frontier>, TcpError> {
         if let Some(frontier) = log.frontier() {
             return Ok(frontier.clone());
         }
@@ -267,10 +264,7 @@ impl Shared {
 
     /// Called only by an exclusive, validated live fence after target revocation.
     /// Release the registry lock before joining: the worker owns the WAL I/O.
-    pub(super) fn retire_syncer(
-        &self,
-        log: &Arc<PartitionLog>,
-    ) -> Result<(), TcpError> {
+    pub(super) fn retire_syncer(&self, log: &Arc<PartitionLog>) -> Result<(), TcpError> {
         {
             let slot = {
                 let mut slots = self.preparers.lock();
@@ -319,7 +313,9 @@ pub(in crate::distributed::tcp) struct ControlOwner {
 }
 
 impl ControlOwner {
-    pub(in crate::distributed::tcp) fn start(context: Arc<ControlContext>) -> Result<Self, TcpError> {
+    pub(in crate::distributed::tcp) fn start(
+        context: Arc<ControlContext>,
+    ) -> Result<Self, TcpError> {
         let progress = durable_progress::Hub::start()?;
         let archive_retirement_wait = archive_retirement_wait::Hub::start()?;
         let (flush, receiver) = mpsc::sync_channel(FLUSH_QUEUE);
@@ -426,7 +422,10 @@ impl ControlOwner {
     /// Select policy before the first append or lease starts a stream frontier.
     /// A frontier and syncer freeze the policy so queued writes cannot mix two
     /// acknowledgement contracts.
-    pub(in crate::distributed::tcp) fn set_durability(&self, config: DurabilityConfig) -> Result<(), TcpError> {
+    pub(in crate::distributed::tcp) fn set_durability(
+        &self,
+        config: DurabilityConfig,
+    ) -> Result<(), TcpError> {
         let mut current = self.shared.durability.lock();
         if current.started {
             return if current.config == config {

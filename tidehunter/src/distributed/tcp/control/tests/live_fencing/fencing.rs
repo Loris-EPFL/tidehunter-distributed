@@ -26,8 +26,7 @@ fn higher_live_fence_joins_only_the_old_syncer_and_keeps_noop_fences_safe() {
         }
         // A later real completion proves the no-op/rejected fences did not
         // stop the old frontier. Its next control must still be able to sync.
-        let first_end =
-            (first.address.offset + u64::from(first.address.len)).next_multiple_of(8);
+        let first_end = (first.address.offset + u64::from(first.address.len)).next_multiple_of(8);
         let second = adopt_leased_frame(&node, &config, &leased, 1, first_end);
         let Response::Status(StatusReply::Database(status)) = fence(&node, 2).unwrap() else {
             panic!("expected fenced status")
@@ -357,10 +356,9 @@ fn queued_live_fence_waits_for_unlocked_adoption_then_rejects_old_authority() {
             // Positive queue state: the accepted fence waits behind the
             // active one-frame round, rather than timing a sleeping thread.
             assert!(queue.active_appends >= 1);
-            assert!(
-                queue.work.iter().any(|work| work.id == 2
-                    && matches!(work.request, Request::Fence { epoch: 2, .. }))
-            );
+            assert!(queue.work.iter().any(
+                |work| work.id == 2 && matches!(work.request, Request::Fence { epoch: 2, .. })
+            ));
         }
         assert!(matches!(
             completions.try_recv(),

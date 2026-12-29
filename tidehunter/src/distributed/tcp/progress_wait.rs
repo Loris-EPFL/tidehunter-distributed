@@ -1,7 +1,5 @@
 //! Readiness primitives of the durable-progress lane (`Request::DurableProgress`).
-//!
-//! Design: `checkpoint-work/research/DURABLE-PROGRESS-WAIT-DESIGN-2026-11-18.md`,
-//! option A. The coordinator poller and the owner session thread each wait in one
+//! The coordinator poller and the owner session thread each wait in one
 //! `poll(2)` on a fixed set of descriptors instead of repeating empty sweeps:
 //!
 //! - transport readiness: the session socket;
@@ -11,7 +9,6 @@
 //! - the nearest existing deadline.
 //!
 //! A wake is never evidence of durability. It only makes the session sweep again.
-//! No wire message or persisted format changes.
 
 use super::*;
 use std::fs::File;

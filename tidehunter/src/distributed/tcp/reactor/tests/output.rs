@@ -376,9 +376,8 @@ fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
     assert_eq!(plaintext, expected);
 }
 
-/// One pending owner reply with the fields the output path reads. The read
-/// executor's reply lease was removed with the owner-RPC read route; the
-/// session's `charge` accounting is the remaining reply credit.
+/// One pending owner reply with the fields the output path reads. The session's
+/// `charge` accounting is the reply credit.
 fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> ServerPending {
     ServerPending {
         deadline,
@@ -611,9 +610,8 @@ fn ready_output_turn_does_not_poll_receive() {
     assert!(pair.session.progress_output().is_err());
 }
 
-/// Ported from the owner-RPC read-completion test (removed route): a ready
-/// reply past its owner deadline closes the session without queueing, and a
-/// queued reply keeps its charge until the socket accepted it.
+/// A ready reply past its owner deadline closes the session without queueing,
+/// and a queued reply keeps its charge until the socket accepted it.
 #[test]
 fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
     for expired in [false, true] {

@@ -29,9 +29,8 @@ fn permanent_export_survives_read_pin_release_and_idle_reaping() {
         .unwrap()
         .write_all_at(
             &skip,
-            crate::distributed::group::packed::page_ceil(
-                leased.extent.start + frame.len() as u64,
-            ) % leased.extent.segment.bytes,
+            crate::distributed::group::packed::page_ceil(leased.extent.start + frame.len() as u64)
+                % leased.extent.segment.bytes,
         )
         .unwrap();
     extent_exchange(
@@ -85,16 +84,13 @@ fn open_live_exports_are_permanent_and_idempotent() {
         };
         let permanent = true;
         let expected_namespaces = 2;
-        let pause =
-            if permanent {
-                let log = node.inventory.lock().active(1).unwrap();
-                wait_prepared(&log, 1);
-                Some(log.pause_live(
-                    crate::distributed::storage::LivePausePoint::PrepareBeforePublish,
-                ))
-            } else {
-                None
-            };
+        let pause = if permanent {
+            let log = node.inventory.lock().active(1).unwrap();
+            wait_prepared(&log, 1);
+            Some(log.pause_live(crate::distributed::storage::LivePausePoint::PrepareBeforePublish))
+        } else {
+            None
+        };
         if permanent {
             let mut current = leased.clone();
             for _ in 0..2 {
@@ -117,8 +113,7 @@ fn open_live_exports_are_permanent_and_idempotent() {
                 ) else {
                     panic!("expected close")
                 };
-                let Response::LiveLeased(next) = extent_exchange(&node, Request::lease(1))
-                else {
+                let Response::LiveLeased(next) = extent_exchange(&node, Request::lease(1)) else {
                     panic!("expected next lease")
                 };
                 current = next;

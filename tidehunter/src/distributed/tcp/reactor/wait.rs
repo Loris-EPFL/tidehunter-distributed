@@ -1,7 +1,7 @@
 //! Readiness waits for a reply on the two reactor loops: the owner session
 //! (`serve_session`) while its requests run on the control workers, and the
 //! client (`Client::exchange_correlated`) while its request runs on the owner.
-//! Primitives and the design reference are in `progress_wait`.
+//! The primitives are in `progress_wait`.
 //!
 //! Each loop keeps its single owner of transport and frame state; no thread,
 //! queue or lock is added. A loop waits only when its sweep made no progress and

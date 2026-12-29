@@ -737,7 +737,6 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     live_fencing::shutdown(&node, 2);
 }
 
-
 /// The teardown of old subsystems runs after ArchiveReady: a failure there does
 /// not fail the open, is retried, and shows in the target's error count.
 #[test]

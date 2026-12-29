@@ -32,12 +32,12 @@ mod live_client;
 pub(crate) use live_client::{BreakKind, ResumeReaper};
 
 mod progress_wait;
-pub(crate) use progress_wait::WakeFd;
 pub(crate) use host::identity as host_identity;
 pub use host::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostDurabilityDefaults, HostStatus, LiveTargetPool,
     OwnerHost, OwnerHostConfig,
 };
+pub(crate) use progress_wait::WakeFd;
 mod connect_shared;
 mod deadline_io;
 mod listener;
@@ -1723,11 +1723,7 @@ impl StorageNode {
     ) {
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
-        *self
-            .control_context
-            .hooks
-            .before_publish_live_leases
-            .lock() = Some(Box::new(move || {
+        *self.control_context.hooks.before_publish_live_leases.lock() = Some(Box::new(move || {
             // A dropped test receiver means "do not park".
             if entered.send(()).is_ok() {
                 let _ = resume_rx.recv();

@@ -1,4 +1,4 @@
-//! Control-level forced pause (CAPACITY-R0-R1.md §6, decision 5): while
+//! Control-level forced pause: while
 //! file maintenance holds the owner lifecycle gate, as a retirement revoke or
 //! tombstone removal does, a prepared prelease, the extent closes and a
 //! prepared rollover into the next file all complete through the control

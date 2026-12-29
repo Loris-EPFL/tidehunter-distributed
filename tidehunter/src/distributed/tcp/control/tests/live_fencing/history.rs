@@ -33,8 +33,7 @@ fn trim_finishes_retired_tombstones_after_owner_restart() {
         commissioning_service: 4421,
     });
     let reopen = || {
-        StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs.clone())
-            .unwrap()
+        StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs.clone()).unwrap()
     };
     let node = reopen();
     fence(&node, 1).unwrap();
@@ -60,9 +59,7 @@ fn trim_finishes_retired_tombstones_after_owner_restart() {
         .iter()
         .filter(|file| file.start != 0)
         .map(|file| log.wal_file_path(file.start))
-        .find(|path| {
-            node.with_live_target(|target| target.sealed_file(path).unwrap().is_some())
-        })
+        .find(|path| node.with_live_target(|target| target.sealed_file(path).unwrap().is_some()))
         .expect("a tombstone beyond the first WAL file");
     assert!(
         pending
@@ -235,8 +232,7 @@ fn retained_history_stays_readonly_and_lifecycle_revocation_allows_retirement() 
                 "live segment identity or access changed"
             );
             let (binding, created) =
-                NodeInventory::publish_permanent_segment(inventory, target, segment, true)
-                    .unwrap();
+                NodeInventory::publish_permanent_segment(inventory, target, segment, true).unwrap();
             assert!(!created, "a sealed page reused its existing export");
             assert!(binding.readonly, "a sealed page stayed read-only");
         });

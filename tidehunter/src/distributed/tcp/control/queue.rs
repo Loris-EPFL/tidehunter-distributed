@@ -71,12 +71,11 @@ impl Drop for Slot<'_> {
 // A durable-progress poll overlaps writes: it takes no append ticket and no
 // flush barrier, and leaves its slot before it parks.
 // A live pin release removes one inventory entry under the live-control gate
-// and moves no bytes. As an exclusive control it waited for every active
-// stream operation, so a read lane's release at the queue front blocked every
-// later progress, adoption and resolve request while a parked stream request
-// held the append ticket (observed: a `DurableProgress` poll queued 65 s). It
-// has no ordering dependency on those operations, so it overlaps them; the
-// live-control gate still orders it against fence, seal and retirement.
+// and moves no bytes. It has no ordering dependency on stream operations, so it
+// overlaps them: as an exclusive control, a release at the queue front would
+// block every later progress, adoption and resolve request while a parked
+// stream request holds the append ticket. The live-control gate still orders it
+// against fence, seal and retirement.
 pub(in crate::distributed::tcp) fn is_stream_request(request: &Request) -> bool {
     matches!(
         request,
@@ -94,7 +93,7 @@ pub(in crate::distributed::tcp) fn is_stream_request(request: &Request) -> bool 
 /// close scan, but it is mutually exclusive with file maintenance: a serving
 /// retirement revokes a victim's binding before its retirement root is
 /// durable, and an export in that window would republish a tombstoned file.
-pub(in crate::distributed::tcp) fn is_export_request(request: &Request) -> bool {
+fn is_export_request(request: &Request) -> bool {
     matches!(request, Request::OpenLiveExports { .. })
 }
 
@@ -108,7 +107,7 @@ pub(in crate::distributed::tcp) fn is_export_request(request: &Request) -> bool 
 /// and lifecycle gates in its handler. Live read publication, pin release and
 /// another older-stream retirement are set aside until it ends; a grant that
 /// must first publish its file waits for it in its worker.
-pub(in crate::distributed::tcp) fn is_maintenance_request(request: &Request) -> bool {
+pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
             request,

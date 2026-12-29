@@ -26,8 +26,7 @@ fn run_once(hook: &Once) {
 #[derive(Default)]
 pub(in crate::distributed::tcp) struct ContextHooks {
     /// Parks every admitted live-extent control (lease, prelease, adoption)
-    /// before its handler reads the extent. The control worker is the owner
-    /// path the design names as the stalled storage reader.
+    /// before its handler reads the extent.
     pub(in crate::distributed::tcp) adopt_pause: Mutex<Option<AdoptPause>>,
     pub(in crate::distributed::tcp) before_fence: Once,
     /// Parks an admitted `OpenLiveExports` inside its handler.

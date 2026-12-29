@@ -11,7 +11,7 @@ impl StorageNode {
         self.control.set_durability(config)
     }
 
-    /// The durability configuration the append workers apply now.
+    /// The durability configuration new log frontiers are attached with.
     pub fn durability(&self) -> DurabilityConfig {
         self.control.durability()
     }

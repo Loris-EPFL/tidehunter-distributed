@@ -78,7 +78,10 @@ impl Session {
             spare_output: Vec::new(),
         }
     }
-    pub(in crate::distributed::tcp) fn new(mut conn: rustls::Connection, sock: DeadlineIo) -> Result<Self, TcpError> {
+    pub(in crate::distributed::tcp) fn new(
+        mut conn: rustls::Connection,
+        sock: DeadlineIo,
+    ) -> Result<Self, TcpError> {
         sock.socket.set_nonblocking(true)?;
         let tls_state = conn.process_new_packets().map_err(TcpError::component)?;
         Ok(Self::from_parts(
@@ -93,7 +96,12 @@ impl Session {
         sock.socket.set_nonblocking(true)?;
         Ok(Self::from_parts(None, sock, 0, false))
     }
-    pub(super) fn queue<T: Serialize>(&mut self, id: u64, body: &T, limit: usize) -> Result<(), TcpError> {
+    pub(super) fn queue<T: Serialize>(
+        &mut self,
+        id: u64,
+        body: &T,
+        limit: usize,
+    ) -> Result<(), TcpError> {
         let size = self.queue_size(id, body, limit)?;
         self.queue_inner(id, body, limit, size).map(|_| ())
     }
@@ -118,7 +126,12 @@ impl Session {
     ) -> Result<(), TcpError> {
         self.queue(id, &response, limit)
     }
-    pub(super) fn queue_size<T: Serialize>(&self, id: u64, body: &T, limit: usize) -> Result<usize, TcpError> {
+    pub(super) fn queue_size<T: Serialize>(
+        &self,
+        id: u64,
+        body: &T,
+        limit: usize,
+    ) -> Result<usize, TcpError> {
         if self.closed {
             return Err(TcpError::new("session is closed"));
         }

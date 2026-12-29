@@ -452,7 +452,6 @@ fn durability_cannot_change_after_the_first_stream_frontier() {
     assert_eq!(node.durability(), DurabilityConfig::default());
 }
 
-
 #[test]
 fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());

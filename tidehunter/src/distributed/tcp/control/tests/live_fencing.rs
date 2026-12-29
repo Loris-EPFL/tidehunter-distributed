@@ -15,9 +15,7 @@ use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
 use crate::distributed::storage::live_append::LiveGroupDescriptor;
 use std::os::unix::fs::FileExt;
 
-/// The owner's key shape, which live groups are built against. The
-/// control context no longer keeps a parsed copy (the owner-RPC append
-/// handler was its only user).
+/// The owner's key shape, which live groups are built against.
 fn append_shape(node: &StorageNode) -> crate::key_shape::KeyShape {
     crate::key_shape::KeyShape::from_yaml(&node.inventory.lock().config.shape_yaml).unwrap()
 }
@@ -235,10 +233,7 @@ pub(in crate::distributed::tcp::control) fn adopt_leased_frame(
     }
 }
 
-pub(in crate::distributed::tcp::control) fn lease(
-    node: &StorageNode,
-    epoch: u64,
-) -> LiveLeased {
+pub(in crate::distributed::tcp::control) fn lease(node: &StorageNode, epoch: u64) -> LiveLeased {
     let Response::LiveLeased(leased) = extent_exchange(node, Request::lease(epoch)) else {
         panic!("expected lease")
     };

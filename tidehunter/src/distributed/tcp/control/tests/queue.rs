@@ -5,8 +5,7 @@ use super::*;
 /// A reply is the last effect of an admitted command, so its holder must see
 /// the admission released on every completion path: a successful exclusive
 /// control and a failed exclusive control. Final target teardown relies on
-/// this. (The owner-RPC append hand-off paths were removed with the payload
-/// route.)
+/// this.
 #[test]
 fn reply_follows_admission_release_on_every_completion_path() {
     {

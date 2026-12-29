@@ -32,7 +32,7 @@ impl ControlContext {
         session: u64,
         request: Request,
         limits: TcpLimits,
-        _drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
+        drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<Response, TcpError> {
         if let Request::ReleaseLiveEpochPin { epoch, token } = &request {
             // No lifecycle gate, as for a lease of exported files: a release
@@ -494,7 +494,7 @@ impl ControlContext {
                         &mut lifecycle,
                         epoch,
                         &starts,
-                        _drain_log,
+                        drain_log,
                     )?;
                     status.fence_prepare = Some(Box::new(
                         self.inventory
@@ -517,7 +517,7 @@ impl ControlContext {
                         epoch,
                         &starts,
                         false,
-                        _drain_log,
+                        drain_log,
                     )?;
                     status.fence_prepare = Some(Box::new(
                         self.inventory
@@ -547,7 +547,7 @@ impl ControlContext {
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 let already_sealed = inventory.epoch_is_sealed(epoch);
-                NodeInventory::seal_epoch(&mut inventory, &mut lifecycle, epoch, _drain_log)?;
+                NodeInventory::seal_epoch(&mut inventory, &mut lifecycle, epoch, drain_log)?;
                 drop(inventory);
                 drop(lifecycle);
                 // A sealed epoch grants no lease; the watchdog parks.

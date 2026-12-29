@@ -53,8 +53,7 @@ fn submit(
 }
 
 /// Appends one batch to stream 1 with its frontier and syncer attached, as an
-/// adopted leased frame does (the owner-RPC append was removed with the
-/// payload route). Native tier: nothing waits for a sync.
+/// adopted leased frame does. Native tier: nothing waits for a sync.
 fn append(node: &StorageNode, config: &NodeConfig, sequence: u64) {
     append_frame(
         &node.stream_log_for_test(1),

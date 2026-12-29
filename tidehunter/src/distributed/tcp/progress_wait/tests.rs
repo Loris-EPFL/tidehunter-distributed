@@ -1,4 +1,4 @@
-//! Durable-progress lane readiness (design option A): the actual coordinator
+//! Durable-progress lane readiness: the actual coordinator
 //! client and owner session loops over loopback mTLS, instrumented by test-only
 //! wait hooks, plus scripted CQ-arm fixtures. Every assertion follows an issued
 //! event; the watchdog only detects a hang.
@@ -36,7 +36,10 @@ pub(in crate::distributed::tcp) fn live_fixture(config: &mut NodeConfig, root: &
 }
 
 /// An owner with the live target of [`live_fixture`].
-pub(in crate::distributed::tcp) fn open_live_node(config: &mut NodeConfig, root: &Path) -> Arc<StorageNode> {
+pub(in crate::distributed::tcp) fn open_live_node(
+    config: &mut NodeConfig,
+    root: &Path,
+) -> Arc<StorageNode> {
     let configfs = live_fixture(config, root);
     StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs).unwrap()
 }
