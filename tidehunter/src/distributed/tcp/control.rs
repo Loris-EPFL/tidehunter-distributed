@@ -119,5 +119,7 @@ pub(super) fn deliver(
     completed: mpsc::SyncSender<reactor::WorkCompletion>,
     response: Result<Response, TcpError>,
 ) {
+    // The session holds one slot per admitted request, so the send fails only
+    // when the session is gone, and then no one waits for this reply.
     let _ = completed.try_send(reactor::WorkCompletion { id, response });
 }

@@ -526,6 +526,7 @@ impl Drop for ControlOwner {
                 let _ = self.shared.join_preparer(slot);
             }
         }
+        // A flusher that stopped after a persistence failure is already gone.
         let _ = self.shared.flush.send(FlushCommand::Stop);
         if let Some(thread) = self.flush_thread.take()
             && thread.join().is_err()
