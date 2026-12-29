@@ -128,8 +128,8 @@ impl OwnerPins {
     /// `client` is the owner's dedicated pin-control client (its control
     /// session owns every shared token). Without one, pins are resolved through
     /// the caller's client.
-    pub(crate) fn new(capacity: usize, client: Option<Client>) -> Result<Self, TcpError> {
-        Ok(Self::build(capacity, client))
+    pub(crate) fn new(capacity: usize, client: Option<Client>) -> Self {
+        Self::build(capacity, client)
     }
 
     pub(super) fn new_without_client(capacity: usize) -> Self {
@@ -740,8 +740,9 @@ impl OwnerPins {
         Ok(!remaining)
     }
 
-    /// Release every unreferenced cached entry.
-    pub(super) fn release_unreferenced(&self, lane_client: &mut Client) -> Result<(), TcpError> {
+    /// Release every unreferenced cached entry. A release that fails stays
+    /// queued for the next flush.
+    pub(super) fn release_unreferenced(&self, lane_client: &mut Client) {
         let mut removed = Vec::new();
         for shard in self.shards.iter() {
             let Ok(mut entries) = shard.lock() else {
@@ -773,7 +774,6 @@ impl OwnerPins {
             self.enqueue_unreleased(pin);
         }
         let _ = self.flush_unreleased_until(lane_client, Instant::now() + PIN_RELEASE_DEADLINE);
-        Ok(())
     }
 
     /// Without a dedicated pin client, a caller whose session changed loses the

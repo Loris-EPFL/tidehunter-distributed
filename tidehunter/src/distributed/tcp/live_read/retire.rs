@@ -18,7 +18,7 @@ impl LiveReadCache {
         }
         self.retire_broken(client);
         if self.finish_pending_retire() {
-            let _ = self.release_pins(client);
+            self.release_pins(client);
         }
     }
 
@@ -227,7 +227,7 @@ impl LiveReadCache {
                 self.retire_file_slot(file_slot);
             }
             if self.finish_pending_retire() {
-                let _ = self.release_pins(client);
+                self.release_pins(client);
             }
             return Ok(());
         }
@@ -297,7 +297,7 @@ impl LiveReadCache {
         }
         self.retire_broken(client);
         if self.finish_pending_retire() {
-            let _ = self.release_pins(client);
+            self.release_pins(client);
         }
         Ok(())
     }
@@ -333,7 +333,7 @@ impl LiveReadCache {
             }
         }
         self.finish_pending_retire();
-        self.release_pins(client)?;
+        self.release_pins(client);
         if self.pending_retire.is_empty() {
             Ok(())
         } else {

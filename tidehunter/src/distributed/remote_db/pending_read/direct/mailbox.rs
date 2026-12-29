@@ -35,12 +35,14 @@ pub(super) struct MailboxState {
     pub(super) closed: bool,
 }
 
-/// Bounded command mailbox for one owner control actor. Senders never
-/// allocate queue nodes; a full mailbox waits on its deadline and retries.
+/// Bounded command mailbox for one owner control actor: at most `capacity`
+/// commands are queued, and a sender to a full one waits for room.
 /// Lock order: the actor peeks `state` while it holds its client lock; no
 /// path takes a client lock while it holds `state`.
 pub(super) struct Mailbox {
     pub(super) state: Mutex<MailboxState>,
+    /// Signalled when the actor takes a command and when the mailbox closes.
+    room: Condvar,
     capacity: usize,
 }
 
@@ -58,6 +60,7 @@ impl Mailbox {
                 actor: None,
                 closed: false,
             }),
+            room: Condvar::new(),
             capacity,
         }
     }
@@ -74,27 +77,51 @@ impl Mailbox {
         self.state.lock().queue.len() >= self.capacity
     }
 
-    fn send(&self, command: ControlCommand, deadline: Instant) -> Result<(), ControlSendError> {
-        loop {
-            let mut state = self.state.lock();
-            if state.closed {
-                return Err(ControlSendError::Closed);
-            }
-            if state.queue.len() < self.capacity {
-                state.queue.push_back(command);
-                if let Some(actor) = &state.actor {
-                    actor.unpark();
-                }
-                return Ok(());
-            }
-            drop(state);
-            if Instant::now() >= deadline {
-                return Err(ControlSendError::TimedOut);
-            }
-            // Cold path: the mailbox holds more than `max_pending_reads`
-            // control commands. Sleep briefly so the actor drains one first.
-            thread::sleep(Duration::from_micros(50));
+    /// Queue `command`, waiting until `deadline` for room. A deadline already
+    /// passed does not wait.
+    pub(super) fn send(
+        &self,
+        command: ControlCommand,
+        deadline: Instant,
+    ) -> Result<(), ControlSendError> {
+        let mut state = self.state.lock();
+        self.room.wait_while_until(
+            &mut state,
+            |state| !state.closed && state.queue.len() >= self.capacity,
+            deadline,
+        );
+        if state.closed {
+            return Err(ControlSendError::Closed);
         }
+        if state.queue.len() >= self.capacity {
+            return Err(ControlSendError::TimedOut);
+        }
+        state.queue.push_back(command);
+        if let Some(actor) = &state.actor {
+            actor.unpark();
+        }
+        Ok(())
+    }
+
+    /// The actor's next command. Without one, parks until a send, a close or
+    /// a retirement notice and returns `None`.
+    pub(super) fn next_or_park(&self, retire_pending: &AtomicBool) -> Option<ControlCommand> {
+        let mut state = self.state.lock();
+        if let Some(command) = state.queue.pop_front() {
+            drop(state);
+            self.room.notify_one();
+            return Some(command);
+        }
+        // An `unpark` between the unlock and the park makes the park return.
+        if !state.closed && !retire_pending.load(Ordering::SeqCst) {
+            drop(state);
+            thread::park();
+        }
+        None
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.state.lock().closed
     }
 
     fn unpark(&self) {
@@ -115,6 +142,8 @@ impl Mailbox {
         if let Some(actor) = &state.actor {
             actor.unpark();
         }
+        drop(state);
+        self.room.notify_all();
     }
 }
 
@@ -158,6 +187,7 @@ impl WaitNotify {
 }
 
 /// One owner's published grant table, control mailbox and wait state.
+#[derive(Clone)]
 pub(super) struct OwnerControl {
     pub(super) mailbox: Arc<Mailbox>,
     pub(super) snapshot: Arc<ArcSwap<GrantSnapshot>>,

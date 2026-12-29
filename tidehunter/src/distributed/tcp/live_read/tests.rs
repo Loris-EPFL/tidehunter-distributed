@@ -518,7 +518,7 @@ fn a_broken_pin_session_with_a_referenced_pin_is_replaced() {
     let fixture = fixture();
     let mut pin_client = fixture._running.client();
     pin_client.break_session_for_test();
-    let pins = Arc::new(OwnerPins::new(4, Some(pin_client)).expect("pin table"));
+    let pins = Arc::new(OwnerPins::new(4, Some(pin_client)));
     let referenced = (1, 2, 1, 0);
     let _lease = pins.acquire_synthetic(
         referenced,
