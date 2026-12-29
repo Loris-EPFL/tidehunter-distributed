@@ -101,9 +101,9 @@ jobs:
       matrix:
         include:
           - name: remote database
-            filter: distributed::remote_db::
+            filter: "distributed::remote_db::"
           - name: engine
-            filter: --skip distributed::remote_db::
+            filter: "--skip distributed::remote_db::"
     env:
       # Each distributed test runs owners and a coordinator with their own threads.
       RUST_TEST_THREADS: "2"
