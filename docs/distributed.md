@@ -129,7 +129,7 @@ The goal is the single-node contract.
 | State after a crash is a prefix of the write order | Same |
 | A flush makes every earlier write survive a power failure | Same |
 | Values are checked against their CRC and key on every read | Same |
-| What a crash can lose | **Weaker.** Recovery stops at the first missing write and drops the returned writes after it. An earlier write can still be on its way to another owner, so even a crash of the coordinator alone can lose a returned write. A returned flush protects everything before it |
+| What a crash can lose | **Weaker.** Recovery stops at the first missing write and drops the returned writes after it. Single-node has the same kind of window, but only for as long as a write is being copied into its own memory. Here it lasts as long as the slowest write in flight to any owner, so even a crash of the coordinator alone can lose a returned write. A returned flush protects everything before it |
 | An error from a write | **Weaker.** A write that timed out can still be applied |
 | Availability | **Weaker.** A failed owner stops the database until it returns; there are no replicas |
 | Loss of power on the coordinator host | **Stronger.** Returned writes are on other machines, subject to the crash row |
