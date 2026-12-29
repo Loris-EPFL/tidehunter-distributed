@@ -2,7 +2,6 @@
 
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::TcpError;
-use crate::distributed::types::BatchVersion;
 
 /// Why a stream could not be read. The replay driver wraps these in
 /// `ReplayError::Source`. A torn or absent tail is not an error: the owner

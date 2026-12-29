@@ -28,16 +28,15 @@ impl std::error::Error for FlushAllError {}
 /// write that is not yet published there. A failing owner does not stop the others.
 pub fn flush_all(owners: &[Arc<Frontier>], deadline: Option<Instant>) -> Result<(), FlushAllError> {
     let tickets: Vec<_> = owners.iter().map(|owner| owner.request_sync()).collect();
-    // A fold, not `try_for_each`: the healthy owners are waited for after a failure.
-    owners.iter().zip(tickets).enumerate().fold(
-        Ok(()),
-        |first, (owner, (frontier, ticket))| {
-            let waited = ticket.and_then(|end| frontier.wait_flush(end, deadline));
-            first.and(
-                waited
-                    .map(drop)
-                    .map_err(|error| FlushAllError { owner, error }),
-            )
-        },
-    )
+    // No early return: the healthy owners are waited for after a failure.
+    let mut first = Ok(());
+    for (owner, (frontier, ticket)) in owners.iter().zip(tickets).enumerate() {
+        let waited = ticket.and_then(|end| frontier.wait_flush(end, deadline));
+        first = first.and(
+            waited
+                .map(drop)
+                .map_err(|error| FlushAllError { owner, error }),
+        );
+    }
+    first
 }

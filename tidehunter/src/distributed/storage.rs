@@ -87,11 +87,11 @@ mod frame_limit;
 mod record_lease;
 pub(crate) use frame_limit::check_frame_capacity;
 mod wal_replay;
-use wal_replay::WalRoot;
-pub(crate) use wal_replay::aligned_replay_start;
 pub use wal_replay::DecodedGroup;
 #[cfg(test)]
 pub use wal_replay::ReplayPage;
+use wal_replay::WalRoot;
+pub(crate) use wal_replay::aligned_replay_start;
 #[cfg_attr(test, path = "storage/tests/hooks.rs")]
 mod hooks;
 use hooks::{BatchExtent, LogHooks, RoundHooks, StateHooks, Stopwatch};

@@ -18,8 +18,8 @@
 use super::decode_pool::DecodePool;
 use super::location::LocationTable;
 use super::position::VersionPosition;
-use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::codec::MEMBER_HEADER_LEN;
+use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::ReadService;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;

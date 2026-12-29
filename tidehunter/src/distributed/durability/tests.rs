@@ -124,10 +124,7 @@ fn flush_waits_for_everything_appended_before_it() {
     stall.release.send(()).unwrap();
     assert_eq!(first.join().unwrap(), Ok(10));
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(20));
-    assert_eq!(
-        f.wait_flush(ticket, expired()),
-        Err(FrontierError::Timeout)
-    );
+    assert_eq!(f.wait_flush(ticket, expired()), Err(FrontierError::Timeout));
     // The timed-out wait parked (count 2). Park the finishing wait (count 3) before the
     // fsync of 0..20 is released, for the same reason as the first one.
     let second = {

@@ -9,7 +9,6 @@
 use super::{Backend, Db, Result, error};
 use crate::db::MAX_KEY_LEN;
 use crate::key_shape::{CellRangeError, KeyIndexing, KeySpace};
-use std::sync::atomic::Ordering;
 
 impl Db {
     pub(super) fn drop_remote_cells(&self, ks: KeySpace, from: &[u8], to: &[u8]) -> Result<()> {

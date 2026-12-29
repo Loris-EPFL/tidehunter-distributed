@@ -25,7 +25,9 @@ mod replay;
 
 pub use super::frame::Stream;
 use super::frame::{self, Kind, RecordHeader};
-pub(crate) use super::types::{BatchId, BatchVersion, MutationVersion, RecordDescriptor, RecordKind};
+pub(crate) use super::types::{
+    BatchId, BatchVersion, MutationVersion, RecordDescriptor, RecordKind,
+};
 use crate::cell::CellId;
 use crate::db::MAX_KEY_LEN;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};

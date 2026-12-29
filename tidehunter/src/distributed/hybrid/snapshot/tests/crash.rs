@@ -139,8 +139,8 @@ fn a_crash_after_the_region_rename_reopens_in_either_directory_state() {
     let mut previous = 1;
     fixture.put_key(previous, ROLL_KEYS[1], 128);
     fixture.advance(previous + 1);
-    let first = rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true))
-        .expect("first pass");
+    let first =
+        rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true)).expect("first pass");
     assert!(first.stored);
 
     let mut crash = None;
@@ -176,8 +176,8 @@ fn a_crash_after_the_region_rename_reopens_in_either_directory_state() {
             .region()
             .lock()
             .set_after_rename_hook(Box::new(move || copy_dir(&live, &frozen_path)));
-        let pass = rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true))
-            .expect("pass");
+        let pass =
+            rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true)).expect("pass");
         assert!(pass.stored);
         assert_eq!(pass.cut, version(sequence + 1));
         let removed: std::collections::BTreeSet<_> = files_before

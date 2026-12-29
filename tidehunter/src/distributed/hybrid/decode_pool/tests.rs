@@ -10,7 +10,7 @@ use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A one-keyspace shape with the uniform key the Sui crosswalk uses.
 fn shape() -> KeyShape {

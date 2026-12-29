@@ -179,7 +179,9 @@ impl LocalDbError {
     pub(crate) fn unknown(version: BatchVersion, error: impl fmt::Display) -> Self {
         Self {
             uncertain_version: Some(version),
-            ..Self::new(format!("outcome requires recovery for {version:?}: {error}"))
+            ..Self::new(format!(
+                "outcome requires recovery for {version:?}: {error}"
+            ))
         }
     }
 

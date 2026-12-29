@@ -548,8 +548,7 @@ impl DistributedIterSource for HybridIterSource {
         reverse: bool,
         cache: &mut IndexIterCaches,
     ) -> DbResult<Option<IteratorResult<Bytes>>> {
-        let result =
-            self.next_entry_inner(ks, cell, prev_key, end_cell_exclusive, reverse, cache);
+        let result = self.next_entry_inner(ks, cell, prev_key, end_cell_exclusive, reverse, cache);
         if std::mem::take(&mut self.refilled) {
             self.publish_rows();
         }

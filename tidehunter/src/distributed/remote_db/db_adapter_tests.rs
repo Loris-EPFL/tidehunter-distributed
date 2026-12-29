@@ -1527,7 +1527,11 @@ fn iterator_counters_publish_once_per_refill_page() {
     // The first window holds one row, the second two.
     assert!(iterator.next().expect("the first scan row").is_ok());
     assert!(iterator.next().expect("the second scan row").is_ok());
-    assert_eq!(reader.fetched_pages_for_test() - pages, 2, "two refill pages");
+    assert_eq!(
+        reader.fetched_pages_for_test() - pages,
+        2,
+        "two refill pages"
+    );
     assert_eq!(
         reader.fetched_members_for_test() - walked,
         3,

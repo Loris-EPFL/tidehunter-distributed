@@ -116,17 +116,6 @@ fn pending_receipts(
 }
 
 impl PartitionLog {
-    /// End of the contiguous appended (acknowledged-in-memory) WAL prefix.
-    pub fn appended_frontier(&self) -> u64 {
-        self.state.lock().appended_end
-    }
-
-    /// End of the adopted-receipt prefix published by its covering barrier.
-    /// The WAL root's synced end, raised by file seals, can be ahead.
-    pub fn synced_frontier(&self) -> u64 {
-        self.durable_frontier.load(Ordering::Acquire)
-    }
-
     /// Check local evidence for this exact immutable receipt without
     /// initiating I/O. A token from a different copy of the same configured
     /// stream must not promote this log's still-unpersisted group.
