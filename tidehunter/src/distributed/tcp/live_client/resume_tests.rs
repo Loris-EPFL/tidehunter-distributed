@@ -8,7 +8,6 @@ use super::super::leased_tests::{Fixture, owner_read};
 use super::super::{Client, HeldWrite, LIFECYCLE_TIMEOUT, TcpError};
 use super::LeasedSubmit;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,7 +34,8 @@ fn resumed_writer(fixture: &Fixture) -> Client {
 }
 
 fn submit(client: &mut Client, fixture: &Fixture, sequence: u64) -> u64 {
-    match client.submit_leased_group(1, vec![fixture.batch(sequence)], &WriteTimeline::default(), 2, true)
+    match client
+        .submit_leased_group(1, vec![fixture.batch(sequence)], true)
         .expect("leased submission")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -152,7 +152,7 @@ fn session_reset_mid_flight_resumes_without_a_rewrite() {
         .progress_session()
         .expect("the session break resumes instead of failing the writer");
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the queued frames still complete");
     assert_eq!(released.len(), 4, "every in-flight frame was released");
     let counts = counters(&fixture);
@@ -320,7 +320,7 @@ fn an_unanswered_reconnect_leaves_the_retry_its_share_of_the_budget() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     let owner: std::net::SocketAddr = fixture.endpoint.parse().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -351,7 +351,7 @@ fn a_fast_first_attempt_with_budget_left_retries_once() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     client.leased_test_fail_declare_once();
     client.fail_connection_for_test();
@@ -360,7 +360,7 @@ fn a_fast_first_attempt_with_budget_left_retries_once() {
         .expect("the retry heals the resume");
     submit(&mut client, &fixture, 1);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts both frames");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 2, "the retry started and ran");
@@ -389,7 +389,7 @@ fn a_second_attempt_error_is_joined_to_the_first() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     let validity = Arc::new(LeaseValidity::fresh_for_test());
     client.set_lease_validity(Arc::clone(&validity));
@@ -426,10 +426,10 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the first frame");
     // The lease lapses once the episode finished its first step, so the
     // resume must fail at its probe step.
@@ -440,7 +440,7 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
     // every earlier write completed, so the resume runs.
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2, true) {
+    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("the resume must fail after the lapse"),
     };
@@ -472,7 +472,7 @@ fn new_incarnation_is_refused() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     // The owner restarted: a new incarnation, so its adoption state is gone.
     client
@@ -541,7 +541,7 @@ fn lapsed_lease_refuses_before_a_resume_episode() {
     client.set_lease_validity(Arc::new(
         crate::distributed::remote_db::coordinator_lease::LeaseValidity::expired_for_test(),
     ));
-    let result = client.submit_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2, true);
+    let result = client.submit_leased_group(1, vec![fixture.batch(0)], true);
     let error: TcpError = match result {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the frame before it is encoded"),
@@ -579,13 +579,13 @@ fn eio_from_a_deleting_controller_is_a_data_break() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     // The dead namespace gendisk answers `EIO` before any SQE, and the pinned
     // controller is not live: a stopped controller, not a media verdict.
     client.leased_test_controller_lost(true);
     client.leased_test_fail_submit(libc::EIO);
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2, true) {
+    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("a data break with an outstanding write fail-stops"),
     };
@@ -615,13 +615,13 @@ fn eio_with_a_live_controller_fail_stops() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     client.leased_test_controller_lost(false);
     client.leased_test_fail_write(-libc::EIO);
     submit(&mut client, &fixture, 1);
     let error = client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect_err("a live controller's EIO is a media verdict");
     assert_eq!(
         error.kind(),
@@ -647,13 +647,13 @@ fn eremoteio_fail_stops_even_when_the_controller_is_gone() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     client.leased_test_controller_lost(true);
     client.leased_test_fail_write(-EREMOTEIO);
     submit(&mut client, &fixture, 1);
     let error = client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect_err("a target rejection is never retried");
     assert_eq!(
         error.kind(),
@@ -680,7 +680,7 @@ fn enospc_from_a_deleting_controller_is_a_data_break() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     // The namespace capacity is already zero, and the pinned controller is not
     // live: a stopped controller, not a full filesystem.
@@ -688,7 +688,7 @@ fn enospc_from_a_deleting_controller_is_a_data_break() {
     client.leased_test_fail_write(-libc::ENOSPC);
     submit(&mut client, &fixture, 1);
     let error = client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect_err("a data break with an outstanding write fail-stops");
     assert_eq!(
         error.kind(),
@@ -712,13 +712,13 @@ fn enospc_with_a_live_controller_fail_stops() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     client.leased_test_controller_lost(false);
     client.leased_test_fail_write(-libc::ENOSPC);
     submit(&mut client, &fixture, 1);
     let error = client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect_err("a live controller's ENOSPC is a filesystem verdict");
     assert_eq!(
         error.kind(),
@@ -746,7 +746,7 @@ fn an_open_break_evicts_the_cached_controller_before_the_reopen() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     let nqn = client
         .live_leased
@@ -774,7 +774,7 @@ fn an_open_break_evicts_the_cached_controller_before_the_reopen() {
         "the resume must evict the lost controller before it reopens"
     );
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts both frames");
     assert_eq!(released.len(), 2, "every frame was released once");
     assert_released_read_back(&fixture, &released);
@@ -793,7 +793,7 @@ fn open_break_resume_fails_stop_when_the_lease_lapses_mid_episode() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     let nqn = client
         .live_leased
@@ -813,7 +813,7 @@ fn open_break_resume_fails_stop_when_the_lease_lapses_mid_episode() {
     client.leased_test_lapse_lease_after_step(3, validity);
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2, true) {
+    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the resume"),
     };
@@ -883,7 +883,7 @@ fn timeout_probe_escalates_to_a_fail_stop_when_the_queue_stalls() {
         .deadline = Instant::now();
     let mut released = Vec::new();
     let error = client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect_err("a stalled queue with a write outstanding fail-stops");
     assert!(
         error.to_string().contains("reopen required"),
@@ -909,16 +909,16 @@ fn poisoned_owner_is_refused_without_retry() {
         submit(&mut client, &fixture, sequence);
     }
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first two frames complete");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the first prefix");
     for sequence in 2..4 {
         submit(&mut client, &fixture, sequence);
     }
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the two later frames complete");
     let (_, cursor, _, adopted_end) = client.leased_test_extent_ends().expect("an open extent");
     // The explicit adoption below scans this window; tear its second frame so
@@ -1025,7 +1025,7 @@ fn close_resumes_a_session_break_while_it_holds_the_writer() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the break");
     let (_, cursor, written_end, _) = client.leased_test_extent_ends().expect("an open extent");
     assert_eq!(
@@ -1038,7 +1038,7 @@ fn close_resumes_a_session_break_while_it_holds_the_writer() {
     );
     client.fail_connection_for_test();
     client
-        .close_live_writer(&mut released, None)
+        .close_live_writer(&mut released)
         .expect("the close resumes its control session and finishes");
     let counts = counters(&fixture);
     assert_eq!(
@@ -1064,7 +1064,7 @@ fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the break");
     let validity =
         Arc::new(crate::distributed::remote_db::coordinator_lease::LeaseValidity::fresh_for_test());
@@ -1072,7 +1072,7 @@ fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
     client.leased_test_lapse_lease_after_step(1, validity);
     client.fail_connection_for_test();
     let error = client
-        .close_live_writer(&mut released, None)
+        .close_live_writer(&mut released)
         .expect_err("a lapsed lease refuses the close's resume");
     assert!(
         error
@@ -1104,7 +1104,7 @@ fn final_close_with_a_lost_reply_is_reconciled() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the close");
     // The production order harvests the prelease before the close request, so
     // the owner promotes this grant when it applies the close.
@@ -1147,7 +1147,7 @@ fn final_close_with_a_lost_reply_is_reconciled() {
     client.leased_test_mark_close_in_flight(epoch, token, cursor);
     client.fail_connection_for_test();
     client
-        .close_live_writer(&mut released, None)
+        .close_live_writer(&mut released)
         .expect("the close reconciles the lost reply and finishes");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 1, "one resume re-issued the close");
@@ -1187,7 +1187,7 @@ fn closed_current_this_coordinator_did_not_close_stays_a_mismatch() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the close");
     // Harvest the asynchronous prelease so the control slot is free for the
     // direct close below.
@@ -1246,7 +1246,7 @@ fn current_close_in_progress_is_reissued_then_reconciled() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the close");
     let (epoch, token, cursor, path, segment_bytes) = {
         let extent = client.live_leased.current.as_ref().expect("an open extent");
@@ -1297,7 +1297,7 @@ fn current_close_in_progress_is_reissued_then_reconciled() {
             owner_release.send(()).expect("the paused close is live");
             (owner_close.join().expect("the owner close panicked"), met)
         });
-        let drained = client.close_live_writer(&mut released, None);
+        let drained = client.close_live_writer(&mut released);
         let (closed, met) = helper.join().expect("the helper thread panicked");
         assert!(
             met,
@@ -1349,7 +1349,7 @@ fn resumed_shutdown_close_closes_the_harvested_successor() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the close");
     // Production order: the prelease is harvested before the close request.
     client
@@ -1361,7 +1361,7 @@ fn resumed_shutdown_close_closes_the_harvested_successor() {
     );
     client.fail_connection_for_test();
     client
-        .close_live_writer(&mut released, None)
+        .close_live_writer(&mut released)
         .expect("the close resumes and finishes");
     assert!(
         client.live_leased.current.is_none() && client.live_leased.next.is_none(),
@@ -1386,7 +1386,7 @@ fn resumed_control_close_closes_the_harvested_successor_and_admits() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the close");
     client
         .wait_leased_adoption()
@@ -1397,7 +1397,7 @@ fn resumed_control_close_closes_the_harvested_successor_and_admits() {
     );
     client.fail_connection_for_test();
     client
-        .close_leased_extent_for_control(&mut released, None)
+        .close_leased_extent_for_control(&mut released)
         .expect("the control close resumes and finishes");
     assert!(
         client.live_leased.current.is_none() && client.live_leased.next.is_none(),
@@ -1406,7 +1406,7 @@ fn resumed_control_close_closes_the_harvested_successor_and_admits() {
     // The owner has no open extent, so the worker's next append can lease one.
     submit(&mut client, &fixture, 1);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the append after the control close completes");
     assert!(
         !client.live_write_failed,
@@ -1424,7 +1424,7 @@ fn closing_resume_reharvests_a_dropped_prelease() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the close");
     assert!(
         client.live_leased.next.is_none(),
@@ -1439,7 +1439,7 @@ fn closing_resume_reharvests_a_dropped_prelease() {
     );
     client.fail_connection_for_test();
     client
-        .close_live_writer(&mut released, None)
+        .close_live_writer(&mut released)
         .expect("the close re-harvests the successor and finishes");
     assert!(
         client.live_leased.current.is_none() && client.live_leased.next.is_none(),
@@ -1466,10 +1466,10 @@ fn resume_after_a_finished_close_is_refused() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes before the close");
     client
-        .close_live_writer(&mut released, None)
+        .close_live_writer(&mut released)
         .expect("the close finishes without a break");
     assert!(
         client.live_writer.is_none(),
@@ -1513,7 +1513,7 @@ fn reaper_full_is_refused_without_a_retry() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the frame");
     // An open break with nothing outstanding reaches the data step, which
     // retires the bound queue.
@@ -1597,10 +1597,11 @@ fn submit_big(
     sequence: u64,
 ) {
     for _ in 0..8 {
-        let submitted = client.submit_leased_group(1, vec![fixture.big_batch(sequence)], &WriteTimeline::default(), 2, true)
+        let submitted = client
+            .submit_leased_group(1, vec![fixture.big_batch(sequence)], true)
             .expect("leased submission");
         client
-            .drain_leased_flights(released, None)
+            .drain_leased_flights(released)
             .expect("the frame completes");
         if matches!(submitted, LeasedSubmit::Submitted(_)) {
             return;
@@ -1701,7 +1702,7 @@ fn closing_extent_is_resumed_then_current() {
     );
     submit_big(&mut client, &fixture, &mut released, count);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the current extent's prefix");
     assert_big_confirmed(&fixture, &released, count + 1);
 }
@@ -1758,7 +1759,7 @@ fn closing_extent_with_a_lost_close_reply_is_resumed_then_current() {
     );
     submit_big(&mut client, &fixture, &mut released, count);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the current extent's prefix");
     assert_big_confirmed(&fixture, &released, count + 1);
 }
@@ -1848,16 +1849,16 @@ fn lost_adoption_reply_is_idempotent() {
         submit(&mut client, &fixture, sequence);
     }
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first four frames complete");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the first prefix");
     for sequence in 4..6 {
         submit(&mut client, &fixture, sequence);
     }
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the two later frames complete");
     let (start, cursor, _, adopted_end) = client.leased_test_extent_ends().expect("an open extent");
     let clean = owned_bytes(&client, start, cursor);
@@ -1886,7 +1887,7 @@ fn lost_adoption_reply_is_idempotent() {
     assert_eq!(counters(&fixture).resume_attempts, 1, "one resume attempt");
     submit(&mut client, &fixture, 6);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts every frame");
     assert_eq!(
         owned_bytes(&client, start, cursor),
@@ -2036,7 +2037,7 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
     );
     submit_big(&mut client, &fixture, &mut released, count);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the current extent's prefix");
     assert_big_confirmed(&fixture, &released, count + 1);
 }
@@ -2063,7 +2064,7 @@ fn lost_lease_reply_is_answered_with_the_same_extent() {
     assert_eq!(counts.resume_refused, 0, "the repeat is not a refusal");
     assert!(!client.live_write_failed);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the frame");
     assert_big_confirmed(&fixture, &released, 1);
 }
@@ -2086,7 +2087,7 @@ fn lost_prelease_reply_is_answered_with_the_same_reservation() {
         submit_big(&mut client, &fixture, &mut released, sequence);
     }
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the prefix");
     let lost = client
         .leased_test_lost_prelease()
@@ -2133,7 +2134,7 @@ fn lost_prelease_reply_is_answered_with_the_same_reservation() {
         "the writer stays usable after the repeated prelease"
     );
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the frame");
     assert_big_confirmed(&fixture, &released, 4);
 }
@@ -2149,14 +2150,14 @@ fn a_verify_report_of_a_dead_controller_resumes_before_any_eio() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the first frame");
     submit(&mut client, &fixture, 1);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the second frame completes");
     let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
     let clean = owned_bytes(&client, start, cursor);
@@ -2166,10 +2167,10 @@ fn a_verify_report_of_a_dead_controller_resumes_before_any_eio() {
     client.leased_test_fail_next_queue_open();
     submit(&mut client, &fixture, 2);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the verify failure is resumed");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts both later frames");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 1, "one resume episode");
@@ -2201,10 +2202,10 @@ fn a_lost_acquire_resumes_the_write() {
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the first frame");
     // Route the write queue through a controller pool, so the acquire path is
     // the one that fails.
@@ -2244,7 +2245,7 @@ fn a_lost_acquire_resumes_the_write() {
     client.live_write_local_fixture = false;
     submit(&mut client, &fixture, 1);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the second frame completes");
     let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
     let clean = owned_bytes(&client, start, cursor);
@@ -2253,10 +2254,10 @@ fn a_lost_acquire_resumes_the_write() {
     pool.fail_next_connect_lost();
     submit(&mut client, &fixture, 2);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the lost acquire is resumed");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts both later frames");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 1, "one resume episode");
@@ -2294,10 +2295,10 @@ fn pooled_writer(fixture: &Fixture) -> PooledWriter {
     let mut released = Vec::new();
     submit(&mut client, fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first frame completes");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the first frame");
     let (binding, segment) = {
         let extent = client.live_leased.current.as_ref().expect("an open extent");
@@ -2353,7 +2354,8 @@ impl PooledWriter {
     }
 
     fn submit_refused(&mut self, fixture: &Fixture, sequence: u64) -> TcpError {
-        self.client.submit_leased_group(1, vec![fixture.batch(sequence)], &WriteTimeline::default(), 2, true)
+        self.client
+            .submit_leased_group(1, vec![fixture.batch(sequence)], true)
             .map(|_| ())
             .expect_err("every connect is refused")
     }
@@ -2371,11 +2373,11 @@ fn refused_connects_of_a_write_are_retried_without_a_resume() {
         submit(&mut writer.client, &fixture, 1);
         writer
             .client
-            .drain_leased_flights(&mut writer.released, None)
+            .drain_leased_flights(&mut writer.released)
             .expect("the write after the refusals completes");
         writer
             .client
-            .settle_leased_extent(&mut writer.released, None)
+            .settle_leased_extent(&mut writer.released)
             .expect("the owner adopts both frames");
         assert_eq!(
             writer.pool.connect_attempts(),
@@ -2535,7 +2537,6 @@ fn refused_connects_end_a_close_by_its_deadline() {
         .client
         .close_live_writer_until(
             &mut writer.released,
-            None,
             Instant::now() + Duration::from_millis(500),
         )
         .expect_err("the close cannot bind its queue");
@@ -2656,10 +2657,10 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
     let mut released = Vec::new();
     submit(&mut writer, &fixture, 0);
     writer
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     writer
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the frame");
     log.frontier()
         .expect("a live frontier")
@@ -2781,17 +2782,17 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
         submit(&mut client, &fixture, sequence);
     }
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the first four frames complete");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the released prefix");
     // Two more frames are written and released but the owner never adopts them.
     for sequence in 4..6 {
         submit(&mut client, &fixture, sequence);
     }
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the two later frames complete");
     let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
     let clean = owned_bytes(&client, start, cursor);
@@ -2867,7 +2868,7 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
         helper.join().expect("the helper thread panicked");
     });
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts the recovered suffix");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 1, "the slow probe was not retried");
@@ -2915,7 +2916,7 @@ fn a_status_handshake_behind_a_parked_owner_control_ends_at_its_deadline() {
     let mut released = Vec::new();
     submit(&mut writer, &fixture, 0);
     writer
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     writer
         .wait_leased_adoption()
@@ -2964,7 +2965,7 @@ fn two_resumes_behind_a_parked_owner_control_end_at_their_bound_and_the_next_hea
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     client
         .wait_leased_adoption()
@@ -2999,7 +3000,7 @@ fn two_resumes_behind_a_parked_owner_control_end_at_their_bound_and_the_next_hea
         .expect("the owner is back");
     submit(&mut client, &fixture, 1);
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the owner adopts both frames");
     assert_eq!(released.len(), 2, "both frames are confirmed once");
     assert_eq!(fixture.node.log_for_test(1).receipt_count(), 2);
@@ -3016,7 +3017,7 @@ fn a_recovered_prelease_wait_ends_at_the_resume_bound() {
     let (parked, release) = park_owner_controls(&fixture, |kind| kind == 36);
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     client
         .submit_leased_adoption(true)
@@ -3033,7 +3034,7 @@ fn a_recovered_prelease_wait_ends_at_the_resume_bound() {
     client.fail_connection_for_test();
     let started = Instant::now();
     client
-        .close_live_writer(&mut released, None)
+        .close_live_writer(&mut released)
         .expect_err("the owner answers no prelease");
     assert!(
         started.elapsed() < LIFECYCLE_TIMEOUT / 2,
@@ -3058,7 +3059,7 @@ fn a_dead_owner_probe_fails_at_the_ceiling() {
     // One frame establishes the open extent the resume will probe.
     submit(&mut client, &fixture, 0);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes");
     // The owner's live-extent control parks and is never released during the
     // test: a dead owner. The sender is dropped after the assertions so the

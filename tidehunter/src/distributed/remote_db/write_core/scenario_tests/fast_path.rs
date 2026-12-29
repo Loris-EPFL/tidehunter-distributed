@@ -2,11 +2,10 @@
 //! receipts publish (F1a), and a caller whose batch already published reading
 //! the lock-free floor (F1b).
 //!
-//! Ordering comes from one-shot test hooks, the held-completion seam and the
-//! write timeline's recorded instants, never from elapsed-time bounds.
+//! Ordering comes from one-shot test hooks and the held-completion seam, never
+//! from elapsed-time bounds.
 
 use super::*;
-use crate::distributed::write_timeline::{WriteTimelineExport, WriteTimelineStage};
 
 /// A fixture whose leased writer admits one frame at a time, so the next
 /// frame's slot comes only from harvesting the previous one. That is what makes
@@ -17,34 +16,12 @@ fn single_flight_fixture() -> Fixture {
     })
 }
 
-/// Admits one traced write on its own thread.
-fn spawn_traced(
+/// Admits one write on its own thread.
+fn spawn_write(
     core: &Arc<WriteCore>,
     mutations: Vec<Mutation>,
-    sample: Option<crate::distributed::write_timeline::WriteTimelineSample>,
 ) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
-    spawn(core, move |core| {
-        let result = on_owner(0, || core.write(mutations, sample));
-        if let Some(sample) = sample {
-            core.write_timeline
-                .complete(sample, result.as_ref().err().map(ToString::to_string));
-        }
-        result
-    })
-}
-
-/// The traced instants of one stage of one batch, in recorded order.
-fn event_ns(
-    export: &WriteTimelineExport,
-    version: BatchVersion,
-    stage: WriteTimelineStage,
-) -> Option<u64> {
-    export
-        .records
-        .iter()
-        .find(|record| record.batch == Some(version))
-        .and_then(|record| record.events.iter().find(|event| event.stage == stage))
-        .map(|event| event.elapsed_ns)
+    spawn(core, move |core| on_owner(0, || core.write(mutations)))
 }
 
 /// What both orders of a failed publication of `base` end in: the cut stays at
@@ -96,8 +73,7 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     let fixture = single_flight_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.write_timeline.arm(32, 1).unwrap();
-    let warmup = on_owner(0, || core.write(vec![put(90, 0)], None)).unwrap();
+    let warmup = on_owner(0, || core.write(vec![put(90, 0)])).unwrap();
     let base = warmup.sequence + 1;
     let (first_frame, next_frame) = {
         let mut client = core.clients[0].client.lock();
@@ -118,8 +94,7 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
         hooks.before_handoff_claim = Some(hook);
         hooks.caller_parks
     };
-    let first_sample = core.write_timeline.begin(1);
-    let first = spawn_traced(&core, vec![put(1, 11)], first_sample);
+    let first = spawn_write(&core, vec![put(1, 11)]);
     wait_for("the first frame is in flight", || {
         core.clients[0].client.lock().leased_test_slots_len() == 1
     });
@@ -130,8 +105,7 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     // it, so the worker sees a waiting caller and hands `base` to it.
     drop(core.sequencer.slot(base).data.lock());
     let formed = core.clients[0].accounting.formed_groups.lock().len();
-    let next_sample = core.write_timeline.begin(2);
-    let next = spawn_traced(&core, vec![put(1, 12), put(2, 12)], next_sample);
+    let next = spawn_write(&core, vec![put(1, 12), put(2, 12)]);
     wait_for("the second batch reached the worker's local queue", || {
         core.clients[0].accounting.formed_groups.lock().len() == formed + 1
     });
@@ -140,6 +114,8 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
         .lock()
         .leased_test_release(first_frame);
     claiming.recv_timeout(WAIT).unwrap();
+    // Submitted, therefore, before the publication of `base` can fail: the
+    // ordering this test pins.
     wait_for("the successor's frame completed", || {
         core.clients[0].client.lock().leased_test_held_completions() == 1
     });
@@ -169,22 +145,6 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
         );
     }
 
-    // The successor's frame was already submitted when the publisher failed
-    // base, which is the ordering this test pins.
-    let export = core.write_timeline.finish().unwrap();
-    assert!(
-        event_ns(
-            &export,
-            version(&core, base + 1),
-            WriteTimelineStage::LiveIoStarted
-        )
-        .is_some(),
-        "the successor frame must be submitted before the publication failure"
-    );
-    assert!(
-        event_ns(&export, version(&core, base), WriteTimelineStage::Published).is_none(),
-        "the injected failure publishes nothing"
-    );
     assert_base_failure_replays_once(&fixture, db, core, base);
 }
 
@@ -196,7 +156,7 @@ fn a_publication_failure_below_a_confirmed_successor_keeps_it() {
     let fixture = single_flight_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    let warmup = on_owner(0, || core.write(vec![put(90, 0)], None)).unwrap();
+    let warmup = on_owner(0, || core.write(vec![put(90, 0)])).unwrap();
     let base = warmup.sequence + 1;
     let (entered_sender, entered) = mpsc::sync_channel(1);
     let (resume, resume_receiver) = mpsc::sync_channel(1);
@@ -205,10 +165,10 @@ fn a_publication_failure_below_a_confirmed_successor_keeps_it() {
         hooks.pause_after_claim = Some((entered_sender, resume_receiver));
         hooks.fail_publication = Some(base);
     }
-    let first = spawn_traced(&core, vec![put(1, 11)], None);
+    let first = spawn_write(&core, vec![put(1, 11)]);
     // The caller of `base` holds its claim, before the index insert.
     entered.recv_timeout(WAIT).unwrap();
-    let next = spawn_traced(&core, vec![put(1, 12), put(2, 12)], None);
+    let next = spawn_write(&core, vec![put(1, 12), put(2, 12)]);
     let confirmed = next.recv_timeout(WAIT).unwrap().unwrap();
     assert_eq!(confirmed, version(&core, base + 1));
     resume.send(()).unwrap();

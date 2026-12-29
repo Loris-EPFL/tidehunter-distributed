@@ -17,7 +17,7 @@ fn fixture() -> Fixture {
 fn confirm_elsewhere(core: &Arc<WriteCore>) -> Vec<u32> {
     (2000..2020)
         .inspect(|&key| {
-            on_owner(1 + key % 4, || core.write(vec![put(key, 1)], None)).unwrap();
+            on_owner(1 + key % 4, || core.write(vec![put(key, 1)])).unwrap();
         })
         .collect()
 }
@@ -51,7 +51,7 @@ fn owners_killed_with_a_write_queued_lose_no_confirmed_write() {
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     // Owner 0 has an extent: what follows needs no control exchange with it.
-    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(999, 1)])).unwrap();
     // Owner 0's worker cannot take its queue while its client is locked.
     let stalled = core.clients[0].client.lock();
     let queued = spawn_write(&core, 0, vec![put(1000, 1)]);
@@ -64,7 +64,7 @@ fn owners_killed_with_a_write_queued_lose_no_confirmed_write() {
     // confirmed like the ones before.
     let deadline = Instant::now() + PROGRESS_CAP;
     let mut key = 3000;
-    while on_owner(1, || core.write(vec![put(key, 1)], None)).is_ok() {
+    while on_owner(1, || core.write(vec![put(key, 1)])).is_ok() {
         confirmed.push(key);
         key += 1;
         assert!(
@@ -91,7 +91,7 @@ fn a_batch_handed_over_after_the_failure_is_written() {
     let fixture = fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(999, 1)])).unwrap();
     let (hook, drawn, encode) = gate();
     core.test_hooks.lock().before_preparation = Some(hook);
     let late = spawn_write(&core, 0, vec![put(1000, 1)]);
@@ -156,7 +156,7 @@ fn an_unsent_page_image_below_a_confirmed_frame_is_written() {
     });
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(999, 1)])).unwrap();
     let hold = core.clients[0]
         .client
         .lock()
@@ -169,7 +169,7 @@ fn an_unsent_page_image_below_a_confirmed_frame_is_written() {
     wait_for("the straddling frame is framed", || {
         core.clients[0].client.lock().leased_test_slots_len() == 2
     });
-    on_owner(0, || core.write(vec![put(1002, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(1002, 1)])).unwrap();
     assert!(
         straddling.try_recv().is_err(),
         "its first page was not sent"
@@ -227,7 +227,7 @@ fn a_lapsed_lease_writes_nothing_at_the_stop() {
     let fixture = fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    on_owner(0, || core.write(vec![put(999, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(999, 1)])).unwrap();
     let stalled = core.clients[0].client.lock();
     let queued = spawn_write(&core, 0, vec![put(1000, 1)]);
     wait_for("the queued version is allocated", || {

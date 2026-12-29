@@ -69,9 +69,7 @@ fn spawn_write(
     owner: u32,
     mutations: Vec<Mutation>,
 ) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
-    spawn(core, move |core| {
-        on_owner(owner, || core.write(mutations, None))
-    })
+    spawn(core, move |core| on_owner(owner, || core.write(mutations)))
 }
 
 /// Bounded wait for a state another thread reaches without a hook.
@@ -268,7 +266,7 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
                 let barrier = Arc::clone(&barrier);
                 spawn(&core, move |core| {
                     barrier.wait();
-                    on_owner(owner, || core.write(vec![put(key, index as u8)], None))
+                    on_owner(owner, || core.write(vec![put(key, index as u8)]))
                 })
             })
             .collect();
@@ -419,7 +417,7 @@ fn caller_timeout_then_late_resolution_reuses_only_after_both() {
     assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
     // Release and resolution both hold: the slot is reused by a new generation.
     assert_eq!(
-        on_owner(1, || core.write(vec![put(21, 1)], None)).unwrap(),
+        on_owner(1, || core.write(vec![put(21, 1)])).unwrap(),
         version(&core, CAPACITY)
     );
     assert_eq!(core.sequencer.generation(0), Some(CAPACITY));
@@ -439,7 +437,7 @@ fn an_encoding_failure_after_allocation_fail_stops() {
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().fail_prepared_sequence = Some(0);
-    let first_error = on_owner(1, || core.write(vec![put(4, 1)], None)).unwrap_err();
+    let first_error = on_owner(1, || core.write(vec![put(4, 1)])).unwrap_err();
     assert!(
         first_error
             .message()
@@ -533,7 +531,7 @@ fn caller_granted_before_shutdown_gets_closed_error_and_returns_its_grant() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    on_owner(0, || core.write(vec![put(1, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(1, 1)])).unwrap();
     core.wait_settled().unwrap();
     let before = core.admission.charges();
     let (hook, granted, resume_grant) = gate();
@@ -581,7 +579,7 @@ fn uncertain_append_fail_stops_with_unknown_everywhere() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    on_owner(1, || core.write(vec![put(1, 1)], None)).unwrap();
+    on_owner(1, || core.write(vec![put(1, 1)])).unwrap();
     core.wait_settled().unwrap();
     // Sequence 1 on owner 2 is durable at its owner but held before publication.
     let held_version = version(&core, 1);
@@ -596,7 +594,7 @@ fn uncertain_append_fail_stops_with_unknown_everywhere() {
         .lock()
         .leased_test_fail_write(-libc::EIO);
     let uncertain = version(&core, 2);
-    let error = on_owner(0, || core.write(vec![put(3, 3)], None)).unwrap_err();
+    let error = on_owner(0, || core.write(vec![put(3, 3)])).unwrap_err();
     assert_eq!(error.uncertain_version, Some(uncertain));
     // Fail-stop resolves every unresolved generation as unknown, never abort.
     let held_error = held.recv_timeout(WAIT).unwrap().unwrap_err();
@@ -607,7 +605,7 @@ fn uncertain_append_fail_stops_with_unknown_everywhere() {
     assert!(core.ensure_healthy().is_err());
     assert!(core.reads.failed());
     for owner in 0..3 {
-        assert!(on_owner(owner, || core.write(vec![put(4, 4)], None)).is_err());
+        assert!(on_owner(owner, || core.write(vec![put(4, 4)])).is_err());
     }
     assert!(db.get(KeySpace(0), &1u32.to_be_bytes()).is_err());
     assert!(core.drain().is_err());
@@ -671,7 +669,7 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let core = Arc::clone(&db.core);
         // Acknowledged before the failure; it must survive it.
         assert_eq!(
-            on_owner(1, || core.write(vec![put(2, 50)], None)).unwrap(),
+            on_owner(1, || core.write(vec![put(2, 50)])).unwrap(),
             version(&core, 0)
         );
         // Sequences 1-4 all write key 1 on owner 0. Holding the worker until
@@ -984,7 +982,7 @@ fn a_direct_read_does_not_stop_the_write_core() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    on_owner(0, || core.write(vec![put(1, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(1, 1)])).unwrap();
     core.wait_settled().unwrap();
     db.clear_read_cache();
     assert_eq!(
@@ -996,7 +994,7 @@ fn a_direct_read_does_not_stop_the_write_core() {
         !core.reads.failed(),
         "a direct read must not poison the read authority"
     );
-    on_owner(0, || core.write(vec![put(2, 2)], None))
+    on_owner(0, || core.write(vec![put(2, 2)]))
         .expect("the write after the healed read must be accepted");
     core.wait_settled().unwrap();
     db.clear_read_cache();
@@ -1218,7 +1216,7 @@ fn caller_publication_panic_fail_stops_and_reopen_recovers() {
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().panic_publication = Some(0);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        on_owner(0, || core.write(vec![put(1, 1)], None))
+        on_owner(0, || core.write(vec![put(1, 1)]))
     }));
     assert!(panic.is_err(), "a caller publication panic must unwind");
     assert!(core.concurrent_failure.load(Ordering::Acquire));
@@ -1243,7 +1241,7 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
         .leased_test_hold(HeldWrite::Frame(0));
     let first = spawn(&core, move |core| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            on_owner(0, || core.write(vec![put(1, 1)], None))
+            on_owner(0, || core.write(vec![put(1, 1)]))
         }))
     });
     wait_for("the first frame is in flight", || {
@@ -1425,7 +1423,7 @@ fn claim_panic_fail_stops_without_deadlock() {
     core.test_hooks.lock().panic_after_claim = Some(0);
     let writer = spawn(&core, move |core| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            on_owner(0, || core.write(vec![put(1, 1)], None))
+            on_owner(0, || core.write(vec![put(1, 1)]))
         }))
     });
     let panic = writer
@@ -1558,7 +1556,7 @@ fn staging_failure_fail_stops_returns_charges_and_replays() {
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     core.table.fail_insert_at_member(0);
-    let error = on_owner(0, || core.write(vec![put(1, 1), put(2, 1)], None)).unwrap_err();
+    let error = on_owner(0, || core.write(vec![put(1, 1), put(2, 1)])).unwrap_err();
     assert_eq!(error.uncertain_version, Some(version(&core, 0)), "{error}");
     assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
     assert!(core.ensure_healthy().is_err());
@@ -1672,7 +1670,7 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
     });
     for index in 0..100u32 {
         let owner = 1 + index % 4;
-        on_owner(owner, || core.write(vec![put(2000 + index, 0x80)], None)).unwrap();
+        on_owner(owner, || core.write(vec![put(2000 + index, 0x80)])).unwrap();
     }
     assert_eq!(value(&mut db, 2099), Some(vec![0x80; 32]));
     assert_eq!(
@@ -1723,7 +1721,7 @@ fn writes_to_a_stalled_owner_do_not_block_the_other_owners() {
     wait_for("the writes fill the share and queue behind it", || {
         core.admission.queued_waiters() == writers.len() - (bounds.share - 1)
     });
-    on_owner(1, || core.write(vec![put(2, 2)], None)).unwrap();
+    on_owner(1, || core.write(vec![put(2, 2)])).unwrap();
     release_held(&core);
     held.recv_timeout(WAIT).unwrap().unwrap();
     for writer in writers {
@@ -1810,7 +1808,7 @@ fn a_panic_inside_allocation_does_not_hang_close() {
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().panic_in_allocation = true;
-    assert!(on_owner(0, || core.write(vec![put(1, 1)], None)).is_err());
+    assert!(on_owner(0, || core.write(vec![put(1, 1)])).is_err());
     assert!(core.ensure_healthy().is_err());
     let started = Instant::now();
     assert!(db.shutdown().is_err());
@@ -1834,7 +1832,7 @@ fn a_busy_first_candidate_sends_the_write_to_the_second() {
             .address()
             .partition
     };
-    on_candidates(0, 3, || core.write(vec![put(1, 1)], None)).unwrap();
+    on_candidates(0, 3, || core.write(vec![put(1, 1)])).unwrap();
     assert_eq!(
         owner_of(0),
         partition_of(0),
@@ -1844,7 +1842,7 @@ fn a_busy_first_candidate_sends_the_write_to_the_second() {
         core.admission.charges().partition_batches == 0
     });
     let held = hold_a_write(&core);
-    let written = on_candidates(0, 3, || core.write(vec![put(3, 3)], None)).unwrap();
+    let written = on_candidates(0, 3, || core.write(vec![put(3, 3)])).unwrap();
     assert_eq!(owner_of(written.sequence), partition_of(3));
     assert_eq!(value(&mut db, 3), Some(vec![3; 32]));
     release_held(&core);
@@ -2148,7 +2146,7 @@ fn a_panic_before_the_charge_drop_still_returns_it() {
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().panic_before_terminal_drop = Some(0);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        on_owner(0, || core.write(vec![put(1, 1)], None))
+        on_owner(0, || core.write(vec![put(1, 1)]))
     }));
     assert!(panic.is_err(), "the injected panic must unwind");
     assert!(core.ensure_healthy().is_err());
@@ -2275,7 +2273,7 @@ fn only_a_worker_apply_counts_as_an_inline_install() {
             core.publisher.harvesters_in_flight() == 0
         });
     };
-    on_owner(0, || core.write(vec![put(1, 1)], None)).unwrap();
+    on_owner(0, || core.write(vec![put(1, 1)])).unwrap();
     worker_idle();
     assert_eq!(installs(), 0, "the caller applied, the worker did not");
     on_owner(0, || core.submit(vec![put(2, 2)])).unwrap();
@@ -2314,12 +2312,12 @@ fn oversized_batch_is_refused_before_allocation_and_leaves_no_hole() {
         key: 1u32.to_be_bytes().to_vec().into(),
         value: vec![7; 4096].into(),
     };
-    let error = on_owner(0, || core.write(vec![oversized], None)).unwrap_err();
+    let error = on_owner(0, || core.write(vec![oversized])).unwrap_err();
     assert!(error.message().contains("TooLarge"), "{error}");
     assert_eq!(core.next_sequence(), 0);
     assert_eq!(core.sequencer.reuse_next(), 0);
     assert!(core.ensure_healthy().is_ok());
-    let written = on_owner(0, || core.write(vec![put(2, 2)], None)).unwrap();
+    let written = on_owner(0, || core.write(vec![put(2, 2)])).unwrap();
     assert_eq!(written, version(&core, 0));
     core.wait_settled().unwrap();
     assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
