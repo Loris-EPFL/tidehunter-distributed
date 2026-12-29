@@ -13,9 +13,7 @@
 use super::fencing_generations::GenerationState;
 use super::write_core::core::WriteCore;
 use super::write_core::publisher_actor::ControlMsg;
-use super::{
-    AuthorityManifest, CallbackStart, LocalDbError, persist_manifest,
-};
+use super::{AuthorityManifest, CallbackStart, LocalDbError, persist_manifest};
 use crate::distributed::hybrid::location::LocationTable;
 use std::collections::BTreeMap;
 

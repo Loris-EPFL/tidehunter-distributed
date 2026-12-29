@@ -706,7 +706,9 @@ pub(super) use record::{
     CutRecord, clear_confirmed_mark, confirmed_mark, mark_confirmed, reject_commit_ledgers,
 };
 use record::{EpochCut, FORMAT};
-pub use recovery::{RecoveredCut, RecoveryReason};
+#[cfg(test)]
+pub use recovery::RecoveredCut;
+pub use recovery::RecoveryReason;
 pub(super) use recovery::{RecoveryPlan, RecoveryResult};
 
 #[cfg(test)]

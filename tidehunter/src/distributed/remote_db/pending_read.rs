@@ -159,7 +159,6 @@ pub(crate) struct ReadBatch {
 impl ReadBatch {
     /// `wanted` holds `(owner node, result slot, address)` of each member.
     pub(crate) fn new(
-        service: &ReadService,
         values: Vec<Option<Bytes>>,
         mut wanted: Vec<(usize, usize, PhysicalValueAddress)>,
         deadline: Instant,

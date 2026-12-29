@@ -1177,10 +1177,7 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
         complete_owner(&db, 1, &[2, 3, 4, 5]),
         vec![vec![2, 3], vec![4, 5]]
     );
-    assert_eq!(
-        db.core.clients[1].accounting.formed_groups.lock().len(),
-        2
-    );
+    assert_eq!(db.core.clients[1].accounting.formed_groups.lock().len(), 2);
     assert_eq!(db.core.published_next(), 0);
     // Native visibility: a batch is readable once its own insert completes, as
     // native applies each write at insert time, so these durable batches behind
@@ -1232,10 +1229,7 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
     let settled = connection.lock();
     // A lone batch uses the same worker queue and one-member WorkerItem as
     // every other write; the removed direct authority path has no counter.
-    assert_eq!(
-        db.core.clients[0].accounting.formed_groups.lock().len(),
-        1
-    );
+    assert_eq!(db.core.clients[0].accounting.formed_groups.lock().len(), 1);
     assert_eq!(db.core.clients[0].queue.snapshot(), (2, 2, vec![]));
     assert_eq!(worker_groups(&db, 0), 0);
     assert_eq!(worker_bytes(&db, 0), 0);
@@ -1257,16 +1251,10 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
         .lock()
         .leased_test_fail_write(-libc::EIO);
     let uncertain_version = on_owner(1, || db.submit(vec![put(1, 231)])).unwrap();
-    assert_eq!(
-        db.core.clients[0].accounting.formed_groups.lock().len(),
-        1
-    );
+    assert_eq!(db.core.clients[0].accounting.formed_groups.lock().len(), 1);
     let error = db.drain().unwrap_err();
     assert_eq!(error.uncertain_version, Some(uncertain_version));
-    assert_eq!(
-        db.core.clients[1].accounting.formed_groups.lock().len(),
-        1
-    );
+    assert_eq!(db.core.clients[1].accounting.formed_groups.lock().len(), 1);
     assert!(db.core.ensure_healthy().is_err());
     assert_eq!(db.core.published_next(), 1);
     // UNKNOWN retains publication/admission charges; the worker has consumed
@@ -1862,13 +1850,9 @@ fn large_groups_bypass_small_tail_window_but_respect_admission_cap() {
     }
     drop(held);
     db.drain().unwrap();
-    assert_eq!(
-        db.core.clients[0].accounting.formed_groups.lock().len(),
-        4
-    );
+    assert_eq!(db.core.clients[0].accounting.formed_groups.lock().len(), 4);
     assert!(
-        db.core.clients[0].accounting.formed_groups.peak()
-            <= db.core.config.owner_append_occupancy
+        db.core.clients[0].accounting.formed_groups.peak() <= db.core.config.owner_append_occupancy
     );
     settle(&db);
     assert_eq!(db.core.admission.charges().bytes, 0);
@@ -2002,18 +1986,11 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     assert_eq!(visible_prefix(&db), 11);
     assert_eq!(value(&mut db, 300), Some(vec![10; 32]), "the newest write");
     assert_eq!(queue_snapshot(&db, 0), (12, 12, vec![]));
-    assert_eq!(
-        db.core.clients[0].accounting.formed_groups.lock().len(),
-        3
-    );
-    assert_eq!(
-        db.core.clients[1].accounting.formed_groups.lock().len(),
-        1
-    );
+    assert_eq!(db.core.clients[0].accounting.formed_groups.lock().len(), 3);
+    assert_eq!(db.core.clients[1].accounting.formed_groups.lock().len(), 1);
     assert_eq!(db.core.clients[0].accounting.formed_groups.peak(), 3);
     assert!(
-        db.core.clients[0].accounting.formed_groups.peak()
-            <= db.core.config.owner_append_occupancy
+        db.core.clients[0].accounting.formed_groups.peak() <= db.core.config.owner_append_occupancy
     );
     assert!(worker_bytes(&db, 0) <= super::super::tcp::APPEND_SESSION_BYTES - 64 * 1024);
     db.drain().unwrap();

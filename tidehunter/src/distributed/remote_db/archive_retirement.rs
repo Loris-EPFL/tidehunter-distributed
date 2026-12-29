@@ -257,8 +257,7 @@ impl OwnerRetirement<'_> {
                     accepted_victims.append(&mut pending);
                     break;
                 }
-                let (states, _, _) =
-                    poll_status(self.client, epoch, generation, None, deadline)?;
+                let (states, _, _) = poll_status(self.client, epoch, generation, None, deadline)?;
                 pending.retain(|victim| {
                     !matches!(
                         states.get(&(victim.generation, victim.file_index)),
@@ -411,9 +410,11 @@ fn poll_status(
                 revision,
                 5_000,
             ),
-            None => client
-                .lock()
-                .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT),
+            None => {
+                client
+                    .lock()
+                    .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
+            }
         }
         .map_err(transport_error)?;
         if shards.is_none() {

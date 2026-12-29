@@ -539,13 +539,8 @@ impl MultiOwnerCase {
         }
         let config = config.expect("at least one owner config");
         let reads = Arc::new(
-            ReadService::from_clients(
-                &config,
-                1,
-                clients,
-                Arc::new(std::sync::OnceLock::new()),
-            )
-            .expect("read service"),
+            ReadService::from_clients(&config, 1, clients, Arc::new(std::sync::OnceLock::new()))
+                .expect("read service"),
         );
         Self {
             _fixtures: fixtures,

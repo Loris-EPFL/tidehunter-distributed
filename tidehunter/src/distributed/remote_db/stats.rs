@@ -1,5 +1,6 @@
 //! Counters of an open.
 
+#[cfg(test)]
 use super::*;
 
 /// What the last open recovered and gave up.

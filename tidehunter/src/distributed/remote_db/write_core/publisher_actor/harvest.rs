@@ -285,14 +285,7 @@ impl PublisherHandle {
                 "claimed publication lost its apply guard",
             ));
         };
-        self.apply_claimed(
-            core,
-            sequence,
-            (durable, batch),
-            &[],
-            apply_guard,
-            returns,
-        )?;
+        self.apply_claimed(core, sequence, (durable, batch), &[], apply_guard, returns)?;
         Ok(true)
     }
 

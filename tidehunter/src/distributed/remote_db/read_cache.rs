@@ -159,9 +159,8 @@ impl ReadCachePolicy {
         no_warm: &BTreeSet<String>,
         shape: &crate::key_shape::KeyShape,
     ) -> Result<Self, LocalDbError> {
-        let invalid = |message: String| {
-            LocalDbError::with_kind(std::io::ErrorKind::InvalidInput, message)
-        };
+        let invalid =
+            |message: String| LocalDbError::with_kind(std::io::ErrorKind::InvalidInput, message);
         let id = |name: &str| {
             shape
                 .iter_ks()
@@ -463,7 +462,6 @@ impl ReadCache {
         total
     }
 
-
     /// Evict every entry of `keyspace` older than the `DropCells` batch at
     /// `version`. The cache no longer retains keys, so the dropped cell range
     /// cannot be matched here; evicting the older entries of the affected
@@ -499,14 +497,14 @@ mod hooks;
 mod stats;
 mod table;
 pub use stats::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
-use stats::{KeyspaceCounters, ShardCounters, bump};
+use stats::ShardCounters;
+#[cfg(test)]
+use stats::bump;
 use table::{AccessHistory, CacheKey, CacheTable, Entry, InsertPreparation, detach};
 
 #[cfg(test)]
 #[path = "read_cache/test_access.rs"]
 mod test_access;
-#[cfg(test)]
-pub(super) use test_access::CacheProbe;
 #[cfg(test)]
 #[path = "read_cache/tests.rs"]
 mod tests;

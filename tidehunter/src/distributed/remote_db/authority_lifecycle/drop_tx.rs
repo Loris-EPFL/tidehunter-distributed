@@ -18,11 +18,11 @@
 //! next lifecycle action on its parent reaps. Neither ever touches a fresh
 //! database created at the original name after the rename.
 
+use super::read_authority_manifest;
 use super::{
     AuthorityLifecycle, AuthorityStep, NamespaceGuard, NamespaceMode, connect_owner,
     highest_reservation, read_lifecycle, step,
 };
-use super::read_authority_manifest;
 use crate::distributed::remote_db::{AuthorityManifest, MANIFEST, persist_manifest};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::host_identity;

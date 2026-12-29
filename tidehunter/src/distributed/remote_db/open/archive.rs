@@ -60,7 +60,6 @@ pub(super) fn plan_archives(
     clients: &mut [Client],
     reports: &[FencePrepareReport],
     epoch: u64,
-    stats: &mut RecoveryStats,
 ) -> Result<(RemoteDatabaseConfig, Archives), LocalDbError> {
     // The archive controllers count against the same initiator device budget as
     // the live controller pool. Resolve the transport from the current exports
@@ -104,10 +103,6 @@ pub(super) fn plan_archives(
         crate::parallelism::available(),
     )
     .map_err(|error| LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string()))?;
-    #[cfg(test)]
-    {
-        stats.archive_geometry = plans.first().map(|plan| plan.geometry);
-    }
     let controller_end = plans.first().map_or(u64::MAX, |plan| {
         plan.writer_subsystems
             .saturating_mul(FILES_PER_SUBSYSTEM)

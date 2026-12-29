@@ -49,9 +49,7 @@ pub(super) fn advance_cursor(
                     .lock()
                     .pending
                     .take()
-                    .ok_or_else(|| {
-                        LocalDbError::new("published slot lost its pending extent")
-                    })?;
+                    .ok_or_else(|| LocalDbError::new("published slot lost its pending extent"))?;
                 // The relocation scan and file retirement read these: the
                 // stream's durable end only grows, and only at a crossing.
                 stream_positions::record_extent(

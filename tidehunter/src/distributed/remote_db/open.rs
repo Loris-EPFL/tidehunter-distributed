@@ -115,7 +115,6 @@ impl RemoteDatabase {
             &live_pool,
             &live_metrics,
             hooks.fixture(),
-            &mut recovery_stats,
         )?;
         // Names this open to the owners: the fence binds the new generation to
         // it, until another open fences a newer one.
@@ -136,8 +135,11 @@ impl RemoteDatabase {
             &mut clients,
             &fenced.reports,
             epoch,
-            &mut recovery_stats,
         )?;
+        #[cfg(test)]
+        {
+            recovery_stats.archive_geometry = archives.plans.first().map(|plan| plan.geometry);
+        }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
         // substitute for complete inventory or evidence of absent records.

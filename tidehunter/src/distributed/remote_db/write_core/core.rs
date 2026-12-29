@@ -3,9 +3,8 @@
 //! publication state. Checkpoint persistence owns no foreground lock.
 
 use super::super::{
-    AuthorityManifest, LocalDbError, LocalDbStats,
-    ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
-    concurrent, failure_context, record_first_failure,
+    AuthorityManifest, LocalDbError, LocalDbStats, ReadCache, ReadService, RecoveryStats,
+    RemoteDatabaseConfig, StreamPosition, concurrent, failure_context, record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
 use super::hooks::CoreHooks;

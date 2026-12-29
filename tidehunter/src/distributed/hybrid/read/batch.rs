@@ -46,12 +46,7 @@ impl ValueReader {
             wanted.push((node, slot, address));
         }
         self.hooks.before_batch_submit(&wanted)?;
-        let mut batch = ReadBatch::new(
-            &self.lanes,
-            values,
-            wanted,
-            Instant::now() + self.read_timeout,
-        )?;
+        let mut batch = ReadBatch::new(values, wanted, Instant::now() + self.read_timeout)?;
         self.drain(&mut batch)?;
         let desc = self.shape.ks(ks);
         let mut members = Vec::with_capacity(slots.len());
@@ -187,7 +182,6 @@ impl ValueReader {
         }
         self.hooks.before_batch_submit(&wanted)?;
         let mut batch = ReadBatch::new(
-            &self.lanes,
             vec![None; rows],
             wanted,
             Instant::now() + self.read_timeout,
