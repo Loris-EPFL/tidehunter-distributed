@@ -279,11 +279,11 @@ impl super::Client {
             frame_members: 0,
         })?;
         // The common rollover has no other frame in flight: reap the marker now,
-        // as the pre-slot implementation did, so a failed or timed-out marker
-        // poisons the submission itself and the owner reads the tail only after
-        // the marker landed. The sink is safe because this is the only slot and
-        // a skip carries no receipts. With frames in flight the marker takes
-        // its place in the release order instead and is reaped by the worker.
+        // so a failed or timed-out marker poisons the submission itself and the
+        // owner reads the tail only after the marker landed. The sink is safe
+        // because this is the only slot and a skip carries no receipts. With
+        // frames in flight the marker takes its place in the release order
+        // instead and is reaped by the worker.
         //
         if self.live_leased.slots.len() == 1 {
             self.drain_leased_flights(&mut Vec::new())?;

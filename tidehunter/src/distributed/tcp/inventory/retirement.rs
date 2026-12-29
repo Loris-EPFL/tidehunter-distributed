@@ -1,7 +1,7 @@
 //! Owner side of `RetireWalFiles` for both stream kinds.
 //!
-//! Older sealed stream: the original lifecycle-gated path, now finishing the
-//! target tombstone from the durable pending entry before clearing it.
+//! Older sealed stream: the lifecycle-gated path, which finishes the target
+//! tombstone from the durable pending entry before clearing it.
 //!
 //! Serving stream (`epoch == authority`): file maintenance, not a lifecycle
 //! barrier. The lifecycle gate and the inventory are held together only to
@@ -261,11 +261,7 @@ impl NodeInventory {
         let file = log.live_allocator_file().map_err(TcpError::component)?;
         Ok(self.live_bindings.contains_key(&(epoch, file)))
     }
-}
 
-/// Revoke-side helper of the retirement paths above. A separate impl block
-/// keeps it out of the baselined `inventory.rs`; only this module calls it.
-impl NodeInventory {
     /// Revoke the live bindings of `files` in `epoch`. A file without a
     /// binding (never exported, evicted, or revoked by an earlier attempt)
     /// needs no step here.

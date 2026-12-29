@@ -77,9 +77,9 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// Budget for the bounded initial-fence metadata chain: 11 synchronous fsyncs
 /// (Preparing manifest 2, epoch directory 1, WAL file/directory 2, registration 2,
 /// WAL root 2, Active manifest 2) at 3 s each, plus 1.5 s for the initial mmap.
-/// The 3 s allowance adds about 30% to the measured 2.308668 s contended fsync.
-/// This is not a completion bound for sealing arbitrarily many retained files
-/// or revoking many exports. Larger explicitly configured timeouts still apply.
+/// A contended fsync can take over 2 s. This is not a completion bound for
+/// sealing arbitrarily many retained files or revoking many exports. Larger
+/// explicitly configured timeouts still apply.
 /// A live export creation (13 target-registry saves, 26 fsyncs, plus the
 /// commissioning connection) is a lifecycle operation, so every request that
 /// may create one inline also uses it: a group reservation, a lease, live

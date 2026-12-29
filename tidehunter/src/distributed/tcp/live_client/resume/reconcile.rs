@@ -432,9 +432,9 @@ impl Client {
                 }
                 self.live_leased.hooks.close_reprobed();
             } else {
-                // No declaration to replay: probe the frontier as the earlier
-                // resume did. A closed reply for an extent this coordinator
-                // did not close stays a mismatch below.
+                // No declaration to replay: probe the frontier. A closed reply
+                // for an extent this coordinator did not close stays a
+                // mismatch below.
                 let through = match target {
                     PendingTarget::Closing => self.live_leased.closing.as_ref(),
                     PendingTarget::Current | PendingTarget::Prelease => {
