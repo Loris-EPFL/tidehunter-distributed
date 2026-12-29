@@ -131,6 +131,7 @@ impl PartitionLog {
             // Set after the scan below.
             recovery_hole: false,
             wal,
+            layout: registration.config.layout(),
             registration,
             shape: ArcSwap::new(Arc::new(shape)),
             path,

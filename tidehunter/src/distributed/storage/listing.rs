@@ -18,7 +18,7 @@ impl PartitionLog {
 
     /// Path of one live WAL file.
     pub fn live_file_path(&self, file_index: u64) -> PathBuf {
-        self.config().layout().wal_file_name(
+        self.layout.wal_file_name(
             &self.path,
             crate::wal::position::WalFileId::from_u64(file_index),
         )
@@ -113,6 +113,7 @@ impl PartitionLog {
             return Err(StorageError::Invalid("invalid WAL file page limit"));
         }
         let mut result = Vec::with_capacity(limit);
+        let root = self.state.lock().wal_root.clone();
         self.hooks.listing_scan();
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
@@ -122,7 +123,11 @@ impl PartitionLog {
             let offset = id
                 .checked_mul(self.config().wal_file_bytes)
                 .ok_or(StorageError::Invalid("WAL offset overflow"))?;
-            if start_after.is_some_and(|after| offset <= after) || self.is_retired(offset)? {
+            if start_after.is_some_and(|after| offset <= after)
+                || root
+                    .as_deref()
+                    .is_some_and(|root| root.retired.contains(offset))
+            {
                 continue;
             }
             match result.binary_search(&offset) {

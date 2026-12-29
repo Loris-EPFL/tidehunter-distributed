@@ -180,12 +180,8 @@ impl PartitionLog {
         };
         self.hooks.before_persist(end);
 
-        let first_file = self.config().layout().locate_file(start).as_u64();
-        let last_file = self
-            .config()
-            .layout()
-            .locate_file(end.saturating_sub(1))
-            .as_u64();
+        let first_file = self.layout.locate_file(start).as_u64();
+        let last_file = self.layout.locate_file(end.saturating_sub(1)).as_u64();
         let namespace_sync = namespace_synced_file.is_none_or(|file| last_file > file.as_u64());
         let mut wal_file_syncs = 0u64;
         let result = (|| -> io::Result<()> {

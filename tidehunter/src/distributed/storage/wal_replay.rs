@@ -142,15 +142,6 @@ pub struct ReplayPage {
 }
 
 impl PartitionLog {
-    pub(super) fn is_retired(&self, offset: u64) -> Result<bool, StorageError> {
-        Ok(self
-            .state
-            .lock()
-            .wal_root
-            .as_ref()
-            .is_some_and(|root| root.retired.contains(offset)))
-    }
-
     /// The durable retirement root must cover every file below the sealed end.
     pub(crate) fn trim_retired_prefix(&self, end: u64) -> bool {
         if end == 0 {
@@ -171,9 +162,8 @@ impl PartitionLog {
     }
 
     pub(super) fn open_replay_file(&self, offset: u64) -> Result<File, StorageError> {
-        let id = crate::wal::position::WalFileId::from_u64(offset / self.config().wal_file_bytes);
         Ok(File::open(
-            self.config().layout().wal_file_name(&self.path, id),
+            self.live_file_path(offset / self.config().wal_file_bytes),
         )?)
     }
 

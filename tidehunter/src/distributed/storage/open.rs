@@ -108,6 +108,7 @@ impl PartitionLog {
             live_stream: false,
             recovery_hole: false,
             wal,
+            layout: registration.config.layout(),
             registration,
             shape: ArcSwap::new(Arc::new(shape)),
             path,

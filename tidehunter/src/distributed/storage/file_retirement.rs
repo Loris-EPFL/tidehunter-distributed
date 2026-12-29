@@ -349,10 +349,7 @@ impl PartitionLog {
     /// Canonical path of the WAL file at `start`, exactly as live segments
     /// and target markers name it.
     pub(crate) fn wal_file_path(&self, start: u64) -> PathBuf {
-        self.config().layout().wal_file_name(
-            &self.path,
-            crate::wal::position::WalFileId::from_u64(start / self.config().wal_file_bytes),
-        )
+        self.live_file_path(start / self.config().wal_file_bytes)
     }
 
     /// The inode the WAL path names now, or `None` when the name is absent.
