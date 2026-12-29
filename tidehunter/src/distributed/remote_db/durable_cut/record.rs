@@ -65,7 +65,7 @@ impl CutRecord {
         match integer {
             Some(3) => Ok(Some(payload)),
             Some(2) => Err(LocalDbError::new(format!(
-                "durable cut record {} has format 2, written by b3dbcdaf and older native builds; this release requires format 3 and does not migrate old databases. Load the database again into a new directory.",
+                "durable cut record {} has format 2, written by an older build; this release requires format 3 and does not migrate old databases. Load the database again into a new directory.",
                 file.display()
             ))),
             Some(other) => Err(LocalDbError::new(format!(
@@ -185,10 +185,11 @@ pub(in crate::distributed::remote_db) fn persist_open_record(
     record.persist(path)
 }
 
-/// Refuse an authority directory written under the removed `committed_witness`
-/// contract. Its commit ledger (`commit-<partition>.log`) sits next to the cut
-/// record; native recovery does not use it, and the database must first be
-/// flushed and exported on feat/nvmeof-extras.
+/// Refuse an authority directory written under the `committed_witness` recovery
+/// contract, which this release does not support. Its commit ledger
+/// (`commit-<partition>.log`) sits next to the cut record; native recovery does
+/// not use it, so the database must first be flushed and exported by the build
+/// that wrote it.
 pub(in crate::distributed::remote_db) fn reject_commit_ledgers(
     authority: &Path,
 ) -> Result<(), LocalDbError> {
@@ -232,6 +233,6 @@ pub(in crate::distributed::remote_db) fn reject_commit_ledgers(
         .and_then(|rest| rest.strip_suffix(".log"))
         .unwrap_or(name);
     Err(LocalDbError::new(format!(
-        "commit ledger found for stream {stream}; recovery=committed_witness was removed from the main line. Open this database on feat/nvmeof-extras and flush/export it, or create a new database. Native recovery does not use this ledger."
+        "commit ledger found for stream {stream}; recovery=committed_witness is not supported. Flush and export this database with the build that wrote it, or create a new database. Native recovery does not use this ledger."
     )))
 }

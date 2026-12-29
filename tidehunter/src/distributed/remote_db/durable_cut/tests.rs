@@ -54,7 +54,6 @@ fn format_2_and_unknown_formats_are_refused_by_the_format_probe() {
     let error = CutRecord::load(directory.path(), DB, 5).unwrap_err();
     assert!(
         error.message().contains("has format 2")
-            && error.message().contains("b3dbcdaf")
             && error.message().contains("Load the database again"),
         "{error}"
     );

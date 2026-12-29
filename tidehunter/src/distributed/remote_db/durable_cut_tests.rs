@@ -1032,7 +1032,6 @@ fn old_cut_formats_are_refused_before_replay() {
     };
     assert!(
         error.message().contains("has format 2")
-            && error.message().contains("b3dbcdaf")
             && error
                 .message()
                 .contains("Load the database again into a new directory"),
