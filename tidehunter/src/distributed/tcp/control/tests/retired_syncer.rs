@@ -1,8 +1,8 @@
 //! The syncer retirement transition: its final drain adopts the frames that
 //! external writers left below the extent end after the frontier stopped.
-use super::super::tests::batch;
-use super::tests::live_fencing::{extent_exchange, live_frame, open_live, shutdown};
-use super::*;
+use super::super::*;
+use super::live_fencing::{extent_exchange, live_frame, open_live, shutdown};
+use crate::distributed::tcp::tests::batch;
 use std::fs;
 use std::os::unix::fs::FileExt;
 

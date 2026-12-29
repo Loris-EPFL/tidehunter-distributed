@@ -34,13 +34,7 @@ pub(super) fn answer_renewal(
     else {
         return Ok(false);
     };
-    // Relaxed: a test arms this before it starts the request.
-    #[cfg(test)]
-    if control
-        .refuse_next_renewal
-        .swap(false, std::sync::atomic::Ordering::Relaxed)
-    {
-        let error = TcpError::new("injected lease refusal");
+    if let Some(error) = control.hooks.renewal_refusal() {
         queue_response(pending, envelope.id, Response::Error(error.into()))?;
         return Ok(true);
     }

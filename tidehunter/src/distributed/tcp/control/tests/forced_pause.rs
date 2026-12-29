@@ -4,8 +4,8 @@
 //! prepared rollover into the next file all complete through the control
 //! handlers, and no grant records a prepared gate wait. Journal-only target
 //! fixture: this is not evidence of kernel namespace I/O drain.
-use super::tests::live_fencing::{extent_exchange, open_live, shutdown, wait_prepared};
-use super::*;
+use super::super::*;
+use super::live_fencing::{extent_exchange, open_live, shutdown, wait_prepared};
 use crate::distributed::tcp::inventory::InlineExport;
 use std::os::unix::fs::FileExt;
 

@@ -28,14 +28,7 @@ pub(super) fn durable_progress_poll(
     max_wait_ms: u32,
     sync: bool,
 ) -> Result<DurablePoll, TcpError> {
-    #[cfg(not(test))]
-    let wait = durable_progress::capped_wait(max_wait_ms);
-    #[cfg(test)]
-    let wait = Duration::from_millis(u64::from(max_wait_ms)).min(Duration::from_millis(
-        // Relaxed: see `progress_cap_ms`.
-        shared.progress_cap_ms.load(Ordering::Relaxed),
-    ));
-    let deadline = Instant::now() + wait;
+    let deadline = Instant::now() + shared.hooks.progress_wait(max_wait_ms);
     let (identity, log) = {
         // A lookup only: the guard drops before the demand raise below.
         let inventory = shared.context.inventory.lock();
@@ -63,8 +56,7 @@ pub(super) fn durable_progress_poll(
         // persists every round, so a raised demand covers the work; the poll
         // parks on the raise epoch and the hub answers it when the serving
         // round completes.
-        #[cfg(test)]
-        log.progress_nudge_hooks().map_err(TcpError::component)?;
+        shared.hooks.progress_nudge(&log)?;
         let (progress, unadopted) = log.nudge_progress();
         let lagging = progress.appended_end > progress.synced_end;
         if lagging || unadopted {

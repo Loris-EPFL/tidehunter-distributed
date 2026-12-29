@@ -699,7 +699,7 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
     // it acquires the same gates as close_for_drop.
     let (entered, waiting) = sync_channel(1);
     let (resume, parked) = sync_channel(1);
-    *node.control_context.before_fence.lock() = Some(Box::new(move || {
+    *node.control_context.hooks.before_fence.lock() = Some(Box::new(move || {
         entered.send(()).unwrap();
         parked.recv_timeout(timeout).unwrap();
     }));

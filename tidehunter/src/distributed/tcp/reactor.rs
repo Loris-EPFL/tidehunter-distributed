@@ -19,23 +19,15 @@ use std::collections::{HashMap, VecDeque};
 use std::net::Shutdown;
 use std::sync::mpsc;
 
+mod hooks;
 mod host_session;
-#[cfg(test)]
-#[path = "reactor_output_tests.rs"]
-mod output_tests;
-#[cfg(test)]
-#[path = "reactor_plain_tests.rs"]
-mod plain_tests;
-#[path = "reactor_replay_page.rs"]
 mod replay_page;
-#[path = "reactor_reply.rs"]
 pub(super) mod reply;
 #[cfg(test)]
-#[path = "reactor_session_tests.rs"]
-mod session_tests;
-#[path = "reactor_wait.rs"]
+mod tests;
 mod wait;
 
+use hooks::LongPoll;
 pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;
 pub(super) use reply::Envelope;
@@ -75,13 +67,6 @@ struct Output {
     offset: usize,
     len: usize,
     retained_bytes: usize,
-}
-
-impl Output {
-    #[cfg(test)]
-    fn flatten(&self) -> Vec<u8> {
-        self.bytes.clone()
-    }
 }
 
 const OUTPUT_FRAME_BUDGET: usize = 4;
@@ -664,10 +649,6 @@ impl Client {
     pub(crate) fn has_pending_io(&self) -> bool {
         !self.stream.output.is_empty() || self.reactor.control.is_some()
     }
-    #[cfg(test)]
-    pub(crate) fn checkpoint_control_pending(&self) -> bool {
-        self.reactor.control.is_some()
-    }
     /// Progress the session's control exchanges (the leased writer's adoption
     /// and lease replies). A failure fails the connection.
     pub(crate) fn progress_session(&mut self) -> Result<(), TcpError> {
@@ -827,15 +808,7 @@ impl Client {
     }
     pub(super) fn exchange_correlated(&mut self, request: &Request) -> Result<Response, TcpError> {
         self.ensure_connection()?;
-        #[cfg(test)]
-        if let Some(fault) = self.fault.clone()
-            && fault.exchange == request_kind_name(request)
-        {
-            if fault.breaks {
-                self.fail_connection();
-            }
-            return Err(fault.fire());
-        }
+        self.injected_fault(request)?;
         if self.reactor.control.is_some() {
             return Err(TcpError::new("control exchange already active"));
         }
@@ -1034,7 +1007,7 @@ pub(super) fn serve_session(
                     format!(
                         "{}{}",
                         replay_stages.describe(id, request, now),
-                        replay_page::test_queue_note(node)
+                        node.owner_queue_note()
                     ),
                 ));
             }
@@ -1080,7 +1053,6 @@ pub(super) fn serve_session(
             while let Ok(completion) = completions.try_recv() {
                 progressed = true;
                 workers -= 1;
-                #[cfg(test)]
                 progress.completed(completion.id);
                 if pending
                     .get(&completion.id)
@@ -1119,7 +1091,7 @@ pub(super) fn serve_session(
                                 "peer closed the session with {} accepted requests outstanding\
                                  {note}{}",
                                 pending.len(),
-                                replay_page::test_queue_note(node)
+                                node.owner_queue_note()
                             )));
                         }
                         Err(error) => return Err(error),
@@ -1161,8 +1133,7 @@ pub(super) fn serve_session(
                     // follows a fresh mTLS handshake; ordinary I/O stays unchanged.
                     // A probe-first session is initialized, so its later Status
                     // takes this same check.
-                    #[cfg(test)]
-                    node.revalidation_checks.fetch_add(1, Ordering::Relaxed);
+                    node.note_peer_revalidation();
                     revalidate_client_peer(
                         stream.conn.as_ref(),
                         client_verifier,
@@ -1244,8 +1215,7 @@ pub(super) fn serve_session(
                     blocked_control = true;
                     continue;
                 }
-                #[cfg(test)]
-                let is_progress = matches!(request, Request::DurableProgress { .. });
+                let long_poll = LongPoll::follows(&request);
                 let notify = progress.notify()?;
                 let work = control::ControlWork {
                     id,
@@ -1259,8 +1229,7 @@ pub(super) fn serve_session(
                 };
                 match node.control.try_submit(work) {
                     control::Submit::Accepted => {
-                        #[cfg(test)]
-                        if is_progress {
+                        if long_poll {
                             progress.submitted(id);
                         }
                         if is_append {
@@ -1284,8 +1253,7 @@ pub(super) fn serve_session(
                         // wait out this request's deadline. Answer now and
                         // let the caller fail fast. Nothing ran, so no
                         // grant, pin or receipt changes.
-                        #[cfg(test)]
-                        node.control.note_owner_failed();
+                        node.control.hooks().owner_failed_answer();
                         queue_response(
                             &mut pending,
                             id,
@@ -1331,9 +1299,7 @@ pub(super) fn serve_session(
                     }
                     IdleWait::Skip => {
                         poll_pause(progressed);
-                        // Relaxed: a test-only count of sweeps without a wait.
-                        #[cfg(test)]
-                        node.paused_sweeps.fetch_add(1, Ordering::Relaxed);
+                        node.note_paused_sweep();
                     }
                 }
             }

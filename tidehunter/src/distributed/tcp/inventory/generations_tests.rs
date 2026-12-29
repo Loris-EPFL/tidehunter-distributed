@@ -9,7 +9,7 @@ use super::super::super::generation_control::{
 };
 use super::*;
 use crate::distributed::storage::live_append::append_frame;
-use crate::distributed::tcp::progress_wait_tests::{live_fixture, open_live_node};
+use crate::distributed::tcp::progress_wait::tests::{live_fixture, open_live_node};
 use crate::distributed::tcp::tests::{batch, config, metrics};
 
 const FRAME: usize = 16 * 1024 * 1024;

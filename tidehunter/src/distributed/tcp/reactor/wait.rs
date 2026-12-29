@@ -10,7 +10,6 @@ use super::super::progress_wait::{CompletionNotify, CompletionWake, WaitSet, Wak
 use super::*;
 
 #[cfg(test)]
-#[path = "reactor_wait_tests.rs"]
 mod tests;
 
 /// The idle wait chosen for one drained session sweep.
@@ -125,26 +124,16 @@ pub(super) struct OwnerProgress<'a> {
     shutdown: &'a WakeFd,
     close: &'a WakeFd,
     completion: CompletionWake,
-    /// The outstanding durable-progress poll of this session, which the test
-    /// instrumentation follows.
-    #[cfg(test)]
-    long_poll: Option<u64>,
+    long_poll: LongPoll,
 }
 
 impl<'a> OwnerProgress<'a> {
     pub(super) fn new(node: &'a StorageNode, shutdown: &'a ServeShutdown) -> Self {
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut completion = CompletionWake::new();
-        #[cfg(test)]
-        {
-            completion.hook = node.progress_wait_hook.lock().clone();
-        }
         Self {
             shutdown: shutdown.wake(),
             close: &node.close_wake,
-            completion,
-            #[cfg(test)]
-            long_poll: None,
+            completion: CompletionWake::new(node.progress_probe()),
+            long_poll: LongPoll::default(),
         }
     }
 
@@ -160,20 +149,13 @@ impl<'a> OwnerProgress<'a> {
     }
 
     /// The control owner admitted durable-progress request `id`.
-    #[cfg(test)]
     pub(super) fn submitted(&mut self, id: u64) {
-        self.long_poll = Some(id);
+        self.long_poll.submitted(id);
     }
 
     /// The session harvested the completion of request `id`.
-    #[cfg(test)]
     pub(super) fn completed(&mut self, id: u64) {
-        if self.long_poll == Some(id) {
-            self.long_poll = None;
-            if let Some(hook) = &self.completion.hook {
-                hook.completed(id);
-            }
-        }
+        self.long_poll.completed(id, &self.completion.probe);
     }
 
     /// End of a sweep. Returns `true` when the sweep ended in a readiness wait;
@@ -190,14 +172,11 @@ impl<'a> OwnerProgress<'a> {
         workers: usize,
         pending: &HashMap<u64, ServerPending>,
     ) -> Result<bool, TcpError> {
-        #[cfg(test)]
-        if self.long_poll.is_some()
-            && let Some(hook) = &self.completion.hook
+        if self
+            .long_poll
+            .stays_active(&self.completion.probe, progressed)
         {
-            hook.sweep(progressed);
-            if !hook.readiness_enabled() {
-                return Ok(false);
-            }
+            return Ok(false);
         }
         if progressed
             || !quiet
@@ -223,10 +202,7 @@ impl<'a> OwnerProgress<'a> {
         set.completion(completion)?;
         set.stop(self.shutdown)?;
         set.stop(self.close)?;
-        #[cfg(test)]
-        if let Some(id) = self.long_poll {
-            set.instrument(self.completion.hook.as_ref(), id);
-        }
+        self.long_poll.instrument(&mut set, &self.completion.probe);
         // Every outcome sweeps again: shutdown is the loop condition, a
         // completion is harvested, transport readiness is read, and an expired
         // deadline is reported by the deadline checks.
@@ -258,14 +234,9 @@ impl Client {
     }
 
     fn wait_reply(&mut self, id: u64) -> Result<Option<Woke>, TcpError> {
-        #[cfg(test)]
-        if let Some(hook) = self
-            .progress_wait
-            .as_ref()
-            .and_then(|wait| wait.hook.as_ref())
-        {
-            hook.sweep(self.reactor.progressed);
-            if !hook.readiness_enabled() {
+        if let Some(wait) = &self.progress_wait {
+            wait.probe.sweep(self.reactor.progressed);
+            if !wait.probe.readiness_enabled() {
                 return Ok(None);
             }
         }
@@ -283,8 +254,7 @@ impl Client {
         set.socket(&self.stream.sock.socket)?;
         if let Some(wait) = &self.progress_wait {
             set.stop(&wait.stop)?;
-            #[cfg(test)]
-            set.instrument(wait.hook.as_ref(), id);
+            set.instrument(&wait.probe, id);
         }
         Ok(Some(set.wait().map_err(TcpError::wait_unavailable)?))
     }
@@ -312,16 +282,5 @@ impl Client {
             crate::distributed::sys::consume_eventfd(wake_fd).map_err(TcpError::component)?;
         }
         Ok(())
-    }
-
-    /// Test hook: instrument this client's progress-lane waits.
-    #[cfg(test)]
-    pub(in crate::distributed::tcp) fn instrument_progress_wait(
-        &mut self,
-        hook: Arc<super::super::progress_wait::WaitHook>,
-    ) {
-        if let Some(wait) = self.progress_wait.as_mut() {
-            wait.hook = Some(hook);
-        }
     }
 }

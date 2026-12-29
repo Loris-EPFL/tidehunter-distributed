@@ -96,25 +96,5 @@ impl ReplayStages {
     }
 }
 
-/// Test-only note of the owner's own queue: more than one accepted control
-/// means the page waits behind another control, one means the control owner
-/// already owns it (flush barrier or handler). Empty outside a test.
-pub(super) fn test_queue_note(node: &StorageNode) -> String {
-    #[cfg(test)]
-    {
-        format!(
-            "; test owner queue: {} accepted, stream work ahead of the front control: {}",
-            node.control.pending_requests_for_test(),
-            node.control.exclusive_waits_for_stream()
-        )
-    }
-    #[cfg(not(test))]
-    {
-        let _ = node;
-        String::new()
-    }
-}
-
 #[cfg(test)]
-#[path = "reactor_replay_page_tests.rs"]
 mod tests;

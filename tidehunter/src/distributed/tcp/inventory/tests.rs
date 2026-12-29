@@ -1,6 +1,6 @@
 use super::*;
 use crate::distributed::storage::live_append::append_frame;
-use crate::distributed::tcp::progress_wait_tests::live_fixture;
+use crate::distributed::tcp::progress_wait::tests::live_fixture;
 use crate::distributed::tcp::tests::{config, metrics};
 
 impl NodeInventory {

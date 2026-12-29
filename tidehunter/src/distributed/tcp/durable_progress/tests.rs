@@ -1,4 +1,4 @@
-use super::super::progress_wait_tests::{fence_live, open_live_node};
+use super::super::progress_wait::tests::{fence_live, open_live_node};
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
 use crate::distributed::durability::DurabilityConfig;
@@ -6,6 +6,29 @@ use crate::distributed::durability::frontier::FrontierError;
 use crate::distributed::storage::LivePausePoint;
 use crate::distributed::storage::live_append::append_frame;
 use std::collections::HashMap;
+
+impl StorageNode {
+    /// The report a poll of stream `epoch` under `authority_epoch` would return
+    /// now.
+    pub(crate) fn durable_progress_for_test(
+        &self,
+        authority_epoch: u64,
+        epoch: u64,
+    ) -> Result<DurableProgressReport, TcpError> {
+        let inventory = self.inventory.lock();
+        let identity = PollIdentity {
+            database: self.control_context.partition.inventory.database,
+            partition: self.control_context.partition.partition,
+            authority_epoch,
+            epoch,
+            incarnation: inventory.incarnation(),
+        };
+        let log = inventory.durable_progress_log(authority_epoch, epoch)?;
+        drop(inventory);
+        Ok(identity
+            .report(log.map_or_else(LogDurableProgress::default, |log| log.durable_progress())))
+    }
+}
 
 fn submit(
     node: &StorageNode,

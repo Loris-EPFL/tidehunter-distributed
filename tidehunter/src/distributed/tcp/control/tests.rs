@@ -1,9 +1,17 @@
-use super::super::progress_wait_tests::{fence_live, open_live_node};
+use super::super::progress_wait::tests::{fence_live, open_live_node};
 use super::super::tests::{batch, config, metrics};
 use super::*;
 use crate::distributed::storage::RetirementOutcome;
 use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::test_bounds::PROGRESS_CAP;
+
+mod access;
+mod forced_pause;
+mod lifetime_export;
+mod node;
+mod preparation;
+mod retired_syncer;
+mod teardown;
 
 // Mirror the production ownership-preserving admission API without boxing.
 #[allow(clippy::result_large_err)]
@@ -761,7 +769,7 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
     node.control.shared.frontier_for(&log).unwrap();
     assert!(log.synced_frontier() < log.appended_frontier());
     let (barrier_enqueued, barrier_rx) = mpsc::sync_channel(1);
-    *node.control.shared.barrier_enqueued.lock() = Some(Box::new(move || {
+    *node.control.shared.hooks.barrier_enqueued.lock() = Some(Box::new(move || {
         let _ = barrier_enqueued.try_send(());
     }));
     // A control flushes everything acknowledged before it runs; the held sync
@@ -988,7 +996,7 @@ pub(super) mod live_fencing {
             &log,
             1,
             &AtomicBool::new(false),
-            &AtomicBool::new(false),
+            &GateWait::default(),
         );
         assert_eq!(
             log.live_file_preparation_stats().live_files_published,
@@ -1120,7 +1128,7 @@ pub(super) mod live_fencing {
                 .preparers
                 .lock()
                 .iter()
-                .any(|slot| slot.waiting_for_gate.load(Ordering::Acquire))
+                .any(|slot| slot.waiting_for_gate.is_blocked())
             {
                 return;
             }
@@ -1141,7 +1149,7 @@ pub(super) mod live_fencing {
             .unwrap();
         let (entered, entry) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
-        *node.control.shared.before_target_shutdown.lock() = Some((entered, resume));
+        *node.control.shared.hooks.before_target_shutdown.lock() = Some((entered, resume));
         let owner = node.clone();
         let shutdown = thread::spawn(move || owner.control.finish_live_target_shutdown());
         entry.recv_timeout(PROGRESS_CAP).unwrap();
@@ -1166,7 +1174,7 @@ pub(super) mod live_fencing {
             .unwrap();
         let (entered, entry) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
-        *node.control.shared.before_target_shutdown.lock() = Some((entered, resume));
+        *node.control.shared.hooks.before_target_shutdown.lock() = Some((entered, resume));
         let owner = node.clone();
         let shutdown = thread::spawn(move || owner.control.finish_live_target_shutdown());
         entry.recv_timeout(PROGRESS_CAP).unwrap();
@@ -1184,7 +1192,7 @@ pub(super) mod live_fencing {
                     log: log.clone(),
                     trigger,
                     stopping: Arc::new(AtomicBool::new(false)),
-                    waiting_for_gate: Arc::new(AtomicBool::new(false)),
+                    waiting_for_gate: GateWait::default(),
                     worker: thread::spawn(|| panic!("injected preparer failure")),
                 },
             );
@@ -1641,7 +1649,7 @@ pub(super) mod live_fencing {
             let (_, node) = open_live(temp.path());
             let (entered, parked) = mpsc::sync_channel(1);
             let (resume, released) = mpsc::sync_channel(1);
-            *node.control_context.before_open_live_exports.lock() = Some(Box::new(move || {
+            *node.control_context.hooks.before_open_live_exports.lock() = Some(Box::new(move || {
                 // Runs on an owner control thread, which must not panic: a
                 // test that failed early dropped its ends, and that means
                 // "do not park".
@@ -1730,7 +1738,7 @@ pub(super) mod live_fencing {
         // Hold the exclusive fence inside its handler.
         let (entered, parked) = mpsc::sync_channel(1);
         let (release, resumed) = mpsc::sync_channel(1);
-        *node.control_context.before_fence.lock() = Some(Box::new(move || {
+        *node.control_context.hooks.before_fence.lock() = Some(Box::new(move || {
             // Runs on an owner control thread, which must not panic: a test
             // that failed early dropped its ends, and that means "do not park".
             if entered.send(()).is_ok() {
@@ -1814,7 +1822,7 @@ pub(super) mod live_fencing {
         let (_, node) = open_live(temp.path());
         let (entered, parked) = mpsc::sync_channel(1);
         let (resume, released) = mpsc::sync_channel(1);
-        *node.control_context.before_open_live_exports.lock() = Some(Box::new(move || {
+        *node.control_context.hooks.before_open_live_exports.lock() = Some(Box::new(move || {
             if entered.send(()).is_ok() {
                 released.recv_timeout(PROGRESS_CAP).ok();
             }
@@ -3596,11 +3604,6 @@ fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
         }
     }
 }
-
-#[path = "control_tests/lifetime_export_tests.rs"]
-mod lifetime_export_tests;
-#[path = "control_tests/teardown_tests.rs"]
-mod teardown_tests;
 
 /// Releasing a read pin drops in-memory file counters and appends no data, so
 /// it must not join the owner-wide flush barrier. With the syncer parked the

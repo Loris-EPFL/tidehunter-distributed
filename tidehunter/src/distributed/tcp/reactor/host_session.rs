@@ -522,5 +522,4 @@ impl HostClient {
 }
 
 #[cfg(test)]
-#[path = "host_session_tests.rs"]
 mod tests;

@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 
 #[test]
 fn preparation_triggers_coalesce_when_the_worker_is_busy() {

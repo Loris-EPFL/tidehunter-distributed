@@ -21,26 +21,20 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-#[path = "control/completion.rs"]
 mod completion;
-#[path = "control/durable_poll.rs"]
 mod durable_poll;
-#[path = "control/flush.rs"]
 mod flush;
-#[path = "control/publication.rs"]
+mod hooks;
 mod publication;
+mod storage_node;
 
 use completion::{complete, release};
 use flush::{FlushCommand, fail_queued_flush, flush_run};
+#[cfg(test)]
+use hooks::{AdoptPause, ControlLogSink};
+use hooks::{ContextHooks, ExportTimer, GateWait, GrantProbe, LeaseTiming, OwnerHooks};
 
 #[cfg(test)]
-#[path = "control_forced_pause_tests.rs"]
-mod forced_pause_tests;
-#[cfg(test)]
-mod retired_syncer_tests;
-mod storage_node;
-#[cfg(test)]
-#[path = "control_tests.rs"]
 mod tests;
 
 /// Namespaces the deferred teardown removes per hold of the lifecycle gate. A
@@ -94,15 +88,6 @@ type PublishedLiveLeases = (
         u64,
     )>,
 );
-
-/// Test-only pause on an admitted live-extent control, with its request kind.
-#[cfg(test)]
-pub(super) type AdoptPause = std::sync::Arc<dyn Fn(u8) + Send + Sync>;
-
-/// Test-only sink of the control request log lines, called once per logged
-/// line so a test observes the lines without reading stderr.
-#[cfg(test)]
-pub(super) type ControlLogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Result of one deferred archive teardown worker: on failure it returns the
 /// NQNs that still need teardown so the next retirement retry can repeat it.
@@ -177,50 +162,7 @@ pub(super) struct ControlContext {
     /// kind code. Index 0 is an undecoded frame or a session that sent no
     /// `Status`.
     pub(super) deadline_closes: [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
-    /// Test hook: parks every admitted live-extent control (lease, prelease,
-    /// adoption) before its handler reads the extent. The control worker is the
-    /// owner path the design names as the stalled storage reader.
-    #[cfg(test)]
-    pub(super) adopt_pause: Mutex<Option<AdoptPause>>,
-    #[cfg(test)]
-    pub(super) before_fence: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
-    #[cfg(test)]
-    pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: the next `OpenLiveExports` fails.
-    #[cfg(test)]
-    pub(super) fail_next_live_exports: AtomicBool,
-    /// Test hook: the next coordinator lease renewal is refused.
-    #[cfg(test)]
-    pub(super) refuse_next_renewal: AtomicBool,
-    /// Test hook: parks an admitted `OpenLiveArchive` inside its handler.
-    #[cfg(test)]
-    pub(super) before_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: runs after an `OpenLiveArchive` handler completes.
-    #[cfg(test)]
-    pub(super) after_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: runs at the top of a `ReplayLiveWal` handler.
-    #[cfg(test)]
-    pub(super) before_replay_live_wal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: runs in the background stager before its first shard.
-    #[cfg(test)]
-    pub(super) before_stage_shard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: runs in the next deferred teardown after its first removal,
-    /// with no gate held.
-    #[cfg(test)]
-    pub(super) after_first_teardown_step: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
-    /// (counters incremented) and before the token is published.
-    #[cfg(test)]
-    pub(super) before_publish_live_leases: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test-only: `OpenLiveExports` requests this owner began serving, so a
-    /// test can prove a read sent its own export exchange instead of reusing
-    /// a covering reply (see `StorageNode::live_exports_served`).
-    #[cfg(test)]
-    pub(super) live_exports_served: AtomicUsize,
-    /// Test-only: `OpenLiveArchive` requests this owner began serving.
-    #[cfg(test)]
-    pub(super) live_archives_served: AtomicUsize,
+    pub(super) hooks: ContextHooks,
 }
 
 pub(super) struct ControlWork {
@@ -316,34 +258,6 @@ struct Shared {
     // Parked archive-retirement status waits. Retirement handlers notify it
     // after each status revision change.
     archive_retirement_wait: archive_retirement_wait::HubSender,
-    // Test-only cap of a poll's wait (ms), default `DURABLE_PROGRESS_MAX_WAIT`.
-    // A long cap lets a test tell a wake from a deadline reply without a clock.
-    #[cfg(test)]
-    progress_cap_ms: std::sync::atomic::AtomicU64,
-    // Test-only cap of one flush barrier (ms), default `FLUSH_BARRIER_TIMEOUT`.
-    // A short cap lets a test see the named barrier timeout.
-    #[cfg(test)]
-    barrier_cap_ms: std::sync::atomic::AtomicU64,
-    // Test-only pause inside a stream request's worker, before it takes any
-    // storage lock. A test holds the append ticket without blocking the flusher.
-    #[cfg(test)]
-    before_stream_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: runs after a control enqueues its flush barrier and before it
-    /// waits for the barrier reply.
-    #[cfg(test)]
-    pub(super) barrier_enqueued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test-only: owner-wide flush barriers this owner enqueued, so a test can
-    /// see that a request took no flush instead of inferring it from a timing.
-    #[cfg(test)]
-    flush_barriers_sent: std::sync::atomic::AtomicU64,
-    /// Test-only: requests answered by the `Submit::Stopped` arm, so a test
-    /// can prove a read-lane pin release reached a stopped owner.
-    #[cfg(test)]
-    owner_failed_answers: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    grant_profiles: Mutex<(Vec<TestGrantProfile>, u64)>,
-    #[cfg(test)]
-    before_target_shutdown: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     /// A control request logs one line when its queue wait plus handling
     /// passed this many milliseconds. Default `SLOW_REQUEST_LOG_MS`; a test
     /// may lower it.
@@ -351,10 +265,7 @@ struct Shared {
     /// Epoch-ms of the last rate-limited resume-probe line. Relaxed: pacing
     /// of one diagnostic line per second, never a coordination value.
     probe_log_last_ms: std::sync::atomic::AtomicU64,
-    /// Test-only sink of the control request log lines, so a test observes
-    /// the slow-request and probe lines without reading stderr.
-    #[cfg(test)]
-    control_log_sink: Mutex<Option<ControlLogSink>>,
+    hooks: OwnerHooks,
 }
 
 /// Highest request kind code plus one, so every recorded close has a slot.
@@ -376,23 +287,8 @@ struct PreparerSlot {
     log: Arc<super::super::storage::PartitionLog>,
     trigger: mpsc::SyncSender<()>,
     stopping: Arc<AtomicBool>,
-    #[cfg(test)]
-    waiting_for_gate: Arc<AtomicBool>,
+    waiting_for_gate: GateWait,
     worker: JoinHandle<()>,
-}
-
-#[cfg(test)]
-#[derive(Clone, serde::Serialize)]
-struct TestGrantProfile {
-    envelope_id: u64,
-    file_index: u64,
-    new_file: bool,
-    profile: LeaseProfile,
-    prepared: u64,
-    published: u64,
-    timing: super::super::storage::LiveTestLeaseTiming,
-    prelog_inventory_ns: u64,
-    prelog_frontier_ns: u64,
 }
 
 impl Shared {
@@ -456,9 +352,7 @@ impl Shared {
             let context = self.context.clone();
             let stopping = Arc::new(AtomicBool::new(false));
             let worker_stopping = stopping.clone();
-            #[cfg(test)]
-            let waiting_for_gate = Arc::new(AtomicBool::new(false));
-            #[cfg(test)]
+            let waiting_for_gate = GateWait::default();
             let worker_waiting = waiting_for_gate.clone();
             let worker = match thread::Builder::new()
                 .name("value-wal-file-prep".into())
@@ -476,7 +370,6 @@ impl Shared {
                                 &owner,
                                 file,
                                 &worker_stopping,
-                                #[cfg(test)]
                                 &worker_waiting,
                             );
                         }
@@ -496,7 +389,6 @@ impl Shared {
                 log: log.clone(),
                 trigger,
                 stopping,
-                #[cfg(test)]
                 waiting_for_gate,
                 worker,
             });
@@ -510,9 +402,10 @@ impl Shared {
             log,
             trigger,
             stopping,
+            waiting_for_gate,
             worker,
-            ..
         } = slot;
+        waiting_for_gate.retire();
         // Release hands shutdown to the worker; unpark interrupts its retry wait.
         stopping.store(true, Ordering::Release);
         worker.thread().unpark();
@@ -666,36 +559,15 @@ impl ControlOwner {
             flush,
             progress: progress.sender(),
             archive_retirement_wait: archive_retirement_wait.sender(),
-            #[cfg(test)]
-            progress_cap_ms: std::sync::atomic::AtomicU64::new(
-                super::DURABLE_PROGRESS_MAX_WAIT.as_millis() as u64,
-            ),
-            #[cfg(test)]
-            barrier_cap_ms: std::sync::atomic::AtomicU64::new(
-                FLUSH_BARRIER_TIMEOUT.as_millis() as u64
-            ),
-            #[cfg(test)]
-            before_stream_request: Mutex::new(None),
-            #[cfg(test)]
-            barrier_enqueued: Mutex::new(None),
             durability: Mutex::new(DurabilityState {
                 config: DurabilityConfig::default(),
                 started: false,
             }),
             syncers: Mutex::new(Vec::new()),
             preparers: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            grant_profiles: Mutex::new((Vec::new(), 0)),
-            #[cfg(test)]
-            before_target_shutdown: Mutex::new(None),
             slow_log_threshold_ms: std::sync::atomic::AtomicU64::new(SLOW_REQUEST_LOG_MS),
             probe_log_last_ms: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            control_log_sink: Mutex::new(None),
-            #[cfg(test)]
-            flush_barriers_sent: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            owner_failed_answers: std::sync::atomic::AtomicU64::new(0),
+            hooks: OwnerHooks::default(),
         });
         let flush_shared = shared.clone();
         let flush_thread = thread::Builder::new()
@@ -787,78 +659,8 @@ impl ControlOwner {
         self.shared.durability.lock().config
     }
 
-    /// Test hook: cap of one flush barrier, so a test sees the named timeout.
-    #[cfg(test)]
-    pub(super) fn set_flush_barrier_cap_for_test(&self, cap: Duration) {
-        // Relaxed: read by the next barrier; tests order it before the request.
-        self.shared.barrier_cap_ms.store(
-            u64::try_from(cap.as_millis()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-    }
-
-    /// Test hook: park the next stream request in its worker, before it takes
-    /// any storage lock. It holds the append ticket, not the flusher. Returns
-    /// (entered, resume).
-    #[cfg(test)]
-    pub(super) fn pause_next_stream_request(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-        let (entered, started) = mpsc::sync_channel(1);
-        let (resume, released) = mpsc::sync_channel(1);
-        *self.shared.before_stream_request.lock() = Some(Box::new(move || {
-            let _ = entered.send(());
-            let _ = released.recv();
-        }));
-        (started, resume)
-    }
-
-    #[cfg(test)]
-    pub(super) fn stopped_for_test(&self) -> bool {
-        self.shared.queue.lock().stopped
-    }
-
-    /// Test-only: count a request the session answered through `Submit::Stopped`.
-    #[cfg(test)]
-    pub(super) fn note_owner_failed(&self) {
-        self.shared
-            .owner_failed_answers
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(super) fn owner_failed_answers(&self) -> u64 {
-        self.shared.owner_failed_answers.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_requests_for_test(&self) -> usize {
-        self.shared.queue.lock().requests
-    }
-
-    #[cfg(test)]
-    pub(super) fn exclusive_waits_for_stream(&self) -> bool {
-        let queue = self.shared.queue.lock();
-        queue.active_appends != 0
-            && queue
-                .work
-                .front()
-                .is_some_and(|work| !is_stream_request(&work.request))
-    }
-
-    /// Test-only: lower the slow-request log threshold, so a test can observe
-    /// the slow line without waiting the production threshold.
-    #[cfg(test)]
-    pub(super) fn set_slow_request_threshold_ms_for_test(&self, ms: u64) {
-        // Relaxed: a test observes the value through the lines it produces.
-        self.shared
-            .slow_log_threshold_ms
-            .store(ms, Ordering::Relaxed);
-    }
-
-    /// Test-only: install a sink of the control request log lines, or clear
-    /// it with `None`.
-    #[cfg(test)]
-    pub(super) fn set_control_log_sink_for_test(&self, sink: Option<ControlLogSink>) {
-        *self.shared.control_log_sink.lock() = sink;
+    pub(super) fn hooks(&self) -> &OwnerHooks {
+        &self.shared.hooks
     }
 
     /// Full admission returns ownership unchanged; the session retains its
@@ -920,11 +722,7 @@ impl ControlOwner {
         completed
             .recv()
             .map_err(|_| TcpError::new("log flusher stopped before shutdown"))?;
-        #[cfg(test)]
-        if let Some((entered, resume)) = self.shared.before_target_shutdown.lock().take() {
-            let _ = entered.send(());
-            let _ = resume.recv_timeout(Duration::from_secs(5));
-        }
+        self.shared.hooks.before_target_shutdown();
         let slots = std::mem::take(&mut *self.shared.preparers.lock());
         let mut join_error = None;
         for slot in slots {
@@ -938,48 +736,6 @@ impl ControlOwner {
         NodeInventory::finish_live_target_shutdown(&mut context.inventory.lock(), &mut lifecycle)
     }
 }
-
-#[cfg(test)]
-impl ControlOwner {
-    pub(super) fn grant_profiles(&self) -> serde_json::Value {
-        let profiles = self.shared.grant_profiles.lock();
-        serde_json::json!({"records": profiles.0, "dropped": profiles.1})
-    }
-
-    pub(super) fn preparer_count(&self) -> usize {
-        self.shared.preparers.lock().len()
-    }
-
-    /// Owner-wide flush barriers this owner enqueued so far.
-    pub(super) fn flush_barriers_sent(&self) -> u64 {
-        self.shared.flush_barriers_sent.load(Ordering::Relaxed)
-    }
-
-    /// Test-only: whether an admitted fence is still queued behind earlier work.
-    pub(super) fn queued_fence_for_test(&self) -> bool {
-        self.shared
-            .queue
-            .lock()
-            .work
-            .iter()
-            .any(|work| matches!(&work.request, Request::Fence { .. }))
-    }
-
-    /// Test-only: whether an admitted live-export request is still queued
-    /// behind earlier work.
-    pub(super) fn queued_live_exports_for_test(&self) -> bool {
-        self.shared
-            .queue
-            .lock()
-            .work
-            .iter()
-            .any(|work| matches!(&work.request, Request::OpenLiveExports { .. }))
-    }
-}
-
-#[cfg(test)]
-#[path = "control_preparation_tests.rs"]
-mod preparation_tests;
 
 impl Drop for ControlOwner {
     fn drop(&mut self) {
@@ -1023,21 +779,6 @@ impl Drop for ControlOwner {
         }
     }
 }
-#[cfg(test)]
-impl ControlOwner {
-    /// Test-only: join every file preparer after its current step, so an
-    /// in-process crash image is taken at a step boundary (journal and
-    /// configfs agree) rather than across a running export.
-    pub(super) fn stop_preparers_for_test(&self) {
-        let slots = std::mem::take(&mut *self.shared.preparers.lock());
-        for slot in slots {
-            // A log poisoned by an injected cut still stops its preparer; the
-            // join result only reports that poison.
-            let _ = self.shared.join_preparer(slot);
-        }
-    }
-}
-
 /// Holds the scheduling state of one running command and releases it on drop
 /// (also on unwind).
 ///
@@ -1336,15 +1077,7 @@ impl ControlDiag {
             self.depth,
             self.blocker.unwrap_or("none"),
         );
-        #[cfg(test)]
-        {
-            // Clone the sink off its lock: a test closure runs off-lock, and
-            // a cold path must not hold a mutex across user code.
-            let sink = shared.control_log_sink.lock().clone();
-            if let Some(sink) = sink {
-                sink(&line);
-            }
-        }
+        shared.hooks.log_line(&line);
         eprintln!("{line}");
     }
 }
@@ -1481,14 +1214,7 @@ fn run(shared: &Shared) {
         // Stamped at dequeue: the completion diagnostic reports the handling
         // time of every request.
         let began = Some(Instant::now());
-        #[cfg(test)]
-        if is_stream_request(&request) {
-            // Drop the guard before the pause: the test resumes from another thread.
-            let pause = shared.before_stream_request.lock().take();
-            if let Some(pause) = pause {
-                pause();
-            }
-        }
+        shared.hooks.before_request(&request);
         if shared.context.terminal.load(Ordering::Acquire)
             && !shared.context.permits_recovery_control(&request)
         {
@@ -1509,18 +1235,7 @@ fn run(shared: &Shared) {
             request @ (Request::LeaseLiveExtent { .. }
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }) => {
-                #[cfg(test)]
-                {
-                    // The request-kind codes of `request_kind_code`: 33 lease,
-                    // 34 adoption, 36 prelease.
-                    let kind = match &request {
-                        Request::LeaseLiveExtent { .. } => 33,
-                        Request::AdoptLiveExtent { .. } => 34,
-                        Request::PreleaseLiveExtent { .. } => 36,
-                        _ => 0,
-                    };
-                    shared.context.pause_adopt_for_test(kind);
-                }
+                shared.context.hooks.before_live_extent(&request);
                 let epoch = match &request {
                     Request::LeaseLiveExtent { epoch, .. }
                     | Request::PreleaseLiveExtent { epoch, .. }
@@ -1531,55 +1246,18 @@ fn run(shared: &Shared) {
                     // A lapsed lease refuses every write of its epoch before any
                     // owner file is touched.
                     shared.context.coordinator_lease.check_writable(epoch)?;
-                    #[cfg(test)]
-                    let prelog_started = Instant::now();
+                    let mut probe = GrantProbe::start();
                     let log = shared.context.active_log(epoch)?;
-                    #[cfg(test)]
-                    let prelog_inventory_ns =
-                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    #[cfg(test)]
-                    let prelog_started = Instant::now();
+                    probe.log_found();
                     let frontier = shared.frontier_for(&log)?;
-                    #[cfg(test)]
-                    let prelog_frontier_ns =
-                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    probe.frontier_ready();
                     let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
                     let closes_extent =
                         matches!(&request, Request::AdoptLiveExtent { close: true, .. });
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
                     let reply = shared.context.handle_live_extent(request)?;
-                    #[cfg(test)]
-                    {
-                        let lease = match &reply {
-                            Response::LiveLeased(leased) => Some(leased),
-                            _ => None,
-                        };
-                        if let Some(leased) = lease {
-                            let stats = log.live_file_preparation_stats();
-                            let mut profiles = shared.grant_profiles.lock();
-                            if profiles.0.len() < 64 {
-                                let file_index = leased.extent.segment.file_index;
-                                let new_file = profiles
-                                    .0
-                                    .last()
-                                    .is_none_or(|last| last.file_index != file_index);
-                                profiles.0.push(TestGrantProfile {
-                                    envelope_id: id,
-                                    file_index,
-                                    new_file,
-                                    profile: leased.profile,
-                                    prepared: stats.live_files_prepared,
-                                    published: stats.live_files_published,
-                                    timing: log.live_test_lease_timing(),
-                                    prelog_inventory_ns,
-                                    prelog_frontier_ns,
-                                });
-                            } else {
-                                profiles.1 += 1;
-                            }
-                        }
-                    }
+                    shared.hooks.granted(probe, id, &reply, &log);
                     if matches!(&reply, Response::LiveLeased(_)) {
                         shared.trigger_file_preparation(&log);
                     }
@@ -1765,11 +1443,6 @@ fn run(shared: &Shared) {
                     }
                 }
             };
-            #[cfg(test)]
-            if matches!(enqueued, BarrierEnqueue::Sent) {
-                // Relaxed: test observation only, not a synchronization hand-off.
-                shared.flush_barriers_sent.fetch_add(1, Ordering::Relaxed);
-            }
             if matches!(enqueued, BarrierEnqueue::Full) {
                 // The flusher is slower than the whole queue. Nothing was
                 // touched, so only this control fails; the worker continues and
@@ -1789,17 +1462,8 @@ fn run(shared: &Shared) {
                 continue;
             }
             if matches!(enqueued, BarrierEnqueue::Sent) {
-                #[cfg(test)]
-                {
-                    let hook = shared.barrier_enqueued.lock().take();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-                #[cfg(test)]
-                let limit = Duration::from_millis(shared.barrier_cap_ms.load(Ordering::Relaxed));
-                #[cfg(not(test))]
-                let limit = FLUSH_BARRIER_TIMEOUT;
+                shared.hooks.barrier_enqueued();
+                let limit = shared.hooks.barrier_timeout();
                 let timeout = match &request {
                     Request::Fence { unsynced_bytes, .. } => {
                         limit.saturating_add(super::fence_write_back(*unsynced_bytes))
@@ -1982,8 +1646,7 @@ impl ControlContext {
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
         let worker_pending = pending.clone();
-        #[cfg(test)]
-        let mut after_first_step = self.after_first_teardown_step.lock().take();
+        let mut after_first_step = self.hooks.after_first_teardown_step();
         match thread::Builder::new()
             .name("archive-revoker".into())
             // The gates are released after each step, so a grant or a
@@ -2005,10 +1668,7 @@ impl ControlContext {
                     }
                     drop(inventory);
                     parking_lot::MutexGuard::unlock_fair(lifecycle);
-                    #[cfg(test)]
-                    if let Some(hook) = after_first_step.take() {
-                        hook();
-                    }
+                    after_first_step.run();
                 }
             }) {
             Ok(handle) => self.archive_revoker.lock().push(handle),
@@ -2033,15 +1693,11 @@ impl ControlContext {
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
         let stager_epoch = self.archive_stager_epoch.clone();
-        #[cfg(test)]
-        let before_stage = self.before_stage_shard.lock().take();
+        let mut before_stage = self.hooks.before_stage_shard();
         if let Ok(handle) = thread::Builder::new()
             .name("archive-stager".into())
             .spawn(move || {
-                #[cfg(test)]
-                if let Some(before_stage) = before_stage {
-                    before_stage();
-                }
+                before_stage.run();
                 let result = (|| -> Result<(), TcpError> {
                     let segments = {
                         let mut lifecycle = lifecycle.lock();
@@ -2160,21 +1816,6 @@ impl ControlContext {
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
-        }
-    }
-
-    /// Test-only: install or clear the live-extent control pause.
-    #[cfg(test)]
-    pub(super) fn set_adopt_pause_for_test(&self, pause: Option<AdoptPause>) {
-        *self.adopt_pause.lock() = pause;
-    }
-
-    /// Run the installed live-extent pause, if any, without holding its lock.
-    #[cfg(test)]
-    fn pause_adopt_for_test(&self, kind: u8) {
-        let pause = self.adopt_pause.lock().clone();
-        if let Some(pause) = pause {
-            pause(kind);
         }
     }
 
@@ -2352,7 +1993,7 @@ impl ControlContext {
         log: &Arc<super::super::storage::PartitionLog>,
         file: u64,
         stopping: &AtomicBool,
-        #[cfg(test)] waiting_for_gate: &AtomicBool,
+        waiting_for_gate: &GateWait,
     ) {
         let segment = match log.live_segment(file) {
             Ok(segment) => segment,
@@ -2362,15 +2003,13 @@ impl ControlContext {
                 return;
             }
         };
-        for _attempt in 0..30_000 {
+        for attempt in 0..30_000 {
             // Acquire observes retirement before trying the lifecycle gate.
             if stopping.load(Ordering::Acquire) {
                 return;
             }
             let Some(mut lifecycle) = self.lifecycle.try_lock() else {
-                #[cfg(test)]
-                // Release lets the test observe a real failed lock attempt.
-                waiting_for_gate.store(true, Ordering::Release);
+                waiting_for_gate.blocked();
                 thread::park_timeout(Duration::from_millis(1));
                 continue;
             };
@@ -2387,17 +2026,10 @@ impl ControlContext {
             {
                 return;
             }
-            #[cfg(test)]
-            let export_started = Instant::now();
+            let timer = ExportTimer::start();
             let result =
                 NodeInventory::publish_permanent_segment(&mut inventory, target, &segment, false);
-            #[cfg(test)]
-            log.record_test_file_export(
-                file,
-                _attempt + 1,
-                export_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                result.is_ok(),
-            );
+            timer.record(log, file, attempt + 1, result.is_ok());
             drop(inventory);
             drop(lifecycle);
             match result {
@@ -2431,12 +2063,9 @@ impl ControlContext {
         grant: LiveGrant,
         kind: super::inventory::InlineExport,
     ) -> Result<LiveLeased, TcpError> {
-        #[cfg(test)]
-        let lookup_started = Instant::now();
+        let mut timing = LeaseTiming::start();
         let log = self.active_log(epoch)?;
-        #[cfg(test)]
-        let lookup_inventory_wait_ns =
-            lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        timing.log_found();
         // A prelease or plain lease whose reply was lost is answered with the
         // reservation it already made: the same grant and no second allocation.
         // The repeat check and the grant share the owner's state lock, so two
@@ -2467,8 +2096,7 @@ impl ControlContext {
             match ready {
                 Ok(Some(binding)) => {
                     drop(inventory);
-                    #[cfg(test)]
-                    log.record_test_lease_publication(0, 0, lookup_inventory_wait_ns);
+                    timing.record(&log);
                     profile.publish_ns =
                         publish_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     return Ok(LiveLeased {
@@ -2499,10 +2127,7 @@ impl ControlContext {
         let gate_wait_ns = gate_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let mut inventory = self.inventory.lock();
         inventory.record_grant_gate_wait(published, gate_wait_ns);
-        #[cfg(test)]
-        let inventory_wait_ns = publish_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        #[cfg(test)]
-        let publication_started = Instant::now();
+        timing.gate_acquired(publish_started);
         let binding = (|| {
             let current = inventory.active(epoch)?;
             // Acquire observes terminal authority published during unlocked I/O.
@@ -2531,20 +2156,11 @@ impl ControlContext {
             }
             Ok(binding)
         })();
-        #[cfg(test)]
-        let publication_call_ns = publication_started
-            .elapsed()
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
+        timing.published();
         drop(inventory);
         drop(lifecycle);
         profile.publish_ns = publish_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        #[cfg(test)]
-        log.record_test_lease_publication(
-            inventory_wait_ns,
-            publication_call_ns,
-            lookup_inventory_wait_ns,
-        );
+        timing.record(&log);
         let binding = binding.map_err(|error| {
             log.poison_writer();
             self.poison_readers();
@@ -2615,11 +2231,6 @@ impl ControlContext {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
-        self.handle_draining(0, request, limits, |_| Ok(()))
-    }
-
     fn handle_draining(
         &self,
         session: u64,
@@ -2666,17 +2277,7 @@ impl ControlContext {
                 archive_shards,
                 write_geometry,
             } => {
-                // Relaxed: a test-only counter of served exchanges. It is
-                // evidence, not a synchronization point.
-                #[cfg(test)]
-                self.live_archives_served.fetch_add(1, Ordering::Relaxed);
-                #[cfg(test)]
-                {
-                    let before_archive = self.before_open_live_archive.lock().take();
-                    if let Some(before_archive) = before_archive {
-                        before_archive();
-                    }
-                }
+                self.hooks.before_open_live_archive();
                 let _gate = self.live_control_gate.lock();
                 self.join_archive_stager();
                 let mut lifecycle = self.lifecycle.lock();
@@ -2707,13 +2308,7 @@ impl ControlContext {
                 if !pending.is_empty() {
                     self.spawn_archive_revoke(pending);
                 }
-                #[cfg(test)]
-                {
-                    let after_archive = self.after_open_live_archive.lock().take();
-                    if let Some(after_archive) = after_archive {
-                        after_archive();
-                    }
-                }
+                self.hooks.after_open_live_archive();
                 Ok(Response::LiveArchiveReady(ready))
             }
             Request::LiveArchiveMapPage {
@@ -2811,22 +2406,7 @@ impl ControlContext {
                 Ok(Response::ArchiveShardDeleted(deleted))
             }
             Request::OpenLiveExports { authority_epoch } => {
-                // Relaxed: a test-only counter of served exchanges. It is
-                // evidence, not a synchronization point.
-                #[cfg(test)]
-                self.live_exports_served.fetch_add(1, Ordering::Relaxed);
-                #[cfg(test)]
-                {
-                    let before_export = self.before_open_live_exports.lock().take();
-                    if let Some(before_export) = before_export {
-                        before_export();
-                    }
-                }
-                // Relaxed: a test arms this before it starts the request.
-                #[cfg(test)]
-                if self.fail_next_live_exports.swap(false, Ordering::Relaxed) {
-                    return Err(TcpError::new("injected live export failure"));
-                }
+                self.hooks.open_live_exports()?;
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 let log = inventory.active(authority_epoch)?;
@@ -2909,12 +2489,7 @@ impl ControlContext {
                         TcpError::with_kind(error.wire_kind(), error.to_string())
                     })?);
                 }
-                #[cfg(test)]
-                let before = self.before_publish_live_leases.lock().take();
-                #[cfg(test)]
-                if let Some(before) = before {
-                    before();
-                }
+                self.hooks.before_publish_live_leases();
                 let (token, locations) = self.publish_live_leases(
                     authority_epoch,
                     session,
@@ -2951,13 +2526,7 @@ impl ControlContext {
                 limit,
                 require_end,
             } => {
-                #[cfg(test)]
-                {
-                    let before_replay = self.before_replay_live_wal.lock().take();
-                    if let Some(before_replay) = before_replay {
-                        before_replay();
-                    }
-                }
+                self.hooks.before_replay_live_wal();
                 let log = self
                     .inventory
                     .lock()
@@ -3115,13 +2684,7 @@ impl ControlContext {
                 self.session_status(protocol, database, limits)?,
             ))),
             Request::Fence { epoch, starts, .. } => {
-                #[cfg(test)]
-                {
-                    let before_fence = self.before_fence.lock().take();
-                    if let Some(before_fence) = before_fence {
-                        before_fence();
-                    }
-                }
+                self.hooks.before_fence();
                 let _gate = self.live_control_gate.lock();
                 // Lock order: live-control gate, lifecycle gate, inventory. The
                 // fence releases the inventory across every revocation and sync.

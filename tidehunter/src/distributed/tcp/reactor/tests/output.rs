@@ -1,7 +1,7 @@
 //! Real rustls framing with a deterministic partial transport writer.
-use super::super::tests::certificates;
-use super::replay_page::ReplayStages;
-use super::*;
+use super::super::replay_page::ReplayStages;
+use super::super::*;
+use crate::distributed::tcp::tests::certificates;
 use std::io::Cursor;
 use std::net::TcpStream;
 
@@ -670,7 +670,7 @@ fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
 /// a few of them fill the session.
 #[test]
 fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
-    let max = super::super::HARD_FRAME_LIMIT;
+    let max = crate::distributed::tcp::HARD_FRAME_LIMIT;
     let lease = Request::lease(1);
     assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
     // A reply that can fill a frame reserves one.

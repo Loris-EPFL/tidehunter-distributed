@@ -1,6 +1,6 @@
 //! Trusted-network TCP sessions (no TLS) and the session output byte budget.
 //! Real loopback sockets and the real session; no storage node is involved.
-use super::*;
+use super::super::*;
 use std::io::Write as _;
 use std::net::TcpStream;
 

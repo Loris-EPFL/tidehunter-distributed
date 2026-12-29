@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::tests::multiplexed::Running;
 
@@ -301,24 +301,24 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
 /// so a future variant cannot index the array out of bounds.
 #[test]
 fn deadline_close_slots_cover_every_request_kind() {
-    for code in super::reply::REQUEST_KIND_CODES {
+    for code in super::super::reply::REQUEST_KIND_CODES {
         assert!(
             usize::try_from(*code)
-                .is_ok_and(|kind| kind < super::super::control::DEADLINE_CLOSE_KINDS),
+                .is_ok_and(|kind| kind < crate::distributed::tcp::control::DEADLINE_CLOSE_KINDS),
             "request kind {code} has no deadline-close slot"
         );
     }
-    let mut unique = super::reply::REQUEST_KIND_CODES.to_vec();
+    let mut unique = super::super::reply::REQUEST_KIND_CODES.to_vec();
     let all = unique.len();
     unique.sort_unstable();
     unique.dedup();
     assert_eq!(unique.len(), all, "request kind codes are never reused");
-    let probe = super::reply::request_kind_code(&Request::SessionProbe {
+    let probe = super::super::reply::request_kind_code(&Request::SessionProbe {
         protocol: PROTOCOL,
         database: None,
     });
     assert!(
-        super::reply::REQUEST_KIND_CODES.contains(&probe),
+        super::super::reply::REQUEST_KIND_CODES.contains(&probe),
         "the probe code {probe} is in the table"
     );
 }

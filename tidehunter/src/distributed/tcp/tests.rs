@@ -7,7 +7,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 
-#[path = "reactor_tests.rs"]
+#[path = "reactor/tests/multiplexed.rs"]
 pub(in crate::distributed::tcp) mod multiplexed;
 #[path = "wal_replay_tests.rs"]
 mod wal_replay;
