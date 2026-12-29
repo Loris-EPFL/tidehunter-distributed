@@ -229,8 +229,7 @@ fn a_front_list_naming_a_stream_twice_is_refused() {
     // decide how many threads replay starts.
     let fronts = [front(0, 1, 0), front(1, 1, 0), front(0, 1, 64)];
     let error = stream_starts(&fronts, &[(0, 1), (1, 1)], 64)
-        .err()
-        .expect("a stream named twice must fail");
+        .expect_err("a stream named twice must fail");
     assert!(error.to_string().contains("twice"), "{error}");
 }
 
