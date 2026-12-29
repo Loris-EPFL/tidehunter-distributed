@@ -113,8 +113,8 @@ impl DirectReads {
             .collect()
     }
 
-    /// Check whether a failed direct read lost its controller, with the same
-    /// bounded short-read probe as the old lane path did.
+    /// Whether a failed read lost its controller. A short read is probed once
+    /// more after a bounded wait, as the loss can show late.
     fn lost_verdict(
         resolved: &[(Arc<FileSlot>, usize)],
         error: &io::Error,

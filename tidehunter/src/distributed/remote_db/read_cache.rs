@@ -1,99 +1,64 @@
-//! Bounded, derivative cache of verified immutable Value-WAL members.
+//! Bounded cache of verified value members.
 //!
-//! The native index is authoritative and yields the position of a read's newest
-//! write. Here the cache key is that write's *logical identity* only: the batch
-//! version and the member's operation index. The physical address is excluded on
-//! purpose, because relocation re-points a value's address without changing the
-//! version, and a re-pointed value must still hit its cached bytes. Key bytes are
-//! not retained either: the index already has the key, so an entry holds the
-//! decoded value bytes alone.
+//! The index is authoritative and yields the position of a read's newest write.
+//! The cache key is that write's logical identity: the batch version and the
+//! member's operation index, with the keyspace. The physical address is left
+//! out on purpose: relocation moves a value without changing its version, and a
+//! moved value must still hit. Keys are not retained either, the index has
+//! them: an entry holds the value bytes alone.
 //!
-//! Membership and integrity are settled before insertion: the read path verified
-//! the coordinator's per-member CRC-32 and decoded the native entry with the
-//! native helper. Reference digests are not part of the hybrid design
-//! (owner-accepted parity weakening).
-//!
-//! This cache is private to one open authority and starts empty after replay.
-//! The native checkpoint latch and the index cut decide which position a read
-//! resolves to; a cached identity cannot authorize an expired cut or make a
-//! retired WAL file reachable. As in native `DecompressCache::get`, a cached good
-//! copy is not evidence of current node health or absence of later disk
-//! corruption, and must never be used as a durability acknowledgement.
-//!
-//! RocksDB's unique file identity plus offset cache keys inspire exact immutable
-//! identity; its CLOCK cache and Tidehunter's native decompression cache inspire
-//! second-chance eviction. A flat four-way table stores handles and identity
-//! tags. Tag matches dereference one Entry; full equality still decides a hit.
+//! The read path verifies a member's CRC-32 and decodes it before it is
+//! inserted. A hit says nothing about the health of a node or of its disk and
+//! never counts as a durability acknowledgement. The cache belongs to one open
+//! authority, starts empty, and cannot make an expired cut or a retired WAL file
+//! reachable: the latch and the index cut decide which position a read resolves.
 //!
 //! # Concurrency
 //!
-//! The cache is `N` independent shards (power of two, chosen once at
-//! construction, never persisted). An identity routes to its shard by a stable
-//! hash of the logical version ([`StableHasher`], never `RandomState`). A shard
-//! owns its CLOCK table, admission history and byte budget (`budget / N`); no
-//! operation touches two shards, so there is no lock order to respect. Each table
-//! sits behind its own mutex whose critical section is one bounded probe or
-//! insertion: no I/O or callback. Payload detachment stays outside the lock. A
-//! vacant slot allocates one small Entry; replacement reuses that slot's Box.
-//! Hits allocate nothing.
+//! The cache is `N` independent shards (a power of two, fixed at construction).
+//! An identity routes to its shard by a stable hash of its version
+//! ([`StableHasher`], never `RandomState`). A shard owns its CLOCK table,
+//! admission history and byte budget (`budget / N`); no operation touches two
+//! shards, so there is no lock order. Each table is behind its own mutex, held
+//! for one bounded probe or insertion, with no I/O or callback inside. A vacant
+//! slot allocates one small entry; replacement reuses it. Hits allocate nothing.
+//!
+//! An insertion takes the shard lock once: admission, placement and the copy of
+//! a value up to [`COPY_UNDER_LOCK_BYTES`] happen in one hold. A larger value is
+//! copied outside the lock, between an admission check and the insertion. The
+//! entries of one batch in one shard share a hold, bounded by
+//! [`COPY_UNDER_LOCK_BYTES`] copied and [`MAX_ENTRIES_UNDER_LOCK`] entries.
 //!
 //! Counters are per-shard relaxed atomics in their own cache line, outside the
-//! mutex, and are summed on read. Statistics never lock. A disabled cache has
-//! no table to protect: lookups and insertions only bump striped atomics and
-//! take no lock at all.
+//! mutex, summed on read. A disabled cache has no table and takes no lock.
 //!
-//! The largest resident charge is the shard budget minus fixed arrays. A sharded
-//! cache keeps at least [`MIN_SHARD_BYTES`] per shard, so small budgets still
-//! get several locks; a record above its shard's allowance is not cached.
-//! Budgets below twice that use one shard. A protected keyspace reserves one
-//! quarter of the resident allowance.
+//! # Sizing
 //!
-//! An insertion takes its shard lock once: admission, placement and the copy
-//! of a value up to [`COPY_UNDER_LOCK_BYTES`] happen in one hold. A larger
-//! value is copied outside the lock, between an admission check and the
-//! insertion, to bound the hold. The entries of one batch in one shard share
-//! a hold, bounded by [`COPY_UNDER_LOCK_BYTES`] copied and
-//! [`MAX_ENTRIES_UNDER_LOCK`] entries.
+//! A sharded cache keeps at least [`MIN_SHARD_BYTES`] per shard; budgets below
+//! twice that use one shard, and a record above its shard's allowance is not
+//! cached. A protected keyspace reserves a quarter of the resident allowance.
 //!
-//! # Retained memory
+//! Every stored value is a copy in an exact-size allocation (`detach`), whatever
+//! backs the caller's `Bytes`: a value that is a slice of an aligned read block
+//! would otherwise pin the whole block. A refused fill copies nothing, except a
+//! value above [`COPY_UNDER_LOCK_BYTES`] that the table admits and then cannot
+//! place.
 //!
-//! Every fill the table stores is a copy of the value in an exact-size
-//! allocation (`detach`), whatever backs the caller's `Bytes`. A refused fill
-//! copies nothing, except a value above [`COPY_UNDER_LOCK_BYTES`] that the
-//! table admits and then cannot place: its copy is made before the insertion.
-//! A value that is a
-//! slice of a pooled or aligned read block (live/sealed NVMe-oF reads, up to
-//! several KiB for a 1 KiB value) therefore never pins that block, and the
-//! charged payload equals the bytes the cache really retains. There is no
-//! size threshold: the copy cost is one small memcpy per admitted fill.
+//! An entry is charged its value bytes, the header of its byte owner, its
+//! `Entry` and [`ENTRY_ALLOCATOR_BYTES`] of allocator overhead. This models the
+//! retained memory; it is not an RSS bound. A shard of budget `b` has
+//! `4 * floor(b / (FIXED_SLOT_BYTES + MIN_ENTRY_CHARGE) / 4)` slots, whose fixed
+//! arrays take at most 8 % of `b`. A tiny budget has no slots. One eviction scan
+//! takes at most [`MAX_EVICTION_STEPS`] steps.
 //!
-//! Every live entry pays value bytes, the existing nonempty byte-owner header,
-//! and `size_of::<Entry>() + ENTRY_ALLOCATOR_BYTES`. The 8-byte Entry allowance
-//! models allocator overhead; its exact size depends on the allocator.
-//! This is an accounting model, not an RSS bound: allocator rounding of byte
-//! owners, instrumentation, shard locks and caller-held clones remain outside it.
-//! Per-slot fixed bytes are one optional Box handle, one u64 tag and one history
-//! item (32 bytes here). For shard budget b, allocate
-//! `4 * floor(b / (FIXED_SLOT_BYTES + MIN_ENTRY_CHARGE) / 4)` slots.
-//! The minimum charge includes a conservative record-size estimate. Fixed
-//! arrays use at most 8% of b. No payload floor is reserved per slot.
-//! Disabled tiny caches allocate no slot arrays. CLOCK uses at most 64 steps.
+//! # Admission
 //!
-//! Sources:
-//! <https://github.com/facebook/rocksdb/blob/main/cache/cache_key.h>
-//! <https://github.com/facebook/rocksdb/wiki/Block-Cache>
-//! Admission adapts CacheLib's bounded RejectFirstAP access history, but keeps
-//! first-touch probationary entries for native-style read-after-write. A reused
-//! entry beats a first-touch candidate; repeated misses can earn admission.
-//! Second chance is applied to exact identities, not mutable key chains.
-//! <https://github.com/facebook/CacheLib/blob/a24370092f0bd6fa7145b2f01c3e50e63edd6a6e/cachelib/allocator/NvmAdmissionPolicy.h#L175-L249>.
-//! FASTER Appendix D and F2 §7 likewise use a bounded read-hot copy while the
-//! log/index remains authoritative. Placement hashes the identity; full
-//! immutable-identity equality still decides a hit, including when a physical
-//! address differs or tags collide.
-//! <https://doi.org/10.1145/3183713.3196898> (FASTER, Appendix D)
-//! <https://arxiv.org/abs/2305.01516v3> (F2, §7)
-//! <https://github.com/microsoft/garnet/blob/v1.0.82/libs/storage/Tsavorite/cs/src/core/Index/Tsavorite/Implementation/ReadCache.cs>
+//! Admission adapts CacheLib's "reject first access point" history, but keeps a
+//! first-touch entry on probation, so that a value is readable right after its
+//! write. A reused entry beats a first-touch candidate, and repeated misses earn
+//! admission. Second chance applies to exact identities; full equality decides a
+//! hit, also when tags collide.
+//! <https://github.com/CacheLib/CacheLib/blob/main/cachelib/allocator/NvmAdmissionPolicy.h>
 
 use crate::distributed::shard_lock::StableHasher;
 use crate::distributed::types::MutationVersion;
@@ -149,8 +114,8 @@ const COPY_UNDER_LOCK_BYTES: usize = 64 * 1024;
 /// one cache line; there is no table behind any stripe.
 const DISABLED_STRIPES: usize = 16;
 
-/// Private per-open cache placement policy. The Sui exceptions are resolved
-/// from the persisted shape's live names once, never from positional guesses.
+/// Per-open cache placement policy. The exceptions are resolved from the
+/// persisted shape's keyspace names once.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReadCachePolicy {
     protected_keyspace: Option<u8>,

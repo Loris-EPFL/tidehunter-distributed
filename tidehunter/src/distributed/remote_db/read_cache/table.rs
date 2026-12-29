@@ -164,8 +164,7 @@ impl CacheTable {
                     entry.benefit = entry.benefit.saturating_add(1).min(3);
                     (entry.value.clone(), entry.payload_bytes())
                 });
-            // Only a miss feeds admission history, matching the scalar path the
-            // RejectFirst policy was calibrated on.
+            // Only a miss feeds admission history.
             if found.is_none() {
                 self.observe(fingerprint);
             }

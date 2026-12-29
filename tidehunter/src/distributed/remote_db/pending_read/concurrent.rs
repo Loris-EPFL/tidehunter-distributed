@@ -10,7 +10,7 @@ impl ConcurrentRemoteDatabase {
         self.reads.state.diagnostics.visit(set);
     }
 
-    /// Number of remote value requests handed to a live lane so far.
+    /// Number of remote value requests submitted so far.
     pub fn live_read_submission_count(&self) -> u64 {
         self.reads
             .state

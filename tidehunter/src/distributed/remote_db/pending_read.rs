@@ -18,8 +18,7 @@ use tidehunter_sync_core::admission::{ByteGate, RingPools};
 mod admission;
 mod diagnostics;
 mod direct;
-use self::diagnostics::ReadDiagnostics;
-pub(crate) use self::diagnostics::deadline_error;
+use self::diagnostics::{ReadDiagnostics, deadline_error};
 
 /// Builder of the deterministic position hash used by the direct grant
 /// snapshots, page deduplication, the read rings' maps, publication lookups and

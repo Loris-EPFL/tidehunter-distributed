@@ -56,8 +56,8 @@ const READ_RING_ENTRIES: usize = 256;
 const MAX_MEMBER_BLOCK_BYTES: usize = crate::distributed::MAX_FRAME_BYTES + 3 * 4096;
 const LIVE_BLOCK_SIZE: u32 = 4096;
 
-/// The existing fail-stop bound from `live_io.rs`; the reaper never frees a
-/// buffer before its terminal CQE.
+/// Fail-stop bound of a quarantined ring: the reaper never frees a buffer
+/// before its terminal CQE, so past this bound it aborts the process.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// On a missed eventfd wake, a waiter rechecks the snapshot/control state
 /// after this slice instead of sleeping until its deadline.
