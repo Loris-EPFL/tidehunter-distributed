@@ -16,10 +16,17 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const RETIRE_CHUNK: usize = 256;
 const STATUS_LIMIT: u16 = 256;
+/// Pause before the owner is asked again about files it did not accept, so
+/// that a busy owner is not asked in a tight loop.
+pub(super) const RETRY_PAUSE: Duration = Duration::from_millis(10);
+
+fn retry_pause(deadline: Instant) {
+    std::thread::sleep(RETRY_PAUSE.min(deadline.saturating_duration_since(Instant::now())));
+}
 
 type RetirementStatus = (
     BTreeMap<(u64, u64), ArchiveRetirementState>,
@@ -243,6 +250,7 @@ impl OwnerRetirement<'_> {
                             break;
                         }
                         self.detach_pending(&pending)?;
+                        retry_pause(deadline);
                         continue;
                     }
                     Err(error) => return Err(transport_error(error)),
@@ -263,6 +271,7 @@ impl OwnerRetirement<'_> {
                     break;
                 }
                 self.detach_pending(&pending)?;
+                retry_pause(deadline);
             }
             if !accepted_victims.is_empty() {
                 chunks.push((request_id, accepted_victims));
@@ -343,6 +352,7 @@ impl OwnerRetirement<'_> {
                 }
                 let files: Vec<u64> = pending.iter().map(|&(_, file)| file).collect();
                 self.detach_reads(&files)?;
+                retry_pause(deadline);
             }
         }
         Ok(ArchiveRetirement::Done)

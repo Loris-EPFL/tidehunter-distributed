@@ -736,6 +736,69 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
     db.shutdown().expect("shutdown");
 }
 
+/// An owner that does not acknowledge at once is asked again after a pause.
+#[test]
+fn an_unacknowledged_archive_retirement_is_retried_after_a_pause() {
+    use crate::distributed::tcp::test_replies::{
+        archive_retirement_acked, archive_retirement_status, retire_archive_files_accepted,
+        retired_entry,
+    };
+    use crate::distributed::tcp::{ArchiveRetirementPhase, ArchiveRetirementState};
+    const ROUNDS: u32 = 5;
+    let fixture = fixture();
+    let first = fixture.open();
+    write_generation(&first, 1);
+    first.shutdown().expect("shutdown");
+    drop(first);
+    let db = fixture.open();
+    let archive = db
+        .core
+        .reads
+        .live_archive_for_test(db.epoch())
+        .expect("archive snapshot");
+    let files: Vec<(u64, u64)> = archive
+        .entries()
+        .filter(|(key, _)| key.0 == 1)
+        .map(|(key, _)| (key.0, key.1))
+        .collect();
+    assert!(!files.is_empty(), "generation 1 has archived files");
+    {
+        let mut client = db.core.clients[0].client.lock();
+        client.push_test_reply(archive_retirement_status(Vec::new(), 0));
+        client.push_test_reply(retire_archive_files_accepted(
+            0,
+            files.clone(),
+            ArchiveRetirementPhase::PendingDetach,
+            true,
+        ));
+        for _ in 0..ROUNDS {
+            client.push_test_reply(archive_retirement_acked(0, Vec::new()));
+        }
+        client.push_test_reply(archive_retirement_acked(0, files.clone()));
+        client.push_test_reply(archive_retirement_status(
+            files
+                .iter()
+                .map(|&(generation, file)| {
+                    retired_entry(generation, file, 1, ArchiveRetirementState::Removed)
+                })
+                .collect(),
+            1,
+        ));
+    }
+    let started = std::time::Instant::now();
+    super::archive_retirement::retire_archived_generation(
+        &db.core,
+        1,
+        super::fencing_generations::TrimHooks::new(None),
+    )
+    .expect("the owner acknowledges in the last round");
+    assert!(
+        started.elapsed() >= ROUNDS * super::archive_retirement::RETRY_PAUSE,
+        "each unacknowledged round pauses"
+    );
+    db.shutdown().expect("shutdown");
+}
+
 /// Every owner's archive open must complete before replay starts.
 #[test]
 fn archive_open_runs_all_owners_in_parallel_before_replay() {
