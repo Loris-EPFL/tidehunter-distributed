@@ -4,6 +4,8 @@
 
 use super::*;
 use std::net::{SocketAddr, TcpStream};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd as _;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Receiver;
 
@@ -14,6 +16,19 @@ mod tests;
 /// Pause after a failed accept or session spawn: an exhaustion that lasts must
 /// not spin, and it logs at most ten lines a second.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Keepalive probes of an accepted connection: the first after a minute of
+/// silence, then every ten seconds, and six without an answer end it. A host
+/// that died or was cut off sends nothing more, and until its sessions end the
+/// owner keeps the files their reads pinned. The peer's kernel answers the
+/// probes, so a stopped or paused process keeps its sessions.
+#[cfg(target_os = "linux")]
+const KEEPALIVE: [(libc::c_int, libc::c_int, libc::c_int); 4] = [
+    (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 6),
+];
 
 /// Serves one accepted session to completion. Called on a bounded worker.
 pub(super) type SessionHandler = Arc<
@@ -247,6 +262,34 @@ fn wait_for_connection(
 
 type Verifier = Arc<dyn rustls::server::danger::ClientCertVerifier>;
 
+#[cfg(target_os = "linux")]
+fn keep_alive(socket: &TcpStream) -> io::Result<()> {
+    for (level, option, value) in KEEPALIVE {
+        // SAFETY: `socket` is borrowed, so its descriptor is open for the call.
+        // The pointer and the length name one `c_int` that outlives it, which
+        // the kernel only reads.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                std::ptr::from_ref(&value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Storage owners run on Linux; other systems only build them.
+#[cfg(not(target_os = "linux"))]
+fn keep_alive(_: &TcpStream) -> io::Result<()> {
+    Ok(())
+}
+
 /// Transport handshake of one accepted socket: mode preface for the trusted
 /// transport, otherwise the TLS handshake with client authentication.
 fn accept_session(
@@ -255,6 +298,7 @@ fn accept_session(
     limits: TcpLimits,
     transport: &Transport,
 ) -> Result<(reactor::Session, Option<Verifier>), TcpError> {
+    keep_alive(&socket)?;
     let mut io = DeadlineIo::new(socket, limits.io_timeout)?;
     if transport.is_native() {
         read_transport_mode(&mut io, transport)?;
