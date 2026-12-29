@@ -162,10 +162,6 @@ impl LiveIo {
         Ok(())
     }
 
-    pub fn namespace(&self) -> Option<&Arc<LiveNamespace>> {
-        self.namespace.as_ref()
-    }
-
     pub(super) fn own_namespace(&self) -> Result<&Arc<LiveNamespace>, LiveIoError> {
         self.namespace
             .as_ref()

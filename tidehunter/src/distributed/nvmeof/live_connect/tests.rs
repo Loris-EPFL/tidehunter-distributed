@@ -74,7 +74,7 @@ fn fixture_controller(
 ) -> PathBuf {
     let path = root.join(format!("nvme{instance}"));
     std::fs::create_dir(&path).unwrap();
-    let host_id = uuid_string(host_id);
+    let host_id = uuid_text(host_id);
     for (name, value) in [
         ("subsysnqn", target.nqn.as_str()),
         ("hostnqn", host_nqn),

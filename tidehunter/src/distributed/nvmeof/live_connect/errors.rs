@@ -163,7 +163,7 @@ pub(crate) fn error_chain_contains<T: 'static + std::error::Error>(error: &io::E
 }
 
 /// The first `T` in the source chain of `error`.
-fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option<&T> {
+pub(crate) fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option<&T> {
     let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
     loop {
         if let Some(found) = current.downcast_ref::<T>() {

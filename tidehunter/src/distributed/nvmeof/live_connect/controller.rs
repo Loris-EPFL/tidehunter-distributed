@@ -14,7 +14,7 @@ pub(super) fn connect_options(
         target.address,
         target.service,
         host_nqn,
-        uuid_string(host_id),
+        uuid_text(host_id),
         keep_alive_tmo,
         geometry.io_queues,
         geometry.queue_size

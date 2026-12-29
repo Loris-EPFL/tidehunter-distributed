@@ -71,7 +71,7 @@ impl LiveNamespaceResolver {
             return Err(identity_error("controller identity changed"));
         }
         if read(&p.join("hostnqn"))? != self.host_nqn
-            || read(&p.join("hostid"))? != uuid_string(self.host_id)
+            || read(&p.join("hostid"))? != uuid_text(self.host_id)
         {
             return Err(identity_error("controller host identity changed"));
         }
@@ -333,7 +333,7 @@ impl LiveNamespaceResolver {
         let Some((name, p)) = known else {
             return Ok(None);
         };
-        let uuid = uuid_string(uuid);
+        let uuid = uuid_text(uuid);
         let current = scan_attribute(&p.join("nsid"))?.is_some_and(|id| id.parse() == Ok(nsid))
             && scan_attribute(&p.join("uuid"))?.is_some_and(|actual| actual == uuid)
             && scan_attribute(&p.join("wwid"))?.is_some_and(|wwid| wwid == format!("uuid.{uuid}"));
@@ -387,7 +387,7 @@ impl LiveNamespaceResolver {
             let Some(wwid) = scan_attribute(&p.join("wwid"))? else {
                 continue;
             };
-            let uuid = uuid_string(expected_uuid);
+            let uuid = uuid_text(expected_uuid);
             if actual_uuid != uuid || wwid != format!("uuid.{uuid}") {
                 return Err(invalid("namespace UUID mismatch"));
             }

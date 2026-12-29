@@ -333,7 +333,7 @@ impl LiveConnectionRegistry {
             let Some(host_id) = controller_attribute(&path, &directory, "hostid")? else {
                 continue;
             };
-            if host_nqn != intent.host_nqn || host_id != uuid_string(intent.host_id) {
+            if host_nqn != intent.host_nqn || host_id != uuid_text(intent.host_id) {
                 continue;
             }
             let Some(state) = controller_attribute(&path, &directory, "state")? else {

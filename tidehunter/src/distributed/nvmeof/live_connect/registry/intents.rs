@@ -185,7 +185,7 @@ impl LiveConnectionRegistry {
     pub(in super::super) fn write_intent(&self, intent: &Intent) -> io::Result<PathBuf> {
         let mut nonce = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-        let nonce = uuid_string(nonce);
+        let nonce = uuid_text(nonce);
         let path = self.inner.directory.join(format!("{nonce}.json"));
         let temporary = self.inner.directory.join(format!("{nonce}.tmp"));
         let mut file = OpenOptions::new()

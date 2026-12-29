@@ -8,8 +8,9 @@ use super::live_namespace::passthru;
 use super::live_namespace::{
     BLKROSET, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, attr,
     controller_lost_error, controller_name, identity_error, lost_if_vanished, transport_name,
-    uuid_string, vanished,
+    vanished,
 };
+use super::live_storage::uuid_text;
 use crate::distributed::sys;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
