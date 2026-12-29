@@ -27,7 +27,7 @@ impl LiveIo {
     /// Plan one read across namespaces named by plain descriptors. Each range
     /// is `(fd, namespace_bytes, offset, len)`. Ranges on the same descriptor
     /// may merge; different descriptors never merge.
-    pub(super) fn plan_reads_direct(
+    fn plan_reads_direct(
         &self,
         ranges: &[(RawFd, u64, u64, usize)],
     ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {

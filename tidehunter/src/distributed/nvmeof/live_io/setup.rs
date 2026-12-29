@@ -118,7 +118,7 @@ impl LiveIo {
     /// which produces the same empty table and the same slot updates; that
     /// fallback keeps an older backport kernel (RHEL 9's 5.14) working
     /// without ever re-registering the whole table.
-    pub(super) fn init_fixed_files(&mut self, sparse_table: bool) {
+    fn init_fixed_files(&mut self, sparse_table: bool) {
         if sparse_table {
             if self.ring.register_files_sparse(FIXED_FILE_TABLE).is_err() {
                 let empty = vec![-1 as RawFd; FIXED_FILE_TABLE as usize];

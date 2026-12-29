@@ -90,7 +90,7 @@ impl LiveIo {
 
     /// Returns a prepared operation's DMA buffer to the pool that owns it. Only
     /// called before an SQE names it, so no device reference exists.
-    pub(super) fn release_prepared(&mut self, op: Operation) {
+    fn release_prepared(&mut self, op: Operation) {
         if op.owned {
             self.write_pool.release(op.buffer);
         } else {
@@ -106,7 +106,7 @@ impl LiveIo {
 
     /// Drop the operations of `entries`, which never reached the submission
     /// queue, so no SQE names their buffers.
-    pub(super) fn unstage(&mut self, entries: &[(Sqe, u64)]) {
+    fn unstage(&mut self, entries: &[(Sqe, u64)]) {
         for (_, token) in entries {
             if let Some(op) = self.operations.remove(token) {
                 self.release_prepared(op);
@@ -202,7 +202,7 @@ impl LiveIo {
         result
     }
 
-    pub(super) fn submit_owned_write(
+    fn submit_owned_write(
         &mut self,
         id: u64,
         offset: u64,

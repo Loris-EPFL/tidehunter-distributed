@@ -46,7 +46,7 @@ impl LiveIo {
         self.progress_observed(observed, on_completion)
     }
 
-    pub(super) fn progress_observed(
+    fn progress_observed(
         &mut self,
         observed: Option<Instant>,
         mut on_completion: impl FnMut(LiveCompletion),

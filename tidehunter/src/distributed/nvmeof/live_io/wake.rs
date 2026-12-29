@@ -40,7 +40,7 @@ impl LiveIo {
 
     /// Queue one one-shot poll on the worker wake. False leaves the SQ as it
     /// was (full), and the next progress pass retries.
-    pub(super) fn push_wake_poll(&mut self) -> bool {
+    fn push_wake_poll(&mut self) -> bool {
         let Some(fd) = self.wake_fd else {
             return false;
         };

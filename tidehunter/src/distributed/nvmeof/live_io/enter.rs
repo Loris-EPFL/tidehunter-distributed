@@ -103,7 +103,7 @@ impl LiveIo {
     }
 
     /// Returns the clock it read after the enter.
-    pub(super) fn account_submissions(&mut self, pending: usize, started: Instant) -> Instant {
+    fn account_submissions(&mut self, pending: usize, started: Instant) -> Instant {
         // One enter per call: both callers issue exactly one ring enter.
         self.stats.enters += 1;
         // Even ETIME/EINTR may follow consumed SQEs. With no SQPOLL and one
@@ -153,7 +153,7 @@ impl LiveIo {
         returned
     }
 
-    pub(super) fn mark_submission_error(&mut self, error: &io::Error) {
+    fn mark_submission_error(&mut self, error: &io::Error) {
         self.stats.errors += 1;
         self.fatal_at.get_or_insert_with(Instant::now);
         self.submit_failure
