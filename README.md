@@ -20,46 +20,6 @@ Each key space has a name and some parameters are configured per key space.
 * Some of the configurations for key spaces currently cannot be changed in an existing database.
 * Note that currently Tidehunter works better with comparatively large values of 512 bytes and more.
 
-## Distributed transport
-
-The sharded-WAL path keeps its WAL, index, read-grant protocol, durability
-receipts, and existing locks independent of transport. Data moves over standard
-Linux NVMe-oF (TCP or RDMA). Control sessions run over TCP with mutual TLS
-(`{"kind":"tcp"}`, the default) or, as an explicit opt-in for an isolated
-network, without TLS (`{"kind":"tcp-trusted"}`). A mutual-TLS peer and a trusted
-peer cannot connect to each other. See the
-[distributed comparison protocol](docs/distributed/KV_COMPARISON_PROTOCOL.md)
-for evidence and benchmark-label requirements.
-
-RDMA needs a network card whose Linux drivers serve both the NVMe/RDMA host and
-the NVMe/RDMA target. It has run on Intel irdma cards on Google Cloud. AWS EFA
-cannot serve NVMe/RDMA; use NVMe/TCP there.
-
-All processes must run the same control protocol and transport mode, so rebuild
-all of them together. See the
-[distributed architecture](docs/distributed/ARCHITECTURE.md).
-
-### Guarantees compared with single-node
-
-Distributed Tidehunter keeps values in one WAL per owner host and the index on a
-coordinator. The goal is the single-node contract.
-
-| Property | Distributed | Why |
-|---|---|---|
-| When a write returns | Same: the value is in a WAL page cache and in the index, no fsync | The WAL is on an owner host |
-| Every later read sees a returned write or a newer one | Same | |
-| A batch is visible whole | Same | One index transaction per batch |
-| The newest write of a key wins | Same | Order is the coordinator's version |
-| State after a crash is a prefix of the write order | Same | Recovery stops at the first missing batch on any owner |
-| Flush makes every earlier write durable | Same | |
-| What a crash can lose | **Weaker**: as single-node, recovery stops at the first missing write and drops returned writes after it; but the gap is wider: an earlier write can still be in flight to another owner, so even a coordinator crash alone can lose a returned write. A returned flush protects everything before it | Writes reach several owners over the network |
-| An error from a write | **Weaker**: a timed-out write can still be applied | The write runs on other machines |
-| Largest value and batch | Same with the Sui deployment's limits, which take up to 128 MiB, as single-node with its default fragment; one difference: a batch holds at most 999,999 writes, not 1,000,000. Raised limits reach just under 1 GiB. **Weaker** beyond that | One batch is one frame in one owner WAL; single-node bounds a batch by one WAL fragment (`frag_size`) |
-| Availability | **Weaker**: a failed owner stops the database until reopen; owners hold no copies | More machines, no replication |
-| One writer at a time | Same, by a lease instead of a file lock | |
-| Loss of power on the coordinator host | **Stronger**: returned writes stay in the owners' page caches, subject to the crash row above | The data is on other machines |
-| Range iterators | Same: live, no snapshot | |
-
 # Key distribution
 
 Unlike other key-value stores like RocksDB or sled, Tidehunter generally requires knowledge about the structure of the keys used in the key space.
