@@ -466,11 +466,7 @@ impl WriteCore {
             let slot = self.sequencer.slot(sequence);
             let mut data = slot.data.lock();
             loop {
-                let current = self
-                    .sequencer
-                    .generation(sequence)
-                    .is_some_and(|generation| generation == sequence);
-                if !current || data.outcome.is_some() {
+                if self.sequencer.generation(sequence) != Some(sequence) || data.outcome.is_some() {
                     break;
                 }
                 self.ensure_healthy()?;
@@ -561,8 +557,9 @@ impl WriteCore {
             "write_core",
             cause,
         );
-        // Release fences all later reads/admissions before a partial native
-        // index mutation can escape the publication critical section.
+        // SeqCst, as `ensure_healthy` explains: a writer the sweep misses sees
+        // this flag. It also fences all later reads and admissions before a
+        // partial index mutation can escape the publication critical section.
         self.concurrent_failure.store(true, Ordering::SeqCst);
         self.reads.begin_poison();
     }
@@ -632,12 +629,6 @@ impl WriteCore {
                     },
                     failure_context(&self.first_failure, "write outcome requires recovery"),
                 )));
-                debug_assert!(
-                    data.outcome.as_ref().is_some_and(|outcome| outcome
-                        .as_ref()
-                        .is_err_and(|error| error.uncertain_version.is_some())),
-                    "a fail-stop outcome must carry the uncertain version",
-                );
             }
             let charge = data.capture_terminal();
             slot.done.notify_all();
@@ -653,6 +644,8 @@ impl WriteCore {
         // in the failure window cannot park: it re-checks its health under the
         // gate and returns the failure instead of waiting out its deadline.
         self.floor.fail();
+        // Best effort: a worker whose channel is full or closed has work or is
+        // gone.
         for (_, owner) in &self.owner_controls {
             if let Some(sender) = owner.sender.upgrade() {
                 let _ = sender.try_send(super::super::Command::QueueReady);

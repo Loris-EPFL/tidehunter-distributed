@@ -71,6 +71,14 @@ pub(super) struct SlotData {
 }
 
 impl SlotData {
+    /// A copy of the installed outcome, with its message and uncertain version.
+    pub(super) fn outcome_copy(&self) -> Option<Result<BatchVersion, LocalDbError>> {
+        self.outcome.as_ref().map(|outcome| match outcome {
+            Ok(version) => Ok(*version),
+            Err(error) => Err(super::write::copy_error(error)),
+        })
+    }
+
     /// The charge, once: whoever reaches the terminal state returns it after
     /// releasing the slot guard.
     pub(super) fn capture_terminal(&mut self) -> Option<WriteGrant> {
@@ -389,15 +397,8 @@ impl Sequencer {
                     "write slot generation changed",
                 ));
             }
-            if let Some(outcome) = &data.outcome {
-                return match outcome {
-                    Ok(version) => Ok(*version),
-                    Err(error) => {
-                        let mut copy = LocalDbError::new(error.message());
-                        copy.uncertain_version = error.uncertain_version;
-                        Err(copy)
-                    }
-                };
+            if let Some(outcome) = data.outcome_copy() {
+                return outcome;
             }
             if slot.done.wait_until(&mut data, deadline).timed_out() && data.outcome.is_none() {
                 return Err(LocalDbError::unknown(

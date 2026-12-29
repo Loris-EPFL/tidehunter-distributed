@@ -391,10 +391,7 @@ impl PublisherHandle {
         if core.sequencer.generation(sequence) != Some(sequence) {
             return None;
         }
-        data.outcome.as_ref().map(|outcome| match outcome {
-            Ok(version) => Ok(*version),
-            Err(error) => Err(super::super::write::copy_error(error)),
-        })
+        data.outcome_copy()
     }
 
     fn apply_claimed_inner(
@@ -452,13 +449,6 @@ impl PublisherHandle {
             core.test_hooks.published_transition(sequence);
             core.stats.published_batches.fetch_add(1, Ordering::Relaxed);
             data.outcome = Some(Ok(version));
-            debug_assert!(
-                data.outcome.as_ref().is_some_and(|outcome| outcome.is_ok()
-                    || outcome
-                        .as_ref()
-                        .is_err_and(|error| error.uncertain_version.is_some())),
-                "a published outcome is Ok or carries an uncertain version",
-            );
             let charge = data.capture_terminal();
             let published = self.shared.published_seq.fetch_add(1, Ordering::SeqCst) + 1;
             slot.done.notify_all();

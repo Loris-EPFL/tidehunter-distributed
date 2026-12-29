@@ -3,9 +3,9 @@
 
 use super::super::super::{LocalDbError, Mutation};
 use super::super::core::WriteCore;
-use super::super::sequencer::{Resolution, SlotData};
+use super::super::sequencer::Resolution;
 use super::PublisherHandle;
-use super::guards::{ChargeToken, HarvestGuard};
+use super::guards::{ChargeToken, HandoffGuard};
 use crate::distributed::types::BatchVersion;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -15,17 +15,6 @@ enum CallerWaitStep {
     /// The handoff is consumed and the slot claimed for this caller.
     Apply,
     Failed(LocalDbError),
-}
-
-fn outcome_from_slot(data: &SlotData, version: BatchVersion) -> Result<BatchVersion, LocalDbError> {
-    match &data.outcome {
-        Some(Ok(version)) => Ok(*version),
-        Some(Err(error)) => Err(super::super::write::copy_error(error)),
-        None => Err(LocalDbError::unknown(
-            version,
-            "write outcome is not installed",
-        )),
-    }
 }
 
 impl PublisherHandle {
@@ -64,7 +53,7 @@ impl PublisherHandle {
                 if data.handoff {
                     data.handoff = false;
                     data.waiting = false;
-                    _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
+                    _handoff = Some(HandoffGuard(&self.shared.handoff_in_flight));
                     slot.turn_ready.store(false, Ordering::Relaxed);
                     // Consume and claim in one hold, so no dispatcher applies
                     // the batch in between.
@@ -81,8 +70,8 @@ impl PublisherHandle {
                         Err(error) => break CallerWaitStep::Failed(error),
                     }
                 }
-                if data.outcome.is_some() {
-                    break CallerWaitStep::Outcome(outcome_from_slot(&data, version));
+                if let Some(outcome) = data.outcome_copy() {
+                    break CallerWaitStep::Outcome(outcome);
                 }
                 if expired {
                     data.waiting = false;
@@ -157,7 +146,7 @@ impl PublisherHandle {
             if data.handoff {
                 data.handoff = false;
                 data.waiting = false;
-                _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
+                _handoff = Some(HandoffGuard(&self.shared.handoff_in_flight));
                 slot.turn_ready.store(false, Ordering::Relaxed);
                 if resolution == Some(Resolution::Durable) {
                     let claimed = self.claim_payload(core, sequence, &mut data, &mut apply_guard);
@@ -174,6 +163,7 @@ impl PublisherHandle {
         match (claimed, apply_guard) {
             (Ok(Some((durable, publication))), Some(guard)) => {
                 let returns = &mut ChargeToken::new(core);
+                // Nobody waits any more; an error here has already fail-stopped.
                 let _ =
                     self.apply_claimed(core, sequence, (durable, publication), &[], guard, returns);
             }

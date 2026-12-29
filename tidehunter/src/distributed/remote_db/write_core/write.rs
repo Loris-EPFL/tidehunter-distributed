@@ -250,7 +250,6 @@ impl WriteCore {
         Ok((version, address, batch))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn enqueue_window<'a>(
         self: &'a Arc<Self>,
         mutations: &[Mutation],
@@ -276,7 +275,6 @@ impl WriteCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn enqueue_window_inner<'a>(
         self: &'a Arc<Self>,
         mutations: &[Mutation],

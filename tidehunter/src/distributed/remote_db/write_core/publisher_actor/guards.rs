@@ -10,13 +10,11 @@ use crate::distributed::types::BatchVersion;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-/// RAII decrement of one quiescence count. Declared
-/// inside [`PublisherHandle::publish_one`](super::PublisherHandle::publish_one),
-/// so every exit path — early returns and errors included — returns the count
-/// exactly once.
-pub(super) struct HarvestGuard<'a>(pub(super) &'a AtomicUsize);
+/// Returns one `handoff_in_flight` entry once the owning caller installed its
+/// batch's outcome or gave the handoff up.
+pub(super) struct HandoffGuard<'a>(pub(super) &'a AtomicUsize);
 
-/// RAII return of one `harvesters_in_flight` entry, on the thread that made it.
+/// Returns one `harvesters_in_flight` entry, on the thread that made it.
 pub(super) struct HarvesterGuard<'a>(pub(super) &'a ShardedCounter);
 
 impl Drop for HarvesterGuard<'_> {
@@ -27,11 +25,11 @@ impl Drop for HarvesterGuard<'_> {
     }
 }
 
-impl Drop for HarvestGuard<'_> {
+impl Drop for HandoffGuard<'_> {
     fn drop(&mut self) {
         // Release: the bounded quiescence wait in `drain_and_stop` loads
-        // Acquire, so observing zero orders after this harvester's last
-        // slot touch.
+        // Acquire, so observing zero orders after this caller's last slot
+        // touch.
         self.0.fetch_sub(1, Ordering::Release);
     }
 }
