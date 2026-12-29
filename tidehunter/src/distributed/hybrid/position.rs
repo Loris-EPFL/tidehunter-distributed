@@ -525,7 +525,6 @@ impl Hash for TaggedVersionPosition {
 impl IndexPosition for VersionPosition {
     type Cut = BatchVersion;
     type Tagged = TaggedVersionPosition;
-    type Rows<V: Send> = crate::lock_metrics::EvidenceShardedMutex<V>;
     type Extra = crate::wal::position::CadenceEntryExtra<BatchVersion>;
     type RequestCut = BatchVersion;
 

@@ -11,7 +11,7 @@ use super::super::native_publication::member_positions;
 #[allow(clippy::wildcard_imports)]
 // Private implementation shares its parent's internal types.
 use super::*;
-use crate::lock_metrics::ProbedMutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
     Charge as WriteGrant, OwnerCharge,
@@ -115,7 +115,7 @@ pub(in crate::distributed::remote_db) struct AdmissionCharges {
 /// releases made while one waits.
 pub(super) struct Admission {
     ledger: Ledger,
-    queue: ProbedMutex<WaitQueues>,
+    queue: Mutex<WaitQueues>,
     // Cold shutdown/diagnostic wait paired with queue. Its watchers raise the
     // ledger's gate, so releases take the mutex and notify them.
     drained: parking_lot::Condvar,
@@ -249,13 +249,10 @@ impl Admission {
         );
         Arc::new(Self {
             ledger: Ledger::new(owners),
-            queue: ProbedMutex::new(
-                WaitQueues {
-                    owner_waiters: vec![VecDeque::new(); owners],
-                    ..WaitQueues::default()
-                },
-                crate::lock_metrics::LockClass::AdmissionBudget,
-            ),
+            queue: Mutex::new(WaitQueues {
+                owner_waiters: vec![VecDeque::new(); owners],
+                ..WaitQueues::default()
+            }),
             drained: parking_lot::Condvar::new(),
             limits: Limits {
                 requests: bounds.unfinished,
@@ -311,7 +308,7 @@ impl Admission {
         deadline: Instant,
         done: impl Fn(AdmissionCharges) -> bool,
     ) -> bool {
-        let mut queues = self.queue.lock_parking();
+        let mut queues = self.queue.lock();
         self.ledger.raise();
         let done = loop {
             if done(self.charges()) {
@@ -620,7 +617,7 @@ impl Admission {
         done: impl Fn() -> bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
-        let mut queues = self.queue.lock_parking();
+        let mut queues = self.queue.lock();
         self.ledger.raise();
         let result = loop {
             if done() {

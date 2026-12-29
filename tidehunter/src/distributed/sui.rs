@@ -14,11 +14,11 @@
 //! on the native watermark, never while a retained position can name them.
 use super::codec::Mutation;
 use super::remote_db::{ConcurrentRemoteDatabase, RemoteDatabase, RemoteDatabaseConfig};
+use super::sharded_counter::ShardedCounter;
 use crate::config::Config;
 use crate::context::{DbOpKind, WalEntryKind};
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
-use crate::lock_metrics::{self, LockClass, ShardedCounter};
 use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
@@ -618,11 +618,9 @@ impl Db {
             scan_records: Arc::new(AtomicU64::new(0)),
         })
     }
-    /// The native backend's exclusive gate. Charged to one lock class, so its
-    /// wait is comparable with the shared commit acquisitions.
-    fn write_gate(&self) -> crate::lock_metrics::RwWriteProbe<'_, ()> {
-        self.write_gate_wait
-            .measure(|| lock_metrics::rwlock_write(LockClass::SuiWriteGate, &self.writes))
+    /// The native backend's exclusive gate.
+    fn write_gate(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.write_gate_wait.measure(|| self.writes.write())
     }
     /// Refresh the cold memory-gauge snapshot when its configured interval
     /// elapsed. A cold reporter thread calls this; there is no data-path work.

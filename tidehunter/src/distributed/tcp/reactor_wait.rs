@@ -5,8 +5,7 @@
 //!
 //! Each loop keeps its single owner of transport and frame state; no thread,
 //! queue or lock is added. A loop waits only when its sweep made no progress and
-//! no local work can need another sweep. Under
-//! `PollingPolicy::Busy` only the durable-progress long poll waits.
+//! no local work can need another sweep.
 use super::super::progress_wait::{CompletionNotify, CompletionWake, WaitSet, WakeFd, Woke};
 use super::*;
 
@@ -17,7 +16,7 @@ mod tests;
 /// The idle wait chosen for one drained session sweep.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum IdleWait {
-    /// No wait: active work or a policy that does not park.
+    /// No wait: the session has active work.
     Skip,
     /// Wait for readiness until this deadline.
     Until(Instant),
@@ -77,8 +76,7 @@ impl Session {
         initialized: bool,
         idle_since: Instant,
     ) -> IdleWait {
-        if limits.polling != PollingPolicy::Adaptive
-            || progressed
+        if progressed
             || work_pending
             || !self.output.is_empty()
             || self.wants_tls_write()
@@ -105,7 +103,6 @@ impl Session {
         deadline: Option<Instant>,
         shutdown: &ServeShutdown,
         close: &WakeFd,
-        profile: Option<&mut ConnectionProfile>,
     ) -> Result<bool, TcpError> {
         if !self.wait_quiet() {
             return Ok(false);
@@ -117,12 +114,7 @@ impl Session {
         if shutdown.is_stopped() {
             return Ok(false);
         }
-        let began = profile.as_ref().map(|_| Instant::now());
         set.wait().map_err(TcpError::wait_unavailable)?;
-        if let Some(profile) = profile {
-            profile.polling.idle_wait_calls += 1;
-            profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
-        }
         Ok(true)
     }
 }
@@ -133,8 +125,9 @@ pub(super) struct OwnerProgress<'a> {
     shutdown: &'a WakeFd,
     close: &'a WakeFd,
     completion: CompletionWake,
-    /// The outstanding durable-progress poll of this session. It waits under
-    /// either polling policy, and the test instrumentation follows it.
+    /// The outstanding durable-progress poll of this session, which the test
+    /// instrumentation follows.
+    #[cfg(test)]
     long_poll: Option<u64>,
 }
 
@@ -150,43 +143,33 @@ impl<'a> OwnerProgress<'a> {
             shutdown: shutdown.wake(),
             close: &node.close_wake,
             completion,
+            #[cfg(test)]
             long_poll: None,
         }
     }
 
     /// Start of a sweep, before the completion inbox is harvested: a racing
-    /// producer is then either harvested or leaves the eventfd readable. Under
-    /// `Busy` only a long poll signals it.
-    pub(super) fn begin_sweep(&self, polling: PollingPolicy) -> Result<(), TcpError> {
-        if polling == PollingPolicy::Busy && self.long_poll.is_none() {
-            return Ok(());
-        }
+    /// producer is then either harvested or leaves the eventfd readable.
+    pub(super) fn begin_sweep(&self) -> Result<(), TcpError> {
         self.completion.consume()
     }
 
-    /// The wake `request` signals after it published its reply. Under `Busy`
-    /// the session sweeps instead of waiting, except for a long poll.
-    pub(super) fn notify(
-        &mut self,
-        polling: PollingPolicy,
-        request: &Request,
-    ) -> Result<Option<CompletionNotify>, TcpError> {
-        if polling == PollingPolicy::Busy && !matches!(request, Request::DurableProgress { .. }) {
-            return Ok(None);
-        }
-        self.completion.notify().map(Some)
+    /// The wake a request signals after it published its reply.
+    pub(super) fn notify(&mut self) -> Result<CompletionNotify, TcpError> {
+        self.completion.notify()
     }
 
     /// The control owner admitted durable-progress request `id`.
+    #[cfg(test)]
     pub(super) fn submitted(&mut self, id: u64) {
         self.long_poll = Some(id);
     }
 
     /// The session harvested the completion of request `id`.
+    #[cfg(test)]
     pub(super) fn completed(&mut self, id: u64) {
         if self.long_poll == Some(id) {
             self.long_poll = None;
-            #[cfg(test)]
             if let Some(hook) = &self.completion.hook {
                 hook.completed(id);
             }
@@ -198,26 +181,15 @@ impl<'a> OwnerProgress<'a> {
     /// held, deferred or queued request. `workers`: requests on the control workers. Each of them
     /// signals the completion eventfd after it published its reply, so when
     /// every pending request is on a worker, only such a reply, the peer, a
-    /// stop or the earliest request deadline can give this session work. Under
-    /// `Busy` the only wait is for a long poll that is alone on the workers:
-    /// no other reply signals.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the sweep's own locals, read once each"
-    )]
+    /// stop or the earliest request deadline can give this session work.
     pub(super) fn park(
         &mut self,
         stream: &mut Session,
         progressed: bool,
         quiet: bool,
         workers: usize,
-        polling: PollingPolicy,
         pending: &HashMap<u64, ServerPending>,
-        profile: Option<&mut ConnectionProfile>,
     ) -> Result<bool, TcpError> {
-        if polling == PollingPolicy::Busy && (self.long_poll.is_none() || workers != 1) {
-            return Ok(false);
-        }
         #[cfg(test)]
         if self.long_poll.is_some()
             && let Some(hook) = &self.completion.hook
@@ -255,15 +227,10 @@ impl<'a> OwnerProgress<'a> {
         if let Some(id) = self.long_poll {
             set.instrument(self.completion.hook.as_ref(), id);
         }
-        let began = profile.as_ref().map(|_| Instant::now());
         // Every outcome sweeps again: shutdown is the loop condition, a
         // completion is harvested, transport readiness is read, and an expired
         // deadline is reported by the deadline checks.
         set.wait().map_err(TcpError::wait_unavailable)?;
-        if let Some(profile) = profile {
-            profile.polling.idle_wait_calls += 1;
-            profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
-        }
         Ok(true)
     }
 }
@@ -271,8 +238,8 @@ impl<'a> OwnerProgress<'a> {
 impl Client {
     /// Wait for readiness instead of the active pause while control request
     /// `id` awaits its reply, at most until the exchange deadline. Returns
-    /// `true` when this sweep ended in a wait, `false` when local work remains
-    /// or the policy is Busy. The stop wake of a progress client ends the
+    /// `true` when this sweep ended in a wait, `false` when local work remains.
+    /// The stop wake of a progress client ends the
     /// exchange with an error; it never certifies or skips anything.
     pub(super) fn park_reply(&mut self, id: u64) -> Result<bool, TcpError> {
         match self.wait_reply(id) {
@@ -301,10 +268,6 @@ impl Client {
             if !hook.readiness_enabled() {
                 return Ok(None);
             }
-        }
-        // A progress client's exchange exists to wait, under either policy.
-        if self.progress_wait.is_none() && self.polling == PollingPolicy::Busy {
-            return Ok(None);
         }
         let Some((control, deadline)) = self.reactor.control else {
             return Ok(None);

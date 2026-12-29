@@ -52,8 +52,8 @@ use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::native_publication;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
+use crate::distributed::sharded_counter::ShardedCounter;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -1152,7 +1152,6 @@ impl PublisherHandle {
             }
             core.stats.published_batches.fetch_add(1, Ordering::Relaxed);
             data.outcome = Some(Ok(version));
-            slot.mark_outcome_installed();
             debug_assert!(
                 data.outcome.as_ref().is_some_and(|outcome| outcome.is_ok()
                     || outcome
@@ -1238,36 +1237,8 @@ impl PublisherHandle {
         version: BatchVersion,
         source: &[Mutation],
         deadline: Instant,
-        spin: std::time::Duration,
-        counters: Option<&LiveNvmeCounters>,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = core.sequencer.slot(version.sequence);
-        if !spin.is_zero() {
-            const CLOCK_STRIDE: u32 = 256;
-            let until = Instant::now() + spin;
-            let mut hit = false;
-            let mut iteration = 0u32;
-            loop {
-                if slot.turn_ready.load(Ordering::Acquire)
-                    || slot.outcome_ready.load(Ordering::Acquire)
-                {
-                    hit = true;
-                    break;
-                }
-                if iteration.is_multiple_of(CLOCK_STRIDE) && Instant::now() >= until {
-                    break;
-                }
-                iteration = iteration.saturating_add(1);
-                std::hint::spin_loop();
-            }
-            if let Some(counters) = counters {
-                if hit {
-                    counters.record_leased_ack_spin_hit();
-                } else {
-                    counters.record_leased_ack_spin_skip();
-                }
-            }
-        }
         #[cfg(test)]
         run_handoff_hooks(core, slot);
         // Declaration order is drop order in reverse: an unwind drops the slot
@@ -1279,7 +1250,7 @@ impl PublisherHandle {
         // A wake claims under the guard it returns with. Every pass of the loop
         // breaks, parks until the deadline or consumes the one handoff.
         let step = {
-            let mut data = slot.data.lock_parking();
+            let mut data = slot.data.lock();
             // Set by the wait that reached the deadline, so no pass reads the
             // clock.
             let mut expired = false;

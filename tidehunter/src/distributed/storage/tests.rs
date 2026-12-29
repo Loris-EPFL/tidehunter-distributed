@@ -685,21 +685,10 @@ fn failed_new_file_namespace_sync_never_acknowledges_or_advances_proof() {
     let before = log.stats();
     let durable_end = log.state.lock().durable_end;
     log.fail_namespace_persist.store(true, Ordering::Release);
-    let mut profile = StorageWriteProfile::default();
     assert!(matches!(
-        log.persist_many_profiled(&[all[0], pending], &mut profile),
+        log.persist_many(&[all[0], pending]),
         Err(StorageError::Unknown(_))
     ));
-    assert_eq!(profile.persist_calls, 1);
-    assert_eq!(profile.persist_errors, 1);
-    assert_eq!(profile.persist_noops, 0);
-    assert_eq!(profile.persisted_receipts, 0);
-    assert!(profile.file_persist_calls > 0);
-    assert!(profile.file_persist_successes > 0);
-    assert_eq!(profile.namespace_persist_calls, 1);
-    assert_eq!(profile.namespace_persist_successes, 0);
-    assert_eq!(profile.durable_publications, 0);
-    assert_profile_stage_bounds(profile);
     assert_eq!(log.stats(), before);
     assert_eq!(log.state.lock().durable_end, durable_end);
     assert_eq!(log.state.lock().namespace_synced_file, Some(first_file));
@@ -747,16 +736,13 @@ fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
         vec![batch(&config, 0), batch(&config, 1)],
     )
     .unwrap();
+    let before = log.stats();
     let (entered, entered_rx) = mpsc::sync_channel(1);
     let (resume, resume_rx) = mpsc::sync_channel(1);
     log.before_persist.arm_raw(entered, resume_rx);
     let (done, result) = mpsc::sync_channel(1);
     let thread_log = log.clone();
-    let writer = std::thread::spawn(move || {
-        let mut profile = StorageWriteProfile::default();
-        let durable = thread_log.persist_many_profiled(&receipts, &mut profile);
-        done.send((durable, profile))
-    });
+    let writer = std::thread::spawn(move || done.send(thread_log.persist_many(&receipts)));
     entered_rx.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
     assert_eq!(log.stats().persistence_barriers, 0);
@@ -767,19 +753,10 @@ fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
     ));
     resume.send(()).unwrap();
     writer.join().unwrap().unwrap();
-    let (durable, profile) = result.recv().unwrap();
-    assert_eq!(durable.unwrap().len(), 2);
-    assert_eq!(profile.persist_calls, 1);
-    assert_eq!(profile.persist_errors, 0);
-    assert_eq!(profile.persisted_receipts, 2);
-    assert_eq!(profile.file_persist_calls, 1);
-    assert_eq!(profile.file_persist_successes, 1);
-    assert_eq!(profile.namespace_persist_calls, 1);
-    assert_eq!(profile.namespace_persist_successes, 1);
-
-    assert_eq!(profile.durable_publications, 1);
-    assert_profile_stage_bounds(profile);
+    assert_eq!(result.recv().unwrap().unwrap().len(), 2);
     assert_eq!(log.stats().persistence_barriers, 1);
+    assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs + 1);
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs + 1);
     log.persist_through(next).unwrap();
 }
 
@@ -797,19 +774,17 @@ fn one_captured_cohort_syncs_every_touched_wal_file() {
     let receipts: Vec<_> = (0..40)
         .map(|n| append_live_fixture(&log, &config, n))
         .collect();
-    let mut profile = StorageWriteProfile::default();
-    assert_eq!(
-        log.persist_many_profiled(&receipts, &mut profile)
-            .unwrap()
-            .len(),
-        receipts.len()
-    );
+    let before = log.stats();
+    assert_eq!(log.persist_many(&receipts).unwrap().len(), receipts.len());
     let state = log.state.lock();
     let touched_files = config.layout().locate_file(state.appended_end - 1).as_u64() + 1;
     drop(state);
     assert!(touched_files > 1);
-    assert_eq!(profile.file_persist_calls, touched_files);
-    assert_eq!(profile.namespace_persist_calls, 1);
+    assert_eq!(
+        log.stats().wal_file_syncs,
+        before.wal_file_syncs + touched_files
+    );
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs + 1);
     assert_eq!(log.stats().persistence_barriers, 1);
     let state = log.state.lock();
     assert_eq!(state.durable_end, state.appended_end);
@@ -1227,21 +1202,9 @@ fn sealed_history_missing_files_and_competing_open_fail_closed() {
     assert!(PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).is_err());
 }
 
-fn assert_profile_stage_bounds(profile: StorageWriteProfile) {
-    assert!(
-        profile.persist_serialization_lock_wait_ns
-            + profile.persist_state_lock_wait_ns
-            + profile.persist_validation_ns
-            + profile.persist_wal_file_ns
-            + profile.persist_namespace_ns
-            + profile.persist_publication_ns
-            <= profile.persist_total_ns
-    );
-}
-
 #[test]
-fn profiled_persists_preserve_admission_and_durability_frontiers() {
-    let temp = tempdir::TempDir::new("profiled-storage-write").unwrap();
+fn persists_preserve_admission_and_durability_frontiers() {
+    let temp = tempdir::TempDir::new("storage-persist-frontiers").unwrap();
     let config = live_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
@@ -1257,47 +1220,29 @@ fn profiled_persists_preserve_admission_and_durability_frontiers() {
 
     let mut foreign = receipts[0];
     foreign.address.segment_generation += 1;
-    let mut invalid = StorageWriteProfile::default();
-    assert!(
-        log.persist_many_profiled(&[receipts[0], foreign], &mut invalid)
-            .is_err()
-    );
-    assert_eq!(invalid.persist_calls, 1);
-    assert_eq!(invalid.persist_errors, 1);
-    assert_eq!(invalid.persisted_receipts, 0);
-    assert_eq!(invalid.persist_serialization_lock_wait_ns, 0);
-    assert_eq!(invalid.persist_wal_file_ns, 0);
-    assert_eq!(invalid.persist_namespace_ns, 0);
-    assert_eq!(invalid.file_persist_calls, 0);
-    assert_eq!(invalid.namespace_persist_calls, 0);
-    assert_eq!(invalid.durable_publications, 0);
-    assert!(invalid.persistence_capture.is_none());
-    assert_profile_stage_bounds(invalid);
+    let before = log.stats();
+    assert!(log.persist_many(&[receipts[0], foreign]).is_err());
+    assert_eq!(log.stats(), before);
 
-    let mut persist = StorageWriteProfile::default();
     let reordered = [receipts[1], receipts[0], receipts[1]];
     assert_eq!(
-        log.persist_many_profiled(&reordered, &mut persist)
+        log.persist_many(&reordered)
             .unwrap()
             .iter()
             .map(|durable| durable.appended())
             .collect::<Vec<_>>(),
         reordered
     );
-    assert_eq!(persist.persist_calls, 1);
-    assert_eq!(persist.persist_errors, 0);
-    assert_eq!(persist.persisted_receipts, 3);
-    assert_eq!(persist.file_persist_calls, 1);
-    assert_eq!(persist.file_persist_successes, 1);
-    assert_eq!(persist.namespace_persist_calls, 1);
-    assert_eq!(persist.namespace_persist_successes, 1);
-    assert_eq!(persist.durable_publications, 1);
-    let capture = persist.persistence_capture.unwrap();
-    assert!(capture.captured_appended_end > capture.durable_end);
-    assert_eq!(capture.cumulative_appended_groups, 2);
-    assert_profile_stage_bounds(persist);
-    log.persist_many_profiled(&[], &mut persist).unwrap();
-    assert!(persist.persistence_capture.is_none());
+    assert_eq!(log.stats().persistence_barriers, 1);
+    assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs + 1);
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs + 1);
+    // The barrier covered the whole appended prefix, not only the receipts.
+    assert!(
+        pending_persistence(&log.state.lock(), appended_next)
+            .unwrap()
+            .is_none()
+    );
+    log.persist_many(&[]).unwrap();
     for receipt in &receipts {
         assert!(
             pending_persistence(&log.state.lock(), *receipt)
@@ -1306,41 +1251,19 @@ fn profiled_persists_preserve_admission_and_durability_frontiers() {
         );
     }
 
-    let mut noops = StorageWriteProfile::default();
-    log.persist_many_profiled(&reordered, &mut noops).unwrap();
-    log.persist_many_profiled(&[], &mut noops).unwrap();
-    assert_eq!(noops.persist_calls, 2);
-    assert_eq!(noops.persist_noops, 2);
-    assert!(noops.persistence_capture.is_none());
-    assert_eq!(noops.persist_errors, 0);
-    assert_eq!(noops.persisted_receipts, 3);
-    assert_eq!(noops.persist_serialization_lock_wait_ns, 0);
-    assert_eq!(noops.persist_wal_file_ns, 0);
-    assert_eq!(noops.persist_namespace_ns, 0);
-    assert_eq!(noops.persist_publication_ns, 0);
-    assert_eq!(noops.file_persist_calls, 0);
-    assert_eq!(noops.durable_publications, 0);
-    assert_profile_stage_bounds(noops);
+    let synced = log.stats();
+    log.persist_many(&reordered).unwrap();
+    log.persist_many(&[]).unwrap();
+    assert_eq!(log.stats(), synced);
     let later = append_live_fixture(&log, &config, 3);
     assert!(
         pending_persistence(&log.state.lock(), later)
             .unwrap()
             .is_some()
     );
-    log.persist_many_profiled(&[later], &mut persist).unwrap();
-    assert_eq!(persist.persisted_receipts, 4);
-    assert_eq!(persist.file_persist_calls, 2);
-    assert_eq!(persist.file_persist_successes, 2);
-    assert_eq!(persist.durable_publications, 2);
-    assert_eq!(
-        persist.namespace_persist_successes,
-        log.stats().namespace_syncs
-    );
-    assert_eq!(
-        persist.file_persist_successes,
-        log.stats().persistence_barriers
-    );
-    assert_profile_stage_bounds(persist);
+    log.persist_many(&[later]).unwrap();
+    assert_eq!(log.stats().persistence_barriers, 2);
+    assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs + 2);
 
     drop(log);
     let recovered =
@@ -1352,8 +1275,8 @@ fn profiled_persists_preserve_admission_and_durability_frontiers() {
 }
 
 #[test]
-fn profiled_pre_io_failure_never_counts_a_barrier_or_durable_receipt() {
-    let temp = tempdir::TempDir::new("profiled-persist-failure").unwrap();
+fn a_pre_io_persist_failure_never_counts_a_barrier() {
+    let temp = tempdir::TempDir::new("persist-failure").unwrap();
     let config = live_config();
     let log = PartitionLog::create_live(
         &temp.path().join("stream"),
@@ -1364,34 +1287,19 @@ fn profiled_pre_io_failure_never_counts_a_barrier_or_durable_receipt() {
     .unwrap();
     let receipt = append_live_fixture(&log, &config, 0);
     log.fail_next_persist();
-    let mut profile = StorageWriteProfile::default();
+    let before = log.stats();
     assert!(matches!(
-        log.persist_many_profiled(&[receipt], &mut profile),
+        log.persist_many(&[receipt]),
         Err(StorageError::Unknown(_))
     ));
-    assert_eq!(profile.persist_calls, 1);
-    assert_eq!(profile.persist_errors, 1);
-    assert_eq!(profile.persist_noops, 0);
-    assert_eq!(profile.persisted_receipts, 0);
-    assert_eq!(profile.file_persist_calls, 0);
-    assert_eq!(profile.file_persist_successes, 0);
-    assert_eq!(profile.namespace_persist_calls, 0);
-    assert_eq!(profile.namespace_persist_successes, 0);
-    assert_eq!(profile.durable_publications, 0);
-    assert_eq!(profile.persist_wal_file_ns, 0);
-    assert_eq!(profile.persist_namespace_ns, 0);
-    assert_profile_stage_bounds(profile);
+    assert_eq!(log.stats(), before);
     assert_eq!(log.state.lock().durable_end, 0);
     assert_eq!(log.stats().persistence_barriers, 0);
     assert!(matches!(
-        log.persist_many_profiled(&[receipt], &mut profile),
+        log.persist_many(&[receipt]),
         Err(StorageError::Poisoned)
     ));
-    assert_eq!(profile.persist_calls, 2);
-    assert_eq!(profile.persist_errors, 2);
-    assert_eq!(profile.persisted_receipts, 0);
-    assert_eq!(profile.file_persist_calls, 0);
-    assert_profile_stage_bounds(profile);
+    assert_eq!(log.stats(), before);
 }
 
 #[test]

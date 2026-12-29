@@ -109,7 +109,6 @@ request_kind_codes! {
     Request::Status { .. } => (5, "status"),
     Request::Fence { .. } => (6, "fence"),
     Request::Seal { .. } => (10, "seal"),
-    Request::ConnectionProfile { .. } => (14, "connection_profile"),
     Request::RetireWalFiles { .. } => (20, "retire_wal_files"),
     Request::ReleaseLiveEpochPin { .. } => (26, "release_live_epoch_pin"),
     Request::ResolveLiveRecords { .. } => (29, "resolve_live_records"),
@@ -182,7 +181,6 @@ pub(super) fn flush_responses(
     stream: &mut Session,
     pending: &mut HashMap<u64, ServerPending>,
     limits: TcpLimits,
-    mut diagnostics: Option<&mut ConnectionProfile>,
     replay_stages: &super::replay_page::ReplayStages,
     control: Option<&super::super::control::ControlContext>,
 ) -> Result<bool, TcpError> {
@@ -208,20 +206,8 @@ pub(super) fn flush_responses(
         let Some(response) = request.ready_response.take() else {
             continue;
         };
-        let began = request.measured.then(Instant::now);
         stream.queue_response(id, response, limits.max_frame_bytes)?;
-        if request.measured
-            && let Some(profile) = diagnostics.as_deref_mut()
-        {
-            profile.response_encode_ns += began.map_or(0, elapsed_ns);
-        }
-        request.output_started = request.measured.then(Instant::now);
         request.response_queued = true;
-        stream.stats.retained_reply_credit_bytes += request.charge as u64;
-        stream.stats.peak_retained_reply_credit_bytes = stream
-            .stats
-            .peak_retained_reply_credit_bytes
-            .max(stream.stats.retained_reply_credit_bytes);
         progressed = true;
     }
     Ok(progressed)
@@ -231,7 +217,6 @@ pub(super) fn retire_responses(
     stream: &mut Session,
     pending: &mut HashMap<u64, ServerPending>,
     retained_bytes: &mut usize,
-    mut diagnostics: Option<&mut ConnectionProfile>,
     replay_stages: &mut super::replay_page::ReplayStages,
 ) {
     // A reply's credit is refunded once the socket accepted its whole frame.
@@ -242,12 +227,6 @@ pub(super) fn retire_responses(
             // Until here the entry answers where a page stopped.
             replay_stages.complete(*id);
             *retained_bytes -= request.charge;
-            stream.stats.retained_reply_credit_bytes -= request.charge as u64;
-            if request.measured
-                && let Some(profile) = diagnostics.as_deref_mut()
-            {
-                profile.response_send_ns += request.output_started.map_or(0, elapsed_ns);
-            }
         }
         keep
     });

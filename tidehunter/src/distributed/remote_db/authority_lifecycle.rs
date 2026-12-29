@@ -27,9 +27,6 @@ use super::fencing_generations::{AUTHORITY_FORMAT, read_authority_manifest};
 use super::{AuthorityManifest, MANIFEST, RemoteDatabaseConfig, RemoteEndpoint, persist_manifest};
 use crate::distributed::shape_compat;
 use crate::distributed::storage::{LocalDbError, LocalInventoryConfig, read_metadata};
-use crate::distributed::tcp::host::catalog::{
-    PersistedDatabaseLiveTarget, PersistedTier, synchronous_tier_removed,
-};
 use crate::distributed::tcp::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostClient, LiveInitiatorIdentity, TlsFiles,
     host_identity,
@@ -64,74 +61,12 @@ pub enum AuthorityLifecycle {
 /// the routing configuration: credential references (never key bytes), the
 /// lifecycle timeout, each owner's trust principal and the exact live target
 /// sent in its provision.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OwnerControlConfig {
     pub tls: TlsFiles,
     pub timeout: Duration,
     pub principals: BTreeMap<u32, [u8; 32]>,
     pub live_targets: BTreeMap<u32, DatabaseLiveTarget>,
-    pub(crate) legacy_tiers: BTreeMap<u32, PersistedTier>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PersistedOwnerControlConfig {
-    tls: TlsFiles,
-    timeout: Duration,
-    principals: BTreeMap<u32, [u8; 32]>,
-    live_targets: BTreeMap<u32, PersistedDatabaseLiveTarget>,
-}
-
-impl Serialize for OwnerControlConfig {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        PersistedOwnerControlConfig {
-            tls: self.tls.clone(),
-            timeout: self.timeout,
-            principals: self.principals.clone(),
-            live_targets: self
-                .live_targets
-                .iter()
-                .map(|(partition, target)| {
-                    (
-                        *partition,
-                        PersistedDatabaseLiveTarget {
-                            initiator_nqn: target.initiator_nqn.clone(),
-                            initiator_id: target.initiator_id,
-                            durability_tier: self.legacy_tiers.get(partition).copied(),
-                        },
-                    )
-                })
-                .collect(),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for OwnerControlConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = PersistedOwnerControlConfig::deserialize(deserializer)?;
-        let mut live_targets = BTreeMap::new();
-        let mut legacy_tiers = BTreeMap::new();
-        for (partition, target) in raw.live_targets {
-            let (runtime, tier) = target.into_runtime();
-            live_targets.insert(partition, runtime);
-            if let Some(tier) = tier {
-                legacy_tiers.insert(partition, tier);
-            }
-        }
-        Ok(Self {
-            tls: raw.tls,
-            timeout: raw.timeout,
-            principals: raw.principals,
-            live_targets,
-            legacy_tiers,
-        })
-    }
 }
 
 /// Only the lifecycle of any authority manifest, for ancestor checks and
@@ -354,19 +289,6 @@ fn resolve_identity(
 
 /// Send the exact provision of every partition, in endpoint order. Owners
 /// acknowledge an identical retry; a timeout keeps the manifest and retries.
-fn reject_legacy_synchronous(manifest: &AuthorityManifest) -> Result<(), LocalDbError> {
-    if manifest.owner_control.as_ref().is_some_and(|control| {
-        control
-            .legacy_tiers
-            .values()
-            .any(|tier| *tier == PersistedTier::Synchronous)
-    }) {
-        let error = synchronous_tier_removed(&manifest.storage.database);
-        return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
-    }
-    Ok(())
-}
-
 fn provision_owners(
     config: &RemoteDatabaseConfig,
     manifest: &AuthorityManifest,
@@ -377,14 +299,6 @@ fn provision_owners(
         .as_ref()
         .ok_or_else(|| invalid_data("provisioning authority has no owner control data"))?;
     for (index, endpoint) in manifest.endpoints.iter().enumerate() {
-        if control
-            .legacy_tiers
-            .get(&endpoint.partition)
-            .is_some_and(|tier| *tier == PersistedTier::Synchronous)
-        {
-            let error = synchronous_tier_removed(&manifest.storage.database);
-            return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
-        }
         let live_target = control
             .live_targets
             .get(&endpoint.partition)
@@ -464,7 +378,6 @@ pub(super) fn open_authority(
                 format!("database at {} was dropped", path.display()),
             ));
         }
-        reject_legacy_synchronous(&manifest)?;
         resolve_identity(config, manifest.storage.database)?;
         if manifest.storage != config.storage
             || manifest.endpoints != config.endpoints
@@ -552,7 +465,6 @@ pub(super) fn open_authority(
         timeout: config.timeout,
         principals: BTreeMap::new(),
         live_targets: live_targets(config),
-        legacy_tiers: BTreeMap::new(),
     };
     // Preflight: authenticated host status of every owner before any state.
     for endpoint in &config.endpoints {
