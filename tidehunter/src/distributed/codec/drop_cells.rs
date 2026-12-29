@@ -24,15 +24,7 @@ pub(super) fn validate(
     first: &CellId,
     last: &CellId,
 ) -> Result<(), CodecError> {
-    let Some(descriptor) = shape
-        .iter_ks()
-        .find(|descriptor| descriptor.id() == keyspace)
-    else {
-        return Err(CodecError::UnknownKeySpace(keyspace.0));
-    };
-    if descriptor.destroyed() {
-        return Err(CodecError::DestroyedKeySpace(keyspace.0));
-    }
+    let descriptor = super::live_keyspace(shape, keyspace)?;
     let invalid = CodecError::InvalidDropCells {
         keyspace: keyspace.0,
     };

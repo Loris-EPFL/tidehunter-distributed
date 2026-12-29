@@ -38,7 +38,9 @@ impl Syncer {
     /// Start the syncer of `frontier`. `sync(end)` must make every WAL byte below `end`
     /// durable (fsync of the data and of any namespace change that locates it) before it
     /// returns `Ok`. It may make more durable. It runs without any frontier lock.
-    /// An `Err` fails the frontier permanently.
+    /// An `Err` fails the frontier permanently. It must also take the barrier demand
+    /// ([`Frontier::take_barrier_demand`]): a demand left queued starts another round
+    /// at once, also while the frontier stops.
     pub fn spawn(
         name: &str,
         frontier: Arc<Frontier>,

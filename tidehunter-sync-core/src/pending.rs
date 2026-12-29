@@ -38,7 +38,12 @@ impl Default for CommitFlag {
 }
 
 impl CommitFlag {
-    /// Reads the current state with the production `SeqCst` load.
+    /// Reads the current state.
+    ///
+    /// The load and the two stores below are `SeqCst`, as in the single-node
+    /// pending table. The staged updates are published by the row lock, so the
+    /// flag does not need the total order; it is kept because each batch
+    /// writes it once and nothing here is hot enough to argue a weaker one.
     ///
     /// # Panics
     /// Panics if the flag holds an invalid raw state, which indicates a

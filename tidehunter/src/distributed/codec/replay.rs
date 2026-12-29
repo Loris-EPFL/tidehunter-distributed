@@ -5,7 +5,14 @@
 //! length, the entry length and the native entry without its value. A
 //! `DropCells` batch sends its whole entry, a relocation copy nothing.
 
-use super::*;
+use super::{
+    BatchDescriptors, CodecError, CompleteBatch, Cursor, HEADER_LEN, MEMBER_HEADER_LEN, Mutation,
+    RecordDescriptor, decode_native, describe_mutation, drop_cells,
+};
+use crate::cell::CellId;
+use crate::key_shape::{KeyShape, KeySpace};
+use bytes::BufMut;
+use minibytes::Bytes;
 
 /// What replay applies for one batch.
 #[derive(Clone, Debug, Eq, PartialEq)]

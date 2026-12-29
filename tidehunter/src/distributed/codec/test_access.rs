@@ -1,7 +1,6 @@
 //! Constructors and decoders that only tests use: a relocated batch, a batch
 //! from untrusted bytes, and single members by their references.
 
-use super::relocated::check_members;
 use super::*;
 
 impl CompleteBatch {
@@ -86,9 +85,19 @@ impl CompleteBatch {
         mutations: Vec<Mutation>,
         limits: BatchLimits,
     ) -> Result<Self, CodecError> {
-        check_members(Kind::Relocated, &mutations)?;
-        let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
-        Self::encode_validated(database, version, &mutations, size, Kind::Relocated)
+        Self::validated_relocated(shape, &mutations, limits)?.encode(database, version)
+    }
+
+    /// The batch of `version` in the log of `database`. Its id is derived from
+    /// both, as [`BatchId::of_version`] names it.
+    pub(crate) fn new(
+        shape: &KeyShape,
+        database: [u8; 16],
+        version: BatchVersion,
+        mutations: Vec<Mutation>,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        Self::validated_mutations(shape, &mutations, limits)?.encode(database, version)
     }
 }
 
