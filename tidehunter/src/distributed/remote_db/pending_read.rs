@@ -167,13 +167,6 @@ impl ReadBatch {
         for (_, _, position) in &wanted {
             check_frame_bound(position)?;
         }
-        if !wanted.is_empty() {
-            service
-                .state
-                .diagnostics
-                .batch_pages
-                .fetch_add(1, Ordering::Relaxed);
-        }
         // The one grouping of the page: one owner's members are adjacent, in
         // slot order, so that a wave split at an owner boundary keeps each
         // owner's batch in one submission.
