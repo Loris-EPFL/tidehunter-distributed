@@ -2,7 +2,7 @@ use super::super::generations::{TrimCrashCuts, TrimTargetAccess};
 use super::super::*;
 
 #[derive(Default)]
-pub(in crate::distributed::tcp) struct Hooks;
+pub(in crate::distributed::tcp) struct Hooks {}
 
 /// A park that was not armed.
 pub(in crate::distributed::tcp) struct Park;

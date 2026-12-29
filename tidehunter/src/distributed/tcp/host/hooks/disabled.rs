@@ -2,7 +2,7 @@ use super::super::{HostStep, TcpError};
 use std::path::PathBuf;
 
 #[derive(Default)]
-pub(in crate::distributed::tcp::host) struct Hooks;
+pub(in crate::distributed::tcp::host) struct Hooks {}
 
 impl Hooks {
     pub(in crate::distributed::tcp::host) fn step(&self, _step: HostStep) -> Result<(), TcpError> {

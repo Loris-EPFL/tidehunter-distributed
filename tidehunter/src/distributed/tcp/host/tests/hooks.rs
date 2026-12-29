@@ -6,27 +6,21 @@ use std::sync::Arc;
 
 /// Runs at a persisted lifecycle boundary; an error abandons the operation
 /// there.
-#[cfg(test)]
 pub(crate) type StepHook = Arc<dyn Fn(HostStep) -> Result<(), TcpError> + Send + Sync>;
 
 #[derive(Default)]
 pub(in crate::distributed::tcp::host) struct Hooks {
     fixture_configfs: Option<PathBuf>,
-    #[cfg(test)]
     step_hook: parking_lot::Mutex<Option<StepHook>>,
 }
 
 impl Hooks {
     pub(in crate::distributed::tcp::host) fn step(&self, step: HostStep) -> Result<(), TcpError> {
-        #[cfg(test)]
-        {
-            let hook = self.step_hook.lock().clone();
-            if let Some(hook) = hook {
-                return hook(step);
-            }
+        let hook = self.step_hook.lock().clone();
+        match hook {
+            Some(hook) => hook(step),
+            None => Ok(()),
         }
-        let _ = step;
-        Ok(())
     }
 
     pub(in crate::distributed::tcp::host) fn fixture_configfs(&self) -> Option<PathBuf> {
