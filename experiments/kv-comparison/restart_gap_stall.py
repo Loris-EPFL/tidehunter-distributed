@@ -6,6 +6,7 @@ and reclaim, and the threads in uninterruptible wait. When a second is below
 the threshold: <out>/stack-N.txt with the user stacks (eu-stack) of the
 application and the owners and the kernel stacks of the waiting threads.
 Usage: restart_gap_stall.py <rehearsal work dir> <out dir>"""
+import collections
 import glob
 import json
 import os
@@ -14,6 +15,8 @@ import sys
 import time
 
 WORK, OUT = sys.argv[1], sys.argv[2]
+# Sample the first application once, to see that the stacks have names.
+BASELINE = sys.argv[3:] == ["baseline"]
 RATE = 7_000
 DUMPS, DUMP_GAP = 8, 8.0
 
@@ -77,43 +80,75 @@ def last_line():
 
 
 GDB_DUMP = """
-import gdb
-wanted = {TIDS}
-shown = 0
+import collections, gdb
+busy = {BUSY}
+groups = collections.Counter()
+full = []
 for thread in gdb.selected_inferior().threads():
-    if thread.ptid[1] in wanted and shown < 80:
+    try:
         thread.switch()
-        print("== thread", thread.ptid[1], thread.name)
-        gdb.execute("bt 25")
-        shown += 1
+        frame, names = gdb.newest_frame(), []
+        limit = 24 if thread.ptid[1] in busy else 10
+        while frame is not None and len(names) < limit:
+            names.append(frame.name() or hex(frame.pc()))
+            frame = frame.older()
+    except gdb.error as error:
+        names = ["?" + str(error)[:60]]
+    if thread.ptid[1] in busy:
+        full.append((busy[thread.ptid[1]], thread.ptid[1], thread.name, names))
+    groups[(thread.name, tuple(names[:10]))] += 1
+print("=== all threads, grouped by name and top frames")
+for (name, names), count in groups.most_common(60):
+    print(count, name)
+    for function in names:
+        print("     ", function[:200])
+print("=== the threads that used the most CPU in the second before")
+for ticks, tid, name, names in sorted(full, reverse=True)[:40]:
+    print("--", tid, name, "ticks", ticks)
+    for function in names:
+        print("     ", function[:200])
 """
 
 
 def app_cpu(pid):
-    """(user ticks, system ticks) of a process."""
+    """(user ticks, system ticks) of a process or thread."""
     stat = read(f"/proc/{pid}/stat")
     fields = stat[stat.rfind(")") + 2:].split()
     return (int(fields[11]), int(fields[12])) if len(fields) > 12 else (0, 0)
 
 
+def threads(pid):
+    return {int(os.path.basename(task)): (read(f"{task}/comm").strip(), app_cpu(f"{pid}/task/{os.path.basename(task)}"))
+            for task in glob.glob(f"/proc/{pid}/task/*")}
+
+
 def profile(number, pid):
-    """Where the running threads of the application are, with symbols: the
-    threads that run now, then their stacks by gdb, which reads the container's
-    files through /proc."""
-    running = []
-    for task in glob.glob(f"/proc/{pid}/task/*"):
-        if ") R " in read(f"{task}/stat"):
-            running.append(int(os.path.basename(task)))
-    script = f"{OUT}/gdb-{number}.py"
-    with open(script, "w") as out:
-        out.write(GDB_DUMP.replace("{TIDS}", repr(set(running))))
-    with open(f"{OUT}/profile-{number}.txt", "w") as out:
-        out.write(f"{time.time():.2f} running threads {len(running)} user/system ticks {app_cpu(pid)}\n")
-        out.write(read(f"/proc/{pid}/maps")[:4000])
-        out.flush()
-        subprocess.run(["timeout", "90", "gdb", "-batch", "-ex", f"set sysroot /proc/{pid}/root",
-                        "-ex", f"attach {pid}", "-x", script, "-ex", "detach"],
-                       stdout=out, stderr=subprocess.STDOUT)
+    """Three samples ten seconds apart: threads per name, CPU per name over a
+    second, and gdb's stacks of all threads grouped by their top frames."""
+    for sample in range(3):
+        before = threads(pid)
+        time.sleep(1)
+        after = threads(pid)
+        used = {tid: sum(ticks) - sum(before.get(tid, (None, (0, 0)))[1]) for tid, (_, ticks) in after.items()}
+        names = collections.Counter(name for name, _ in after.values())
+        cpu = collections.Counter()
+        for tid, (name, ticks) in after.items():
+            old = before.get(tid, (None, (0, 0)))[1]
+            cpu[name, "user"] += ticks[0] - old[0]
+            cpu[name, "system"] += ticks[1] - old[1]
+        busy = dict(sorted(((tid, ticks) for tid, ticks in used.items() if ticks > 0),
+                           key=lambda item: -item[1])[:40])
+        script = f"{OUT}/gdb-{number}-{sample}.py"
+        with open(script, "w") as out:
+            out.write(GDB_DUMP.replace("{BUSY}", repr(busy)))
+        with open(f"{OUT}/profile-{number}-{sample}.txt", "w") as out:
+            out.write(f"{time.time():.2f} threads {len(after)}\nthreads per name {names.most_common(30)}\n"
+                      f"CPU ticks in one second per name and mode {cpu.most_common(20)}\n")
+            out.flush()
+            subprocess.run(["timeout", "300", "gdb", "-batch", "-ex", f"set sysroot /proc/{pid}/root",
+                            "-ex", "set pagination off", "-ex", f"attach {pid}", "-x", script, "-ex", "detach"],
+                           stdout=out, stderr=subprocess.STDOUT)
+        time.sleep(10)
 
 
 def dump(number, row):
@@ -175,9 +210,13 @@ def main():
                     if before and now - before[0] >= 5:
                         cores = (ticks - before[1]) / 100 / (now - before[0])
                         spent[pid] = (now, ticks)
-                        if cores > 8 and profiled < 4 and now - last_profile > 30:
+                        if cores > 8 and profiled < 2 and now - last_profile > 30:
                             profile(profiled, pid)
                             profiled, last_profile = profiled + 1, time.time()
+                        global BASELINE
+                        if BASELINE and cores > 0.3:
+                            BASELINE = False
+                            profile("baseline", pid)
             row["d_state"] = [[name, wchan] for _, name, wchan in waiting()][:40]
             out.write(json.dumps(row) + "\n")
             # A new application's first seconds have no load yet.

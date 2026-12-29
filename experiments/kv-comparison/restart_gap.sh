@@ -19,7 +19,7 @@ python3 $T/experiments/kv-comparison/restart_gap_watch.py $E/controllers.jsonl &
 if [ $MODE = stall ]; then
   # As root on the host, as lab-storage.sh does: read the processes' stacks.
   docker run -d --rm --name rsgap-stall --privileged --pid=host --oom-score-adj 1000 tidehunter-rehearsal:latest \
-    nsenter -t 1 -m -u -i -n -p -- python3 $T/experiments/kv-comparison/restart_gap_stall.py $W/reh-$TAG $E/stall >/dev/null
+    nsenter -t 1 -m -u -i -n -p -- python3 $T/experiments/kv-comparison/restart_gap_stall.py $W/reh-$TAG $E/stall ${RSGAP_BASELINE:-} >/dev/null
 fi
 since=$(date '+%Y-%m-%d %H:%M:%S')
 echo "started $since package $R mode $MODE $SIZES"
