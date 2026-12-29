@@ -59,10 +59,6 @@ tokio = ["dep:tokio"]
 test_methods = []
 test-utils = []
 
-[[example]]
-name = "sharded_wal_codec_probe"
-required-features = ["experimental-distributed"]
-
 [[bench]]
 name = "large_table_benchmarks"
 harness = false
