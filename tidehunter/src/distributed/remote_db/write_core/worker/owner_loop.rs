@@ -300,7 +300,6 @@ impl<'a> OwnerLoop<'a> {
             client,
             self.shared.queue,
             control.unwrap_or(bound),
-            control.is_some(),
             self.shared.policy,
             self.shared.accounting,
             self.shared.completion,

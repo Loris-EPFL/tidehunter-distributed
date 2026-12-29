@@ -44,7 +44,7 @@ impl OwnerLoop<'_> {
     /// Last-moment merge: takes groups that became READY after this turn's
     /// drain. Re-polls first, as at the top of the turn: the fresh allocation
     /// snapshot and every control sent before it are captured together, so a
-    /// newer entry can never pass a control. An empty or ALLOCATED head ends it
+    /// newer entry can never pass a control. A head that is not READY ends it
     /// at once; a lone batch is never held back.
     fn merge_ready_groups(&mut self, client: &Client) -> ControlFlow<()> {
         let fresh = self.poll_controls();

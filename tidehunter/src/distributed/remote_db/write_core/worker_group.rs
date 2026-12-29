@@ -2,9 +2,8 @@ use super::super::{
     AppendByteBudget, Client, LocalDbError, PartitionConfig, WorkerItem, check_frame_capacity,
 };
 use super::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
-use super::owner_queue::{HeadStop, OwnerQueue};
+use super::owner_queue::OwnerQueue;
 use crate::distributed::group::{CompleteGroup, FrameBatches};
-use crate::distributed::nvmeof::live_metrics::OwnerDrainStop;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -51,21 +50,18 @@ pub(in crate::distributed::remote_db) enum GroupDrain {
 
 /// Drain everything ready, without a timer, until the next complete batch would
 /// exceed owner occupancy, group/reference geometry or transport byte credit.
-/// ALLOCATED gaps stop the owner stream, never reorder its physical versions.
-/// `control_fence` tells whether `before_owner_seq` is an ordered control's
-/// bound rather than the worker's allocation snapshot.
+/// Gaps that are not READY stop the owner stream, never reorder its physical
+/// versions.
 pub(in crate::distributed::remote_db) fn take_ready_group(
     client: &Client,
     queue: &OwnerQueue,
     before_owner_seq: u64,
-    control_fence: bool,
     policy: &WorkerPolicy,
     accounting: &Arc<WorkerAccounting>,
     completion: &Arc<dyn AppendCompletion>,
 ) -> Result<GroupDrain, LocalDbError> {
     // Worker-only flow accounting; these atomics publish no payload or cut.
     if accounting.groups.load(Ordering::Relaxed) >= policy.append_occupancy {
-        record_drain(client, 0, OwnerDrainStop::Credit);
         return Ok(GroupDrain::CreditBlocked);
     }
     let outstanding_bytes = accounting.bytes.load(Ordering::Relaxed);
@@ -78,7 +74,6 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let mut sequences = SmallVec::<[u64; 1]>::new();
     let mut rejected = false;
     let mut credit_blocked = false;
-    let mut stop = OwnerDrainStop::Limit;
     let live = client
         .live_nvme_configured()
         .then(|| client.live_group_budget());
@@ -134,28 +129,12 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
             true
         });
         let Some((sequence, batch)) = next else {
-            stop = if credit_blocked {
-                OwnerDrainStop::Credit
-            } else if rejected {
-                OwnerDrainStop::Limit
-            } else {
-                match queue.head_stop(before_owner_seq) {
-                    // At the snapshot bound nothing more was allocated.
-                    HeadStop::Fence if control_fence => OwnerDrainStop::Fence,
-                    HeadStop::Fence | HeadStop::Empty => OwnerDrainStop::Empty,
-                    HeadStop::Allocated => OwnerDrainStop::Allocated,
-                }
-            };
             break;
         };
         sequences.push(sequence);
         batches.push(batch);
     }
-    // A geometry rejection with nothing taken can never fit any group. An empty
-    // queue with nothing taken is a poll, not a drain.
-    if !(batches.is_empty() && (rejected || stop == OwnerDrainStop::Empty)) {
-        record_drain(client, batches.len(), stop);
-    }
+    // A geometry rejection with nothing taken can never fit any group.
     let Some(first) = batches.first() else {
         if rejected {
             return Err(LocalDbError::new(
@@ -180,12 +159,6 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
         Arc::clone(accounting),
     );
     Ok(GroupDrain::Ready(WorkerItem::Append(batches, result)))
-}
-
-fn record_drain(client: &Client, batches: usize, stop: OwnerDrainStop) {
-    if let Some(counters) = client.live_counters() {
-        counters.record_owner_drain(batches as u64, stop);
-    }
 }
 
 /// Packing evidence at one leased frame submission: READY batches that this

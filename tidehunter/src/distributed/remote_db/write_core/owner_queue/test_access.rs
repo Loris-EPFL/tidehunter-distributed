@@ -2,9 +2,7 @@ use super::*;
 
 impl OwnerQueue {
     pub(crate) fn reserve(&self, draw: impl FnOnce() -> u64) -> (u64, u64) {
-        let reserved = self.reserve_ordered(&mut self.order.lock(), draw);
-        self.announce(reserved.0);
-        reserved
+        self.reserve_ordered(&mut self.order.lock(), draw)
     }
 
     pub(crate) fn take_ready(
