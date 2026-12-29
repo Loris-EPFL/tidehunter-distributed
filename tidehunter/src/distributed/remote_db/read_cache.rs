@@ -1,102 +1,68 @@
-//! Bounded, derivative cache of verified immutable Value-WAL members.
+//! Bounded cache of verified value members.
 //!
-//! The native index is authoritative and yields the position of a read's newest
-//! write. Here the cache key is that write's *logical identity* only: the batch
-//! version and the member's operation index. The physical address is excluded on
-//! purpose, because relocation re-points a value's address without changing the
-//! version, and a re-pointed value must still hit its cached bytes. Key bytes are
-//! not retained either: the index already has the key, so an entry holds the
-//! decoded value bytes alone.
+//! The index is authoritative and yields the position of a read's newest write.
+//! The cache key is that write's logical identity: the batch version and the
+//! member's operation index, with the keyspace. The physical address is left
+//! out on purpose: relocation moves a value without changing its version, and a
+//! moved value must still hit. Keys are not retained either, the index has
+//! them: an entry holds the value bytes alone.
 //!
-//! Membership and integrity are settled before insertion: the read path verified
-//! the coordinator's per-member CRC-32 and decoded the native entry with the
-//! native helper. Reference digests are not part of the hybrid design
-//! (owner-accepted parity weakening).
-//!
-//! This cache is private to one open authority and starts empty after replay.
-//! The native checkpoint latch and the index cut decide which position a read
-//! resolves to; a cached identity cannot authorize an expired cut or make a
-//! retired WAL file reachable. As in native `DecompressCache::get`, a cached good
-//! copy is not evidence of current node health or absence of later disk
-//! corruption, and must never be used as a durability acknowledgement.
-//!
-//! RocksDB's unique file identity plus offset cache keys inspire exact immutable
-//! identity; its CLOCK cache and Tidehunter's native decompression cache inspire
-//! second-chance eviction. A flat four-way table stores handles and identity
-//! tags. Tag matches dereference one Entry; full equality still decides a hit.
+//! The read path verifies a member's CRC-32 and decodes it before it is
+//! inserted. A hit says nothing about the health of a node or of its disk and
+//! never counts as a durability acknowledgement. The cache belongs to one open
+//! authority, starts empty, and cannot make an expired cut or a retired WAL file
+//! reachable: the latch and the index cut decide which position a read resolves.
 //!
 //! # Concurrency
 //!
-//! The cache is `N` independent shards (power of two, chosen once at
-//! construction, never persisted). An identity routes to its shard by a stable
-//! hash of the logical version ([`StableHasher`], never `RandomState`). A shard
-//! owns its CLOCK table, admission history and byte budget (`budget / N`); no
-//! operation touches two shards, so there is no lock order to respect. Each table
-//! sits behind its own mutex whose critical section is one bounded probe or
-//! insertion: no I/O or callback. Payload detachment stays outside the lock. A
-//! vacant slot allocates one small Entry; replacement reuses that slot's Box.
-//! Hits allocate nothing.
+//! The cache is `N` independent shards (a power of two, fixed at construction).
+//! An identity routes to its shard by a stable hash of its version
+//! ([`StableHasher`], never `RandomState`). A shard owns its CLOCK table,
+//! admission history and byte budget (`budget / N`); no operation touches two
+//! shards, so there is no lock order. Each table is behind its own mutex, held
+//! for one bounded probe or insertion, with no I/O or callback inside. A vacant
+//! slot allocates one small entry; replacement reuses it. Hits allocate nothing.
+//!
+//! An insertion takes the shard lock once: admission, placement and the copy of
+//! a value up to [`COPY_UNDER_LOCK_BYTES`] happen in one hold. A larger value is
+//! copied outside the lock, between an admission check and the insertion. The
+//! entries of one batch in one shard share a hold, bounded by
+//! [`COPY_UNDER_LOCK_BYTES`] copied and [`MAX_ENTRIES_UNDER_LOCK`] entries.
 //!
 //! Counters are per-shard relaxed atomics in their own cache line, outside the
-//! mutex, and are summed on read. Statistics never lock. A disabled cache has
-//! no table to protect: lookups and insertions only bump striped atomics and
-//! take no lock at all.
+//! mutex, summed on read. A disabled cache has no table and takes no lock.
 //!
-//! The largest resident charge is the shard budget minus fixed arrays. A sharded
-//! cache keeps at least [`MIN_SHARD_BYTES`] per shard, so small budgets still
-//! get several locks; a record above its shard's allowance is not cached.
-//! Budgets below twice that use one shard. A protected keyspace reserves one
-//! quarter of the resident allowance.
+//! # Sizing
 //!
-//! An insertion takes its shard lock once: admission, placement and the copy
-//! of a value up to [`COPY_UNDER_LOCK_BYTES`] happen in one hold. A larger
-//! value is copied outside the lock, between an admission check and the
-//! insertion, to bound the hold. The entries of one batch in one shard share
-//! a hold, bounded by [`COPY_UNDER_LOCK_BYTES`] copied and
-//! [`MAX_ENTRIES_UNDER_LOCK`] entries.
+//! A sharded cache keeps at least [`MIN_SHARD_BYTES`] per shard; budgets below
+//! twice that use one shard, and a record above its shard's allowance is not
+//! cached. A protected keyspace reserves a quarter of the resident allowance.
 //!
-//! # Retained memory
+//! Every stored value is a copy in an exact-size allocation (`detach`), whatever
+//! backs the caller's `Bytes`: a value that is a slice of an aligned read block
+//! would otherwise pin the whole block. A refused fill copies nothing, except a
+//! value above [`COPY_UNDER_LOCK_BYTES`] that the table admits and then cannot
+//! place.
 //!
-//! Every fill the table stores is a copy of the value in an exact-size
-//! allocation (`detach`), whatever backs the caller's `Bytes`. A refused fill
-//! copies nothing, except a value above [`COPY_UNDER_LOCK_BYTES`] that the
-//! table admits and then cannot place: its copy is made before the insertion.
-//! A value that is a
-//! slice of a pooled or aligned read block (live/sealed NVMe-oF reads, up to
-//! several KiB for a 1 KiB value) therefore never pins that block, and the
-//! charged payload equals the bytes the cache really retains. There is no
-//! size threshold: the copy cost is one small memcpy per admitted fill.
+//! An entry is charged its value bytes, the header of its byte owner, its
+//! `Entry` and [`ENTRY_ALLOCATOR_BYTES`] of allocator overhead. This models the
+//! retained memory; it is not an RSS bound. A shard of budget `b` has
+//! `4 * floor(b / (FIXED_SLOT_BYTES + MIN_ENTRY_CHARGE) / 4)` slots, whose fixed
+//! arrays take at most 8 % of `b`. A tiny budget has no slots. One eviction scan
+//! takes at most [`MAX_EVICTION_STEPS`] steps.
 //!
-//! Every live entry pays value bytes, the existing nonempty byte-owner header,
-//! and `size_of::<Entry>() + ENTRY_ALLOCATOR_BYTES`. The 8-byte Entry allowance
-//! models allocator overhead; its exact size depends on the allocator.
-//! This is an accounting model, not an RSS bound: allocator rounding of byte
-//! owners, instrumentation, shard locks and caller-held clones remain outside it.
-//! Per-slot fixed bytes are one optional Box handle, one u64 tag and one history
-//! item (32 bytes here). For shard budget b, allocate
-//! `4 * floor(b / (FIXED_SLOT_BYTES + MIN_ENTRY_CHARGE) / 4)` slots.
-//! The minimum charge includes a conservative record-size estimate. Fixed
-//! arrays use at most 8% of b. No payload floor is reserved per slot.
-//! Disabled tiny caches allocate no slot arrays. CLOCK uses at most 64 steps.
+//! # Admission
 //!
-//! Sources:
-//! <https://github.com/facebook/rocksdb/blob/main/cache/cache_key.h>
-//! <https://github.com/facebook/rocksdb/wiki/Block-Cache>
-//! Admission adapts CacheLib's bounded RejectFirstAP access history, but keeps
-//! first-touch probationary entries for native-style read-after-write. A reused
-//! entry beats a first-touch candidate; repeated misses can earn admission.
-//! Second chance is applied to exact identities, not mutable key chains.
-//! <https://github.com/facebook/CacheLib/blob/a24370092f0bd6fa7145b2f01c3e50e63edd6a6e/cachelib/allocator/NvmAdmissionPolicy.h#L175-L249>.
-//! FASTER Appendix D and F2 §7 likewise use a bounded read-hot copy while the
-//! log/index remains authoritative. Placement hashes the identity; full
-//! immutable-identity equality still decides a hit, including when a physical
-//! address differs or tags collide.
-//! <https://doi.org/10.1145/3183713.3196898> (FASTER, Appendix D)
-//! <https://arxiv.org/abs/2305.01516v3> (F2, §7)
-//! <https://github.com/microsoft/garnet/blob/v1.0.82/libs/storage/Tsavorite/cs/src/core/Index/Tsavorite/Implementation/ReadCache.cs>
+//! Admission adapts CacheLib's "reject first access point" history, but keeps a
+//! first-touch entry on probation, so that a value is readable right after its
+//! write. A reused entry beats a first-touch candidate, and repeated misses earn
+//! admission. Second chance applies to exact identities; full equality decides a
+//! hit, also when tags collide.
+//! <https://github.com/CacheLib/CacheLib/blob/main/cachelib/allocator/NvmAdmissionPolicy.h>
 
 use crate::distributed::shard_lock::StableHasher;
 use crate::distributed::types::MutationVersion;
+use hooks::LockCount;
 use minibytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -148,8 +114,8 @@ const COPY_UNDER_LOCK_BYTES: usize = 64 * 1024;
 /// one cache line; there is no table behind any stripe.
 const DISABLED_STRIPES: usize = 16;
 
-/// Private per-open cache placement policy. The Sui exceptions are resolved
-/// from the persisted shape's live names once, never from positional guesses.
+/// Per-open cache placement policy. The exceptions are resolved from the
+/// persisted shape's keyspace names once.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReadCachePolicy {
     protected_keyspace: Option<u8>,
@@ -189,60 +155,6 @@ impl ReadCachePolicy {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct AccessHistory {
-    fingerprint: u64,
-    observations: u8,
-}
-
-/// Immutable logical identity of a cached member, with its keyspace.
-///
-/// The physical address is deliberately absent: relocation rewrites only the
-/// address, so a re-pointed value must still hit its cached bytes. The keyspace
-/// is part of the key because per-keyspace admission, protection and statistics
-/// are decided on it and the cache does not retain the user key.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct CacheKey {
-    identity: MutationVersion,
-    keyspace: u8,
-}
-
-struct Entry {
-    key: CacheKey,
-    value: Bytes,
-    benefit: u8,
-    protected: bool,
-}
-
-impl Entry {
-    fn payload_bytes(&self) -> usize {
-        self.value.len() + BYTE_OWNER_BYTES * usize::from(!self.value.is_empty())
-    }
-
-    fn charge(&self) -> usize {
-        self.payload_bytes() + ENTRY_BYTES
-    }
-}
-
-pub(super) struct PreparedEntry {
-    key: CacheKey,
-    /// The caller's bytes until the table detaches them to store them.
-    value: Bytes,
-    detached: bool,
-    payload_bytes: usize,
-    /// A warm from a published put, which the placement policy can skip.
-    post_publish: bool,
-}
-
-/// Prepared entries are transient stack-owned values; boxing this enum would
-/// add a per-candidate allocation before its detached payload is retained.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum InsertPreparation {
-    Prepared(PreparedEntry),
-    Disabled,
-    Oversize,
-}
-
 /// A preparation bound to its shard. Insertion decides admission under that
 /// shard's lock, whose table holds the key's history.
 #[doc(hidden)]
@@ -262,646 +174,18 @@ impl ShardedPreparation {
     }
 }
 
-/// Bounded counters indexed by the stable one-byte native keyspace id.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PerKeyspaceReadCacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub inserts: u64,
-    pub evictions: u64,
-}
-
-pub const KEYSPACE_COUNTER_COUNT: usize = u8::MAX as usize + 1;
-
-/// Counters are cumulative for this open authority. Byte figures describe
-/// fixed arrays, detached byte-owner metadata and live Entry charges under the
-/// module's allocator model. Other allocator rounding and application-held
-/// clones are excluded. `metadata_bytes` counts only the fixed arrays.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ReadCacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub inserts: u64,
-    pub evictions: u64,
-    pub rejected_oversize: u64,
-    pub bypass_disabled: u64,
-    pub bypass_admission: u64,
-    pub bypass_eviction_limit: u64,
-    /// Charged detached payload bytes admitted/served, including owner metadata;
-    /// not current caller ownership.
-    pub admitted_bytes: u64,
-    pub served_bytes: u64,
-    pub retained_bytes: usize,
-    pub metadata_bytes: usize,
-    /// Fixed instrumentation arrays (one 8 KiB array per shard); outside
-    /// retained-cache accounting.
-    pub per_keyspace_counters_bytes: usize,
-    pub entries: usize,
-    pub budget_bytes: usize,
-}
-
-impl ReadCacheStats {
-    fn accumulate(&mut self, other: &Self) {
-        self.hits += other.hits;
-        self.misses += other.misses;
-        self.inserts += other.inserts;
-        self.evictions += other.evictions;
-        self.rejected_oversize += other.rejected_oversize;
-        self.bypass_disabled += other.bypass_disabled;
-        self.bypass_admission += other.bypass_admission;
-        self.bypass_eviction_limit += other.bypass_eviction_limit;
-        self.admitted_bytes += other.admitted_bytes;
-        self.served_bytes += other.served_bytes;
-        self.retained_bytes += other.retained_bytes;
-        self.metadata_bytes += other.metadata_bytes;
-        self.per_keyspace_counters_bytes += other.per_keyspace_counters_bytes;
-        self.entries += other.entries;
-    }
-}
-
-#[derive(Default)]
-struct KeyspaceCounters {
-    hits: AtomicU64,
-    misses: AtomicU64,
-    inserts: AtomicU64,
-    evictions: AtomicU64,
-}
-
-/// Counters of one shard, outside the table mutex and in their own cache line.
-///
-/// Every update is `Relaxed`: the values are independent statistics and
-/// publish no other data. Writers are the table's mutex holder, or, for a
-/// disabled cache, any thread.
-#[repr(align(64))]
-struct ShardCounters {
-    hits: AtomicU64,
-    misses: AtomicU64,
-    inserts: AtomicU64,
-    evictions: AtomicU64,
-    rejected_oversize: AtomicU64,
-    bypass_disabled: AtomicU64,
-    bypass_admission: AtomicU64,
-    bypass_eviction_limit: AtomicU64,
-    admitted_bytes: AtomicU64,
-    served_bytes: AtomicU64,
-    resident_bytes: AtomicUsize,
-    entries: AtomicUsize,
-    per_keyspace: Box<[KeyspaceCounters]>,
-}
-
-fn bump(counter: &AtomicU64) {
-    counter.fetch_add(1, Ordering::Relaxed);
-}
-
-fn load(counter: &AtomicU64) -> u64 {
-    counter.load(Ordering::Relaxed)
-}
-
-impl ShardCounters {
-    fn new() -> Self {
-        Self {
-            hits: AtomicU64::default(),
-            misses: AtomicU64::default(),
-            inserts: AtomicU64::default(),
-            evictions: AtomicU64::default(),
-            rejected_oversize: AtomicU64::default(),
-            bypass_disabled: AtomicU64::default(),
-            bypass_admission: AtomicU64::default(),
-            bypass_eviction_limit: AtomicU64::default(),
-            admitted_bytes: AtomicU64::default(),
-            served_bytes: AtomicU64::default(),
-            resident_bytes: AtomicUsize::default(),
-            entries: AtomicUsize::default(),
-            per_keyspace: (0..KEYSPACE_COUNTER_COUNT)
-                .map(|_| KeyspaceCounters::default())
-                .collect(),
-        }
-    }
-
-    fn keyspace(&self, keyspace: u8) -> &KeyspaceCounters {
-        &self.per_keyspace[usize::from(keyspace)]
-    }
-
-    fn record_hit(&self, keyspace: u8, payload_bytes: usize) {
-        bump(&self.hits);
-        self.served_bytes
-            .fetch_add(payload_bytes as u64, Ordering::Relaxed);
-        bump(&self.keyspace(keyspace).hits);
-    }
-
-    fn record_miss(&self, keyspace: u8) {
-        bump(&self.misses);
-        bump(&self.keyspace(keyspace).misses);
-    }
-
-    /// Counts an insertion that never reaches a table. Needs no lock.
-    fn record_rejection(&self, preparation: &InsertPreparation) {
-        match preparation {
-            InsertPreparation::Prepared(_) => {}
-            InsertPreparation::Disabled => bump(&self.bypass_disabled),
-            InsertPreparation::Oversize => bump(&self.rejected_oversize),
-        }
-    }
-
-    fn snapshot(&self, budget_bytes: usize, metadata_bytes: usize) -> ReadCacheStats {
-        ReadCacheStats {
-            hits: load(&self.hits),
-            misses: load(&self.misses),
-            inserts: load(&self.inserts),
-            evictions: load(&self.evictions),
-            rejected_oversize: load(&self.rejected_oversize),
-            bypass_disabled: load(&self.bypass_disabled),
-            bypass_admission: load(&self.bypass_admission),
-            bypass_eviction_limit: load(&self.bypass_eviction_limit),
-            admitted_bytes: load(&self.admitted_bytes),
-            served_bytes: load(&self.served_bytes),
-            retained_bytes: metadata_bytes + self.resident_bytes.load(Ordering::Relaxed),
-            metadata_bytes,
-            per_keyspace_counters_bytes: self.per_keyspace.len() * size_of::<KeyspaceCounters>(),
-            entries: self.entries.load(Ordering::Relaxed),
-            budget_bytes,
-        }
-    }
-
-    fn add_per_keyspace(&self, total: &mut [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT]) {
-        for (sum, keyspace) in total.iter_mut().zip(self.per_keyspace.iter()) {
-            sum.hits += load(&keyspace.hits);
-            sum.misses += load(&keyspace.misses);
-            sum.inserts += load(&keyspace.inserts);
-            sum.evictions += load(&keyspace.evictions);
-        }
-    }
-}
-
-/// One shard's CLOCK table. Mutated only under its shard mutex; its counters
-/// live in a shared block that is readable without that mutex.
-struct CacheTable {
-    slots: Box<[Option<Box<Entry>>]>,
-    tags: Box<[u64]>,
-    history: Box<[AccessHistory]>,
-    history_clock: usize,
-    hash: RandomState,
-    clock: usize,
-    policy: ReadCachePolicy,
-    budget_bytes: usize,
-    metadata_bytes: usize,
-    // Reserve a quarter of resident bytes from unrelated keyspaces; protected
-    // entries may use the rest of the shared budget when it is available.
-    protected_reserve_bytes: usize,
-    protected_retained_bytes: usize,
-    regular_retained_bytes: usize,
-    counters: Arc<ShardCounters>,
-}
-
-impl CacheTable {
-    fn slot_count(budget_bytes: usize) -> usize {
-        (budget_bytes / (FIXED_SLOT_BYTES + MIN_ENTRY_CHARGE) / WAYS) * WAYS
-    }
-
-    fn metadata_bytes(budget_bytes: usize) -> usize {
-        Self::slot_count(budget_bytes) * FIXED_SLOT_BYTES
-    }
-
-    #[cfg(test)]
-    fn new(budget_bytes: usize) -> Self {
-        Self::new_with_policy(budget_bytes, ReadCachePolicy::default())
-    }
-
-    #[cfg(test)]
-    fn new_with_policy(budget_bytes: usize, policy: ReadCachePolicy) -> Self {
-        Self::with_counters(budget_bytes, policy, Arc::new(ShardCounters::new()))
-    }
-
-    fn with_counters(
-        budget_bytes: usize,
-        policy: ReadCachePolicy,
-        counters: Arc<ShardCounters>,
-    ) -> Self {
-        let slot_count = Self::slot_count(budget_bytes);
-        let slots: Box<[_]> = (0..slot_count).map(|_| None).collect();
-        let tags = vec![0; slot_count].into_boxed_slice();
-        let history = vec![AccessHistory::default(); slot_count].into_boxed_slice();
-        let metadata_bytes = Self::metadata_bytes(budget_bytes);
-        let payload_budget = budget_bytes.saturating_sub(metadata_bytes);
-        Self {
-            slots,
-            tags,
-            history,
-            history_clock: 0,
-            hash: RandomState::new(),
-            clock: 0,
-            policy,
-            budget_bytes,
-            metadata_bytes,
-            protected_reserve_bytes: if policy.protected_keyspace.is_some() {
-                payload_budget / 4
-            } else {
-                0
-            },
-            protected_retained_bytes: 0,
-            regular_retained_bytes: 0,
-            counters,
-        }
-    }
-
-    #[cfg(test)]
-    fn stats(&self) -> ReadCacheStats {
-        self.counters
-            .snapshot(self.budget_bytes, self.metadata_bytes)
-    }
-
-    #[cfg(test)]
-    fn per_keyspace_stats(&self) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
-        let mut total = [PerKeyspaceReadCacheStats::default(); KEYSPACE_COUNTER_COUNT];
-        self.counters.add_per_keyspace(&mut total);
-        total
-    }
-
-    fn set_start(&self, fingerprint: u64) -> usize {
-        (fingerprint as usize % (self.slots.len() / WAYS)) * WAYS
-    }
-
-    // Seed identity placement with RandomState, then fold every identity field
-    // into the tag. This is not an identity check: full equality remains
-    // mandatory, even when folded tags collide.
-    fn fingerprint(&self, key: &CacheKey) -> u64 {
-        self.hash.hash_one(key.identity)
-            ^ key.identity.batch.epoch.rotate_left(3)
-            ^ key.identity.batch.sequence.rotate_left(7)
-            ^ u64::from(key.identity.operation_index).rotate_left(11)
-            ^ u64::from(key.keyspace).rotate_left(17)
-    }
-
-    fn observe(&mut self, fingerprint: u64) -> u8 {
-        let slot = fingerprint as usize % self.history.len();
-        let history = &mut self.history[slot];
-        if history.observations != 0 && history.fingerprint == fingerprint {
-            history.observations = history.observations.saturating_add(1).min(3);
-        } else {
-            *history = AccessHistory {
-                fingerprint,
-                observations: 1,
-            };
-        }
-        history.observations
-    }
-
-    /// Return the value bytes of `key`, or `None` when absent.
-    ///
-    /// The index already holds the user key, so a resident identity is a hit
-    /// without comparing keys; the value is the only payload retained.
-    fn get(&mut self, key: &CacheKey) -> Option<Bytes> {
-        let found = if !self.slots.is_empty() {
-            let fingerprint = self.fingerprint(key);
-            let start = self.set_start(fingerprint);
-            let found = self.slots[start..start + WAYS]
-                .iter_mut()
-                .zip(&self.tags[start..start + WAYS])
-                .filter(|(_, tag)| **tag == fingerprint)
-                .filter_map(|(slot, _)| slot.as_mut())
-                .find(|entry| entry.key == *key)
-                .map(|entry| {
-                    entry.benefit = entry.benefit.saturating_add(1).min(3);
-                    (entry.value.clone(), entry.payload_bytes())
-                });
-            // Only a miss feeds admission history, matching the scalar path the
-            // RejectFirst policy was calibrated on.
-            if found.is_none() {
-                self.observe(fingerprint);
-            }
-            found
-        } else {
-            None
-        };
-        if let Some((value, payload_bytes)) = found {
-            self.counters.record_hit(key.keyspace, payload_bytes);
-            Some(value)
-        } else {
-            self.counters.record_miss(key.keyspace);
-            None
-        }
-    }
-
-    fn preflight(&mut self, key: &CacheKey, payload_bytes: usize) -> Option<u64> {
-        let protected = self.policy.protected_keyspace == Some(key.keyspace);
-        let reserve = if protected {
-            0
-        } else {
-            self.protected_reserve_bytes
-        };
-        let limit = self
-            .budget_bytes
-            .saturating_sub(self.metadata_bytes)
-            .saturating_sub(reserve);
-        if payload_bytes + ENTRY_BYTES > limit {
-            return None;
-        }
-        let fingerprint = self.fingerprint(key);
-        let history = &self.history[fingerprint as usize % self.history.len()];
-        if history.observations != 0 && history.fingerprint == fingerprint {
-            return Some(fingerprint);
-        }
-        let start = self.set_start(fingerprint);
-        if self.slots[start..start + WAYS].iter().any(|slot| {
-            slot.as_ref().is_none_or(|entry| {
-                entry.key == *key || (entry.benefit == 0 && self.can_evict_entry(entry, protected))
-            })
-        }) {
-            return Some(fingerprint);
-        }
-        self.observe(fingerprint);
-        None
-    }
-
-    fn can_evict_entry(&self, entry: &Entry, protected_candidate: bool) -> bool {
-        !entry.protected
-            || protected_candidate
-            || self.protected_retained_bytes.saturating_sub(entry.charge())
-                >= self.protected_reserve_bytes
-    }
-
-    fn configure_policy(&mut self, policy: ReadCachePolicy) {
-        debug_assert_eq!(self.counters.entries.load(Ordering::Relaxed), 0);
-        self.policy = policy;
-        let payload_budget = self.budget_bytes.saturating_sub(self.metadata_bytes);
-        self.protected_reserve_bytes = if policy.protected_keyspace.is_some() {
-            payload_budget / 4
-        } else {
-            0
-        };
-    }
-
-    /// The lock-free size checks against `budget_bytes`, this shard's budget.
-    fn prepare_with(budget_bytes: usize, key: CacheKey, value: &Bytes) -> InsertPreparation {
-        let metadata_bytes = Self::metadata_bytes(budget_bytes);
-        if metadata_bytes == 0 {
-            return InsertPreparation::Disabled;
-        }
-        let Some(payload_bytes) = value
-            .len()
-            .checked_add(BYTE_OWNER_BYTES * usize::from(!value.is_empty()))
-        else {
-            return InsertPreparation::Oversize;
-        };
-        if payload_bytes
-            .checked_add(ENTRY_BYTES)
-            .is_none_or(|charge| charge > budget_bytes.saturating_sub(metadata_bytes))
-        {
-            return InsertPreparation::Oversize;
-        }
-        InsertPreparation::Prepared(PreparedEntry {
-            key,
-            value: value.clone(),
-            detached: false,
-            payload_bytes,
-            post_publish: false,
-        })
-    }
-
-    /// The admission decision: `None` refuses the entry, otherwise its
-    /// placement fingerprint.
-    fn admit(&mut self, entry: &PreparedEntry) -> Option<u64> {
-        if entry.post_publish && self.policy.skips_post_publish_warming(entry.key.keyspace) {
-            return None;
-        }
-        self.preflight(&entry.key, entry.payload_bytes)
-    }
-
-    /// Admit and place one prepared entry in one hold of the table.
-    fn insert(&mut self, entry: PreparedEntry) -> bool {
-        let Some(fingerprint) = self.admit(&entry) else {
-            bump(&self.counters.bypass_admission);
-            return false;
-        };
-        self.insert_entry(entry, fingerprint)
-    }
-
-    #[cfg(test)]
-    fn insert_verified(&mut self, key: CacheKey, value: &Bytes) -> bool {
-        let prepared = Self::prepare_with(self.budget_bytes, key, value);
-        self.insert_prepared(prepared)
-    }
-
-    #[cfg(test)]
-    fn insert_prepared(&mut self, prepared: InsertPreparation) -> bool {
-        match prepared {
-            InsertPreparation::Prepared(entry) => self.insert(entry),
-            rejected => {
-                self.counters.record_rejection(&rejected);
-                false
-            }
-        }
-    }
-
-    /// Admit one prepared entry, rechecking the current table state.
-    #[allow(
-        clippy::expect_used,
-        reason = "the candidate set only contains occupied slots"
-    )]
-    fn insert_entry(&mut self, prepared: PreparedEntry, fingerprint: u64) -> bool {
-        let PreparedEntry {
-            key,
-            value,
-            detached,
-            payload_bytes,
-            post_publish: _,
-        } = prepared;
-        let keyspace_id = usize::from(key.keyspace);
-        let protected = self.policy.protected_keyspace == Some(key.keyspace);
-        let start = self.set_start(fingerprint);
-        if self.slots[start..start + WAYS]
-            .iter()
-            .flatten()
-            .any(|entry| entry.key == key)
-        {
-            return true;
-        }
-        let seen = self.observe(fingerprint);
-        // Age the finite history incrementally; no key/ghost map grows with churn.
-        self.history_clock = (self.history_clock + 1) % self.history.len();
-        self.history[self.history_clock].observations = self.history[self.history_clock]
-            .observations
-            .saturating_sub(1);
-        let slot = if let Some(slot) = (start..start + WAYS).find(|&i| self.slots[i].is_none()) {
-            slot
-        } else {
-            let replaceable = (start..start + WAYS).filter(|&i| {
-                self.slots[i]
-                    .as_ref()
-                    .is_some_and(|entry| self.can_evict_entry(entry, protected))
-            });
-            let slot = replaceable.min_by_key(|&i| {
-                let entry = self.slots[i].as_ref().expect("occupied slot");
-                (u8::from(entry.protected), entry.benefit)
-            });
-            let Some(slot) = slot else {
-                bump(&self.counters.bypass_admission);
-                return false;
-            };
-            if seen < 2 && self.slots[slot].as_ref().expect("occupied slot").benefit != 0 {
-                bump(&self.counters.bypass_admission);
-                return false;
-            }
-            slot
-        };
-        let replacing_regular_bytes = self.slots[slot]
-            .as_ref()
-            .filter(|entry| !entry.protected)
-            .map_or(0, |entry| entry.charge());
-        for _ in 0..MAX_EVICTION_STEPS {
-            if self.can_fit_replacing(payload_bytes, protected, slot) {
-                break;
-            }
-            let index = self.clock;
-            self.clock = (self.clock + 1) % self.slots.len();
-            if index != slot
-                && self.slots[index].as_ref().is_some_and(|entry| {
-                    self.can_evict_entry(entry, protected)
-                        && (!protected
-                            || !entry.protected
-                            || self.regular_retained_bytes <= replacing_regular_bytes)
-                })
-            {
-                if self.slots[index]
-                    .as_ref()
-                    .is_some_and(|entry| entry.benefit != 0)
-                {
-                    if seen >= 2
-                        && let Some(entry) = self.slots[index].as_mut()
-                    {
-                        entry.benefit -= 1;
-                    }
-                } else {
-                    self.evict(index);
-                }
-            }
-        }
-        if !self.can_fit_replacing(payload_bytes, protected, slot) {
-            bump(&self.counters.bypass_eviction_limit);
-            return false;
-        }
-        let allocation = self.remove_entry(slot);
-        let entry = Entry {
-            key,
-            value: if detached { value } else { detach(&value) },
-            benefit: u8::from(seen >= 2),
-            protected,
-        };
-        self.slots[slot] = Some(if let Some(mut allocation) = allocation {
-            *allocation = entry;
-            allocation
-        } else {
-            // Only a vacant slot needs a new allocation. Replacement reuses it.
-            Box::new(entry)
-        });
-        self.tags[slot] = fingerprint;
-        let charge = payload_bytes + ENTRY_BYTES;
-        self.counters
-            .resident_bytes
-            .fetch_add(charge, Ordering::Relaxed);
-        if protected {
-            self.protected_retained_bytes += charge;
-        } else {
-            self.regular_retained_bytes += charge;
-        }
-        self.counters.entries.fetch_add(1, Ordering::Relaxed);
-        bump(&self.counters.inserts);
-        self.counters
-            .admitted_bytes
-            .fetch_add(payload_bytes as u64, Ordering::Relaxed);
-        bump(&self.counters.keyspace(keyspace_id as u8).inserts);
-        true
-    }
-
-    fn can_fit_replacing(&self, payload_bytes: usize, protected: bool, slot: usize) -> bool {
-        let charge = payload_bytes + ENTRY_BYTES;
-        let replaced = self.slots[slot].as_ref();
-        let released_protected_bytes = replaced
-            .filter(|entry| entry.protected)
-            .map_or(0, |entry| entry.charge());
-        let released_regular_bytes = replaced
-            .filter(|entry| !entry.protected)
-            .map_or(0, |entry| entry.charge());
-        let payload_budget = self.budget_bytes.saturating_sub(self.metadata_bytes);
-        let protected_after_replace = self
-            .protected_retained_bytes
-            .saturating_sub(released_protected_bytes);
-        if charge
-            > payload_budget.saturating_sub(
-                protected_after_replace.saturating_add(
-                    self.regular_retained_bytes
-                        .saturating_sub(released_regular_bytes),
-                ),
-            )
-        {
-            return false;
-        }
-        if !protected
-            && released_protected_bytes != 0
-            && protected_after_replace < self.protected_reserve_bytes
-        {
-            return false;
-        }
-        protected
-            || charge
-                <= payload_budget
-                    .saturating_sub(self.protected_reserve_bytes)
-                    .saturating_sub(
-                        self.regular_retained_bytes
-                            .saturating_sub(released_regular_bytes),
-                    )
-    }
-
-    fn evict(&mut self, slot: usize) {
-        drop(self.remove_entry(slot));
-    }
-
-    fn remove_entry(&mut self, slot: usize) -> Option<Box<Entry>> {
-        let entry = self.slots[slot].take()?;
-        self.tags[slot] = 0;
-        let charge = entry.charge();
-        self.counters
-            .resident_bytes
-            .fetch_sub(charge, Ordering::Relaxed);
-        if entry.protected {
-            self.protected_retained_bytes -= charge;
-        } else {
-            self.regular_retained_bytes -= charge;
-        }
-        self.counters.entries.fetch_sub(1, Ordering::Relaxed);
-        bump(&self.counters.evictions);
-        bump(&self.counters.keyspace(entry.key.keyspace).evictions);
-        Some(entry)
-    }
-
-    #[cfg(test)]
-    fn set_start_for_key(&self, key: &CacheKey) -> usize {
-        self.set_start(self.fingerprint(key))
-    }
-}
-
-fn detach(bytes: &Bytes) -> Bytes {
-    if bytes.is_empty() {
-        Bytes::new()
-    } else {
-        Bytes::from(bytes.as_ref().to_vec().into_boxed_slice())
-    }
-}
-
 /// One shard, a cache line apart from its neighbours.
 #[repr(align(64))]
 struct CacheShard {
     table: Mutex<CacheTable>,
     counters: Arc<ShardCounters>,
     /// Table locks taken through [`Self::lock`].
-    #[cfg(test)]
-    locks: std::sync::atomic::AtomicUsize,
+    locks: LockCount,
 }
 
 impl CacheShard {
     fn lock(&self) -> MutexGuard<'_, CacheTable> {
-        #[cfg(test)]
-        self.locks.fetch_add(1, Ordering::Relaxed);
+        self.locks.count();
         self.table.lock()
     }
 }
@@ -940,13 +224,6 @@ impl ReadCache {
         Self::build(budget_bytes, policy, Self::shard_count_for(budget_bytes))
     }
 
-    /// `shards` must be a nonzero power of two; callers pass constants.
-    #[cfg(test)]
-    fn new_with_shards(budget_bytes: usize, policy: ReadCachePolicy, shards: usize) -> Self {
-        assert!(shards.is_power_of_two(), "shard count is a power of two");
-        Self::build(budget_bytes, policy, shards)
-    }
-
     fn build(budget_bytes: usize, policy: ReadCachePolicy, shards: usize) -> Self {
         let shard_budget_bytes = budget_bytes / shards;
         let shard_metadata_bytes = CacheTable::metadata_bytes(shard_budget_bytes);
@@ -960,8 +237,7 @@ impl ReadCache {
                         Arc::clone(&counters),
                     )),
                     counters,
-                    #[cfg(test)]
-                    locks: std::sync::atomic::AtomicUsize::new(0),
+                    locks: Default::default(),
                 }
             })
             .collect();
@@ -973,12 +249,6 @@ impl ReadCache {
             budget_bytes,
             enabled: shard_metadata_bytes != 0,
         }
-    }
-
-    /// False when the budget holds no table slot. A disabled cache takes no lock.
-    #[cfg(test)]
-    pub(super) fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// Stable routing: logical identity. Independent of the per-table
@@ -1116,11 +386,6 @@ impl ReadCache {
         }
     }
 
-    #[cfg(test)]
-    fn insert_verified(&self, key: CacheKey, value: &Bytes) -> bool {
-        self.insert_prepared(self.prepare(key.identity, key.keyspace, value))
-    }
-
     /// Sum of every shard's counters. Lock-free; a concurrent update may be
     /// counted by some shards and not yet by others.
     pub(super) fn stats(&self) -> ReadCacheStats {
@@ -1182,6 +447,15 @@ impl ReadCache {
         }
     }
 }
+
+#[cfg_attr(not(test), path = "read_cache/hooks.rs")]
+#[cfg_attr(test, path = "read_cache/test_hooks.rs")]
+mod hooks;
+mod stats;
+mod table;
+pub use stats::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
+use stats::{ShardCounters, bump};
+use table::{AccessHistory, CacheKey, CacheTable, Entry, InsertPreparation, detach};
 
 #[cfg(test)]
 #[path = "read_cache/test_access.rs"]

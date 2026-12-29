@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::mpsc;
 
+pub(in super::super) mod fail_start;
+
 /// The hand-off of a blocked answer: the actor sends the generation it read
 /// after its own notification, and a later notification ends the reader's wait,
 /// whether it comes before or after the reader starts to wait.
