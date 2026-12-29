@@ -2,11 +2,6 @@
 
 use super::*;
 
-/// Bounded milliseconds of a duration for a diagnostic line.
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// One request's control diagnostic, captured at dequeue under the queue lock
 /// and reported once at completion. The blocker names the control that gated
 /// the FIFO at the last park before this request was dequeued: a request

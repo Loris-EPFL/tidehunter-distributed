@@ -140,6 +140,11 @@ fn elapsed_ns(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
+/// Bounded milliseconds of a duration for a diagnostic line.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Wall clock in epoch milliseconds for diagnostic log lines. Zero if the
 /// host clock predates the Unix epoch, which cannot happen on a running host.
 pub(crate) fn wall_clock_ms() -> u64 {
