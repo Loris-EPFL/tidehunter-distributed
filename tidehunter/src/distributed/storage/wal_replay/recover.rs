@@ -228,7 +228,7 @@ impl PartitionLog {
                 Err(_) => None,
             };
             // Packed extent tail: zeros pad the last page and the tail marker
-            // or the fragment end proves the padding (design §15.4).
+            // or the fragment end proves the padding.
             // `packed_tail_crossing` refuses a torn page, an unproven tail and
             // any fragment-end crossing above the durable end. A marker
             // crossing may pass the durable end up to the scanned bound: the

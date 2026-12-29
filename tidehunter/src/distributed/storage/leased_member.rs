@@ -3,24 +3,17 @@
 //! A hybrid index position names the member frame itself, so these paths need no
 //! reference directory or descriptor: they resolve an address to an owner-pinned
 //! file range, plan a whole-frame read, and classify a retired address as
-//! `NotFound`. They live in a child module of `storage` to hold `storage.rs`
-//! under its length ratchet; everything stays inherent on `PartitionLog` and the
-//! two items other modules name are re-exported from `storage`.
+//! `NotFound`.
 //!
-//! Trust scope. Before the hybrid, the owner served only members that the
-//! coordinator had registered as batch members: a read named a reference, and
-//! the owner resolved it through the reference directory and the batch
-//! descriptor, so it could not be asked for any other bytes. Now a live member
-//! resolve is keyed by address alone: the owner grants any in-WAL range the
-//! authenticated, epoch-fenced coordinator names. Partition, segment
-//! generation and in-file bounds are checked, and the request's
+//! Trust scope. A live member resolve is keyed by address alone: the owner
+//! grants any in-WAL range the authenticated, epoch-fenced coordinator names.
+//! Partition, segment generation and in-file bounds are checked, and the request's
 //! `authority_epoch` must be the owner's active epoch (a fenced coordinator is
 //! refused); the content of the bytes is not checked here. This is safe because
 //! the authenticated session is the coordinator's authority over its own
 //! partition's WAL (it already writes it), the epoch fence excludes a deposed
 //! coordinator, and the content check is the member CRC-32 carried by the index
-//! position, verified before decoding (`hybrid::read`). That CRC-for-digest
-//! exchange is the owner-accepted weakening of the hybrid design.
+//! position, verified before decoding (`hybrid::read`).
 
 use super::*;
 
@@ -166,4 +159,3 @@ impl PartitionLog {
         })
     }
 }
-

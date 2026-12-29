@@ -39,13 +39,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         request: [u8; 16],
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveWriteExtent,
-            super::tcp::LeaseProfile,
-        ),
-        StorageError,
-    > {
+    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
         self.lease_live_extent_impl(authority, None, false, Some(request))
     }
 
@@ -55,13 +49,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveWriteExtent,
-            super::tcp::LeaseProfile,
-        ),
-        StorageError,
-    > {
+    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
         self.lease_live_extent_impl(authority, Some(after), true, None)
     }
 
@@ -77,15 +65,8 @@ impl PartitionLog {
         after: Option<[u8; 16]>,
         allow_repeated: bool,
         request: Option<[u8; 16]>,
-    ) -> Option<
-        Result<
-            (
-                super::nvmeof::live_storage::LiveWriteExtent,
-                super::tcp::LeaseProfile,
-            ),
-            StorageError,
-        >,
-    > {
+    ) -> Option<Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError>>
+    {
         if let Some(after) = after {
             if !allow_repeated {
                 return None;
@@ -135,10 +116,7 @@ impl PartitionLog {
         state: &State,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Option<(
-        super::nvmeof::live_storage::LiveWriteExtent,
-        super::tcp::LeaseProfile,
-    )> {
+    ) -> Option<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile)> {
         let config = self.config();
         if authority.epoch != config.inventory.epoch
             || state.poison.is_some()
@@ -243,13 +221,7 @@ impl PartitionLog {
         after: Option<[u8; 16]>,
         allow_repeated: bool,
         request: Option<[u8; 16]>,
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveWriteExtent,
-            super::tcp::LeaseProfile,
-        ),
-        StorageError,
-    > {
+    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
         let state_timer = Stopwatch::start();
         let mut state = self.state.lock();
         if let Some(answer) =
@@ -323,14 +295,12 @@ impl PartitionLog {
             .as_ref()
             .map_or(0, |root| root.retired.file_count(config.wal_file_bytes));
         let held = file.saturating_sub(retired);
-        let cap = state
-            .hooks
-            .file_cap(super::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER);
+        let cap = state.hooks.file_cap(nvmeof::MAX_UNRETIRED_FILES_PER_OWNER);
         if held < cap {
             return Ok(());
         }
         Err(StorageError::CurrentFileCapExhausted(
-            super::nvmeof::CurrentFileCapExhausted {
+            nvmeof::CurrentFileCapExhausted {
                 database: config.inventory.database,
                 partition: config.partition,
                 current_files: held,
@@ -423,14 +393,8 @@ impl PartitionLog {
         range: std::ops::Range<u64>,
         prelease: bool,
         request: Option<[u8; 16]>,
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveWriteExtent,
-            super::tcp::LeaseProfile,
-        ),
-        StorageError,
-    > {
-        use super::nvmeof::live_storage::{LiveAdoption, LiveWalSegment, LiveWriteExtent};
+    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+        use nvmeof::live_storage::{LiveAdoption, LiveWalSegment, LiveWriteExtent};
         let config = self.config();
         let start = range.start;
         let end = range.end;
@@ -496,7 +460,7 @@ impl PartitionLog {
             allocation,
             buffer: Vec::new(),
             round: Arc::new(Mutex::new(AdoptionRound::default())),
-            lease: super::tcp::LeaseProfile {
+            lease: tcp::LeaseProfile {
                 reserve_ns,
                 publish_ns: 0,
             },
@@ -514,5 +478,4 @@ impl PartitionLog {
         state.poison = None;
         Ok((extent, profile))
     }
-
 }

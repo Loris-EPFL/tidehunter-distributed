@@ -118,7 +118,10 @@ fn split_relocation_replies_decode_their_fragment_linearly() {
     }
     assert_eq!(versions, (0..12).collect::<Vec<_>>());
     assert_eq!(replies, 12);
-    assert_eq!(log.hooks.replay_decodes.load(Ordering::Relaxed) - before, replies);
+    assert_eq!(
+        log.hooks.replay_decodes.load(Ordering::Relaxed) - before,
+        replies
+    );
 }
 
 /// A read that fails is not a damaged frame: the coordinator retries the first

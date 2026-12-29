@@ -49,7 +49,7 @@ impl PartitionLog {
     }
 
     /// The durability layer's frontier, once the node attached it.
-    pub fn frontier(&self) -> Option<&Arc<super::durability::frontier::Frontier>> {
+    pub fn frontier(&self) -> Option<&Arc<durability::frontier::Frontier>> {
         self.frontier.get()
     }
 
@@ -88,13 +88,13 @@ impl PartitionLog {
     /// the state lock, so attaching can neither miss nor duplicate a group.
     pub fn attach_frontier(
         &self,
-        config: &super::durability::DurabilityConfig,
-    ) -> Result<Arc<super::durability::frontier::Frontier>, StorageError> {
+        config: &durability::DurabilityConfig,
+    ) -> Result<Arc<durability::frontier::Frontier>, StorageError> {
         let state = self.state.lock();
         if let Some(existing) = self.frontier.get() {
             return Ok(existing.clone());
         }
-        let frontier = super::durability::frontier::Frontier::with_config(
+        let frontier = durability::frontier::Frontier::with_config(
             config.frontier_config(state.durable_end, self.config().fragment_bytes),
         )
         .map_err(|_| StorageError::Invalid("invalid durability frontier configuration"))?;
@@ -269,7 +269,6 @@ impl PartitionLog {
             frontier.fail(reason);
         }
     }
-
 }
 
 /// The end a barrier must make durable, or `None` when it already is. An
@@ -284,4 +283,3 @@ fn pending_appended(state: &State) -> Result<Option<u64>, StorageError> {
 pub(super) fn physical_end(state: &State) -> u64 {
     state.appended_end
 }
-

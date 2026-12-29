@@ -831,7 +831,9 @@ fn leased_crash_after_reference_publication_recovers_the_same_complete_prefix() 
     write(&extent, 0, &frame);
     // Release publishes the one-shot crash injection to the adopting thread;
     // its AcqRel swap consumes this flag once before frontier publication.
-    log.hooks.fail_after_live_publish.store(true, Ordering::Release);
+    log.hooks
+        .fail_after_live_publish
+        .store(true, Ordering::Release);
     assert!(matches!(
         log.adopt_live_extent(authority(&config), extent.token, frame.len() as u64, false),
         Err(StorageError::Unknown(_))

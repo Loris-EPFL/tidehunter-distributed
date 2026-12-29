@@ -11,8 +11,8 @@ impl PartitionLog {
         &self,
         token: [u8; 16],
         through: u64,
-        profile: &mut super::tcp::AdoptProfile,
-    ) -> Result<super::nvmeof::live_storage::LiveAdoption, StorageError> {
+        profile: &mut tcp::AdoptProfile,
+    ) -> Result<nvmeof::live_storage::LiveAdoption, StorageError> {
         let (file, start, end, bytes, mut buffer) = {
             let mut state = self.state.lock();
             if state.poison.is_some() {
@@ -108,7 +108,7 @@ impl PartitionLog {
         Ok(summary)
     }
 
-    /// The rest of the closed prefix's last page is zeros (design §15.4), or,
+    /// The rest of the closed prefix's last page is zeros, or,
     /// in the extent's last page, a skip marker right after the last frame and
     /// then zeros. Replay and recovery refuse anything else there, so the close
     /// refuses it before the file can be sealed.
@@ -142,8 +142,8 @@ impl PartitionLog {
     ) -> Result<(), StorageError> {
         // A packed prefix can end inside a page. The marker is a whole block,
         // so it starts at the next page boundary and the zero padding below it
-        // is part of the last page write (design §15.4). A block-aligned
-        // frontier keeps the earlier rule exactly.
+        // is part of the last page write. At a block-aligned frontier the marker
+        // starts right there.
         let marker = if through.is_multiple_of(4096) {
             through
         } else {
@@ -198,7 +198,7 @@ impl PartitionLog {
             // `durable_end` reaches `adopted`; a short persist is a defect, not
             // a seal state to recover from. The syncer is already retired: this
             // persist is the only barrier that makes the frames the seal just
-            // adopted durable (paper 3.1: the finalizing sync publishes them).
+            // adopted durable.
             let durable = self.state.lock().durable_end;
             debug_assert!(
                 durable >= adopted,
@@ -428,4 +428,3 @@ pub(super) fn all_zero(bytes: &[u8]) -> bool {
     }
     words.remainder().iter().all(|byte| *byte == 0)
 }
-

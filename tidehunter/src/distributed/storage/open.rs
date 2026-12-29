@@ -202,8 +202,8 @@ impl PartitionLog {
         }
         let shape = KeyShape::from_yaml(&registration.shape_yaml)
             .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
-        // WAL replay is the only history; a stream without its root used the
-        // removed per-batch on-disk history.
+        // WAL replay is the only history; a stream without its root is of an
+        // older, unsupported format.
         if !path.join(wal_replay::ROOT).exists() {
             return Err(StorageError::Invalid(
                 "unsupported legacy distributed mode on_disk: use archive/multi-design",
@@ -260,4 +260,3 @@ fn adopt_registration_shape(
     }
     Ok(())
 }
-

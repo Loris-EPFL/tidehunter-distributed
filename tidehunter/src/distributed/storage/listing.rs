@@ -27,7 +27,7 @@ impl PartitionLog {
     pub fn live_segment(
         &self,
         file_index: u64,
-    ) -> Result<super::nvmeof::live_storage::LiveWalSegment, StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWalSegment, StorageError> {
         let path = self.live_file_path(file_index);
         let metadata = fs::metadata(&path)?;
         self.live_segment_of(file_index, path, &metadata)
@@ -54,12 +54,12 @@ impl PartitionLog {
         file_index: u64,
         path: PathBuf,
         metadata: &fs::Metadata,
-    ) -> Result<super::nvmeof::live_storage::LiveWalSegment, StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWalSegment, StorageError> {
         let config = self.config();
         if metadata.len() != config.wal_file_bytes || !metadata.len().is_multiple_of(4096) {
             return Err(StorageError::Invalid("invalid live namespace geometry"));
         }
-        Ok(super::nvmeof::live_storage::LiveWalSegment {
+        Ok(nvmeof::live_storage::LiveWalSegment {
             database: config.inventory.database,
             partition: config.partition,
             epoch: config.inventory.epoch,
@@ -138,5 +138,4 @@ impl PartitionLog {
         }
         Ok(result)
     }
-
 }

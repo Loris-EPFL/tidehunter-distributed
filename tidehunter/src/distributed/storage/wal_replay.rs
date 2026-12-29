@@ -332,12 +332,12 @@ impl PartitionLog {
     ///
     /// The safety claim, stated once here and referred to elsewhere: the
     /// stored front is at or below the start offset of every batch that the
-    /// stored region's cut does not cover (I3/I4). A start at the largest group
+    /// stored region's cut does not cover. A start at the largest group
     /// boundary at or below the front therefore cannot skip an uncovered
     /// batch. The batches of the straddling group that precede the front are
     /// covered by the stored blobs, and replay drops them as below the cut.
-    /// Starting a whole fragment below the front, the coarse rule this
-    /// replaces, re-reads up to one fragment of such batches per stream.
+    /// Starting a whole fragment below the front would re-read up to one
+    /// fragment of such batches per stream.
     ///
     /// Two documented exceptions keep an open from failing when the front
     /// cannot name a group boundary: a front inside a retired interval resumes
@@ -497,8 +497,8 @@ impl PartitionLog {
             )
             .map_err(boundary_error)?;
             // A packed live extent pads the unused remainder of its last page
-            // with zeros and places the tail marker at the next page boundary
-            // (design §15.4), so a page scan reaches a zero header inside a
+            // with zeros and places the tail marker at the next page boundary,
+            // so a page scan reaches a zero header inside a
             // page. Cross that padding only on the proof `packed_tail_crossing`
             // states; zeros anywhere else are a page rewrite that never landed,
             // and the frames above them were never released.
@@ -577,12 +577,12 @@ impl PartitionLog {
     /// `cursor` holds an all-zero frame header inside a page, which
     /// [`crate::distributed::group::packed::packed_tail_skip`] maps to the next
     /// page boundary. A packed page write can tear at logical-block
-    /// granularity (design §16.1), so every byte of `[cursor, next)` must be
+    /// granularity, so every byte of `[cursor, next)` must be
     /// zero before the crossing; otherwise the old zero header and a later
     /// nonzero block of the same write would be skipped as padding.
     ///
-    /// The next page boundary must then be the tail the extent's close wrote
-    /// (design §15.4): the skip marker with zeros through the fragment end, or
+    /// The next page boundary must then be the tail the extent's close wrote:
+    /// the skip marker with zeros through the fragment end, or
     /// the fragment end itself when the padding is in the last page and no
     /// marker was written there. A fragment-end crossing must lie at or below
     /// `bound`, the caller's durable frontier or replay witness: a cut inside the
@@ -694,4 +694,3 @@ impl PartitionLog {
         Ok(())
     }
 }
-

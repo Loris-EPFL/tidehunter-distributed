@@ -32,7 +32,7 @@ pub const NATIVE_FRAGMENT_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const NATIVE_MAX_MAPS: usize = 16;
 pub(super) const RESEARCH_MAX_MAPS: usize = 3;
 
-/// Explicit limits for this experimental log, separate from native Db limits.
+/// Explicit limits of one owner log, separate from the limits of `Db`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PartitionConfig {
     pub inventory: StaticInventory,
@@ -112,4 +112,3 @@ impl PartitionConfig {
         }
     }
 }
-

@@ -70,13 +70,7 @@ impl PartitionLog {
         token: [u8; 16],
         through: u64,
         close: bool,
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveAdoption,
-            super::tcp::AdoptProfile,
-        ),
-        StorageError,
-    > {
+    ) -> Result<(nvmeof::live_storage::LiveAdoption, tcp::AdoptProfile), StorageError> {
         self.adopt_live_extent_impl(authority, token, through, close, None)
     }
 
@@ -118,16 +112,10 @@ impl PartitionLog {
         token: [u8; 16],
         through: u64,
         close: bool,
-        opportunistic: Option<super::nvmeof::live_storage::LiveAdoption>,
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveAdoption,
-            super::tcp::AdoptProfile,
-        ),
-        StorageError,
-    > {
+        opportunistic: Option<nvmeof::live_storage::LiveAdoption>,
+    ) -> Result<(nvmeof::live_storage::LiveAdoption, tcp::AdoptProfile), StorageError> {
         let started = Instant::now();
-        let mut profile = super::tcp::AdoptProfile::default();
+        let mut profile = tcp::AdoptProfile::default();
         let result = (|| {
             if authority.epoch != self.config().inventory.epoch {
                 return Err(StorageError::Fenced);
@@ -329,8 +317,8 @@ impl PartitionLog {
         token: [u8; 16],
         through: u64,
         close: bool,
-        opportunistic: Option<&super::nvmeof::live_storage::LiveAdoption>,
-    ) -> Result<Option<super::nvmeof::live_storage::LiveAdoption>, StorageError> {
+        opportunistic: Option<&nvmeof::live_storage::LiveAdoption>,
+    ) -> Result<Option<nvmeof::live_storage::LiveAdoption>, StorageError> {
         if state.poison.is_some() {
             return Err(StorageError::Poisoned);
         }
@@ -727,11 +715,11 @@ impl PartitionLog {
     fn publish_live_group(
         &self,
         state: &mut State,
-        adoption: &mut super::nvmeof::live_storage::LiveAdoption,
+        adoption: &mut nvmeof::live_storage::LiveAdoption,
         frame: &ValidatedLiveFrame,
         position: WalPosition,
     ) -> Result<(), StorageError> {
-        use super::nvmeof::live_storage::extend_live_receipt_digest;
+        use nvmeof::live_storage::extend_live_receipt_digest;
         let group_end = position.offset() + position.frame_len() as u64;
         let receipt_digest = extend_live_receipt_digest(adoption.receipt_digest, frame.crc);
         let receipt_count = adoption.receipt_count + frame.batches.len() as u64;
@@ -757,9 +745,8 @@ impl PartitionLog {
                 // external writers left below the extent end; the seal adopts
                 // the same way. Each transition persists the appended prefix
                 // itself, so the adopted frame is durable before that
-                // transition reports success (paper 3.1: the finalizing sync
-                // publishes the written bytes). Every other stopped frontier,
-                // and every other frontier error, still fails.
+                // transition reports success. Every other stopped frontier, and
+                // every other frontier error, still fails.
                 Err(FrontierError::Stopped) if state.lifecycle.owns_stopped_frontier() => {}
                 Err(_) => {
                     return Err(StorageError::Invalid(
@@ -779,5 +766,4 @@ impl PartitionLog {
         adoption.receipt_count = receipt_count;
         Ok(())
     }
-
 }

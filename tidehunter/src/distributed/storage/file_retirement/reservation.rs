@@ -312,5 +312,4 @@ impl PartitionLog {
         self.unlink_pending_retirements(&pending)?;
         Ok(RetirementOutcome::Completed)
     }
-
 }

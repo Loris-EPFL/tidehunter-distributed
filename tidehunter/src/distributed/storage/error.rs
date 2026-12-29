@@ -24,7 +24,7 @@ pub enum StorageError {
     LiveCloseInProgress,
     /// A current-generation file would exceed the per-owner cap. Returned
     /// before any WAL file is preallocated, witnessed, or exported.
-    CurrentFileCapExhausted(super::nvmeof::CurrentFileCapExhausted),
+    CurrentFileCapExhausted(nvmeof::CurrentFileCapExhausted),
     /// Effects may exist. Resolve the original identity after recovery.
     Unknown(WalError),
 }
@@ -56,4 +56,3 @@ impl std::fmt::Display for StorageError {
     }
 }
 impl std::error::Error for StorageError {}
-

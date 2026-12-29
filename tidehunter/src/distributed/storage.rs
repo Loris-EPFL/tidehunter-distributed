@@ -1,6 +1,6 @@
 //! Native WAL-backed partition authority with bounded resident pending metadata.
 //!
-//! WAL replay keeps a bounded retry window; legacy mode pages receipt history.
+//! WAL replay keeps a bounded retry window.
 //! Recovery permanently seals an old epoch and scans from its owner position.
 //! Whole-file retirement requires a durable recovery/reachability decision;
 //! no live values move and physical addresses are never reused.
@@ -12,11 +12,11 @@ use super::frame::{self, Kind, Stream};
 use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
 use super::{durability, nvmeof, tcp};
-pub use crate::wal::WalMemberReadPolicy;
 use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
+pub use crate::wal::WalMemberReadPolicy;
 use crate::wal::{Wal, WalError, WalWriter};
 use crate::{WalKind, WalLayout, WalPosition};
 use arc_swap::ArcSwap;
@@ -65,22 +65,22 @@ mod listing;
 mod metadata;
 pub use metadata::ScanStart;
 use metadata::{Registration, SEAL_FORMAT, SealedEnd, read_seal};
-use metadata::{highest_wal_end, wal_file_entry, wal_file_id};
 pub(crate) use metadata::{
     decode_metadata, encode_metadata, install_empty_trim_seal, install_metadata, read_metadata,
     read_metadata_payload, trim_sealed_end,
 };
+use metadata::{highest_wal_end, wal_file_entry, wal_file_id};
 mod open;
 mod partition;
 pub use partition::{NATIVE_FRAGMENT_BYTES, PartitionConfig, StaticInventory};
 mod persist;
 use persist::physical_end;
 mod receipt;
-pub use receipt::{AppendedBatch, DurableBatch};
 use receipt::validate_batch;
+pub use receipt::{AppendedBatch, DurableBatch};
 pub(crate) use receipt::{log_stream, member_position, receipt_for};
-mod record_lease;
 mod frame_limit;
+mod record_lease;
 pub(crate) use frame_limit::check_frame_capacity;
 mod wal_replay;
 use wal_replay::WalRoot;
@@ -93,9 +93,9 @@ use hooks::{BatchExtent, LogHooks, RoundHooks, StateHooks, Stopwatch};
 pub(crate) use test_access::events::{
     BusyCause, BusyEvent, CrashCut, LivePausePoint, LiveTestAdoption, LiveTestLeaseTiming,
 };
+mod durable_progress;
 #[cfg(test)]
 mod test_access;
-mod durable_progress;
 pub use durable_progress::LogDurableProgress;
 use durable_progress::ProgressTail;
 mod file_inventory_page;
@@ -114,9 +114,9 @@ mod file_seal;
 mod leased_member;
 mod lifecycle;
 pub(crate) use leased_member::RecordReadPlan;
+use lifecycle::Lifecycle;
 #[cfg(test)]
 pub(crate) use test_access::member_address_of_reference;
-use lifecycle::Lifecycle;
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
@@ -154,8 +154,8 @@ struct State {
     last_live_adoption: Option<super::nvmeof::live_storage::LiveAdoption>,
     live: bool,
     lifecycle: Lifecycle,
-    // Writer drops before the directory lock. The experimental feature strictly
-    // joins its native workers; shutdown can wait but cannot release a live path.
+    // Writer drops before the directory lock. It joins its native workers, so
+    // shutdown can wait but cannot release a live path.
     writer: Option<WalWriter>,
     // Shared immutable snapshot: lock holders clone the `Arc`, never the seal
     // set. Writers copy it outside `state` under `persistence`, then swap it.
@@ -288,7 +288,6 @@ impl PartitionLog {
         ) = self.wal.external_prewrite_stats();
         stats
     }
-
 }
 
 #[cfg(test)]

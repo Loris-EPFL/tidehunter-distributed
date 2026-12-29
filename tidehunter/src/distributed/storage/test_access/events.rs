@@ -121,4 +121,3 @@ impl BusyEvents {
         self.events.push_back(event);
     }
 }
-

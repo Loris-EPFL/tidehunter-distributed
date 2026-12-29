@@ -306,12 +306,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     );
     assert_ne!(next.token, current.token);
     assert_eq!(
-        log.state
-            .lock()
-            .hooks
-            .diagnostics
-            .lease
-            .persistence_wait_ns,
+        log.state.lock().hooks.diagnostics.lease.persistence_wait_ns,
         0
     );
     assert_eq!(before_resume, (0, end, stats));
@@ -510,12 +505,7 @@ fn first_live_file_is_prepared_before_any_grant() {
     assert_eq!(first.start, 0);
     assert_eq!(log.stats().namespace_syncs, syncs);
     assert_eq!(
-        log.state
-            .lock()
-            .hooks
-            .diagnostics
-            .lease
-            .persistence_wait_ns,
+        log.state.lock().hooks.diagnostics.lease.persistence_wait_ns,
         0
     );
 }

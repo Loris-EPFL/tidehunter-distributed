@@ -104,7 +104,7 @@ impl PartitionLog {
 
     /// The stream serves, is healthy, the allocator passed the file and no
     /// extent or reservation owns it. Coverage by the durable index is the
-    /// coordinator's control-region frontier (the retirement witness, I8), the
+    /// coordinator's control-region frontier (the retirement witness), the
     /// same term native `Wal::gc` uses. The seal itself needs no owner position
     /// proof beforehand: `seal_ready_files` syncs the immutable file and
     /// installs the seal together with `synced_end >= end`.

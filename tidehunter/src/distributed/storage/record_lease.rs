@@ -18,7 +18,7 @@ impl PartitionLog {
     pub(super) fn resolve_leased_member(
         self: &Arc<Self>,
         address: PhysicalValueAddress,
-    ) -> Result<Option<super::nvmeof::live_storage::LiveRecordLease>, StorageError> {
+    ) -> Result<Option<nvmeof::live_storage::LiveRecordLease>, StorageError> {
         let captured = {
             let state = self.state.lock();
             self.check_cold_read_state(&state, address)?;
@@ -66,8 +66,8 @@ impl PartitionLog {
         &self,
         plan: RecordReadPlan,
         global_offset: u64,
-    ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
-        use super::nvmeof::live_storage::LiveRecordLease;
+    ) -> Result<nvmeof::live_storage::LiveRecordLease, StorageError> {
+        use nvmeof::live_storage::LiveRecordLease;
         let config = self.config();
         let file_index = global_offset / config.wal_file_bytes;
         let metadata = plan.member.file.metadata()?;
@@ -140,5 +140,4 @@ impl PartitionLog {
         }
         Ok(admission)
     }
-
 }

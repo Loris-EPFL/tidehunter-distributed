@@ -1,5 +1,5 @@
-use super::live_append::{append_frame, live_fixture_extent, write_live_fixture};
 use super::close::all_zero;
+use super::live_append::{append_frame, live_fixture_extent, write_live_fixture};
 use super::test_access::pending_persistence;
 use super::*;
 use crate::distributed::codec::Mutation;
@@ -687,7 +687,9 @@ fn failed_new_file_namespace_sync_never_acknowledges_or_advances_proof() {
     };
     let before = log.stats();
     let durable_end = log.state.lock().durable_end;
-    log.hooks.fail_namespace_persist.store(true, Ordering::Release);
+    log.hooks
+        .fail_namespace_persist
+        .store(true, Ordering::Release);
     assert!(matches!(
         log.persist_many(&[all[0], pending]),
         Err(StorageError::Unknown(_))

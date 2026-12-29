@@ -202,4 +202,3 @@ pub(super) fn highest_wal_end(path: &Path, config: &PartitionConfig) -> Result<u
     }
     Ok(end)
 }
-

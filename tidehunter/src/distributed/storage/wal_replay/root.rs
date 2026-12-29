@@ -71,7 +71,10 @@ impl WalRoot {
             .max(self.retired.end())
     }
 
-    pub(in crate::distributed::storage) fn open(path: &Path, config: &PartitionConfig) -> Result<Self, StorageError> {
+    pub(in crate::distributed::storage) fn open(
+        path: &Path,
+        config: &PartitionConfig,
+    ) -> Result<Self, StorageError> {
         let file = File::open(path.join(ROOT))?;
         if file.metadata()?.len() > MAX_ROOT_BYTES {
             return Err(StorageError::Invalid("WAL root exceeds metadata limit"));
@@ -119,4 +122,3 @@ impl WalRoot {
         Ok(root)
     }
 }
-
