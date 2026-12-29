@@ -308,7 +308,7 @@ impl HybridRegionStore {
     ///
     /// The caller **MUST** call [`HybridControlRegion::prepare_for_open`]
     /// (native `verify_shape` plus the snapshot extension for newly declared
-    /// keyspaces) before trusting the snapshot; [`Self::open`] does it.
+    /// keyspaces) before trusting the snapshot; [`Self::loaded`] does it.
     pub(crate) fn read(path: &Path) -> Result<Option<HybridControlRegion>, LocalDbError> {
         // No size limit, as native: the file is one this engine stored.
         let bytes = match fs::read(path) {

@@ -3,7 +3,7 @@
 //! WAL replay keeps a bounded retry window.
 //! Recovery permanently seals an old epoch and scans from its owner position.
 //! Whole-file retirement requires a durable recovery/reachability decision;
-//! no live values move and physical addresses are never reused.
+//! relocation copies live values first, and physical addresses are never reused.
 
 use super::MAX_FRAME_BYTES;
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};

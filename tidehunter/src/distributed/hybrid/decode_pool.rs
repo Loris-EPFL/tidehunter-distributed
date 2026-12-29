@@ -59,20 +59,9 @@ mod hooks;
 /// A page decodes on the pool only at or above this payload.
 ///
 /// One pooled page costs two cross-thread wakeups, about 8-10 us on the
-/// coordinator. Inline decode costs about 100 ns per member plus about 35 ns
-/// per KiB of payload. Measured on a coordinator (4 pool workers,
-/// best of five, ns per page, inline / pooled):
-///
-/// ```text
-/// value  8 members        16 members       32 members       64 members
-/// 1 KiB  943 / 9290       1979 / 8366      4030 / 9534      8034 / 10764
-/// 8 KiB  2751 / 7066      5268 / 11113     11165 / 10788    20995 / 14222
-/// 64 KiB 17034 / 11126    33043 / 16050    65560 / 24986    131599 / 47152
-/// ```
-///
-/// The pool wins from about 512 KiB of payload and loses below it: one handoff
-/// dominates a page of small members (64 x 1 KiB is 1.3x slower pooled), and
-/// 32 x 8 KiB is a wash, while 64 x 8 KiB and 8 x 64 KiB pay.
+/// coordinator, while inline decode costs about 100 ns per member plus about
+/// 35 ns per KiB of payload. Measured there, the pool wins from about 512 KiB
+/// of payload and loses below it.
 const POOL_MIN_PAYLOAD_BYTES: usize = 512 * 1024;
 
 /// Fixed worker ceiling. Decode is a small CPU stage beside the transport, so a

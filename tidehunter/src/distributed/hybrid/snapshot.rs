@@ -401,11 +401,7 @@ pub(crate) fn rebuild_control_region(
     if !force_store && cut <= stored {
         if cut < stored {
             // A dirty cell whose own frontier is below the stored head lowered
-            // the cut (a reader latch no longer lowers a clean cell: pinned by
-            // `a_latch_below_the_stored_cut_does_not_lower_a_clean_cell`; the
-            // dirty case by
-            // `two_deferrals_under_a_dirty_cell_below_stored_are_counted`,
-            // both in `snapshot_tests`).
+            // the cut (a reader latch does not lower a clean cell).
             // The pass stores nothing, so the no-op is safe, but it must not
             // be silent: such a cell holds every later snapshot back the same
             // way until it is flushed. The table counts each deferral

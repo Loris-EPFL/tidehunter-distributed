@@ -1,6 +1,3 @@
-// Copyright (c) Mysten Labs, Inc.
-// SPDX-License-Identifier: Apache-2.0
-
 //! The adapter that gives a native or a remote database one interface, as Sui's
 //! typed store uses it. Committed reads do not borrow the write-progress owner.
 //! Remote writes take no gate, and no flush stops them.
