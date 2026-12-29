@@ -11,6 +11,10 @@ required-features = ["experimental-distributed"]
 name = "storage_node"
 required-features = ["experimental-distributed"]
 
+[[test]]
+name = "kernel_nvme_tcp"
+required-features = ["experimental-distributed"]
+
 [dependencies]
 tidehunter-sync-core = { path = "../tidehunter-sync-core" }
 arc-swap = { version = "1.6.0", features = ["weak"] }
