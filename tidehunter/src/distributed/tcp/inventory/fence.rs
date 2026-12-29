@@ -277,8 +277,9 @@ impl NodeInventory {
 
     /// Stop every write to the files of `epoch` before its log is scanned:
     /// write-protect the files in use (`protect_live_targets`), then drain
-    /// every protected one, also one that a lease lapse protected. A write the
-    /// target admitted before the protection would otherwise land behind the
+    /// every protected one, also one that an earlier failed fence left
+    /// protected. A write the target admitted before the protection would
+    /// otherwise land behind the
     /// scan. Exports stay alive and readable. Same gate contract and failure
     /// state as `protect_live_targets`.
     fn fence_live_targets<H: InventoryAccess>(
@@ -314,9 +315,7 @@ impl NodeInventory {
     /// milliseconds, and no writer is left. Its extents are closed, so even a
     /// coordinator that was fenced without knowing it has no write for it; the
     /// files it could still write are protected and drained here. It gets no
-    /// new extent: after a fence its control requests fail the epoch check,
-    /// and after a lease lapse, in the same epoch, it stops itself, because
-    /// every resume step checks the lease again.
+    /// new extent: after a fence its control requests fail the epoch check.
     /// Exports stay alive and readable. The caller holds the lifecycle gate;
     /// the target's configfs and controller work runs with the inventory
     /// released. On error the bindings are left as they were and the owner is

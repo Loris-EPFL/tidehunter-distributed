@@ -220,7 +220,7 @@ fn a_writer_with_a_data_failure_writes_nothing_at_the_stop() {
 
 /// Without the right to write, a fail-stop writes nothing.
 #[test]
-fn a_lapsed_lease_writes_nothing_at_the_stop() {
+fn a_superseded_open_writes_nothing_at_the_stop() {
     let fixture = fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -230,7 +230,7 @@ fn a_lapsed_lease_writes_nothing_at_the_stop() {
     wait_for("the queued version is allocated", || {
         core.next_sequence() == 2
     });
-    stalled.leased_test_lapse_lease();
+    stalled.leased_test_supersede();
     core.begin_failure(&LocalDbError::new("test: failure"));
     core.finish_failure();
     assert!(queued.recv_timeout(WAIT).unwrap().is_err());

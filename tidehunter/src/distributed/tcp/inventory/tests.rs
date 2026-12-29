@@ -6,6 +6,19 @@ use crate::distributed::tcp::progress_wait::tests::live_fixture;
 use crate::distributed::tcp::tests::{config, metrics};
 
 impl NodeInventory {
+    /// Write-protect the files of `epoch` still in use and leave them
+    /// undrained, as a fence that failed at its drain does.
+    pub(in crate::distributed::tcp) fn protect_undrained<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+    ) -> Result<(), TcpError> {
+        if let Some(target) = live_target(inventory, slot)? {
+            Self::protect_live_targets(inventory, target, epoch)?;
+        }
+        Ok(())
+    }
+
     /// Fence an exclusively owned inventory. A live inventory needs its target
     /// registry: use `fence` with the lifecycle gate instead.
     pub(crate) fn fence_to(&mut self, epoch: u64) -> Result<NodeStatus, TcpError> {

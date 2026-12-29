@@ -237,8 +237,8 @@ impl super::Client {
         let mut retry: Option<crate::distributed::nvmeof::live_connect::ConnectRetryWatch> = None;
         let mut backoff = std::time::Duration::from_millis(1);
         loop {
-            // A close whose lease ended connects no more.
-            self.check_lease()?;
+            // A superseded open connects no more.
+            self.ensure_held()?;
             if Instant::now() >= deadline {
                 return Err(super::TcpError::with_kind(
                     std::io::ErrorKind::TimedOut,
@@ -343,17 +343,11 @@ impl super::Client {
             .close_deadline
             .map_or(deadline, |close| deadline.min(close));
         let incarnation = self.connected_status().incarnation;
-        // A refused connect sent nothing: retry it here, while the lease lets
-        // this writer act as the owner's client.
+        // A refused connect sent nothing: retry it here, while this open still
+        // holds the database.
         let acquired = crate::distributed::nvmeof::live_connect::retry_refused_connect(
             &target.nqn,
-            || match &self.lease_validity {
-                Some(validity) => validity
-                    .ensure_writable(self.expected.partition)
-                    .ok()
-                    .map(|()| retry_end.min(validity.admitted_until())),
-                None => Some(retry_end),
-            },
+            || self.ensure_held().ok().map(|()| retry_end),
             || {
                 pool.acquire_shared(
                     &target,
@@ -398,6 +392,9 @@ impl super::Client {
         if let Some(metrics) = &self.live_metrics {
             record_writer_route(metrics, config, leased, &opened, &lease);
         }
+        // A bind can take as long as its retries: an open that lost the
+        // database during it writes nothing.
+        self.ensure_held()?;
         self.live_writer = Some(self.queue_for(previous, target, namespace, Some(lease))?);
         if !reused {
             self.register_leased_worker_wake();

@@ -66,7 +66,7 @@ impl StorageNode {
             archive_stager: Mutex::new(Vec::new()),
             failed_archive_stage: Mutex::new(None),
             archive_stager_epoch: Arc::new(Mutex::new(None)),
-            coordinator_lease: Arc::new(coordinator_lease::CoordinatorLeaseCell::new()),
+            holder: Arc::new(holder::HolderCell::default()),
             flush_barrier_expired: AtomicU64::new(0),
             control_slow_requests: AtomicU64::new(0),
             control_queue_wait_max_ns: AtomicU64::new(0),

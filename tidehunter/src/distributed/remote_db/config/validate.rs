@@ -116,12 +116,6 @@ impl RemoteDatabaseConfig {
     /// inventories.
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
-        if !(1_000..=30_000).contains(&self.coordinator_lease_ms) {
-            return Err(LocalDbError::new(format!(
-                "coordinator_lease_ms {} outside 1000..=30000",
-                self.coordinator_lease_ms
-            )));
-        }
         let live = &self.live_nvme;
         live.validate().map_err(LocalDbError::new)?;
         self.validate_page_write_window()?;

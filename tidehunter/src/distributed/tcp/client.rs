@@ -64,10 +64,10 @@ pub struct Client {
         Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>>,
     pub(super) live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub(super) progress_wait: Option<progress_wait::ClientProgressWait>,
-    /// The coordinator's lease on this owner, when this client is a write
-    /// worker's client. Leased writes check it before every submission.
-    pub(super) lease_validity:
-        Option<Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>>,
+    /// The database's refusal flag, when this client is a write worker's
+    /// client: set once an owner answered that this open no longer holds its
+    /// generation. A resume and a queue connect read it.
+    pub(super) superseded: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Resume a leased write after a transient transport break. The
     /// database config decides; a client that is not a write worker leaves it
     /// false, so a read or control client never rebuilds itself in place.
@@ -150,7 +150,7 @@ impl Client {
         )
     }
 
-    /// The session of a lease renewer or a durable-cut poller. `setup_within`
+    /// The session of a holder check or a durable-cut poller. `setup_within`
     /// bounds the connect and the handshake apart from the session's request
     /// policy `timeout`, so that one unanswered connect cannot use up the
     /// caller's whole budget. The handshake is a `SessionProbe`: it never waits

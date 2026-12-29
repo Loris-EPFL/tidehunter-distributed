@@ -206,7 +206,6 @@ impl Fixture {
             cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
-            coordinator_lease_ms: 5_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
                 host_nqn: "nqn.2026-01.test:r1-relocation".into(),

@@ -501,18 +501,18 @@ fn tls_records_and_frame_header_can_arrive_one_byte_at_a_time() {
     faulty_peer(Fault::PartialValid);
 }
 
-/// A lease renewal never waits behind an exclusive control. The fence holds
-/// the owner's single exclusive slot through the existing `before_fence` pause;
-/// the renewal of the still-active epoch is answered while the fence is held.
+/// A holder check never waits behind an exclusive control. The fence holds the
+/// owner's single exclusive slot through the existing `before_fence` pause; the
+/// check of the still-held generation is answered while the fence is held.
 /// Every wait follows an observed signal.
 #[test]
-fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
+fn a_holder_check_is_answered_while_an_exclusive_control_holds_the_slot() {
     use std::sync::mpsc::sync_channel;
     let server = Running::new(Transport::TcpTrusted);
     // Both sessions connect before the fence holds the owner: a Status
     // handshake is a queued control too.
     let mut fencer = server.client();
-    let mut renewer = server.client();
+    let mut checker = server.client();
     fencer
         .fence_to(1, [9; 16], Vec::new())
         .expect("the first fence activates epoch 1");
@@ -527,23 +527,20 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
         entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
     );
-    let granted = renewer
-        .renew_coordinator_lease(1, [9; 16], 5_000)
-        .expect("a renewal is answered while the exclusive slot is held");
-    assert_eq!(granted, 5_000, "the owner granted the requested duration");
+    let held = checker
+        .check_holder(1, [9; 16], PROGRESS_CAP)
+        .expect("a check is answered while the exclusive slot is held");
+    assert!(held, "the fence in progress has not taken over yet");
     resume_tx.send(()).expect("the fence holder is live");
     fence
         .join()
         .expect("the fence thread panicked")
         .expect("the fence completes after release");
     assert!(
-        server
-            .node
-            .control_context
-            .coordinator_lease
-            .check_writable(2)
-            .is_ok(),
-        "the completed fence activates its epoch without a lapse"
+        !checker
+            .check_holder(1, [9; 16], PROGRESS_CAP)
+            .expect("a check after the fence"),
+        "the completed fence took the database over"
     );
 }
 

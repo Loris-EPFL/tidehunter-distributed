@@ -33,8 +33,8 @@ pub(in crate::distributed::tcp) struct ContextHooks {
     pub(in crate::distributed::tcp) before_open_live_exports: Once,
     /// The next `OpenLiveExports` fails.
     pub(in crate::distributed::tcp) fail_next_live_exports: AtomicBool,
-    /// The next coordinator lease renewal is refused.
-    pub(in crate::distributed::tcp) refuse_next_renewal: AtomicBool,
+    /// The next holder check is answered with a refusal.
+    pub(in crate::distributed::tcp) refuse_next_holder_check: AtomicBool,
     /// Parks an admitted `OpenLiveArchive` inside its handler.
     pub(in crate::distributed::tcp) before_open_live_archive: Once,
     /// Runs after an `OpenLiveArchive` handler completes.
@@ -114,11 +114,9 @@ impl ContextHooks {
         run_once(&self.before_publish_live_leases);
     }
 
-    pub(in crate::distributed::tcp) fn renewal_refusal(&self) -> Option<TcpError> {
+    pub(in crate::distributed::tcp) fn refuses_holder_check(&self) -> bool {
         // Relaxed: a test arms this before it starts the request.
-        self.refuse_next_renewal
-            .swap(false, Ordering::Relaxed)
-            .then(|| TcpError::new("injected lease refusal"))
+        self.refuse_next_holder_check.swap(false, Ordering::Relaxed)
     }
 }
 

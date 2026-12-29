@@ -23,7 +23,6 @@ mod file_maintenance;
 mod health;
 pub(super) use health::ActiveStream;
 pub(super) mod hooks;
-pub(super) mod lease;
 mod open;
 pub(super) use open::read_live_target_marker;
 mod ready_binding;

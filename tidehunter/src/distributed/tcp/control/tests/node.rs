@@ -118,12 +118,6 @@ impl StorageNode {
             .unwrap_or_default()
     }
 
-    /// (grants, lapsed) of this database's coordinator lease.
-    pub(crate) fn coordinator_lease_state_for_test(&self) -> (u64, bool) {
-        let lease = &self.control_context.coordinator_lease;
-        (lease.grants(), lease.is_lapsed())
-    }
-
     /// Parks every admitted live-extent control before its handler. The
     /// control worker is the owner path that reads the extent for adoption.
     pub(crate) fn set_adopt_pause_for_test(&self, pause: Option<AdoptPause>) {

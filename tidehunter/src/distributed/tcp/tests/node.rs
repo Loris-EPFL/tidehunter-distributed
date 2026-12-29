@@ -265,11 +265,11 @@ impl StorageNode {
             .store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn refuse_next_renewal_for_test(&self) {
+    pub(crate) fn refuse_next_holder_check_for_test(&self) {
         // Relaxed: armed before the request that reads it is sent.
         self.control_context
             .hooks
-            .refuse_next_renewal
+            .refuse_next_holder_check
             .store(true, Ordering::Relaxed);
     }
 

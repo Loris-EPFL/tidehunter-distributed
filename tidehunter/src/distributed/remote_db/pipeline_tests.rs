@@ -101,8 +101,6 @@ pub(super) fn coordinator_config(
         cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
-        // No scheduler-starvation lapses in fixtures; lapse tests set their own.
-        coordinator_lease_ms: 30_000,
         resume_transient_writes: true,
         live_nvme: live_config(),
         index: Default::default(),

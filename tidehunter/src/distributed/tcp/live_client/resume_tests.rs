@@ -10,6 +10,7 @@ use super::LeasedSubmit;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Linux's `EREMOTEIO`. `libc` has no such constant on every target, and the
@@ -378,12 +379,19 @@ fn a_fast_first_attempt_with_budget_left_retries_once() {
     assert_released_read_back(&fixture, &released);
 }
 
+/// Give `client` the database's refusal flag, as a write worker's client has.
+fn supersedable(client: &mut Client) -> Arc<AtomicBool> {
+    let superseded = Arc::new(AtomicBool::new(false));
+    client.set_superseded_flag(Arc::clone(&superseded));
+    superseded
+}
+
 /// When both attempts run and fail differently, the record names each cause
-/// instead of keeping only the last. The lapse lands after the first attempt's
-/// data step, so it fails at its declaration and the retry at its probe.
+/// instead of keeping only the last. The takeover lands after the first
+/// attempt's data step, so it fails at its declaration and the retry at its
+/// probe.
 #[test]
 fn a_second_attempt_error_is_joined_to_the_first() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
@@ -391,13 +399,12 @@ fn a_second_attempt_error_is_joined_to_the_first() {
     client
         .drain_leased_flights(&mut released)
         .expect("the frame completes");
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    client.set_lease_validity(Arc::clone(&validity));
-    client.leased_test_lapse_lease_after_step(4, validity);
+    let superseded = supersedable(&mut client);
+    client.leased_test_supersede_after_step(4, superseded);
     client.fail_connection_for_test();
     let error = client
         .progress_session()
-        .expect_err("the declaration must fail after the lapse");
+        .expect_err("the declaration must fail after the takeover");
     let text = error.to_string();
     assert!(
         text.starts_with("original break:")
@@ -406,7 +413,7 @@ fn a_second_attempt_error_is_joined_to_the_first() {
         "the record must name the break and both attempt causes: {text}"
     );
     assert!(
-        text.contains("coordinator lease lapsed on owner partition 2"),
+        text.contains("no longer holds the database on owner partition 2"),
         "the record must keep the retry's cause: {text}"
     );
     let counts = counters(&fixture);
@@ -420,7 +427,6 @@ fn a_second_attempt_error_is_joined_to_the_first() {
 /// first causal failure would name only the resume.
 #[test]
 fn a_failed_resume_after_a_transient_break_names_the_original_break() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
@@ -431,18 +437,17 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
     client
         .settle_leased_extent(&mut released)
         .expect("the owner adopts the first frame");
-    // The lease lapses once the episode finished its first step, so the
+    // The takeover lands once the episode finished its first step, so the
     // resume must fail at its probe step.
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    client.set_lease_validity(Arc::clone(&validity));
-    client.leased_test_lapse_lease_after_step(1, validity);
+    let superseded = supersedable(&mut client);
+    client.leased_test_supersede_after_step(1, superseded);
     // The transient break: binding the queue for the next frame fails, with
     // every earlier write completed, so the resume runs.
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
     let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
-        Ok(_) => panic!("the resume must fail after the lapse"),
+        Ok(_) => panic!("the resume must fail after the takeover"),
     };
     let text = error.to_string();
     assert!(
@@ -458,7 +463,7 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
         "the record must carry the owner and the break's wall clock: {text}"
     );
     assert!(
-        text.contains("resume:") && text.contains("coordinator lease lapsed"),
+        text.contains("resume:") && text.contains("no longer holds the database"),
         "the record must keep the resume's own error: {text}"
     );
 }
@@ -501,28 +506,26 @@ fn new_incarnation_is_refused() {
     assert_eq!(counts.resume_refused, 1, "the refusal is counted");
 }
 
-/// A lapsed coordinator lease withdraws the right to write, so the resume
-/// refuses with the Phase 2 lapse message and rewrites nothing.
+/// A takeover withdraws the right to write, so the resume refuses and rewrites
+/// nothing.
 #[test]
-fn lapsed_lease_is_refused() {
+fn a_superseded_open_refuses_the_resume() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
-    client.set_lease_validity(Arc::new(
-        crate::distributed::remote_db::coordinator_lease::LeaseValidity::expired_for_test(),
-    ));
+    supersedable(&mut client).store(true, Ordering::Release);
     client.fail_connection_for_test();
     let error = client
         .progress_session()
-        .expect_err("a lapsed lease refuses the resume");
+        .expect_err("a superseded open refuses the resume");
     assert_eq!(
         error.kind(),
         std::io::ErrorKind::ConnectionAborted,
-        "the lapse keeps the Phase 2 error shape"
+        "the refusal is terminal"
     );
     let text = error.to_string();
     assert!(
-        text.contains("coordinator lease lapsed on owner partition 2"),
-        "the lapse names the partition: {text}"
+        text.contains("no longer holds the database on owner partition 2"),
+        "the refusal names the partition: {text}"
     );
     assert!(
         text.starts_with("original break:") && text.contains("request=progress_session"),
@@ -530,29 +533,6 @@ fn lapsed_lease_is_refused() {
     );
     let counts = counters(&fixture);
     assert_eq!(counts.resume_refused, 1, "the refusal is counted");
-}
-
-/// The submission-time lease gate refuses before any frame is encoded, so no
-/// resume episode is spent on a lease that is already withdrawn.
-#[test]
-fn lapsed_lease_refuses_before_a_resume_episode() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = resumed_writer(&fixture);
-    client.set_lease_validity(Arc::new(
-        crate::distributed::remote_db::coordinator_lease::LeaseValidity::expired_for_test(),
-    ));
-    let result = client.submit_leased_group(1, vec![fixture.batch(0)], true);
-    let error: TcpError = match result {
-        Err(error) => error,
-        Ok(_) => panic!("a lapsed lease refuses the frame before it is encoded"),
-    };
-    assert_eq!(
-        error.to_string(),
-        "coordinator lease lapsed on owner partition 2",
-        "the submission gate names the lapse"
-    );
-    let counts = counters(&fixture);
-    assert_eq!(counts.resume_attempts, 0, "no resume episode ran");
 }
 
 fn controller_pool() -> (
@@ -784,8 +764,7 @@ fn an_open_break_evicts_the_cached_controller_before_the_reopen() {
 /// database, even after the dead controller was evicted: the right to write is
 /// checked before the declaration.
 #[test]
-fn open_break_resume_fails_stop_when_the_lease_lapses_mid_episode() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+fn open_break_resume_fails_stop_when_taken_over_mid_episode() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let (_pool_directory, pool) = controller_pool();
@@ -807,21 +786,20 @@ fn open_break_resume_fails_stop_when_the_lease_lapses_mid_episode() {
     pool.cached_lease(&nqn)
         .expect("the first queue cached its controller")
         .force_controller_lost(true);
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    client.set_lease_validity(Arc::clone(&validity));
-    // The lapse lands after the probe, at the boundary before the data step.
-    client.leased_test_lapse_lease_after_step(3, validity);
+    let superseded = supersedable(&mut client);
+    // The takeover lands after the probe, at the boundary before the data step.
+    client.leased_test_supersede_after_step(3, superseded);
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
     let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
-        Ok(_) => panic!("a lapsed lease refuses the resume"),
+        Ok(_) => panic!("a superseded open refuses the resume"),
     };
     assert!(
         error
             .to_string()
-            .contains("coordinator lease lapsed on owner partition 2"),
-        "the refusal names the lapse: {error}"
+            .contains("no longer holds the database on owner partition 2"),
+        "the refusal names the takeover: {error}"
     );
     assert!(client.live_write_failed, "the writer fail-stops");
     let counts = counters(&fixture);
@@ -1054,11 +1032,11 @@ fn close_resumes_a_session_break_while_it_holds_the_writer() {
     assert_reads_back(&fixture, &fixture.batch(0), &released[0].1[0]);
 }
 
-/// A close whose resume runs into a lapsed lease reports the lapse, the real
-/// cause, instead of the closing state. The lease lapses between two resume
-/// steps, after the episode was admitted while the writer was still held.
+/// A close whose resume runs into a takeover reports it, the real cause,
+/// instead of the closing state. The takeover lands between two resume steps,
+/// after the episode was admitted while the writer was still held.
 #[test]
-fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
+fn close_resume_of_a_superseded_open_reports_the_takeover() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
@@ -1066,30 +1044,28 @@ fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
     client
         .drain_leased_flights(&mut released)
         .expect("the frame completes before the break");
-    let validity =
-        Arc::new(crate::distributed::remote_db::coordinator_lease::LeaseValidity::fresh_for_test());
-    client.set_lease_validity(Arc::clone(&validity));
-    client.leased_test_lapse_lease_after_step(1, validity);
+    let superseded = supersedable(&mut client);
+    client.leased_test_supersede_after_step(1, superseded);
     client.fail_connection_for_test();
     let error = client
         .close_live_writer(&mut released)
-        .expect_err("a lapsed lease refuses the close's resume");
+        .expect_err("a superseded open refuses the close's resume");
     assert!(
         error
             .to_string()
-            .contains("coordinator lease lapsed on owner partition 2"),
-        "the close must report the lapse, not the closing state: {error}"
+            .contains("no longer holds the database on owner partition 2"),
+        "the close must report the takeover, not the closing state: {error}"
     );
     assert!(
         !error
             .to_string()
             .contains("live write resume is not available"),
-        "the closing refusal must not hide the lapsed lease: {error}"
+        "the closing refusal must not hide the takeover: {error}"
     );
     assert_eq!(
         counters(&fixture).resume_refused,
         1,
-        "the lapsed resume is recorded as the one refusal"
+        "the superseded resume is recorded as the one refusal"
     );
 }
 
@@ -2442,12 +2418,10 @@ fn a_write_whose_connects_stay_refused_fails_and_keeps_acknowledged_writes() {
     writer.close();
 }
 
-/// The retries stop when the coordinator lease ends, long before the connect
-/// deadline.
+/// The retries stop once the database learns of a takeover, long before the
+/// connect deadline.
 #[test]
-fn a_lapsed_lease_ends_the_connect_retries() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    use std::time::Duration;
+fn a_takeover_ends_the_connect_retries() {
     let fixture = Fixture::new(64 * 1024);
     let mut writer = pooled_writer(&fixture);
     writer
@@ -2456,29 +2430,30 @@ fn a_lapsed_lease_ends_the_connect_retries() {
         .as_mut()
         .expect("a configured writer")
         .connect_timeout_ms = 300_000;
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    validity.renew_for_test(Duration::from_secs(1));
-    writer.client.set_lease_validity(Arc::clone(&validity));
+    let superseded = supersedable(&mut writer.client);
     writer.pool.fail_connects_rejected_for_test(u32::MAX);
+    let pool = Arc::clone(&writer.pool);
+    let takeover = std::thread::spawn(move || {
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while pool.connect_attempts() < 3 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        superseded.store(true, Ordering::Release);
+    });
     let started = Instant::now();
     let error = writer.submit_refused(&fixture, 1);
     assert!(
         started.elapsed() < PROGRESS_CAP,
-        "the lease, not the connect deadline, ended the retries: {error}"
+        "the takeover, not the connect deadline, ended the retries: {error}"
     );
-    assert!(
-        Instant::now() >= validity.admitted_until(),
-        "the write failed only when the lease ended: {error}"
-    );
+    takeover.join().expect("the takeover thread");
     writer.close();
 }
 
-/// A queue open made for one frame can outlast the lease, through its retries
+/// A queue open made for one frame can outlast a takeover, through its retries
 /// or a slow connect: the frame is refused, not written.
 #[test]
-fn no_frame_is_written_after_a_connect_that_outlasts_the_lease() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    use std::time::Duration;
+fn no_frame_is_written_after_a_connect_that_outlasts_a_takeover() {
     let fixture = Fixture::new(64 * 1024);
     let mut writer = pooled_writer(&fixture);
     let (start, _, _, _) = writer
@@ -2487,26 +2462,22 @@ fn no_frame_is_written_after_a_connect_that_outlasts_the_lease() {
         .expect("an open extent");
     let end = start + 64 * 1024;
     let before = owned_bytes(&writer.client, start, end);
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    validity.renew_for_test(Duration::from_secs(1));
-    writer.client.set_lease_validity(Arc::clone(&validity));
+    let superseded = supersedable(&mut writer.client);
     writer.pool.fail_connects_rejected_for_test(2);
-    let lease = Arc::clone(&validity);
     writer
         .client
         .leased_test_late_namespace_wait(Arc::new(move |_| {
-            std::thread::sleep(
-                lease
-                    .admitted_until()
-                    .saturating_duration_since(Instant::now()),
-            );
+            superseded.store(true, Ordering::Release);
             Ok(())
         }));
     let error = writer
         .client
         .write_leased_skip()
-        .expect_err("the lease ended while the queue was bound");
-    assert!(error.to_string().contains("lease lapsed"), "{error}");
+        .expect_err("another open took the database while the queue was bound");
+    assert!(
+        error.to_string().contains("no longer holds the database"),
+        "{error}"
+    );
     assert_eq!(
         writer.pool.connect_attempts(),
         3,
@@ -2553,94 +2524,25 @@ fn refused_connects_end_a_close_by_its_deadline() {
     writer.close();
 }
 
-/// The episode's ceiling is not the lease: a stamp renewed after the break
-/// admits a step the copy taken at break detection would refuse. The frozen
-/// deadline is passed as a ceiling on purpose, so the contrast is observable
-/// without a clock or a sleep.
+/// The absolute ceiling bounds every step of an episode, and a spent one
+/// refuses it.
 #[test]
-fn a_lease_renewed_mid_episode_admits_a_step_the_frozen_copy_refuses() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+fn the_resume_ceiling_bounds_every_step() {
     use std::time::Duration;
     let fixture = Fixture::new(64 * 1024);
-    let mut client = resumed_writer(&fixture);
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    // The stamp starts expired but repairable: a real renewer would extend it,
-    // and `renew_for_test` is that grant without a clock.
-    validity.renew_for_test(Duration::ZERO);
-    client.set_lease_validity(Arc::clone(&validity));
-    let ceiling = Instant::now() + Duration::from_secs(60);
-    // The old code stored this instant at break detection and never re-read it.
-    let frozen = validity.admitted_until();
-    assert!(
-        client.remaining_resume(frozen).is_err(),
-        "an expired stamp refuses the first step"
-    );
-    validity.renew_for_test(Duration::from_secs(30));
-    assert!(
-        client.remaining_resume(frozen).is_err(),
-        "a frozen copy stays spent after the renewal"
-    );
-    let live_bound = validity
-        .admitted_until()
-        .saturating_duration_since(Instant::now());
-    let ceiling_left = ceiling.saturating_duration_since(Instant::now());
-    let remaining = client
-        .remaining_resume(ceiling)
-        .expect("the re-read stamp admits the next step");
-    assert!(
-        live_bound < ceiling_left,
-        "the 30 s renewal is the binding bound: {live_bound:?} vs {ceiling_left:?}"
-    );
-    assert!(
-        remaining <= live_bound,
-        "the live lease caps the ceiling: {remaining:?} vs {live_bound:?}"
-    );
-    client
-        .within_resume_budget(ceiling, |client| client.progress_session())
-        .expect("a real exchange passes after the renewal");
-}
-
-/// The absolute ceiling still bounds the episode: a wider lease never extends
-/// it, and a spent ceiling refuses even when the lease is fresh.
-#[test]
-fn the_resume_ceiling_still_expires_with_a_live_lease() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    use std::time::Duration;
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = resumed_writer(&fixture);
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    client.set_lease_validity(Arc::clone(&validity));
+    let client = resumed_writer(&fixture);
     let ceiling = Instant::now() + Duration::from_millis(200);
     let remaining = client
         .remaining_resume(ceiling)
         .expect("a live ceiling admits the step");
     assert!(
         remaining <= Duration::from_millis(200),
-        "the ceiling bounds a fresh lease, saw {remaining:?}"
+        "the ceiling bounds the step, saw {remaining:?}"
     );
     let spent = Instant::now() - Duration::from_millis(1);
     assert!(
         client.remaining_resume(spent).is_err(),
-        "a spent ceiling refuses even with a live lease"
-    );
-    // A live lease caps the same call below the wide ceiling. The relation is
-    // checked against the live bound, not an assumed elapsed window.
-    validity.renew_for_test(Duration::from_secs(30));
-    let live_bound = validity
-        .admitted_until()
-        .saturating_duration_since(Instant::now());
-    let ceiling = Instant::now() + Duration::from_secs(60);
-    let ceiling_left = ceiling.saturating_duration_since(Instant::now());
-    let remaining = client
-        .remaining_resume(ceiling)
-        .expect("a live lease still admits the step");
-    assert!(
-        live_bound < ceiling_left,
-        "the 30 s renewal is below the 60 s ceiling: {live_bound:?} vs {ceiling_left:?}"
-    );
-    assert!(
-        remaining <= live_bound,
-        "the live lease caps the ceiling: {remaining:?} vs {live_bound:?}"
+        "a spent ceiling refuses"
     );
 }
 
@@ -2761,18 +2663,12 @@ fn a_probe_first_session_keeps_certificate_revalidation() {
     let _ = status_client;
 }
 
-/// A slow but alive owner answers the adoption probe later than the
-/// coordinator lease's remaining window. The read-only probe is capped by the
-/// episode ceiling, not the lease, so the resume waits out the owner instead of
-/// dying at the lease deadline: the lease really lapses while the probe is
-/// parked and is renewed before the state-changing steps run.
+/// A slow but alive owner is waited out: its parked adoption probe is answered
+/// late, within the episode ceiling, and the resume completes at once.
 #[test]
-fn a_slow_owner_probe_past_the_lease_window_heals() {
-    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    use crate::distributed::test_bounds::PROGRESS_CAP;
+fn a_slow_owner_probe_is_waited_out() {
     use std::sync::Mutex;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
@@ -2796,27 +2692,6 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
         .expect("the two later frames complete");
     let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
     let clean = owned_bytes(&client, start, cursor);
-    // The probe is capped by the episode ceiling, not a short live lease.
-    let validity = Arc::new(LeaseValidity::fresh_for_test());
-    client.set_lease_validity(Arc::clone(&validity));
-    validity.renew_for_test(Duration::from_millis(1_500));
-    let lease_remaining = validity
-        .admitted_until()
-        .saturating_duration_since(Instant::now());
-    let ceiling = Instant::now() + PROGRESS_CAP;
-    let probe_timeout = client
-        .within_probe_budget(ceiling, |client| Ok(client.timeout))
-        .expect("the read-only probe uses the ceiling");
-    assert!(
-        probe_timeout > lease_remaining,
-        "the probe was capped by the lease {lease_remaining:?}: {probe_timeout:?}"
-    );
-    validity.renew_for_test(Duration::from_secs(3600));
-    // Set the lease window after the probe's entry check, then park the
-    // request at the owner before the lease lapses.
-    let (probe_entered_tx, probe_entered_rx) = mpsc::sync_channel(1);
-    let (probe_release_tx, probe_release_rx) = mpsc::sync_channel(1);
-    client.leased_test_pause_after_probe_entry(probe_entered_tx, probe_release_rx);
     // The owner's adoption reply is parked until the test releases it.
     let (owner_entered, owner_entered_rx) = mpsc::sync_channel::<u8>(8);
     let (owner_release, owner_release_rx) = mpsc::channel::<()>();
@@ -2829,36 +2704,14 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
     });
     fixture.node.set_adopt_pause_for_test(Some(pause));
 
-    // The resume runs on this thread inside the submission. The helper sets
-    // the short lease after the probe's entry check, lets the probe park at the
-    // owner, waits for the lease to lapse, renews it so the state-changing
-    // steps pass, and then lets the owner answer.
+    // The resume runs on this thread; the helper releases the owner once the
+    // probe parked there.
     std::thread::scope(|scope| {
         let helper = scope.spawn(move || {
-            probe_entered_rx
-                .recv_timeout(PROGRESS_CAP)
-                .expect("the probe passed its entry lease check");
-            validity.renew_for_test(Duration::from_millis(1_500));
-            probe_release_tx
-                .send(())
-                .expect("the probe waits at its entry gate");
             owner_entered_rx
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the probe parks at the owner");
-            let lapse_deadline = Instant::now() + PROGRESS_CAP;
-            while validity.admitted_until() > Instant::now() {
-                assert!(
-                    Instant::now() < lapse_deadline,
-                    "the lease never lapsed under the parked probe"
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            // Floor: let a lease-capped request time out while the owner is
-            // still parked, then renew before any state-changing step.
-            std::thread::sleep(Duration::from_millis(100));
-            validity.renew_for_test(Duration::from_secs(30));
-            // Dropping the sender releases the parked owner so the probe is
-            // answered; the renewal above already made the lease valid again.
+            // Dropping the sender releases the parked owner, which answers.
             drop(owner_release);
         });
         client.fail_connection_for_test();

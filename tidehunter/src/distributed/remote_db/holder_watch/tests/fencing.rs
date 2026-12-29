@@ -11,41 +11,13 @@ use super::super::super::hooks::OpenHooks;
 use super::super::super::pipeline_tests::Fixture;
 use super::super::super::write_core::write::owner_pin::on_owner;
 use super::super::super::{RemoteDatabase, authority_lifecycle};
-use super::{Proxy, put, wait_until};
+use super::{Proxy, copy_dir, fixture, put, wait_until};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::key_shape::{KeyShape, KeySpace, KeyType};
+use crate::key_shape::KeySpace;
 
 const ELSEWHERE: &str = "this database is open elsewhere, from a copy of its directory";
-
-fn fixture(name: &str, owners: usize) -> Fixture {
-    Fixture::new_with_root(
-        tempdir::TempDir::new(name).expect("a temp directory"),
-        owners,
-        64,
-        KeyShape::new_single(4, 1, KeyType::uniform(1)),
-        2,
-        |_| {},
-        |_| {},
-    )
-}
-
-/// Copy an authority directory, keeping the private modes it requires.
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir(to).expect("a new directory");
-    let mode = std::fs::metadata(from).expect("the source").permissions();
-    std::fs::set_permissions(to, mode).expect("the source mode");
-    for entry in std::fs::read_dir(from).expect("the source") {
-        let entry = entry.expect("a directory entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a file type").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).expect("a file copy");
-        }
-    }
-}
 
 /// Write key `owner` through each owner, so the database has served, and close.
 fn serve_once(fixture: &Fixture, path: &Path, value: u8) {
@@ -103,7 +75,7 @@ enum Stop {
 /// it, before it can take the database: the original keeps every confirmed
 /// write and opens again.
 fn a_refused_copy_never_harms_the_original(original_does: Original, stop: Stop) {
-    let fixture = fixture("holder-copy", 2);
+    let fixture = fixture("holder-copy", 2, |_| {});
     let original = fixture.temp.path().join("authority");
     let copy = fixture.temp.path().join("authority-copy");
     serve_once(&fixture, &original, 1);
@@ -200,7 +172,7 @@ fn a_copy_that_fences_after_the_original_closed_never_harms_it() {
 /// open of one directory works.
 #[test]
 fn copies_that_split_the_owners_both_fail_and_the_next_open_works() {
-    let mut fixture = fixture("holder-split", 2);
+    let mut fixture = fixture("holder-split", 2, |_| {});
     let direct: Vec<String> = fixture
         .config
         .endpoints
@@ -334,7 +306,7 @@ fn copies_that_split_the_owners_both_fail_and_the_next_open_works() {
 /// it with the same holder and goes on.
 #[test]
 fn a_lost_fence_reply_is_repeated_by_the_same_open() {
-    let fixture = fixture("holder-lost-reply", 2);
+    let fixture = fixture("holder-lost-reply", 2, |_| {});
     let path = fixture.temp.path().join("authority");
     serve_once(&fixture, &path, 1);
     let mut hooks = OpenHooks::local_fixture(false);
@@ -359,7 +331,7 @@ fn a_lost_fence_reply_is_repeated_by_the_same_open() {
 /// generation, so it has no holder to remember.
 #[test]
 fn a_generation_answers_only_its_holder_and_nobody_after_a_restart() {
-    let mut fixture = fixture("holder-restart", 1);
+    let mut fixture = fixture("holder-restart", 1, |_| {});
     let address = fixture.config.endpoints[0].address.clone();
     let holder = [7; 16];
     let refusal = |result: Result<_, TcpError>| {

@@ -7,17 +7,15 @@ impl Client {
     /// The handshake is a `SessionProbe`, answered inline by the reactor: a
     /// stalled owner storage path cannot delay it through the control queue or
     /// the owner-wide flush barrier. The connect is capped by this attempt's
-    /// share of the time to the earlier of `ceiling` and the live lease
-    /// deadline, so that a connect that gets no answer leaves the retry its
-    /// share. The lease's `ensure_writable` checks stay at the steps that own
-    /// them.
+    /// share of the time to `ceiling`, so that a connect that gets no answer
+    /// leaves the retry its share.
     pub(in crate::distributed::tcp) fn rebuild_session(
         &mut self,
         ceiling: Instant,
         attempts_left: u32,
     ) -> Result<(), TcpError> {
         let now = Instant::now();
-        let left = self.resume_bound(ceiling).saturating_duration_since(now);
+        let left = ceiling.saturating_duration_since(now);
         let deadline = now + left / attempts_left;
         let route = self.route.clone();
         let mut fresh = crate::distributed::tcp::connect_shared::connect_probe(
@@ -139,9 +137,7 @@ impl Client {
                 close: false,
                 target,
             };
-            // The read-only probe is capped by the episode ceiling, not the
-            // lease deadline, so a slow but alive owner is waited out.
-            let reply = self.within_probe_budget(deadline, |client| {
+            let reply = self.within_resume_budget(deadline, |client| {
                 client.probe_live_extent(epoch, token, through)
             })?;
             self.check_leased_adoption(pending, &reply)?;
@@ -257,7 +253,7 @@ impl Client {
         };
         // The teardown gets its own connect window, capped by the live bound so
         // it never outlives the budget the resume promised.
-        let deadline = self.resume_bound(ceiling);
+        let deadline = ceiling;
         let teardown = crate::distributed::tcp::controller_teardown_deadline(
             self.live_config
                 .as_ref()
@@ -325,8 +321,8 @@ impl Client {
     pub(super) fn declare_resumed_adoption(&mut self, deadline: Instant) -> Result<(), TcpError> {
         self.live_leased.hooks.fail_declaration()?;
         for target in [PendingTarget::Closing, PendingTarget::Current] {
-            // A target with nothing to declare still needs the budget: a lapse
-            // or a spent budget fails the step.
+            // A target with nothing to declare still needs the budget: a
+            // takeover or a spent budget fails the step.
             self.remaining_resume(deadline)?;
             let Some((_, token, _)) = self.extent_adoption(target) else {
                 continue;
@@ -410,8 +406,9 @@ impl Client {
     /// The owner never notifies the coordinator when the close finishes. Each
     /// round is one bounded exchange and a short backed-off wait;
     /// `remaining_resume` bounds the whole wait with the episode budget and
-    /// rechecks the lease before every round, so a lapse or a spent budget
-    /// still fails the resume. The closed summary is read with the same rule
+    /// rechecks the right to write before every round, so a takeover or a
+    /// spent budget fails the resume. The closed summary is read with the same
+    /// rule
     /// as any other: its frontier must equal this coordinator's whole written
     /// prefix.
     fn await_owner_close(
@@ -470,7 +467,7 @@ impl Client {
             // owner's progress for one short slice, then tries again. The
             // exchange consumed part of the budget, so the sleep is bounded by
             // what is left after it and never passes the episode deadline;
-            // that check also re-reads the lease after the exchange.
+            // that check also rechecks the right to write after the exchange.
             let remaining = self.remaining_resume(deadline)?;
             std::thread::sleep(wait.min(remaining));
             wait = wait.saturating_mul(2).min(CLOSE_REPROBE_MAX);

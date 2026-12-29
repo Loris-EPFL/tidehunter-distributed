@@ -1,9 +1,9 @@
 use super::LiveFixture;
 use crate::distributed::hybrid::loader::AllocationView;
 use crate::distributed::nvmeof::live_pool::ControllerResourceBudget;
-use crate::distributed::remote_db::coordinator_lease::SendHook;
 use crate::distributed::remote_db::failure::FirstFailure;
 use crate::distributed::remote_db::fencing_generations::TrimCrash;
+use crate::distributed::remote_db::holder_watch::CheckHook;
 use crate::distributed::remote_db::write_core::test_completion::TestCompletion;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::Client;
@@ -33,9 +33,9 @@ pub(in crate::distributed::remote_db) enum OpenInterruption {
 pub(in crate::distributed::remote_db) struct OpenHooks {
     fixture: LiveFixture,
     pub(in crate::distributed::remote_db) interruption: Option<OpenInterruption>,
-    /// The renewer's send decision per owner, so a test can stop one owner's
-    /// renewals without a stopped owner or a clock.
-    pub(in crate::distributed::remote_db) lease_hook: Option<SendHook>,
+    /// The watch's send decision per owner, so a test can count checks and
+    /// silence one owner without a stopped owner.
+    pub(in crate::distributed::remote_db) check_hook: Option<CheckHook>,
     /// The initiator device budget the archive open uses.
     pub(in crate::distributed::remote_db) pool_budget: Option<ControllerResourceBudget>,
     /// Runs once the generation is reserved, before any owner is fenced, so a

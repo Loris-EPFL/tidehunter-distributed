@@ -73,7 +73,7 @@ impl ControlContext {
         }
         // Under the gates, so no other fence binds the generation between
         // this check and the activation below.
-        self.coordinator_lease.check_holder(epoch, holder)?;
+        self.holder.check_fence(epoch, holder)?;
         let mut status = if self.recoverable_live_failure.load(Ordering::Acquire) {
             let mut status = NodeInventory::fence_recoverable_live(
                 &mut self.inventory.lock(),
@@ -112,8 +112,8 @@ impl ControlContext {
             ));
             status
         };
-        // The epoch is active and installed: from here its holder may renew.
-        self.coordinator_lease.activate(epoch, holder);
+        // The epoch is active and installed: from here its holder keeps it.
+        self.holder.bind(epoch, holder);
         status.max_frame_bytes = limits.max_frame_bytes;
         status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;
@@ -131,8 +131,8 @@ impl ControlContext {
         NodeInventory::seal_epoch(&mut inventory, &mut lifecycle, epoch, drain_log)?;
         drop(inventory);
         drop(lifecycle);
-        // A sealed epoch grants no lease; the watchdog parks.
-        self.coordinator_lease.deactivate(epoch);
+        // A sealed generation has no holder.
+        self.holder.release(epoch);
         // Stage the next epoch's archive shard after the reply so the
         // Seal latency is unchanged. An idempotent Seal retry must not
         // spawn a duplicate stager.

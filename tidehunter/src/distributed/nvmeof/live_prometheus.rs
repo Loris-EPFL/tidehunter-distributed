@@ -373,7 +373,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "resume_failed_step_bound_total",
             c.resume_failed_step_bound,
             false,
-            "Write-resume attempts that failed the final budget or lease check",
+            "Write-resume attempts that failed the final budget or holder check",
         ),
         (
             "leased_failed_writes_total",

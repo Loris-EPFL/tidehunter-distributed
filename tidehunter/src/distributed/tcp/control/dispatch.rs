@@ -186,11 +186,11 @@ impl ControlContext {
                     "provision and drop require a host-scope session",
                 ))
             }
-            // The reactor answers a renewal and a session probe inline, ahead
-            // of this queue, so an exclusive control or a flush barrier can
-            // never delay the resume's handshake.
-            Request::RenewCoordinatorLease { .. } => {
-                Err(TcpError::new("lease renewal requires the session reactor"))
+            // The reactor answers a holder check and a session probe inline,
+            // ahead of this queue, so an exclusive control or a flush barrier
+            // can never delay them.
+            Request::CheckHolder { .. } => {
+                Err(TcpError::new("a holder check requires the session reactor"))
             }
             Request::SessionProbe { .. } => {
                 Err(TcpError::new("session probe requires the session reactor"))

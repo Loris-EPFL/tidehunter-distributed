@@ -66,11 +66,6 @@ impl super::Client {
                 len,
                 deadline,
             };
-            // Self-fence: the lease is the authority on the right to
-            // write. It is read directly before the write, because a resume or
-            // a queue bind that retried its connect consumes the window. One
-            // `Acquire` load, and the loop runs once on the unresumed path.
-            self.check_lease()?;
             match self.write_frame(write, seal) {
                 Ok(()) => {
                     let submitted_at = Instant::now();
@@ -232,6 +227,11 @@ impl super::Client {
         if current.cursor() == current.lease.extent.end {
             return Ok(());
         }
+        // A superseded open writes no marker.
+        self.ensure_held()?;
+        let Some(current) = self.live_leased.current.as_ref() else {
+            return Ok(());
+        };
         // Peek, do not reserve: the owner consumes the marker as a tail skip
         // beyond the written prefix (`validate_live_extent_close`), not as a
         // declared frame boundary. Advancing the reservation front past it
@@ -295,8 +295,9 @@ impl super::Client {
     }
 
     /// Prepares this writer for the last writes of a fail-stop. `false`: its
-    /// data path is not known to be sound, so it writes nothing more. No
-    /// control exchange of those writes outlives `by`.
+    /// data path is not known to be sound, or another open holds the database,
+    /// so it writes nothing more. No control exchange of those writes outlives
+    /// `by`.
     pub(crate) fn begin_stop_writes(&mut self, by: Instant) -> bool {
         if self.live_leased.hooks.crashed() {
             return false;
@@ -306,6 +307,7 @@ impl super::Client {
             || self.live_leased.undrained.is_some()
             || self.live_writer_closing
             || !self.live_nvme_configured()
+            || self.ensure_held().is_err()
         {
             return false;
         }

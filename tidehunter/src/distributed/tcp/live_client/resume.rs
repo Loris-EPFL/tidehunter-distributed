@@ -1,7 +1,7 @@
 //! Resume a leased write after a transient transport break.
 //!
 //! A break of the coordinator's connection to one owner WAL, while that owner
-//! process keeps running and its coordinator lease stays valid, reconnects the
+//! process keeps running and serves the same generation, reconnects the
 //! control session and asks the owner how far each open extent is adopted. A
 //! data-queue break resumes only when every page write completed, so nothing is
 //! rewritten: a rewrite that is lost in turn could land over a later frame of
@@ -10,24 +10,16 @@
 //! Bounds: one reconnect after the first break (`MAX_RESUME_ATTEMPTS`), at most
 //! three resumes without an adopted frame between them
 //! (`MAX_CONSECUTIVE_RESUMES`), and one absolute ceiling of
-//! `2 x io_timeout_ms`. The ceiling is the caller's promised bound, not a copy of the
-//! lease: every state-changing step computes
-//! `min(ceiling, lease.admitted_until()) - now` from the live lease stamp, so a
-//! renewal during the episode extends the window up to the ceiling while a real
-//! lapse still refuses the next step. The read-only frontier probe is the one
-//! exception: it is capped by the ceiling alone, so a slow but alive owner is
-//! waited out instead of failing the resume at the lease's remaining window.
-//! The probe changes no owner state, so it may outlive a lease that lapses
-//! while it waits; every later state-changing step rechecks the lease before it
-//! writes, so no write lands after a lapse. Each control exchange is
-//! capped by the budget that remains, each queue open derives its controller
-//! and namespace deadlines from it, and the lease and the bound are rechecked
-//! before the resume reports success. The episode retries once after a
-//! transient failure unless the live bound is already spent, which is the one
-//! doomed retry the connect pre-check would refuse before any I/O; the first
-//! attempt's error stays in the record, alone or joined to the retry's error.
-//! A failed step is named in that record with the budget and the live lease
-//! remaining. Nothing here creates a session or a thread: the reconnect reuses
+//! `2 x io_timeout_ms`. Every step also refuses once the database learned that
+//! another open holds it, so nothing is written after that. Each control
+//! exchange is capped by the budget that remains, each queue open derives its
+//! controller and namespace deadlines from it, and both checks run again before
+//! the resume reports success. The episode retries once after a transient
+//! failure unless the ceiling is already spent, which is the one doomed retry
+//! the connect pre-check would refuse before any I/O; the first attempt's error
+//! stays in the record, alone or joined to the retry's error. A failed step is
+//! named in that record with the budget that remains. Nothing here creates a
+//! session or a thread: the reconnect reuses
 //! the authenticated route a read lane already rebuilds from, and a detached
 //! data queue goes to the database's one DMA reaper.
 //!
@@ -55,7 +47,7 @@ pub(super) const MAX_RESUME_ATTEMPTS: u32 = 2;
 /// bound a link that flaps without carrying a frame could live forever.
 pub(super) const MAX_CONSECUTIVE_RESUMES: u32 = 3;
 /// A resume never runs longer than this many of the write path's own I/O
-/// deadlines, and never past the coordinator lease's deadline.
+/// deadlines.
 const RESUME_IO_TIMEOUTS: u32 = 2;
 /// The owner never notifies a coordinator that a close it is executing has
 /// finished, so the resume re-probes the extent's frontier and backs off. Each
@@ -224,9 +216,9 @@ impl Client {
 
     /// Resume the leased write path after a transient break.
     ///
-    /// Decision rule: the same owner incarnation, a valid unexpired
-    /// coordinator lease, and a healthy recovery-clean owner. A new
-    /// incarnation, a lapsed lease or a dirty owner fails the database, and the
+    /// Decision rule: the same owner incarnation, a database no other open
+    /// took, and a healthy recovery-clean owner. A new incarnation, a
+    /// superseded open or a dirty owner fails the database, and the
     /// application reopens it. A shutdown close resumes while it still holds the
     /// writer; only after the drain took the writer is there nothing to resume.
     ///
@@ -240,7 +232,7 @@ impl Client {
     /// buffer only appends, so a late image is the newest one and holds every
     /// confirmed byte of its page; the reopen replays what it finds. It also
     /// stops the database when an owner stall lets two deadline windows pass
-    /// without a completion, although the lease usually stops it first.
+    /// without a completion.
     pub(crate) fn resume_after_break(&mut self, kind: BreakKind) -> Result<(), TcpError> {
         self.resume_unless_unsettled(kind, false)
     }
@@ -383,19 +375,13 @@ impl Client {
         )
     }
 
-    /// The episode's absolute ceiling: `now + 2 x io_timeout_ms`. The
-    /// coordinator lease is not copied here: it is re-read by
-    /// [`Self::remaining_resume`] at every step, so a renewal during the
-    /// episode extends the window up to this ceiling and a real lapse still
-    /// refuses the next step.
+    /// The episode's absolute ceiling: `now + 2 x io_timeout_ms`.
     fn resume_budget(&self, now: Instant) -> Result<Instant, TcpError> {
         let config = self
             .live_config
             .as_ref()
             .ok_or_else(|| TcpError::new("live configuration missing"))?;
-        if let Some(validity) = &self.lease_validity {
-            validity.ensure_writable(self.expected.partition)?;
-        }
+        self.ensure_held()?;
         let window = Duration::from_millis(
             config
                 .io_timeout_ms
@@ -413,35 +399,12 @@ impl Client {
         Ok(ceiling)
     }
 
-    /// The earlier of the episode's ceiling and the coordinator lease's live
-    /// deadline. The lease load is the authority on the right to write; the
-    /// ceiling is the bound the caller was promised.
-    fn resume_bound(&self, ceiling: Instant) -> Instant {
-        self.lease_validity
-            .as_ref()
-            .map_or(ceiling, |validity| ceiling.min(validity.admitted_until()))
-    }
-
-    /// The remaining bound without rechecking the lease, for reporting and for
-    /// the one retry-skip decision that must not replace the first cause.
-    fn resume_remaining_budget(&self, ceiling: Instant) -> Duration {
-        self.resume_bound(ceiling)
-            .saturating_duration_since(Instant::now())
-    }
-
-    /// The budget left for the next resume step, after rechecking the right to
-    /// write. A lapsed lease and a spent budget both refuse the step, so no
-    /// exchange or queue open starts past the episode's bound.
-    ///
-    /// `ceiling` is the episode's absolute bound. The lease stamp is read here,
-    /// at the step that spends it, not copied when the episode began: a renewal
-    /// during the episode extends the window up to `ceiling`, while a real
-    /// lapse still refuses the step.
+    /// The budget left for the next resume step up to the episode's absolute
+    /// `ceiling`. A superseded open and a spent budget both refuse the step, so
+    /// no exchange or queue open starts past either.
     pub(super) fn remaining_resume(&self, ceiling: Instant) -> Result<Duration, TcpError> {
-        if let Some(validity) = &self.lease_validity {
-            validity.ensure_writable(self.expected.partition)?;
-        }
-        let remaining = self.resume_remaining_budget(ceiling);
+        self.ensure_held()?;
+        let remaining = ceiling.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TcpError::with_kind(
                 io::ErrorKind::TimedOut,
@@ -460,47 +423,6 @@ impl Client {
         step: impl FnOnce(&mut Self) -> Result<T, TcpError>,
     ) -> Result<T, TcpError> {
         let remaining = self.remaining_resume(deadline)?;
-        let previous = self.timeout;
-        self.timeout = previous.min(remaining);
-        let result = step(self);
-        self.timeout = previous;
-        result
-    }
-
-    /// Run one read-only probe exchange inside the episode ceiling.
-    ///
-    /// The probe (`AdoptLiveExtent{close:false}`) reads the owner's adoption
-    /// frontier and changes no owner state, so its bound is the episode ceiling
-    /// alone, not the earlier of the ceiling and the lease deadline. A slow but
-    /// alive owner may therefore answer past the lease's remaining window, up
-    /// to the ceiling, instead of failing the resume at the lease deadline.
-    ///
-    /// The lease is still checked once, at entry: a lease that has already
-    /// lapsed refuses the probe, so a lapsed lease fails the resume at the
-    /// probe exactly as before. The probe does not re-check the lease after the
-    /// reply, so it may outlive a lease that lapses while it waits. That is
-    /// safe because the probe is read-only and every later state-changing step
-    /// rechecks the lease before it writes, so no write lands after a lapse.
-    ///
-    /// Like [`Self::within_resume_budget`], the session timeout is capped for
-    /// the call and restored afterwards; a spent ceiling never reaches the
-    /// wire.
-    pub(super) fn within_probe_budget<T>(
-        &mut self,
-        ceiling: Instant,
-        step: impl FnOnce(&mut Self) -> Result<T, TcpError>,
-    ) -> Result<T, TcpError> {
-        if let Some(validity) = &self.lease_validity {
-            validity.ensure_writable(self.expected.partition)?;
-        }
-        self.live_leased.hooks.probe_entered();
-        let remaining = ceiling.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(TcpError::with_kind(
-                io::ErrorKind::TimedOut,
-                "live write resume budget expired",
-            ));
-        }
         let previous = self.timeout;
         self.timeout = previous.min(remaining);
         let result = step(self);

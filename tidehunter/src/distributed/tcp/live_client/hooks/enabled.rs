@@ -1,10 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::super::{LeasedWriter, PendingTarget, test_holds::TestHolds};
 use crate::distributed::nvmeof::live_io::LiveIo;
-use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
 use crate::distributed::tcp::{
     AdoptProfile, Client, LiveClientConfig, LiveLeased, TcpError, namespace_open_error,
 };
@@ -56,8 +56,8 @@ pub(in super::super) struct WriterHooks {
     pub(in super::super) retime_window: Option<Duration>,
     /// Resume steps completed by the attempt now running.
     pub(in super::super) resume_steps: u32,
-    /// The lease stamp to lapse once `resume_steps` reaches the given count.
-    pub(in super::super) lapse_lease_after: Option<(u32, Arc<LeaseValidity>)>,
+    /// The refusal flag to set once `resume_steps` reaches the given count.
+    pub(in super::super) supersede_after: Option<(u32, Arc<AtomicBool>)>,
     /// The resume attempt now running, counted from zero per resume.
     pub(in super::super) resume_attempt: u32,
     /// Steps each finished attempt completed, in attempt order.
@@ -72,9 +72,6 @@ pub(in super::super) struct WriterHooks {
     /// Rendezvous at the start of a resume probe, after the session was
     /// rebuilt. A mutex lets the read-only probe path take it.
     pub(in super::super) probe_gate: Mutex<Option<Gate>>,
-    /// Rendezvous after the probe's entry lease check and before its request
-    /// budget is chosen.
-    pub(in super::super) probe_entry_gate: Mutex<Option<Gate>>,
     /// Extents a resume probed, in probe order.
     pub(in super::super) resume_targets: Vec<PendingTarget>,
     /// Every completion id a write command used, in submission order.
@@ -268,10 +265,10 @@ impl WriterHooks {
     /// runs next is the one that must observe it.
     pub(in super::super) fn resume_step_done(&mut self) {
         self.resume_steps += 1;
-        if let Some((after, validity)) = &self.lapse_lease_after
+        if let Some((after, superseded)) = &self.supersede_after
             && *after == self.resume_steps
         {
-            validity.lapse_for_test();
+            superseded.store(true, Ordering::Release);
         }
     }
 
@@ -287,15 +284,6 @@ impl WriterHooks {
             ));
         }
         Ok(())
-    }
-
-    pub(in super::super) fn probe_entered(&self) {
-        pass(
-            self.probe_entry_gate
-                .lock()
-                .ok()
-                .and_then(|mut gate| gate.take()),
-        );
     }
 
     pub(in super::super) fn before_probe(&self) {

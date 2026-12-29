@@ -68,13 +68,13 @@ fn a_packed_data_break_fail_stops_and_keeps_the_confirmed_writes() {
 
 /// A forced owner-storage stall during a leased write load heals. The stall is
 /// a test-only pause on the owner's live-extent control (the adoption reader
-/// path) before its handler; the resume's inline session probe and its
-/// renewal-extended budget keep it inside the absolute ceiling, with no
-/// fail-stop and identical read-back. A real lease lapse in the same setup
-/// still fail-stops. C1b's gate-held answer is covered separately by the
-/// storage `adopted_prefix_probe_answers_above_a_held_round_gate` test.
+/// path) before its handler; the resume's inline session probe and its budget
+/// keep it inside the absolute ceiling, with no fail-stop and identical
+/// read-back. A takeover in the same setup still fail-stops. C1b's gate-held
+/// answer is covered separately by the storage
+/// `adopted_prefix_probe_answers_above_a_held_round_gate` test.
 #[test]
-fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
+fn an_owner_storage_stall_heals_but_a_takeover_fail_stops() {
     use super::super::pipeline_tests::Fixture;
     use crate::distributed::test_bounds::PROGRESS_CAP;
     use std::sync::mpsc;
@@ -84,11 +84,6 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
     fn configuration(config: &mut crate::distributed::remote_db::RemoteDatabaseConfig) {
         config.storage.fragment_bytes = 64 * 1024;
         config.storage.wal_file_bytes = 128 * 1024;
-        // The lease copy frozen at break detection is at most 2.5 s (3 s grant
-        // minus the 500 ms margin). The stall outlives it, so only a step that
-        // re-reads the renewing stamp can pass. The 3 s grant leaves the
-        // renewer 2 s of scheduling headroom at its 600 ms cadence.
-        config.coordinator_lease_ms = 3_000;
         // The test hook parks the owner's live-extent control (the adoption
         // reader); this budget is the stall the client observes on the exchange
         // that breaks.
@@ -238,14 +233,8 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
         );
     }
 
-    // Case 2: a real lapse in the same setup is a fail-stop. The lapse is
-    // taken before submission, so the submission gate refuses the frame and
-    // no acknowledgement exists to compare with the adopt control. That
-    // control runs after the native ack path (worker.rs:
-    // `progress_leased_flights` -> `release_leased_replies` ->
-    // `submit_leased_adoption`), so an acked write whose adopt control parks
-    // later is not a lapse violation; the ack contract is the gate plus the
-    // renewer's observed expiry, not the timing of that control.
+    // Case 2: a takeover in the same setup is a fail-stop. The owner's fence
+    // write-protects the files, and the watch learns of it at its next check.
     {
         let fixture = Fixture::new_with_config(128, shape(), 2, configuration);
         assert_eq!(
@@ -259,22 +248,22 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
         );
         let mut db = fixture.open();
         warm(&mut db);
-        let validity = db.lease.validity(1);
-        validity.lapse_for_test();
+        fixture.fence_owner(1, db.epoch() + 1);
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while db.core.ensure_healthy().is_ok() {
+            assert!(Instant::now() < deadline, "the takeover was never noticed");
+            thread::yield_now();
+        }
         on_owner(1, || db.write_batch(vec![put(60, 9)]))
-            .expect_err("a lapsed lease never acknowledges a write");
-        assert!(
-            db.core.ensure_healthy().is_err(),
-            "a real lapse in the same setup still fail-stops"
-        );
+            .expect_err("a superseded open never acknowledges a write");
         let first = db
             .core
             .first_failure
             .get()
             .expect("the fail-stop records its first cause");
         assert!(
-            first.contains("coordinator lease lapsed on owner partition 1"),
-            "the cause names the real lapse: {first}"
+            first.contains("owner partition 1 no longer holds this open's generation"),
+            "the cause names the takeover: {first}"
         );
     }
 }

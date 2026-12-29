@@ -135,9 +135,6 @@ impl WriterHooks {
     }
 
     #[inline]
-    pub(in super::super) fn probe_entered(&self) {}
-
-    #[inline]
     pub(in super::super) fn before_probe(&self) {}
 
     #[inline]

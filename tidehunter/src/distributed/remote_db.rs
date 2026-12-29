@@ -72,8 +72,8 @@ mod fixtures;
 mod stream_positions;
 use stream_positions::{OwnerTail, check_stream_bound, seed_positions};
 mod coordinator_io;
-pub(crate) mod coordinator_lease;
 mod failure;
+pub(crate) mod holder_watch;
 use coordinator_io::CoordinatorIoCategory;
 pub(in crate::distributed::remote_db) use failure::{
     FirstFailure, failure_context, record_first_failure,
@@ -122,9 +122,9 @@ pub(crate) struct RemoteDatabase {
     /// The value path over the owners' read lanes; shared with the concurrent
     /// facade so a read is one fetch, one CRC check and one native decode.
     reader: Arc<ValueReader>,
-    /// Coordinator lease renewers, one per owner. Dropped after
-    /// `Drop::drop` stopped and joined them.
-    lease: coordinator_lease::CoordinatorLease,
+    /// The holder check threads, one per owner. Dropped after `Drop::drop`
+    /// stopped and joined them.
+    holder_watch: holder_watch::HolderWatch,
     /// The one DMA reaper of detached live write queues, joined by
     /// `Drop::drop`.
     resume_reaper: super::tcp::ResumeReaper,
@@ -259,7 +259,6 @@ impl RemoteDatabase {
         read
     }
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
-        // Renewals run through the Seal; see `close_engine`.
         self.close_engine(|core| core.shutdown())
     }
 }

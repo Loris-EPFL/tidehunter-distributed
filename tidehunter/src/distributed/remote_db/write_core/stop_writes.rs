@@ -5,8 +5,8 @@
 //! drops every confirmed write above it, on every owner. So a worker that
 //! stops first writes out what it holds. The data path ends in the storage
 //! server's kernel target, which outlives the owner process, so this works
-//! while the control session is dead. It opens no session and resumes none;
-//! the lease check before every write bounds it like any other write.
+//! while the control session is dead. It opens no session and resumes none. An
+//! open that was taken over writes nothing: the owners protected its files.
 
 use super::owner_queue::OwnerQueue;
 use crate::distributed::group::{FRAME_HEADER_LEN, FrameBatches};

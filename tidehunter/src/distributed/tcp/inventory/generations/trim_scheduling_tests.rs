@@ -294,7 +294,7 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
 /// the premise; the grant and its gate-path counter show the effect. A handler
 /// that holds a gate through the deletion fails the premise checks. The test
 /// calls the control handlers directly: it proves gate release, not queue
-/// release. A queued lease renewal still waits behind the exclusive slot
+/// release. A queued control request still waits behind the exclusive slot
 /// (`control_active`).
 #[test]
 fn grant_completes_between_two_file_steps_of_an_online_trim() {

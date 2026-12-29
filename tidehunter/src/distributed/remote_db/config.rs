@@ -121,19 +121,12 @@ pub struct RemoteDatabaseConfig {
     pub max_pending_reads: usize,
     #[serde(default = "default_max_pending_read_bytes")]
     pub max_pending_read_bytes: usize,
-    /// Coordinator lease duration in milliseconds, validated to
-    /// 1000..=30000. The owner clamps and returns the granted value; the
-    /// renewer renews at a fifth of it, so a lapse is detected within about one
-    /// lease. The default 5000 assumes the renewal thread is scheduled within
-    /// about 4.5 s; a host that starves it will fail-stop the database. Absent
-    /// means 5000.
-    #[serde(default = "coordinator_lease::default_ms")]
-    pub coordinator_lease_ms: u32,
     /// Resume a leased write after a transient connection break to an owner
     /// that kept running, instead of failing the whole database. The owner must
-    /// have the same incarnation and a valid coordinator lease, so a restart or
-    /// a lapse still fails the database and the application reopens it. Absent
-    /// means `true`; `false` fails the database on every connection break.
+    /// have the same incarnation and serve the same generation, so a restart or
+    /// a takeover still fails the database and the application reopens it.
+    /// Absent means `true`; `false` fails the database on every connection
+    /// break.
     #[serde(default = "default_resume_transient_writes")]
     pub resume_transient_writes: bool,
     /// The leased live owner-WAL NVMe-oF route; required. Remote databases have
@@ -206,13 +199,13 @@ impl RemoteDatabaseConfig {
     pub(super) const APPEND_CONTROL_CONNECTIONS: usize = 1;
     /// The durable-cut poller owns one plain session per owner.
     pub(super) const DURABLE_PROGRESS_CONNECTIONS: usize = 1;
-    /// The coordinator lease renewer owns one dedicated session per owner, so
-    /// a renewal never waits behind a leased frame or a long poll.
-    pub(super) const LEASE_RENEWAL_CONNECTIONS: usize = 1;
+    /// The holder watch owns one dedicated session per owner, so a check never
+    /// waits behind a leased frame or a long poll.
+    pub(super) const HOLDER_WATCH_CONNECTIONS: usize = 1;
     /// Sessions per owner besides the read connections.
     pub const NON_READ_CONNECTIONS: usize = Self::APPEND_CONTROL_CONNECTIONS
         + Self::DURABLE_PROGRESS_CONNECTIONS
-        + Self::LEASE_RENEWAL_CONNECTIONS;
+        + Self::HOLDER_WATCH_CONNECTIONS;
     /// Budget two complete coordinator session sets so a reopen can overlap
     /// old sessions until their owner permits observe EOF. Auto configs use
     /// the cap, not the preparing host's CPU count.

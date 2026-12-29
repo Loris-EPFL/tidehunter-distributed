@@ -9,7 +9,7 @@ impl Client {
     /// message, one copy already names both. When the live budget is already
     /// spent, the retry is skipped: it could only be refused by the connect
     /// pre-check before any I/O, and that refusal would hide the first cause.
-    /// `ceiling` is the absolute episode bound; each step re-reads the lease.
+    /// `ceiling` is the absolute episode bound.
     pub(in super::super) fn resume_episode(
         &mut self,
         kind: BreakKind,
@@ -50,10 +50,8 @@ impl Client {
                     None if attempt < MAX_RESUME_ATTEMPTS && is_transient_break(&error) => {
                         // A retry with no budget left is the one doomed case:
                         // the session setup pre-check refuses it before any
-                        // I/O and replaces this cause with that refusal. The
-                        // live lease and the ceiling stay the authority; this
-                        // check never extends either.
-                        if self.resume_remaining_budget(ceiling).is_zero() {
+                        // I/O and replaces this cause with that refusal.
+                        if ceiling <= Instant::now() {
                             return Err(self.episode_error(
                                 TcpError::with_kind(
                                     error.kind(),
@@ -115,9 +113,8 @@ impl Client {
         let declaration = self.declare_resumed_adoption(ceiling);
         self.resume_step(ResumeStep::Declare, declaration)?;
         self.live_leased.hooks.resume_step_done();
-        // Step 7: the lease is the authority on the right to write, and the
-        // budget is the bound the caller was promised: neither may have lapsed
-        // while the last exchange ran.
+        // Step 7: the right to write and the budget the caller was promised
+        // must both still hold after the last exchange.
         let bounded = self.remaining_resume(ceiling).map(|_| ());
         self.resume_step(ResumeStep::Bound, bounded)?;
         self.live_leased.hooks.resume_step_done();
@@ -143,19 +140,12 @@ impl Client {
     }
 
     /// The episode numbers a resume failure reports once, on the error that
-    /// leaves [`Self::resume_episode`]: the budget and the live lease remaining
-    /// at that moment. They are not part of a per-step message, so the same
-    /// failure in two attempts still has one stable text.
+    /// leaves [`Self::resume_episode`]: the budget remaining at that moment. It
+    /// is not part of a per-step message, so the same failure in two attempts
+    /// still has one stable text.
     fn episode_error(&self, error: TcpError, ceiling: Instant) -> TcpError {
-        let now = Instant::now();
-        let budget_ms = millis(ceiling.saturating_duration_since(now));
-        let lease_remaining_ms = self.lease_validity.as_ref().map_or(0, |validity| {
-            millis(validity.admitted_until().saturating_duration_since(now))
-        });
-        TcpError::with_kind(
-            error.kind(),
-            format!("{error}; budget_ms {budget_ms} lease_remaining_ms {lease_remaining_ms}"),
-        )
+        let budget_ms = millis(ceiling.saturating_duration_since(Instant::now()));
+        TcpError::with_kind(error.kind(), format!("{error}; budget_ms {budget_ms}"))
     }
 
     /// The data step: drop the dead queue, or keep a live queue and give its

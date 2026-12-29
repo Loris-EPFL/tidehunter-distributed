@@ -49,9 +49,9 @@ pub(in crate::distributed::tcp) struct ControlContext {
     pub(in crate::distributed::tcp) failed_archive_stage: Mutex<Option<String>>,
     /// Epoch of the single in-flight background stager, if any.
     pub(in crate::distributed::tcp) archive_stager_epoch: Arc<Mutex<Option<u64>>>,
-    /// The coordinator lease of the current authority epoch. A leaf lock: the
-    /// reactor renews it and the lapse watchdog takes it, never with I/O.
-    pub(in crate::distributed::tcp) coordinator_lease: Arc<coordinator_lease::CoordinatorLeaseCell>,
+    /// The holder of the serving generation. A leaf lock: the fence binds it
+    /// and the reactor reads it, never with I/O.
+    pub(in crate::distributed::tcp) holder: Arc<holder::HolderCell>,
     /// Owner control liveness counters, reported by `PartitionStats` and read
     /// by the reactor and the control workers. Relaxed: evidence only, never
     /// publication of owner state.

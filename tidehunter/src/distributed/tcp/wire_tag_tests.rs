@@ -54,7 +54,7 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 
 #[test]
 fn request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 66);
+    assert_eq!(PROTOCOL, 67);
     assert_eq!(
         variants::<Request>(),
         [
@@ -81,7 +81,7 @@ fn request_tags_are_frozen() {
             "RelocationPage",                  // 20
             "ProvisionDatabase",               // 21
             "DropDatabase",                    // 22
-            "RenewCoordinatorLease",           // 23
+            "CheckHolder",                     // 23
             "SessionProbe",                    // 24
             "OpenLiveArchive",                 // 25
             "LiveArchiveMapPage",              // 26
@@ -120,7 +120,7 @@ fn response_tags_are_frozen() {
             "RelocationPage",              // 18
             "ProvisionDatabase",           // 19
             "DropDatabase",                // 20
-            "CoordinatorLease",            // 21
+            "Holder",                      // 21
             "LiveArchiveReady",            // 22
             "LiveArchiveMap",              // 23
             "RetireArchiveFilesAccepted",  // 24
@@ -151,10 +151,9 @@ fn bincode_tag_is_the_declaration_index() {
         (Request::PartitionStats, 6),
         (Request::LiveTargetStats, 9),
         (
-            Request::RenewCoordinatorLease {
+            Request::CheckHolder {
                 authority_epoch: 4,
                 holder: [7; 16],
-                duration_ms: 5_000,
             },
             23,
         ),
@@ -175,7 +174,7 @@ fn bincode_tag_is_the_declaration_index() {
         .expect("encode response");
     assert_eq!(reply[..4], 1u32.to_le_bytes());
     let reply = wire_codec(HARD_FRAME_LIMIT)
-        .serialize(&Response::CoordinatorLease { granted_ms: 5_000 })
+        .serialize(&Response::Holder { held: true })
         .expect("encode response");
     assert_eq!(reply[..4], 21u32.to_le_bytes());
 }

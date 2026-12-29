@@ -359,11 +359,11 @@ impl SessionLoop<'_> {
         if matches!(&envelope.body, Request::ReplayLiveWal { .. }) {
             self.replay_stages.accept(envelope.id);
         }
-        // A lease renewal must not wait behind an exclusive control, and a
+        // A holder check must not wait behind an exclusive control, and a
         // session probe must not wait for the control queue or its owner-wide
         // flush barrier.
         let control = &self.node.control_context;
-        if reply::answer_renewal(&mut self.pending, &envelope, control)?
+        if reply::answer_holder_check(&mut self.pending, &envelope, control)?
             || reply::answer_session_probe(&mut self.pending, &envelope, control, self.limits)?
         {
             return Ok(None);

@@ -719,8 +719,8 @@ impl NodeInventory {
     ///
     /// The queue slot of the request stays exclusive for all three phases
     /// (`control_active`), so every other queued control waits behind the
-    /// deletion. A coordinator lease renewal is exempt: the reactor answers it
-    /// inline, ahead of the queue. Do not call this from an online trigger
+    /// deletion. A holder check is exempt: the reactor answers it inline, ahead
+    /// of the queue. Do not call this from an online trigger
     /// until the deletion runs off the control queue. Today the trim request
     /// comes only from the coordinator's open, before any serving session.
     pub(in crate::distributed::tcp) fn trim_generation_online(

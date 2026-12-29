@@ -50,8 +50,8 @@ impl ContextHooks {
 
     pub(in crate::distributed::tcp) fn before_publish_live_leases(&self) {}
 
-    pub(in crate::distributed::tcp) fn renewal_refusal(&self) -> Option<TcpError> {
-        None
+    pub(in crate::distributed::tcp) fn refuses_holder_check(&self) -> bool {
+        false
     }
 }
 

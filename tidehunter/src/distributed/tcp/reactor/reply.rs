@@ -15,37 +15,27 @@ pub(in crate::distributed::tcp) struct Envelope<T> {
     pub(in crate::distributed::tcp) body: T,
 }
 
-/// Answer a coordinator lease renewal inline, ahead of the control queue.
+/// Answer a holder check inline, ahead of the control queue.
 ///
-/// A renewal is memory work of the database's lease cell: it touches no log or
-/// export, so an exclusive control (`control_active`) does not order it. Answer
-/// it here so a fence, seal or trim can never lapse a live coordinator. Returns
-/// true when the request was a renewal and its reply is queued.
-pub(super) fn answer_renewal(
+/// It reads the database's holder cell and touches no log or export, so an
+/// exclusive control (`control_active`) does not order it and a fence, seal or
+/// trim cannot delay it. Returns true when the request was a check and its
+/// reply is queued.
+pub(super) fn answer_holder_check(
     pending: &mut HashMap<u64, ServerPending>,
     envelope: &Envelope<Request>,
     control: &super::super::control::ControlContext,
 ) -> Result<bool, TcpError> {
-    let Request::RenewCoordinatorLease {
+    let Request::CheckHolder {
         authority_epoch,
         holder,
-        duration_ms,
     } = &envelope.body
     else {
         return Ok(false);
     };
-    if let Some(error) = control.hooks.renewal_refusal() {
-        queue_response(pending, envelope.id, Response::Error(error.into()))?;
-        return Ok(true);
-    }
-    let response = match control
-        .coordinator_lease
-        .renew(*authority_epoch, *holder, *duration_ms)
-    {
-        Ok(granted_ms) => Response::CoordinatorLease { granted_ms },
-        Err(error) => Response::Error(error.into()),
-    };
-    queue_response(pending, envelope.id, response)?;
+    let held =
+        !control.hooks.refuses_holder_check() && control.holder.holds(*authority_epoch, *holder);
+    queue_response(pending, envelope.id, Response::Holder { held })?;
     Ok(true)
 }
 
@@ -122,7 +112,7 @@ request_kind_codes! {
     Request::RelocationPage { .. } => (50, "relocation_page"),
     Request::ProvisionDatabase { .. } => (51, "provision_database"),
     Request::DropDatabase { .. } => (52, "drop_database"),
-    Request::RenewCoordinatorLease { .. } => (53, "renew_coordinator_lease"),
+    Request::CheckHolder { .. } => (53, "check_holder"),
     Request::SessionProbe { .. } => (54, "session_probe"),
     Request::OpenLiveArchive { .. } => (55, "open_live_archive"),
     Request::LiveArchiveMapPage { .. } => (56, "live_archive_map_page"),
@@ -147,7 +137,7 @@ pub(super) fn request_charge(
         | Request::PreleaseLiveExtent { .. }
         | Request::AdoptLiveExtent { .. }
         | Request::DurableProgress { .. }
-        | Request::RenewCoordinatorLease { .. }
+        | Request::CheckHolder { .. }
         | Request::SessionProbe { .. }
         | Request::ReleaseLiveEpochPin { .. }
         | Request::Seal { .. } => max_frame_bytes.min(super::SPARE_OUTPUT_BYTES),

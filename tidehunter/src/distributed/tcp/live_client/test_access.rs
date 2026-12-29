@@ -136,9 +136,9 @@ impl Client {
         self.live_leased.hooks.fail_next_lease = true;
     }
 
-    pub(crate) fn leased_test_lapse_lease(&self) {
-        if let Some(validity) = &self.lease_validity {
-            validity.lapse_for_test();
+    pub(crate) fn leased_test_supersede(&self) {
+        if let Some(superseded) = &self.superseded {
+            superseded.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -369,26 +369,14 @@ impl Client {
             *gate = Some((entered, release));
         }
     }
-    /// Announce the first resume probe after its entry lease check, then wait
-    /// on `release` before the probe budget is chosen. A test sets the lease
-    /// window here without racing the setup.
-    pub(crate) fn leased_test_pause_after_probe_entry(
-        &mut self,
-        entered: std::sync::mpsc::SyncSender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) {
-        if let Ok(mut gate) = self.live_leased.hooks.probe_entry_gate.lock() {
-            *gate = Some((entered, release));
-        }
-    }
-    /// Lapse `validity` once `steps` resume steps of one resume have completed,
-    /// so the test decides the step that must observe the lapse.
-    pub(crate) fn leased_test_lapse_lease_after_step(
+    /// Set `superseded` once `steps` resume steps of one resume have completed,
+    /// so the test decides the step that must observe the takeover.
+    pub(crate) fn leased_test_supersede_after_step(
         &mut self,
         steps: u32,
-        validity: std::sync::Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>,
+        superseded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        self.live_leased.hooks.lapse_lease_after = Some((steps, validity));
+        self.live_leased.hooks.supersede_after = Some((steps, superseded));
     }
     /// `(offset, len)` of every write this queue accepted, in order.
     pub(crate) fn leased_test_write_submissions(&self) -> Vec<(u64, usize)> {

@@ -113,7 +113,7 @@ impl RemoteDatabase {
         )?;
         let fencing_started = Instant::now();
         // Names this open to the owners: the fence binds the new generation to
-        // it, and only it may renew that generation's lease.
+        // it, until another open fences a newer one.
         let holder = rand::random::<[u8; 16]>();
         let mut fenced = fence::reserve_and_fence(
             &path,
@@ -231,12 +231,11 @@ impl RemoteDatabase {
             epoch,
         )?;
         callback_starts::publish_retired_starts(table.locations(), &callback_starts, &manifest);
-        // One dedicated renewal session per owner. It is opened like the
+        // One dedicated holder check session per owner. It is opened like the
         // durable-cut poller's (a plain session over the epoch-1 inventory the
         // owner registered with), and its handshake is interruptible by the
-        // renewer's stop wake.
-        let lease_duration_ms = config.coordinator_lease_ms;
-        let lease_targets = coordinator_lease::targets(&config, &tls_config, &shape);
+        // watch's stop wake.
+        let watch_targets = holder_watch::targets(&config, &tls_config, &shape);
         let core = write_core::core::WriteCore::new(write_core::core::OpenState {
             clients: workers,
             reads,
@@ -273,30 +272,28 @@ impl RemoteDatabase {
             recovery: recovery_stats,
         })?;
         completion.bind(&core);
-        // The first grant of every owner must succeed before this database
-        // accepts a write. Each write worker's client checks its owner's
-        // validity stamp before it submits a frame, so no lease work runs on
-        // the submission path.
-        let lease = coordinator_lease::CoordinatorLease::start(
-            lease_targets,
+        // Every owner answers that this open holds the generation before the
+        // database accepts a write. The write workers' clients read the watch's
+        // flag, so nothing runs on the submission path.
+        let holder_watch = holder_watch::HolderWatch::start(
+            watch_targets,
             epoch,
             holder,
-            lease_duration_ms,
             core.clone(),
             #[cfg(test)]
-            hooks.lease_hook.take(),
+            hooks.check_hook.take(),
         )?;
-        for (index, worker) in core.clients.iter().enumerate() {
+        for worker in &core.clients {
             worker
                 .client
                 .lock()
-                .set_lease_validity(lease.validity(index));
+                .set_superseded_flag(holder_watch.superseded());
         }
         let database = Self {
             core,
             keyspaces,
             reader,
-            lease,
+            holder_watch,
             resume_reaper,
             stats_sessions: Mutex::new(None),
             _lock: lock,

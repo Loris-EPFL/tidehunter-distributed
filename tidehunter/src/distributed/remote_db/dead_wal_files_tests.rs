@@ -248,9 +248,6 @@ impl Fixture {
             cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
-            // No scheduler-starvation lapse in a fixture: a test binary runs
-            // several fixtures at once, and a lapse test sets its own lease.
-            coordinator_lease_ms: 30_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
                 host_nqn: "nqn.2026-01.test:r1-dead-files".into(),

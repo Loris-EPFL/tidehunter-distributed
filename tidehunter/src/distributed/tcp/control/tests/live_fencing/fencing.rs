@@ -687,10 +687,10 @@ fn a_refused_stale_shutdown_releases_no_pin() {
 #[test]
 fn a_fence_protects_and_drains_only_the_files_still_in_use() {
     // No writer is left on a file the allocator passed: neither the protect
-    // nor the drain may grow with such files, at a fence or at a lease
-    // lapse. Each still gets its sealed marker.
+    // nor the drain may grow with such files, also after an earlier fence that
+    // protected and did not drain. Each still gets its sealed marker.
     const POSITION_FILE: u64 = 40;
-    for lapsed in [false, true] {
+    for protected_before in [false, true] {
         let temp = tempdir::TempDir::new("live-drain-bound").unwrap();
         let (config, node) = open_live(temp.path());
         let Response::LiveLeased(_) = extent_exchange(&node, Request::lease(1)) else {
@@ -719,9 +719,8 @@ fn a_fence_protects_and_drains_only_the_files_still_in_use() {
             // Files 1..POSITION_FILE are passed; file 0 holds the open
             // extent and the allocator stands in file POSITION_FILE.
             log.set_live_position_for_test(POSITION_FILE * file_bytes, POSITION_FILE);
-            if lapsed {
-                super::super::super::inventory::lease::protect_lapsed_epoch(inventory, slot, 1)
-                    .unwrap();
+            if protected_before {
+                NodeInventory::protect_undrained(inventory, slot, 1).unwrap();
             }
         });
         drop(log);
@@ -729,7 +728,7 @@ fn a_fence_protects_and_drains_only_the_files_still_in_use() {
         assert_eq!(
             node.with_live_target(|target| target.hooks.drains),
             2,
-            "lapsed={lapsed}"
+            "protected_before={protected_before}"
         );
         let protected: Vec<u64> = node
             .inventory
@@ -739,13 +738,17 @@ fn a_fence_protects_and_drains_only_the_files_still_in_use() {
             .filter(|((epoch, _), _, writable)| *epoch == 1 && !writable)
             .map(|((_, file), _, _)| file)
             .collect();
-        assert_eq!(protected, [0, POSITION_FILE], "lapsed={lapsed}");
+        assert_eq!(
+            protected,
+            [0, POSITION_FILE],
+            "protected_before={protected_before}"
+        );
         for file in 0..=POSITION_FILE {
             let path = epoch_dir.join(format!("wal_{file:016x}"));
             let marked = node.with_live_target(|target| target.sealed_file(&path).unwrap());
             assert!(
                 marked.is_some(),
-                "lapsed={lapsed}: file {file} has no marker"
+                "protected_before={protected_before}: file {file} has no marker"
             );
         }
         shutdown(&node, 2);

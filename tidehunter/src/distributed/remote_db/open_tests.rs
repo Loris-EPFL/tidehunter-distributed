@@ -763,8 +763,8 @@ fn a_failed_first_owner_fails_the_open_and_the_next_open_recovers() {
             "injected live export failure",
         ),
         (
-            StorageNode::refuse_next_renewal_for_test,
-            "coordinator lease renewal to partition 0 at open: injected lease refusal",
+            StorageNode::refuse_next_holder_check_for_test,
+            "owner partition 0 no longer holds this open's generation",
         ),
     ] {
         let fixture = Fixture::new();

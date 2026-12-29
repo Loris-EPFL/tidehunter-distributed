@@ -66,7 +66,7 @@ pub(super) fn connect(
 
 /// Connect with the storage-free handshake.
 ///
-/// The sessions a write depends on use this (resume, lease renewal, durable-cut
+/// The sessions a write depends on use this (resume, holder checks, durable-cut
 /// poll): the first request is a `SessionProbe`, answered inline by the
 /// reactor, so it never waits for the owner's control queue.
 pub(super) fn connect_probe(
@@ -173,7 +173,7 @@ fn connect_session(
         live_counters: None,
         live_metrics: None,
         progress_wait: progress.map(progress_wait::ClientProgressWait::new),
-        lease_validity: None,
+        superseded: None,
         resume_writes: false,
         resume_reaper: None,
         #[cfg(test)]

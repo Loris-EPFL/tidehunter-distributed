@@ -106,9 +106,6 @@ fn live_extent(
     epoch: u64,
     request: Request,
 ) -> Result<Response, TcpError> {
-    // A lapsed lease refuses every write of its epoch before any owner file is
-    // touched.
-    shared.context.coordinator_lease.check_writable(epoch)?;
     let mut probe = GrantProbe::start();
     let log = shared.context.active_log(epoch)?;
     probe.log_found();

@@ -5,7 +5,7 @@ use super::*;
 /// Version of the wire protocol, sent in the connection preface. Both sides of
 /// a connection must have the same version, so every change of a request, of a
 /// reply or of their meaning raises it.
-pub(super) const PROTOCOL: u32 = 66;
+pub(super) const PROTOCOL: u32 = 67;
 
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -288,14 +288,12 @@ pub(super) enum Request {
         authority: [u8; 32],
         generation: u64,
     },
-    /// Renew the coordinator lease of `authority_epoch` for `holder`.
-    /// The reactor answers it inline, ahead of the control queue, so an
-    /// exclusive fence, seal or trim cannot delay a renewal. `duration_ms` is
-    /// clamped by the owner; the reply carries the granted value.
-    RenewCoordinatorLease {
+    /// Whether `holder` still holds `authority_epoch`. The reactor answers it
+    /// inline, ahead of the control queue, so an exclusive fence, seal or trim
+    /// cannot delay it.
+    CheckHolder {
         authority_epoch: u64,
         holder: [u8; 16],
-        duration_ms: u32,
     },
     /// A storage-free session probe, the handshake of the sessions a
     /// write depends on. The reactor
@@ -387,12 +385,9 @@ impl Request {
             | Self::ProvisionDatabase { .. }
             | Self::DropDatabase { .. } => true,
             Self::PartitionStats
-            // A lease renewal is memory work on a lease thread: it must not
-            // wait for a lifecycle-class budget, and the data timeout bounds
-            // the request's own flight.
-            | Self::RenewCoordinatorLease { .. }
-            // The reactor answers a probe from memory; the data timeout bounds
-            // its own flight, like a renewal.
+            // The reactor answers a holder check and a probe from memory; the
+            // data timeout bounds their own flight.
+            | Self::CheckHolder { .. }
             | Self::SessionProbe { .. } => false,
             // A long-poll parks for its capped wait on top of the data-path SLA.
             Self::DurableProgress { max_wait_ms, .. } => {
@@ -519,9 +514,9 @@ pub(super) enum Response {
         database: [u8; 16],
         generation: u64,
     },
-    /// The clamped lease duration this owner granted.
-    CoordinatorLease {
-        granted_ms: u32,
+    /// Whether the asking open holds the generation.
+    Holder {
+        held: bool,
     },
     /// Single ArchiveReady barrier after old subsystems are disabled.
     LiveArchiveReady(live_wire::LiveArchiveReady),

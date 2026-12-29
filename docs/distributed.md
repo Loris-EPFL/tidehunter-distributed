@@ -97,16 +97,29 @@ at the same time reserve the same generation; each owner accepts it from one of 
 the other open fails with `this database is open elsewhere, from a copy of its directory`. When
 each copy wins some of the owners, both fail, and the next open succeeds with a new generation.
 
-Each owner also grants the coordinator a lease (`coordinator_lease_ms`, 5 seconds by default).
-The coordinator renews it several times per period and stops writing 500 ms before it ends; the
-owner waits 1 s beyond the end before it write-protects the files.
+Only a newer open ends a generation. There is no time limit: no lease, no clock on either side.
+The coordinator asks each owner about once a second whether it still holds its generation, and
+stops the database when an owner answers that it does not. An owner that does not answer is
+asked again for as long as it takes.
+
+- A coordinator or storage process that is stopped (`SIGSTOP`, a debugger, swapping) and
+  continued goes on without loss. A stalled storage process still fails the writes that wait for
+  it longer than the request timeouts (`timeout`, `live_nvme.io_timeout_ms`).
+- A pause of a whole host or virtual machine, or a network cut, can still stop the database: the
+  kernel gives up its NVMe connections after the keep-alive timeout and does not reconnect them.
+  Reopen.
+- Taking the database over needs its directory, or a copy of it. The owners write-protect the
+  old files before they answer the new open, so the old one can confirm no further write. It may
+  answer reads from what it has until its next check, about a second after it runs again.
+
+`coordinator_lease_ms` is no longer a setting; a configuration that still names it is refused.
 
 | Failure | Result |
 |---|---|
 | A control connection breaks, the owner keeps running | Resumed (`resume_transient_writes`, on by default) |
 | A read controller is lost | The coordinator connects a new one and reads again |
 | A write fails or a write controller is lost | The database stops: a late older page write could erase a confirmed frame. Reopen |
-| A lease lapses, or an owner restarts | The database stops. Reopen |
+| A newer open takes the database over, or an owner restarts | The database stops. Reopen |
 
 ## Relocation
 

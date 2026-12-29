@@ -268,9 +268,6 @@ pub(in crate::distributed::tcp) struct ControlOwner {
     pub(super) shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
     flush_thread: Option<JoinHandle<()>>,
-    // Joined before the workers: a lapse protection may be waiting for the
-    // inventory or the lifecycle gate a worker holds.
-    lease_thread: Option<JoinHandle<()>>,
     // Declared last: drops after `Drop::drop` joined the workers, then answers every
     // parked poll and joins the hub thread.
     _progress: durable_progress::Hub,
@@ -335,7 +332,6 @@ impl ControlOwner {
             shared,
             threads: Vec::with_capacity(CONTROL_WORKERS),
             flush_thread: Some(flush_thread),
-            lease_thread: None,
             _progress: progress,
             _archive_retirement_wait: archive_retirement_wait,
         };
@@ -346,14 +342,6 @@ impl ControlOwner {
                 .spawn(move || run(&worker))?;
             owner.threads.push(thread);
         }
-        // One watchdog per database: it write-protects the epoch whose lease
-        // lapsed. It takes no control slot, so a renewal can never wait for it.
-        let watched = owner.shared.clone();
-        owner.lease_thread = Some(
-            thread::Builder::new()
-                .name("coordinator-lease-watch".into())
-                .spawn(move || coordinator_lease::lease_watch(&watched.context))?,
-        );
         Ok(owner)
     }
 
@@ -437,14 +425,6 @@ impl ControlOwner {
 
 impl Drop for ControlOwner {
     fn drop(&mut self) {
-        // The watchdog may be protecting exports under the gates the workers
-        // take, so stop and join it before them.
-        self.shared.context.coordinator_lease.stop_waiting();
-        if let Some(thread) = self.lease_thread.take()
-            && thread.join().is_err()
-        {
-            self.shared.context.poison_readers();
-        }
         self.shared.stop_workers();
         for thread in self.threads.drain(..) {
             if thread.join().is_err() {
