@@ -278,7 +278,7 @@ impl ValueReader {
                 frame,
             })
             .collect();
-        self.decode_pool.decode(desc, tasks).0
+        self.decode_pool.decode(desc, tasks)
     }
 
     /// Run a read page on the calling thread's private ring.
