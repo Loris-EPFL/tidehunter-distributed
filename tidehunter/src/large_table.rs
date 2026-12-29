@@ -578,14 +578,14 @@ impl<P: IndexPosition> LargeTable<P> {
 
         if P::SEPARATE_CADENCE {
             entry.remove(
-                k.clone(),
+                k,
                 v,
                 |cut| loader.flushed_at_bytes(cut),
                 || loader.insert_anchor_bound(),
                 || loader.last_processed(),
             );
         } else {
-            entry.remove_native(k.clone(), v, || loader.last_processed());
+            entry.remove_native(k, v, || loader.last_processed());
         }
         Ok(())
     }
