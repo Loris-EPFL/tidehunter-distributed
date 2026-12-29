@@ -50,7 +50,8 @@ pub use relocation::RelocationReceipt;
 /// The result of the adapter's calls, with native's error type.
 pub type Result<T, E = DbError> = std::result::Result<T, E>;
 /// A failure of the adapter itself, or of a component it calls. An error
-/// `cause` stays the source of the returned error.
+/// `cause` is kept as it is inside the returned `io::Error` (`get_ref`), not as
+/// its text.
 fn error(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> DbError {
     DbError::Io(std::io::Error::other(cause))
 }
