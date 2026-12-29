@@ -1,3 +1,4 @@
+use super::super::core::WriteCore;
 use super::*;
 
 impl PublisherHandle {

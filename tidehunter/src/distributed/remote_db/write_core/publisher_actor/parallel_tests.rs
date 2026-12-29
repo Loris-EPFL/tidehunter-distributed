@@ -5,6 +5,7 @@
 //! claims come from hook handshakes and counter predicates, never from elapsed
 //! time.
 
+use super::super::sequencer::Resolution;
 use super::*;
 use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
