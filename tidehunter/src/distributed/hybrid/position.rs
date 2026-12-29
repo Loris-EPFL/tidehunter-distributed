@@ -768,11 +768,6 @@ const _: () = assert!(std::mem::size_of::<TaggedVersionPosition>() == 40);
 const _: () =
     assert!(std::mem::size_of::<VersionPosition>() >= <VersionPosition as IndexPosition>::LENGTH);
 
-/// Encoded width of one [`VersionPosition`] in a flat index row. Exposed for
-/// callers outside the engine that size coordinator index storage (the replay
-/// benchmark's disk reservation); derived from the codec, never repeated.
-pub const HYBRID_POSITION_ENCODED_LEN: usize = <VersionPosition as IndexPosition>::LENGTH;
-
 impl IndexCut for BatchVersion {
     /// `(0, 0)` is reserved: fencing generations start at 1, so no real
     /// position carries it. A cut of `NONE` means "nothing is processed".

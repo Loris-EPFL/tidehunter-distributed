@@ -16,9 +16,8 @@
 //! Frames lie back to back at their exact 8-aligned length; the 4 KiB page is
 //! only the unit a writer writes ([`packed`]).
 
-use super::codec::{BatchLimits, CodecError, CompleteBatch};
+use super::codec::{CodecError, CompleteBatch};
 use super::frame::{self, BatchSource, FrameError, Stream};
-use crate::key_shape::KeyShape;
 use minibytes::Bytes;
 use smallvec::SmallVec;
 use std::borrow::Borrow;
@@ -26,6 +25,8 @@ use std::fmt;
 use std::sync::Arc;
 
 pub(crate) mod packed;
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;
 
@@ -219,21 +220,6 @@ impl LiveFrame {
     }
 }
 
-/// Check the batches of one frame against the schema and limits.
-fn check_batches<B: Borrow<CompleteBatch>>(
-    shape: &KeyShape,
-    batches: &[B],
-    batch_limits: BatchLimits,
-    limits: GroupLimits,
-) -> Result<(), GroupError> {
-    batch_limits.validate()?;
-    frame_len_of(batches, limits)?;
-    for batch in batches {
-        batch.borrow().validate_for(shape, batch_limits)?;
-    }
-    Ok(())
-}
-
 /// The frame length of `batches`, if they fit `limits` and are in log order.
 fn frame_len_of<B: Borrow<CompleteBatch>>(
     batches: &[B],
@@ -261,21 +247,6 @@ fn frame_len_of<B: Borrow<CompleteBatch>>(
 }
 
 impl CompleteGroup {
-    /// Validates every batch against the storage schema before producing an
-    /// emit-ready group. A batch constructed against another schema is rejected.
-    pub fn new(
-        shape: &KeyShape,
-        batches: Vec<CompleteBatch>,
-        batch_limits: BatchLimits,
-        limits: GroupLimits,
-    ) -> Result<Self, GroupError> {
-        check_batches(shape, &batches, batch_limits, limits)?;
-        Ok(Self {
-            batch_offsets: offsets(&batches).collect(),
-            batches,
-        })
-    }
-
     /// Accept the frame that is exactly `frame`, at `offset` of `stream`, as
     /// every reader of the log holds a frame valid, and decode its batches as
     /// zero-copy slices of it. No table schema and no configured limit

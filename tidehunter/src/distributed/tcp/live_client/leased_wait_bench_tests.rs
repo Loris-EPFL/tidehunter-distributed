@@ -20,7 +20,6 @@ use super::leased_tests::Fixture;
 use super::leased_wait_tests::WakeFd;
 use crate::distributed::tcp::LeasedSubmit;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::time::{Duration, Instant};
 
 /// One clamp-poll arm spends a full millisecond, so the sample count is kept
@@ -79,7 +78,7 @@ fn leased_wait_no_wake_reaction() {
     client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     client.leased_test_skip_wait_spin(true);
-    let timeline = WriteTimeline::default();
+
     let mut old = Vec::with_capacity(SAMPLES);
     let mut new = Vec::with_capacity(SAMPLES);
     let mut released = Vec::new();
@@ -87,13 +86,7 @@ fn leased_wait_no_wake_reaction() {
         assert!(
             matches!(
                 client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.batch(sequence as u64)],
-                        &timeline,
-                        2,
-                        true,
-                    )
+                    .submit_leased_group(1, vec![fixture.batch(sequence as u64)], true,)
                     .expect("the fixture submits one frame"),
                 LeasedSubmit::Submitted(_)
             ),
@@ -135,7 +128,7 @@ fn leased_wait_no_wake_reaction() {
         new.push(started.elapsed());
         released.clear();
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("the posted completion is delivered");
         assert_eq!(
             released.len(),
@@ -159,13 +152,7 @@ fn leased_wait_no_wake_reaction() {
         assert!(
             matches!(
                 client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.batch(sequence as u64)],
-                        &timeline,
-                        2,
-                        true,
-                    )
+                    .submit_leased_group(1, vec![fixture.batch(sequence as u64)], true,)
                     .expect("the fixture submits one frame"),
                 LeasedSubmit::Submitted(_)
             ),
@@ -178,7 +165,7 @@ fn leased_wait_no_wake_reaction() {
         natural.push(started.elapsed());
         released.clear();
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("the live completion is delivered");
         // A wake can belong to an earlier frame's completion, which progress
         // already harvested; keep waiting for this frame's reply within a bound.
@@ -192,7 +179,7 @@ fn leased_wait_no_wake_reaction() {
                 .wait_leased_flights()
                 .expect("a live frame's wait is not an error");
             client
-                .progress_leased_flights(&mut released, None)
+                .progress_leased_flights(&mut released)
                 .expect("the live completion is delivered");
         }
         assert_eq!(

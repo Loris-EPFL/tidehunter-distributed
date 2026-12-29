@@ -107,14 +107,12 @@ impl ClientWorker {
     ) -> std::io::Result<Self> {
         let WorkerDiagnostics {
             timeout,
-            write_timeline,
             first_failure,
             partition,
             policy,
             #[cfg(test)]
             before_submit,
         } = diagnostics;
-        client.trace_controls(Arc::clone(&write_timeline), partition);
         let worker_wake = Arc::new(crate::distributed::sys::eventfd()?);
         client.set_worker_wake(std::os::fd::AsRawFd::as_raw_fd(&*worker_wake));
         // The hybrid index needs every owner allocation (position and replay
@@ -186,13 +184,7 @@ impl ClientWorker {
                                 // A checkpoint or lifecycle exchange settles the
                                 // leased route first and records what it waited
                                 // for a pending asynchronous adoption.
-                                client.close_leased_extent_for_control(
-                                    released,
-                                    Some(&write_timeline),
-                                )
-                            }
-                            WorkerItem::Control(Command::OwnerTimelineArm(..)) => {
-                                client.wait_leased_control(released, Some(&write_timeline))
+                                client.close_leased_extent_for_control(released)
                             }
                             // A save's drain needs only the reservations this
                             // worker recorded at each submission: the frames in
@@ -202,11 +194,7 @@ impl ClientWorker {
                             | WorkerItem::Control(Command::DrainTo(..)) => Ok(()),
                         };
                         let result = result.and_then(|()| {
-                            release_leased_replies(
-                                released,
-                                client.drain_released_members(),
-                                &write_timeline,
-                            )
+                            release_leased_replies(released, client.drain_released_members())
                         });
                         if let Err(error) = result {
                             client.record_live_write_error();
@@ -276,7 +264,6 @@ impl ClientWorker {
                             &completion,
                         ) {
                             Ok(GroupDrain::Ready(group)) => {
-                                trace_worker_dequeue(&write_timeline, partition, &group);
                                 queued.push_back(group);
                             }
                             Ok(GroupDrain::Empty) => {
@@ -307,17 +294,7 @@ impl ClientWorker {
                             }
                         }
                     }
-                    write_timeline.owner_queue(
-                        partition,
-                        crate::distributed::write_timeline::WriteOwnerQueue::WorkerQueued,
-                        queued.len(),
-                    );
                     if client.live_nvme_configured() {
-                        write_timeline.owner_queue(
-                            partition,
-                            crate::distributed::write_timeline::WriteOwnerQueue::LeasedFlights,
-                            client.leased_flights_in_flight(),
-                        );
                         // Acquire observes authority failure before another control
                         // exchange or write can be admitted by this worker.
                         if failure.load(std::sync::atomic::Ordering::Acquire) {
@@ -327,9 +304,7 @@ impl ClientWorker {
                         // Reap completions first: a harvested flight is the slot
                         // the next frame may use, and harvesting publishes
                         // nothing.
-                        if let Err(error) =
-                            client.progress_leased_flights(&mut released, Some(&write_timeline))
-                        {
+                        if let Err(error) = client.progress_leased_flights(&mut released) {
                             client.record_live_write_error();
                             // A failed write resume names its own stage, so the
                             // runbook can tell a broken link from a broken frame.
@@ -378,61 +353,49 @@ impl ClientWorker {
                                 // is the window that re-drain exists for.
                                 action();
                             }
-                            if policy.leased_submit_redrain
-                                && !crate::distributed::storage::baseline_write_path()
-                            {
-                                // Last-moment merge: take groups that became READY
-                                // after this turn's drain. Re-poll first, as at the
-                                // top of the turn: the fresh allocation snapshot and
-                                // every control sent before it are captured
-                                // together, so a newer entry can never pass a
-                                // control. An empty or ALLOCATED head ends it at
-                                // once; a lone batch is never held back. Disabled,
-                                // the frame carries only the top-of-turn drain.
-                                let (fresh, closed) = receiver.poll(
+                            // Last-moment merge: take groups that became READY
+                            // after this turn's drain. Re-poll first, as at the
+                            // top of the turn: the fresh allocation snapshot and
+                            // every control sent before it are captured
+                            // together, so a newer entry can never pass a
+                            // control. An empty or ALLOCATED head ends it at
+                            // once; a lone batch is never held back.
+                            let (fresh, closed) = receiver.poll(
+                                &worker_queue,
+                                queue_capacity.saturating_sub(queued.len() + controls.len()),
+                                |ordered| {
+                                    if !matches!(ordered.command, Command::QueueReady) {
+                                        controls.push_back(ordered);
+                                    }
+                                },
+                            );
+                            disconnected |= closed;
+                            let control = controls.front().map(|control| control.before_owner_seq);
+                            for _ in 0..queue_capacity {
+                                match take_ready_group(
+                                    &client,
                                     &worker_queue,
-                                    queue_capacity.saturating_sub(queued.len() + controls.len()),
-                                    |ordered| {
-                                        if !matches!(ordered.command, Command::QueueReady) {
-                                            controls.push_back(ordered);
-                                        }
-                                    },
-                                );
-                                disconnected |= closed;
-                                let control =
-                                    controls.front().map(|control| control.before_owner_seq);
-                                for _ in 0..queue_capacity {
-                                    match take_ready_group(
-                                        &client,
-                                        &worker_queue,
-                                        control.unwrap_or(fresh),
-                                        control.is_some(),
-                                        &policy,
-                                        &worker_accounting,
-                                        &completion,
-                                    ) {
-                                        Ok(GroupDrain::Ready(group)) => {
-                                            trace_worker_dequeue(
-                                                &write_timeline,
-                                                partition,
-                                                &group,
-                                            );
-                                            queued.push_back(group);
-                                        }
-                                        Ok(GroupDrain::Empty | GroupDrain::CreditBlocked) => break,
-                                        Err(error) => {
-                                            record_first_failure(
-                                                &first_failure,
-                                                Some(partition),
-                                                None,
-                                                "owner_queue",
-                                                &error,
-                                            );
-                                            failure
-                                                .store(true, std::sync::atomic::Ordering::Release);
-                                            completion.failed(partition, &[], error);
-                                            break 'worker;
-                                        }
+                                    control.unwrap_or(fresh),
+                                    control.is_some(),
+                                    &policy,
+                                    &worker_accounting,
+                                    &completion,
+                                ) {
+                                    Ok(GroupDrain::Ready(group)) => {
+                                        queued.push_back(group);
+                                    }
+                                    Ok(GroupDrain::Empty | GroupDrain::CreditBlocked) => break,
+                                    Err(error) => {
+                                        record_first_failure(
+                                            &first_failure,
+                                            Some(partition),
+                                            None,
+                                            "owner_queue",
+                                            &error,
+                                        );
+                                        failure.store(true, std::sync::atomic::Ordering::Release);
+                                        completion.failed(partition, &[], error);
+                                        break 'worker;
                                     }
                                 }
                             }
@@ -551,13 +514,7 @@ impl ClientWorker {
                                     &policy,
                                     &queued,
                                 );
-                                match client.submit_leased_group(
-                                    epoch,
-                                    merged,
-                                    &write_timeline,
-                                    partition,
-                                    queued.is_empty(),
-                                ) {
+                                match client.submit_leased_group(epoch, merged, queued.is_empty()) {
                                     Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
                                         record_lease_reservations(
                                             &mut client,
@@ -617,11 +574,9 @@ impl ClientWorker {
                         }
                         // Publish the harvested receipts, after the submission
                         // F1a moved in front of it.
-                        if let Err(error) = release_leased_replies(
-                            &mut released,
-                            client.drain_released_members(),
-                            &write_timeline,
-                        ) {
+                        if let Err(error) =
+                            release_leased_replies(&mut released, client.drain_released_members())
+                        {
                             record_first_failure(
                                 &first_failure,
                                 Some(partition),
@@ -812,13 +767,7 @@ impl ClientWorker {
                         continue;
                     }
                     if let Some((epoch, batches, mut members)) = deferred.take() {
-                        match client.submit_leased_group(
-                            epoch,
-                            batches,
-                            &write_timeline,
-                            partition,
-                            queued.is_empty(),
-                        ) {
+                        match client.submit_leased_group(epoch, batches, queued.is_empty()) {
                             Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
                                 record_lease_reservations(
                                     &mut client,
@@ -915,8 +864,7 @@ impl ClientWorker {
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
                                     unsent.push(batches);
                                 }
-                                WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
-                                | WorkerItem::Control(Command::Seal(_, reply)) => {
+                                WorkerItem::Control(Command::Seal(_, reply)) => {
                                     let _ = reply.send(Err(LocalDbError::new(&message)));
                                 }
                                 WorkerItem::Control(Command::Control(_)) => {}
@@ -940,8 +888,7 @@ impl ClientWorker {
                     }
 
                     match queued.front() {
-                        Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
-                        | Some(WorkerItem::Control(Command::Seal(_, _)))
+                        Some(WorkerItem::Control(Command::Seal(_, _)))
                         | Some(WorkerItem::Control(Command::DrainTo(..)))
                         | Some(WorkerItem::Control(Command::Control(_))) => {
                             if let Some(command) = queued.front()
@@ -969,13 +916,6 @@ impl ClientWorker {
                                     allocations.drain_to(target);
                                     let _ = ack.send(Ok(()));
                                 }
-                                Command::OwnerTimelineArm(limit, reply) => {
-                                    let result = client
-                                        .owner_timeline_arm(limit)
-                                        .map(|()| client.leased_tail_arm(limit))
-                                        .map_err(LocalDbError::component);
-                                    let _ = reply.send(result);
-                                }
                                 Command::Seal(epoch, reply) => {
                                     let _ = reply
                                         .send(client.seal(epoch).map_err(LocalDbError::component));
@@ -988,8 +928,7 @@ impl ClientWorker {
                     }
                     if disconnected && queued.is_empty() && controls.is_empty() {
                         if client.live_nvme_configured()
-                            && let Err(error) =
-                                client.close_leased_extent(&mut released, Some(&write_timeline))
+                            && let Err(error) = client.close_leased_extent(&mut released)
                         {
                             client.record_live_write_error();
                             let stage = leased_failure_stage(&mut client, "leased_close");
@@ -1049,13 +988,7 @@ impl ClientWorker {
                                 WorkerItem::Append(batches, _) => Some(batches),
                                 WorkerItem::Control(_) => None,
                             }));
-                        stop_writes::write_held(
-                            &worker_client,
-                            held,
-                            &worker_queue,
-                            &write_timeline,
-                            partition,
-                        );
+                        stop_writes::write_held(&worker_client, held, &worker_queue);
                     }
                     // Take only ownership under the lock. Terminal DMA drain
                     // stays on this worker, outside the mutex needed by shutdown.

@@ -58,10 +58,7 @@ pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) 
 pub(super) fn quiesce(clients: &[Arc<Mutex<Client>>]) {
     for client in clients {
         let mut released = Vec::new();
-        client
-            .lock()
-            .settle_leased_extent(&mut released, None)
-            .unwrap();
+        client.lock().settle_leased_extent(&mut released).unwrap();
         assert!(released.is_empty(), "gate has unreplied writes");
     }
 }

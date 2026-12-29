@@ -60,7 +60,6 @@ fn worker_with_failure_context(
         capacity,
         first_failure,
         (completion.clone(), completion),
-        true,
         None,
         LeasedSealPolicy {
             mode: LeasedSealMode::Adaptive,
@@ -84,7 +83,6 @@ fn worker_with_spin(
         capacity,
         Arc::new(std::sync::OnceLock::new()),
         (completion.clone(), completion),
-        true,
         None,
         LeasedSealPolicy {
             mode: LeasedSealMode::Adaptive,
@@ -108,7 +106,6 @@ fn worker_with_completion(
         Arc<write_core::test_completion::TestCompletion>,
         Arc<dyn write_core::completion::AppendCompletion>,
     ),
-    leased_submit_redrain: bool,
     before_submit: Option<SubmitSeam>,
     seal: LeasedSealPolicy,
 ) -> (ClientWorker, Arc<AtomicBool>) {
@@ -118,7 +115,6 @@ fn worker_with_completion(
         capacity,
         first_failure,
         completion,
-        leased_submit_redrain,
         before_submit,
         seal,
         Duration::ZERO,
@@ -139,7 +135,6 @@ fn worker_with_completion_spin(
         Arc<write_core::test_completion::TestCompletion>,
         Arc<dyn write_core::completion::AppendCompletion>,
     ),
-    leased_submit_redrain: bool,
     before_submit: Option<SubmitSeam>,
     seal: LeasedSealPolicy,
     inbox_spin: Duration,
@@ -153,14 +148,12 @@ fn worker_with_completion_spin(
         failure.clone(),
         WorkerDiagnostics {
             timeout: PROGRESS_CAP,
-            write_timeline: Arc::new(WriteTimeline::default()),
             first_failure,
             partition: fixture.config.partition.partition,
             policy: WorkerPolicy::new(
                 fixture.config.partition.clone(),
                 max_pending,
                 crate::distributed::tcp::APPEND_COMMAND_WINDOW,
-                leased_submit_redrain,
                 seal,
                 inbox_spin,
             )
@@ -231,83 +224,71 @@ fn a_worker_without_a_spin_budget_records_no_spin() {
 }
 
 /// A group that becomes READY after the top-of-turn drain but before the frame
-/// is formed: with the pre-submit re-drain it joins that turn's frame; without
-/// it, it waits for the next frame, as the single drain did before the re-drain
-/// existed. The seam runs in exactly that window, in the turn that is about to
-/// submit, because the frame submission now precedes the reply release (F1a).
+/// is formed joins that turn's frame through the pre-submit re-drain. The seam
+/// runs in exactly that window, in the turn that is about to submit, because
+/// the frame submission precedes the reply release.
 #[test]
-fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
-    for redrain in [true, false] {
-        let fixture = Fixture::new(64 * 1024);
-        let mut client = fixture.writer();
-        client.leased_test_set_window(1);
-        let _hold = client.leased_test_hold(HeldWrite::Frame(0));
-        let capacity = 16;
-        let sink = write_core::test_completion::TestCompletion::new(
-            capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
-        );
-        let seam = SubmitSeam::default();
-        let (worker, failure) = worker_with_completion(
-            &fixture,
-            client,
-            capacity,
-            Arc::new(std::sync::OnceLock::new()),
-            (sink.clone(), sink.clone()),
-            redrain,
-            Some(seam.clone()),
-            LeasedSealPolicy {
-                mode: LeasedSealMode::Adaptive,
-                ..LeasedSealPolicy::default()
-            },
-        );
-        let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
-        let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
-        // Flight 1 carries batch 0; its completion is reaped and held.
-        let deadline = Instant::now() + PROGRESS_CAP;
-        while worker.client.lock().leased_test_reaped_writes() == 0 {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        let mut guard = worker.client.lock();
-        // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
-        // then makes batch 2 READY before that turn forms its frame, so only the
-        // re-drain can carry it into the frame.
-        let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
-        let third = sink.register(&batches[2..]).unwrap();
-        let late = batches[2].clone();
-        let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
-        let queue = Arc::clone(&worker.queue);
-        seam.arm(move || {
-            queue.ready(owner_sequence, late.version().sequence, late);
-        });
-        guard.leased_test_release_held();
-        drop(guard);
-        for (batch, reply) in batches.iter().zip([first, second, third]) {
-            let receipts = reply
-                .recv_timeout(Duration::from_secs(60))
-                .expect("the released flight replies")
-                .expect("the released flight succeeds");
-            assert_eq!(receipts.len(), 1);
-            assert_eq!(receipts[0].appended().version(), batch.version());
-        }
-        assert!(
-            seam.take().is_none(),
-            "the seam must run in exactly one submitting turn: redrain={redrain}"
-        );
-        assert_eq!(
-            *worker.accounting.formed_groups.lock(),
-            [[0], [1], [2]],
-            "redrain={redrain}"
-        );
-        assert_eq!(
-            fixture.metrics.snapshot().counts.leased_frames,
-            if redrain { 2 } else { 3 },
-            "redrain={redrain}"
-        );
-        drop(worker);
-        // Acquire observes any fatal outcome the worker published.
-        assert!(!failure.load(Ordering::Acquire));
+fn a_late_ready_group_joins_the_frame_about_to_be_submitted() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(1);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
+    let capacity = 16;
+    let sink = write_core::test_completion::TestCompletion::new(
+        capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
+    );
+    let seam = SubmitSeam::default();
+    let (worker, failure) = worker_with_completion(
+        &fixture,
+        client,
+        capacity,
+        Arc::new(std::sync::OnceLock::new()),
+        (sink.clone(), sink.clone()),
+        Some(seam.clone()),
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
+    );
+    let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
+    let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
+    // Flight 1 carries batch 0; its completion is reaped and held.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while worker.client.lock().leased_test_reaped_writes() == 0 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
     }
+    let mut guard = worker.client.lock();
+    // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
+    // then makes batch 2 READY before that turn forms its frame, so only the
+    // re-drain can carry it into the frame.
+    let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
+    let third = sink.register(&batches[2..]).unwrap();
+    let late = batches[2].clone();
+    let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
+    let queue = Arc::clone(&worker.queue);
+    seam.arm(move || {
+        queue.ready(owner_sequence, late.version().sequence, late);
+    });
+    guard.leased_test_release_held();
+    drop(guard);
+    for (batch, reply) in batches.iter().zip([first, second, third]) {
+        let receipts = reply
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the released flight replies")
+            .expect("the released flight succeeds");
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].appended().version(), batch.version());
+    }
+    assert!(
+        seam.take().is_none(),
+        "the seam must run in exactly one submitting turn"
+    );
+    assert_eq!(*worker.accounting.formed_groups.lock(), [[0], [1], [2]]);
+    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 2);
+    drop(worker);
+    // Acquire observes any fatal outcome the worker published.
+    assert!(!failure.load(Ordering::Acquire));
 }
 
 #[test]
@@ -330,7 +311,9 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
         })))
         .unwrap();
     let (second_owner, _) = worker.queue.reserve(|| second.version().sequence);
-    worker.queue.ready(second_owner, second.version().sequence, second.clone());
+    worker
+        .queue
+        .ready(second_owner, second.version().sequence, second.clone());
     let (entered, parked) = mpsc::sync_channel(1);
     let sender = worker.sender.as_ref().unwrap();
     sender.observe_full_park(entered);
@@ -350,7 +333,8 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     // The earlier ALLOCATED entry held the local control; the later control
     // fills the bounded channel. READY must wake without a channel permit.
     worker
-        .queue.ready(first_owner, first.version().sequence, first.clone());
+        .queue
+        .ready(first_owner, first.version().sequence, first.clone());
     assert!(matches!(
         sender.try_send(Command::QueueReady),
         Err(mpsc::TrySendError::Full(_))
@@ -378,9 +362,9 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let fixture = Fixture::new(128 * 1024);
     let mut client = fixture.writer();
     client
-        .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
+        .submit_and_drain_leased_group(1, vec![fixture.batch(0)])
         .unwrap();
-    client.wait_leased_control(&mut Vec::new(), None).unwrap(); // Initial prelease.
+    client.wait_leased_control(&mut Vec::new()).unwrap(); // Initial prelease.
     let (entered, release) = fixture
         .node
         .log_for_test(1)
@@ -423,7 +407,9 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let drained = completion
         .register(std::slice::from_ref(&drain_batch))
         .unwrap();
-    worker.queue.ready(fence, drain_batch.version().sequence, drain_batch.clone());
+    worker
+        .queue
+        .ready(fence, drain_batch.version().sequence, drain_batch.clone());
     let _ = sender.try_send(Command::QueueReady);
     parked_full.unwrap();
     released.unwrap();
@@ -597,96 +583,77 @@ fn leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle() {
 }
 
 #[test]
-fn leased_measurement_gate_observations_keep_warm_extent() {
-    let mut cold_restarts = Vec::new();
-    for timeline in [false, true] {
-        let fixture = Fixture::new(128 * 1024);
-        let mut client = fixture.writer();
-        let warmup = client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
-            .unwrap()[0];
-        // Complete the warmup driver's prelease and adoption before the gate.
-        for _ in 0..2 {
-            client.submit_leased_adoption(true).unwrap();
-            client.wait_leased_control(&mut Vec::new(), None).unwrap();
-        }
-        let (worker, failure) = worker(&fixture, client);
-        // A typed command; generic `Control` would close the extent.
-        drain_nothing(&worker);
-        assert!(worker.client.lock().leased_test_frontier().1);
-        // The gate can arm the owner timeline before taking read observations.
-        // Neither typed command should terminate the warm extents.
-        let before = fixture.metrics.snapshot().counts;
-        if timeline {
-            worker.control_handle().owner_timeline_arm(64).unwrap();
-        }
-        // A typed command; generic `Control` would close the extent.
-        drain_nothing(&worker);
-        let gate = fixture.metrics.snapshot().counts;
-        let open = worker.client.lock().leased_test_frontier().1;
-        let measured = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
-        let first = fixture.metrics.snapshot().counts;
-        eprintln!(
-            "timeline={timeline}: gate open={open}, skips={}, synchronous closes={}, first-put leases={}",
-            gate.leased_skip_markers - before.leased_skip_markers,
-            gate.adoption_sync_exchanges - before.adoption_sync_exchanges,
-            first.lease_exchanges - gate.lease_exchanges,
-        );
-        if !open
-            || first.lease_exchanges != before.lease_exchanges
-            || gate.leased_skip_markers != before.leased_skip_markers
-            || gate.adoption_sync_exchanges != before.adoption_sync_exchanges
-        {
-            cold_restarts.push(timeline);
-        }
-        let log = fixture.node.log_for_test(1);
-        for (sequence, receipt) in [(0, warmup), (1, measured)] {
-            let batch = fixture.batch(sequence);
-            let reference = batch
-                .record_reference(receipt.appended().address(), 0)
-                .unwrap();
-            assert_eq!(log.read_record(&reference).unwrap(), batch.mutations()[0]);
-        }
-        drop(worker);
-        assert!(!failure.load(Ordering::Acquire));
-        // The worker is gone, but the owner may still publish its frontier
-        // root asynchronously. Copy the WAL and root like a crash snapshot: a
-        // temporary root renamed away during the copy did not exist at that
-        // point of the snapshot.
-        let recovered_root = tempdir::TempDir::new("leased-gate-recovery").unwrap();
-        let stream = fixture.config.root.join("epoch_0000000000000001");
-        for entry in std::fs::read_dir(stream).unwrap() {
-            let entry = entry.unwrap();
-            assert!(entry.file_type().unwrap().is_file());
-            match std::fs::copy(entry.path(), recovered_root.path().join(entry.file_name())) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => panic!("crash snapshot copy failed: {error}"),
-            }
-        }
-        let recovered = crate::distributed::storage::PartitionLog::recover_live_sealed(
-            recovered_root.path(),
-            &fixture.config.partition,
-            Metrics::new_in_enabled(&prometheus::Registry::new(), false),
-            // These copied inodes were never exposed by a live target.
-            || Ok(()),
-        )
-        .unwrap();
-        for (sequence, receipt) in [(0, warmup), (1, measured)] {
-            let batch = fixture.batch(sequence);
-            let reference = batch
-                .record_reference(receipt.appended().address(), 0)
-                .unwrap();
-            assert_eq!(
-                recovered.read_record(&reference).unwrap(),
-                batch.mutations()[0]
-            );
+fn leased_typed_commands_keep_the_warm_extent() {
+    let fixture = Fixture::new(128 * 1024);
+    let mut client = fixture.writer();
+    let warmup = client
+        .submit_and_drain_leased_group(1, vec![fixture.batch(0)])
+        .unwrap()[0];
+    // Complete the warmup driver's prelease and adoption first.
+    for _ in 0..2 {
+        client.submit_leased_adoption(true).unwrap();
+        client.wait_leased_control(&mut Vec::new()).unwrap();
+    }
+    let (worker, failure) = worker(&fixture, client);
+    let before = fixture.metrics.snapshot().counts;
+    // A typed command; generic `Control` would close the extent.
+    drain_nothing(&worker);
+    assert!(worker.client.lock().leased_test_frontier().1);
+    let after = fixture.metrics.snapshot().counts;
+    assert_eq!(after.leased_skip_markers, before.leased_skip_markers);
+    assert_eq!(
+        after.adoption_sync_exchanges,
+        before.adoption_sync_exchanges
+    );
+    let measured = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
+    assert_eq!(
+        fixture.metrics.snapshot().counts.lease_exchanges,
+        before.lease_exchanges,
+        "the next put leased a new extent"
+    );
+    let log = fixture.node.log_for_test(1);
+    for (sequence, receipt) in [(0, warmup), (1, measured)] {
+        let batch = fixture.batch(sequence);
+        let reference = batch
+            .record_reference(receipt.appended().address(), 0)
+            .unwrap();
+        assert_eq!(log.read_record(&reference).unwrap(), batch.mutations()[0]);
+    }
+    drop(worker);
+    assert!(!failure.load(Ordering::Acquire));
+    // The worker is gone, but the owner may still publish its frontier
+    // root asynchronously. Copy the WAL and root like a crash snapshot: a
+    // temporary root renamed away during the copy did not exist at that
+    // point of the snapshot.
+    let recovered_root = tempdir::TempDir::new("leased-gate-recovery").unwrap();
+    let stream = fixture.config.root.join("epoch_0000000000000001");
+    for entry in std::fs::read_dir(stream).unwrap() {
+        let entry = entry.unwrap();
+        assert!(entry.file_type().unwrap().is_file());
+        match std::fs::copy(entry.path(), recovered_root.path().join(entry.file_name())) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("crash snapshot copy failed: {error}"),
         }
     }
-    assert!(
-        cold_restarts.is_empty(),
-        "gate discarded warm extents: {cold_restarts:?}"
-    );
+    let recovered = crate::distributed::storage::PartitionLog::recover_live_sealed(
+        recovered_root.path(),
+        &fixture.config.partition,
+        Metrics::new_in_enabled(&prometheus::Registry::new(), false),
+        // These copied inodes were never exposed by a live target.
+        || Ok(()),
+    )
+    .unwrap();
+    for (sequence, receipt) in [(0, warmup), (1, measured)] {
+        let batch = fixture.batch(sequence);
+        let reference = batch
+            .record_reference(receipt.appended().address(), 0)
+            .unwrap();
+        assert_eq!(
+            recovered.read_record(&reference).unwrap(),
+            batch.mutations()[0]
+        );
+    }
 }
 
 #[test]
@@ -777,7 +744,7 @@ fn leased_worker_timeout_detaches_dma_before_blocking_drain() {
         guard.take_failed_live_writer().is_none(),
         "worker must own the detached DMA queue"
     );
-    guard.close_live_writer(&mut Vec::new(), None).unwrap();
+    guard.close_live_writer(&mut Vec::new()).unwrap();
     assert_eq!(fixture.metrics.snapshot().counts.leased_write_samples, 0);
     assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
     drop(guard);
@@ -952,7 +919,7 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 .try_lock_for(PROGRESS_CAP)
                 .expect("shutdown drain must release the client mutex");
             assert!(guard.take_failed_live_writer().is_none());
-            guard.close_live_writer(&mut Vec::new(), None).unwrap();
+            guard.close_live_writer(&mut Vec::new()).unwrap();
             assert_eq!(
                 leased_latencies(&metrics.snapshot().counts),
                 leased_latencies(&before)
@@ -1122,7 +1089,7 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
             .try_lock_for(PROGRESS_CAP)
             .expect("shutdown drain must release the client mutex");
         assert!(guard.take_failed_live_writer().is_none());
-        guard.close_live_writer(&mut Vec::new(), None).unwrap();
+        guard.close_live_writer(&mut Vec::new()).unwrap();
         drop(guard);
         release.send(()).unwrap();
         let error = shutdown.join().unwrap().unwrap_err();
@@ -1223,10 +1190,7 @@ fn leased_rotation_profile_native_geometry() {
         }
     }
     // Capture put-path counters before shutdown adds a final close exchange.
-    let settled = worker
-        .client
-        .lock()
-        .settle_leased_extent(&mut Vec::new(), None);
+    let settled = worker.client.lock().settle_leased_extent(&mut Vec::new());
     settled.unwrap_or_else(|error| {
         panic!(
             "profile settle failed: {error}; first_failure={:?}; counters={:#?}",
@@ -1392,7 +1356,6 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
         capacity,
         Arc::new(std::sync::OnceLock::new()),
         (sink.clone(), sink.clone()),
-        true,
         None,
         policy,
     );
@@ -1739,12 +1702,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         assert!(
             client
                 .lock()
-                .submit_and_drain_leased_group(
-                    1,
-                    vec![fixture.page_batch(4, 1)],
-                    &WriteTimeline::default(),
-                    2
-                )
+                .submit_and_drain_leased_group(1, vec![fixture.page_batch(4, 1)],)
                 .is_err()
         );
         assert_eq!(

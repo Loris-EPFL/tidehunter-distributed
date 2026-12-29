@@ -3303,9 +3303,7 @@ impl ControlContext {
                     control: self.control_stats(),
                 })))
             }
-            Request::ConnectionProfile { .. }
-            | Request::OwnerTimelineArm { .. }
-            | Request::OwnerTimelineFetch { .. } => Err(TcpError::new(
+            Request::ConnectionProfile { .. } => Err(TcpError::new(
                 "connection diagnostics require an authenticated session",
             )),
             Request::InventoryPage(page) => self

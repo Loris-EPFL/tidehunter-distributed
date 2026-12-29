@@ -16,8 +16,6 @@
 //! schema: a reader that accepted a frame before a schema change still accepts
 //! it after.
 
-use crate::crc::IntoBytesFixed;
-use crate::db::WalEntry;
 use crate::distributed::MAX_FRAME_BYTES;
 use bytes::{BufMut, BytesMut};
 use crc32fast::Hasher;
@@ -76,30 +74,13 @@ pub(crate) struct RecordHeader {
     pub crc: u32,
 }
 
-/// Append the record of `entry` to `records` and return its header. This is
-/// the one place that hashes an entry on the write path: the frame CRC and the
-/// index reuse the returned value.
+/// Append the record of an entry of `len` bytes that `write` appends, and
+/// return its header. This is the one place that hashes an entry on the write
+/// path: the frame CRC and the index reuse the returned value.
 ///
 /// A frame carries puts, deletes and range drops. A relocation copy is a put
-/// (tag 1) in a [`Kind::Relocated`] batch; [`accept`] refuses every other
-/// entry, so this refuses it too.
-pub(crate) fn push_record(
-    records: &mut BytesMut,
-    entry: &WalEntry,
-) -> Result<RecordHeader, FrameError> {
-    if !matches!(
-        entry,
-        WalEntry::Record(_, _, _, false) | WalEntry::Remove(..) | WalEntry::DropCells(..)
-    ) {
-        return Err(FrameError::Malformed);
-    }
-    push_record_with(records, entry.len(), |records| {
-        entry.write_into_bytes(records)
-    })
-}
-
-/// [`push_record`] for an entry of `len` bytes that `write` appends, without
-/// building a `WalEntry`. The caller writes only puts, deletes and range drops.
+/// (tag 1) in a [`Kind::Relocated`] batch; the caller writes nothing else, as
+/// [`accept`] refuses every other entry.
 pub(crate) fn push_record_with(
     records: &mut BytesMut,
     len: usize,
@@ -354,24 +335,12 @@ fn records_match(records: &[u8], headers: &[RecordHeader]) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Frame<'a> {
     body: &'a [u8],
-    first_sequence: u64,
-    last_sequence: u64,
 }
 
 impl<'a> Frame<'a> {
     /// Bytes of the frame; the next frame of the log starts right after them.
     pub(crate) fn encoded_len(&self) -> usize {
         FRAME_HEADER_LEN + self.body.len()
-    }
-
-    /// The order rule of a log: true when this frame may follow one that ended
-    /// with sequence `previous`.
-    pub(crate) fn follows(&self, previous: Option<u64>) -> bool {
-        previous.is_none_or(|previous| self.first_sequence > previous)
-    }
-
-    pub(crate) fn last_sequence(&self) -> u64 {
-        self.last_sequence
     }
 
     pub(crate) fn batches(&self) -> impl Iterator<Item = Batch<'a>> + use<'a> {
@@ -405,19 +374,12 @@ impl<'a> Batch<'a> {
 
     pub(crate) fn records(&self) -> impl Iterator<Item = Record<'a>> + use<'a> {
         let mut rest = self.records;
-        let mut offset = self.offset + BATCH_HEADER_LEN;
         std::iter::from_fn(move || {
             let (header, after) = rest.split_first_chunk::<RECORD_HEADER_LEN>()?;
             let header = record_header(header);
             let (entry, next) = after.split_at_checked(header.len as usize)?;
-            let record = Record {
-                offset,
-                header,
-                entry,
-            };
-            offset += RECORD_HEADER_LEN + entry.len();
             rest = next;
-            Some(record)
+            Some(Record { header, entry })
         })
     }
 }
@@ -425,8 +387,6 @@ impl<'a> Batch<'a> {
 /// One record of an accepted frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Record<'a> {
-    /// Offset of the record header from the start of the frame.
-    pub offset: usize,
     pub header: RecordHeader,
     pub entry: &'a [u8],
 }
@@ -474,14 +434,12 @@ pub(crate) fn accept<'a>(
     // At most `MAX_BODY_BYTES`, so it fits.
     let mut crc = FrameCrc::new(stream, offset, body_len as u32);
     let mut at = 0;
-    let mut first_sequence = None;
     let mut last_sequence = None;
     while at < body.len() {
         let (batch, end) = parse_batch(body, at).ok_or(FrameError::Malformed)?;
         if last_sequence.is_some_and(|last| batch.sequence <= last) {
             return Err(FrameError::Malformed);
         }
-        first_sequence = first_sequence.or(Some(batch.sequence));
         last_sequence = Some(batch.sequence);
         crc.update(&body[at..at + BATCH_HEADER_LEN]);
         for record in batch.records() {
@@ -503,15 +461,7 @@ pub(crate) fn accept<'a>(
     if crc.finish() != stored {
         return Err(FrameError::FrameCrc);
     }
-    match (first_sequence, last_sequence) {
-        (Some(first_sequence), Some(last_sequence)) => Ok(Frame {
-            body,
-            first_sequence,
-            last_sequence,
-        }),
-        // Unreachable: the body is not empty.
-        _ => Err(FrameError::Malformed),
-    }
+    Ok(Frame { body })
 }
 
 /// The batch that starts at `at` of `body`, and the end of its last record.

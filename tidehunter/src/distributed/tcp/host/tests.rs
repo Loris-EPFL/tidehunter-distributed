@@ -95,11 +95,7 @@ fn try_open_fixture(temp: &Path, max_databases: usize) -> Result<Arc<OwnerHost>,
     for name in ["hosts", "ports", "subsystems"] {
         fs::create_dir_all(configfs.join(name))?;
     }
-    OwnerHost::open_inner(
-        host_config(&root, max_databases),
-        metrics(),
-        Some(configfs),
-    )
+    OwnerHost::open_inner(host_config(&root, max_databases), metrics(), Some(configfs))
 }
 
 struct Served {
