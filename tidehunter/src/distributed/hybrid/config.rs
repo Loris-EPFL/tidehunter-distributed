@@ -312,14 +312,9 @@ impl HybridIndexConfig {
     /// Captures the index rows of the native configuration Sui resolved. This is
     /// the one constructor the Sui adapter calls: it reads
     /// `tidehunter_util::thdb_config`'s result and hands it to
-    /// `RemoteDatabaseConfig::index`, so no native value is re-derived.
+    /// `RemoteDatabaseConfig::index`, so no native value is re-derived. An
+    /// unsupported row is refused by the open, which validates the result.
     pub fn from_native(config: &Config) -> Self {
-        assert_eq!(
-            config.wal_generations, 1,
-            "distributed index requires wal_generations = 1 (promotion and side WALs are off), \
-             given {}",
-            config.wal_generations
-        );
         Self {
             frag_size: config.frag_size,
             max_maps: config.max_maps,

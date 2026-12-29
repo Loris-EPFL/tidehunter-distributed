@@ -347,6 +347,51 @@ fn advance_with_an_equal_or_lower_cut_publishes_nothing() {
 }
 
 #[test]
+fn equal_cuts_report_the_lowest_byte_position_and_release_one_by_one() {
+    let cuts = CutSources::new(1);
+    let first = cuts.pin_cut(v(1, 4));
+    cuts.add_bytes(10);
+    let second = cuts.pin_cut(v(1, 4));
+    let lower = cuts.pin_cut(v(1, 2));
+    assert_eq!(cuts.lowest_held_with_bytes(), Some((v(1, 2), 10)));
+    drop(lower);
+    assert_eq!(cuts.lowest_held_with_bytes(), Some((v(1, 4), 0)));
+    drop(first);
+    assert_eq!(cuts.lowest_held_with_bytes(), Some((v(1, 4), 10)));
+    drop(second);
+    assert_eq!(cuts.lowest_held(), None);
+}
+
+#[test]
+fn a_reader_waits_out_a_preempted_writer() {
+    use std::sync::mpsc;
+
+    let cell = Arc::new(CutCell::new(v(1, 1)));
+    let (odd_tx, odd_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    let writer = {
+        let cell = Arc::clone(&cell);
+        std::thread::spawn(move || {
+            cell.store_with_pause(v(2, 2), || {
+                odd_tx.send(()).expect("signal odd marker");
+                resume_rx.recv().expect("resume");
+            });
+        })
+    };
+    odd_rx.recv().expect("odd marker published");
+    let reader = {
+        let cell = Arc::clone(&cell);
+        std::thread::spawn(move || cell.get())
+    };
+    // Far longer than the spin budget: the reader is past it and blocked.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!reader.is_finished(), "a reader returned mid-store");
+    resume_tx.send(()).expect("resume writer");
+    writer.join().expect("writer");
+    assert_eq!(reader.join().expect("reader"), v(2, 2));
+}
+
+#[test]
 fn a_paused_writer_never_yields_a_torn_cut() {
     use std::sync::mpsc;
 

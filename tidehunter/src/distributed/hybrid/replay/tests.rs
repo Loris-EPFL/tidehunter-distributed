@@ -155,7 +155,6 @@ impl OwnerPages for ScriptedPages {
         generation: u64,
         from: u64,
         _limit: usize,
-        _require_end: u64,
     ) -> Result<RecoveryPage, ReplaySourceError> {
         self.reads += 1;
         self.pages

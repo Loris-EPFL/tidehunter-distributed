@@ -393,7 +393,7 @@ fn resolve_address_uses_the_location_table() {
 }
 
 #[test]
-fn replay_member_checked_refuses_over_cap_frames() {
+fn replay_member_refuses_over_cap_frames() {
     let batch_address = address(1, 2, 100, 64);
     let descriptor = descriptor(12, 30);
     let cases = [
@@ -402,7 +402,7 @@ fn replay_member_checked_refuses_over_cap_frames() {
         (batch(1, 1), 1u32 << 20),
     ];
     for (batch, operation) in cases {
-        let error = VersionPosition::member_checked(batch, 0, batch_address, operation, descriptor)
+        let error = VersionPosition::member(batch, 0, batch_address, operation, descriptor)
             .expect_err("over-cap replay frame must fail closed");
         assert!(error.to_string().contains("cap"), "{error}");
     }

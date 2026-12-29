@@ -411,9 +411,6 @@ impl HybridRegionStore {
                 self.locations.len()
             )));
         }
-        let streams = region.streams.clone();
-        let locations = region.locations.clone();
-        let stored_head = region.stored_head;
         let mut serialized = Vec::with_capacity(HEADER_LEN + 64 * 1024);
         serialized.extend_from_slice(&SENTINEL.to_le_bytes());
         serialized
@@ -463,9 +460,9 @@ impl HybridRegionStore {
                 ))
             })?;
         self.last_position = new_position;
-        self.stored_head = stored_head;
-        self.streams = streams;
-        self.locations = locations;
+        self.stored_head = region.stored_head;
+        self.streams = region.streams;
+        self.locations = region.locations;
         Ok(())
     }
 

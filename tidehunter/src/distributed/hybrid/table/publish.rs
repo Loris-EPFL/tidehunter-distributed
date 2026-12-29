@@ -176,22 +176,12 @@ impl TableInner {
         // Stable sort keeps batch order within one shard (same-key order).
         staged.sort_by_key(|mutation| (mutation.keyspace.0, mutation.mutex));
         let transaction = Transaction::default();
-        let mut ranges = Vec::new();
-        let mut touched: SmallVec<[(KeySpace, usize); 16]> = SmallVec::new();
-        let mut start = 0usize;
-        while start < staged.len() {
-            let keyspace = staged[start].keyspace;
-            let mutex = staged[start].mutex;
-            let mut end = start + 1;
-            while end < staged.len()
-                && staged[end].keyspace.0 == keyspace.0
-                && staged[end].mutex == mutex
-            {
-                end += 1;
-            }
-            ranges.push((start, end));
-            touched.push((keyspace, mutex));
-            start = end;
+        // The staged members of one `(keyspace, mutex)` are one group.
+        let mut ranges: SmallVec<[(usize, usize); 16]> = SmallVec::new();
+        let mut start = 0;
+        for group in staged.chunk_by(|a, b| (a.keyspace.0, a.mutex) == (b.keyspace.0, b.mutex)) {
+            ranges.push((start, start + group.len()));
+            start += group.len();
         }
         let apply_range = |(start, end): (usize, usize)| -> Result<(), LocalDbError> {
             let keyspace = staged[start].keyspace;
@@ -231,8 +221,9 @@ impl TableInner {
         // already released), and wake only a shard whose queue went from
         // empty to non-empty.
         let mut wake: SmallVec<[usize; 8]> = SmallVec::new();
-        for (keyspace, mutex) in touched {
-            if let Some(shard) = self.mark_hybrid_dirty(keyspace, mutex)
+        for &(start, _) in &ranges {
+            let group = &staged[start];
+            if let Some(shard) = self.mark_hybrid_dirty(group.keyspace, group.mutex)
                 && !wake.contains(&shard)
             {
                 wake.push(shard);

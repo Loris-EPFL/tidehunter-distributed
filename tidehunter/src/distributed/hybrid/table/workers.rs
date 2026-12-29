@@ -139,14 +139,10 @@ const FLAT_PROMOTION_INTERVAL: Duration = Duration::from_secs(10);
 /// frontier, a checkpoint samples the published floor, which is above every
 /// earlier pass, and a relocation re-points only the entry it read.
 pub(super) fn start_flat_promotion_job(
-    table: std::sync::Weak<TableInner>,
+    table: &Arc<TableInner>,
 ) -> Result<thread::JoinHandle<()>, LocalDbError> {
-    let health = Arc::clone(
-        &table
-            .upgrade()
-            .ok_or_else(|| LocalDbError::new("table dropped before its workers started"))?
-            .health,
-    );
+    let health = Arc::clone(&table.health);
+    let table = Arc::downgrade(table);
     thread::Builder::new()
         .name("flat-promotion".to_owned())
         .spawn(move || {
@@ -184,20 +180,17 @@ pub(super) fn start_flat_promotion_job(
 /// exit; the opener registered the handle before returning so the first
 /// publication cannot miss the wakeup.
 pub(super) fn start_pending_promotion_job(
-    table: std::sync::Weak<TableInner>,
+    table: &Arc<TableInner>,
     shard_idx: usize,
-    num_shards: usize,
 ) -> Result<thread::JoinHandle<()>, LocalDbError> {
-    let health = Arc::clone(
-        &table
-            .upgrade()
-            .ok_or_else(|| LocalDbError::new("table dropped before its workers started"))?
-            .health,
-    );
+    let health = Arc::clone(&table.health);
+    let table = Arc::downgrade(table);
     thread::Builder::new()
         .name(format!("pending-promotion-{shard_idx}"))
         .spawn(move || {
             health.run(BackgroundThread::PendingPromotion, || {
+                // Reused by every pass; a wake allocates nothing.
+                let mut entries = Vec::new();
                 loop {
                     thread::park();
                     let Some(table) = table.upgrade() else { break };
@@ -206,7 +199,7 @@ pub(super) fn start_pending_promotion_job(
                         .pending_promotion_job_time_mcs
                         .clone()
                         .mcs_timer();
-                    if let Err(error) = table.promote_dirty_queue(shard_idx, num_shards) {
+                    if let Err(error) = table.promote_dirty_queue(shard_idx, &mut entries) {
                         // `BackgroundHealth::record_error` speaks native `DbError`;
                         // the hybrid error carries the same kind and text.
                         let failure = DbError::Io(std::io::Error::new(
@@ -236,15 +229,17 @@ impl TableInner {
     /// A promotion error is fatal: the worker calls `BackgroundHealth::record_error`,
     /// so `check_background_health` refuses every later mutation and snapshot. The
     /// database has stopped and a requeue is not needed.
-    fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
+    fn promote_dirty_queue(
+        &self,
+        shard_idx: usize,
+        entries: &mut Vec<(usize, usize)>,
+    ) -> Result<(), LocalDbError> {
         self.table.fp.fp_promote_dirty_pending();
-        debug_assert_eq!(num_shards, self.pending_queues.len());
         let Some(queue) = self.pending_queues.get(shard_idx) else {
             return Ok(());
         };
-        let mut entries = Vec::new();
-        queue.drain_into(&mut entries);
-        for (ks_idx, mutex) in entries {
+        queue.drain_into(entries);
+        for (ks_idx, mutex) in entries.drain(..) {
             let Some(offset) = self.pending_flag_offsets.get(ks_idx) else {
                 continue;
             };

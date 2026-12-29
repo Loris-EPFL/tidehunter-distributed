@@ -144,12 +144,16 @@ fn only_the_distributed_index_mappings_are_advised_random() {
             ReadType::Mapped,
             "lookups read the mapping either way"
         );
-        // `rr` in `VmFlags` is the kernel's random-read advice.
+        // `rr` in `VmFlags` is the kernel's random-read advice. Only the mapping
+        // of the first fragment, which holds the record, is checked: the mapper
+        // thread may still be advising the next fragment's.
         let name = dir.path().file_name().unwrap().to_str().unwrap();
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let flags: Vec<&str> = smaps
             .split_inclusive('\n')
-            .skip_while(|line| !line.contains(name))
+            .skip_while(|line| {
+                !(line.contains(name) && line.split_whitespace().nth(2) == Some("00000000"))
+            })
             .find(|line| line.starts_with("VmFlags:"))
             .into_iter()
             .collect();
@@ -297,6 +301,16 @@ fn validate_checks_the_auto_shard_fragment_ceiling() {
         ..too_large
     };
     fits.validate().expect("half a fragment fits");
+}
+
+#[test]
+fn a_native_side_wal_configuration_is_refused_by_validate_not_by_a_panic() {
+    let mut native = Config::small();
+    native.wal_generations = 2;
+    let error = HybridIndexConfig::from_native(&native)
+        .validate()
+        .expect_err("side WALs are not supported");
+    assert!(error.to_string().contains("wal_generations = 1"), "{error}");
 }
 
 #[test]
