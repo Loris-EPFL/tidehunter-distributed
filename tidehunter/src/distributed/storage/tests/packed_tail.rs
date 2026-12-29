@@ -73,7 +73,7 @@ fn packed_page(config: &PartitionConfig, base: u64, batches: &[CompleteBatch]) -
     let mut page = vec![0u8; 4096];
     let mut fill = 0usize;
     for batch in batches {
-        let frame = LiveFrame::new(vec![batch.clone()], config.group_limits).unwrap();
+        let frame = LiveFrame::of(vec![batch.clone()], config.group_limits).unwrap();
         assert!(fill + frame.len() <= page.len(), "test frames fit one page");
         frame
             .encode_into_at(&log_stream(config), base, &mut page, fill)
@@ -109,7 +109,7 @@ fn write_exact_fill_extent(log: &PartitionLog, config: &PartitionConfig) -> (u64
         // 1 KiB values, then one frame that takes exactly the rest.
         let rest = data.len() - fill;
         let value_len = if rest > 2048 { 1024 } else { rest - 8 - empty };
-        let frame = LiveFrame::new(
+        let frame = LiveFrame::of(
             frames_of(config, &[sequence], Some(value_len)),
             config.group_limits,
         )
@@ -423,7 +423,7 @@ fn write_full_packed_extent(log: &PartitionLog, config: &PartitionConfig) -> (u6
     let mut fill = 0usize;
     let mut sequence = 0u64;
     loop {
-        let frame = LiveFrame::new(vec![batch(config, sequence)], config.group_limits).unwrap();
+        let frame = LiveFrame::of(vec![batch(config, sequence)], config.group_limits).unwrap();
         let Some(next) = fill.checked_add(frame.len()) else {
             break;
         };
@@ -734,7 +734,7 @@ fn a_packed_tail_crossing_returns_every_recovered_frame() {
 fn packed_run(config: &PartitionConfig, base: u64, batches: &[CompleteBatch]) -> Vec<u8> {
     let mut run = Vec::new();
     for batch in batches {
-        let frame = LiveFrame::new(vec![batch.clone()], config.group_limits).unwrap();
+        let frame = LiveFrame::of(vec![batch.clone()], config.group_limits).unwrap();
         let at = run.len();
         run.resize(at + frame.len(), 0);
         frame

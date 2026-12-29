@@ -2,58 +2,6 @@
 
 use super::*;
 
-/// Cumulative completed spans, including failed calls and unwinding. Nanoseconds
-/// are sums across callers, not wall time or means. Recording allocates nothing.
-/// Errors mean Err/unwind at that boundary.
-#[derive(Default)]
-pub(super) struct Stage {
-    pub(super) ns: AtomicU64,
-    pub(super) calls: AtomicU64,
-    pub(super) errors: AtomicU64,
-}
-struct StageTimer<'a> {
-    stage: &'a Stage,
-    began: Instant,
-    failed: bool,
-}
-impl Stage {
-    fn record(&self, ns: u64, failed: bool) {
-        self.ns.fetch_add(ns, Ordering::Relaxed);
-        if failed {
-            self.errors.fetch_add(1, Ordering::Relaxed);
-        }
-        self.calls.fetch_add(1, Ordering::Relaxed);
-    }
-    fn start(&self) -> StageTimer<'_> {
-        StageTimer {
-            stage: self,
-            began: Instant::now(),
-            failed: true,
-        }
-    }
-    pub(super) fn measure<T>(&self, f: impl FnOnce() -> T) -> T {
-        let mut timer = self.start();
-        let result = f();
-        timer.failed = false;
-        result
-    }
-}
-impl Drop for StageTimer<'_> {
-    fn drop(&mut self) {
-        let ns = self.began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        self.stage.record(ns, self.failed);
-    }
-}
-macro_rules! visit_stages {
-    ($set:ident, $owner:expr, $($field:ident),+ $(,)?) => {
-        $(
-            $set(concat!(stringify!($field), "_ns"), $owner.$field.ns.load(Ordering::Relaxed));
-            $set(concat!(stringify!($field), "_calls"), $owner.$field.calls.load(Ordering::Relaxed));
-            $set(concat!(stringify!($field), "_errors"), $owner.$field.errors.load(Ordering::Relaxed));
-        )+
-    };
-}
-
 /// Engine `Db` operation metrics of the remote backend, resolved once per
 /// keyspace at open: a call never looks up a label pair or allocates.
 ///
@@ -263,33 +211,18 @@ impl Db {
         }
     }
 
-    /// Visits local counter snapshots; no owner is asked. Scalar and commit
-    /// totals include their nested engine stages: they are not additive CPU or
-    /// wall-clock fractions. The return value is part of the adapter's
-    /// interface and is always `Some` here.
+    /// Visits local counter snapshots; no owner is asked. The return value is
+    /// part of the adapter's interface and is always `Some` here.
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
         self.visit_memory_metrics(&mut set);
-        visit_stages!(set, self, write_gate_wait);
-        set(
-            "remote_timing_available",
-            u64::from(self.native().is_none()),
-        );
         if let Backend::Remote(remote) = &self.backend {
-            set(
-                "write_commit_calls",
-                self.operations.load(Ordering::Relaxed),
-            );
             set(
                 "write_commit_errors",
                 remote.write_commit_errors.load(Ordering::Relaxed),
             );
             set("recovery_cut_below_confirmed", remote.cut_below_confirmed);
             remote.db.visit_read_counters(&mut set);
-            set(
-                "iterator_latched_skips",
-                remote.latched_skips.load(Ordering::Relaxed),
-            );
-            remote.iterator_metrics.visit(&mut set);
+            remote.iterator_counters.visit(&mut set);
             set(
                 "snapshot_latch_deferrals",
                 remote.db.snapshot_latch_deferrals(),
@@ -307,12 +240,11 @@ impl Db {
                 remote.db.retirement_busy_replies(),
             );
             set("older_rows_without_end", remote.db.older_rows_without_end());
-            // The value reader's cache and integrity counters: a CRC or key-binding
-            // failure of a fetched member is a decode failure, counted here.
-            let reader = remote.db.value_reader();
-            set("value_cache_hits", reader.cache_hits());
-            set("value_cache_misses", reader.cache_misses());
-            set("value_decode_failures", reader.decode_failure_count());
+            // A CRC or key-binding failure of a fetched member.
+            set(
+                "value_decode_failures",
+                remote.db.value_reader().decode_failure_count(),
+            );
         }
         Some(())
     }

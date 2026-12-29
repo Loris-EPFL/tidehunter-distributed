@@ -136,8 +136,6 @@ impl ExtentQueue {
         if was_empty {
             self.publish_head();
         }
-        self.view
-            .publish_outstanding(self.stream, len_u32(self.pending.len()));
         self.view.publish_tail(self.stream, end);
     }
 
@@ -192,8 +190,6 @@ impl ExtentQueue {
                 self.span = (self.span / 2).max(1);
             }
             self.publish_head();
-            self.view
-                .publish_outstanding(self.stream, len_u32(self.pending.len()));
         }
     }
 
@@ -211,12 +207,6 @@ impl ExtentQueue {
     pub(super) fn span(&self) -> u64 {
         self.span
     }
-}
-
-/// Saturating `u32` count for the evidence atomic; a queue never holds more than
-/// `usize::MAX` extents in practice, and the value is diagnostics only.
-fn len_u32(len: usize) -> u32 {
-    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

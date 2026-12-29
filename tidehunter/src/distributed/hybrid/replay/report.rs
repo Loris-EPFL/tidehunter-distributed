@@ -2,7 +2,6 @@
 
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::TcpError;
-use crate::distributed::types::BatchVersion;
 
 /// Why a stream could not be read. The replay driver wraps these in
 /// `ReplayError::Source`. A torn or absent tail is not an error: the owner
@@ -85,11 +84,9 @@ impl std::error::Error for ReplaySourceError {
     }
 }
 
-/// What one replay pass produced. `applied` is the highest batch the index
-/// consumed whole; the caller serves at that cut.
+/// What one replay pass counted.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReplayOutcome {
-    pub(crate) applied: Option<BatchVersion>,
     /// Batches merged from owner pages.
     pub(crate) merged: u64,
     /// Merged batches the acknowledgement filter rejected; they stay in their

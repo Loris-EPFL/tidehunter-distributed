@@ -1,9 +1,7 @@
 //! Cut-front, latch and allocation-watermark contract.
 
 use super::allocation::UNSET_OFFSET;
-use super::cut::{
-    AppliedFront, CutCell, CutLatches, PublishedFront, ValueBytes, compose_last_processed,
-};
+use super::cut::{CutCell, CutLatches, ValueBytes, compose_last_processed};
 use super::{AllocationView, CutFront, CutSources, allocation_capacity, next_stored_target};
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::types::BatchVersion;
@@ -19,7 +17,7 @@ fn v(epoch: u64, sequence: u64) -> BatchVersion {
 
 #[test]
 fn frontier_is_the_minimum_of_applied_and_latch() {
-    let applied = AppliedFront::new(v(2, 3));
+    let applied = CutFront::new(v(2, 3));
     let latches = CutLatches::new();
 
     assert_eq!(
@@ -104,8 +102,8 @@ fn cut_fronts_advance_monotonically_and_across_epochs() {
     assert!(front.advance(v(2, 0)), "a later epoch is always later");
     assert_eq!(front.get(), v(2, 0));
 
-    let published = PublishedFront::new(v(1, 2));
-    assert!(!published.advance(v(1, 1)));
+    let started = CutFront::new(v(1, 2));
+    assert!(!started.advance(v(1, 1)));
     // The latch mirror's non-monotone store.
     let mirror = CutCell::new(v(1, 2));
     mirror.store(v(1, 1));
@@ -199,7 +197,6 @@ fn allocation_fronts_are_the_minimum_of_front_and_tail() {
     let view = view(7);
     view.publish_tail(0, 30);
     view.publish_front(0, Some(10));
-    view.publish_outstanding(0, 2);
     assert_eq!(
         view.fronts(),
         vec![StreamFront {
@@ -245,14 +242,14 @@ fn an_interleaved_reservation_is_never_behind_the_returned_front() {
     view.publish_tail(0, 0);
     view.publish_front(0, None);
 
-    let (tail_seen, front_before, _) = view.raw(0);
+    let (tail_seen, front_before) = view.raw(0);
     assert_eq!(front_before, UNSET_OFFSET);
 
     // The worker reserves offset 50 (end 100): front = min(MAX, 50), then tail.
     view.publish_front(0, Some(front_before.min(50)));
     view.publish_tail(0, 100);
 
-    let (_, front_after, _) = view.raw(0);
+    let (_, front_after) = view.raw(0);
     let replay_from = tail_seen.min(front_after);
     assert!(
         replay_from <= 50,

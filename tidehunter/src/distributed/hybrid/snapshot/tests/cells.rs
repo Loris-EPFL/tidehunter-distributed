@@ -70,11 +70,14 @@ fn the_native_shard_threshold_controls_the_promoted_cell_and_no_key_is_lost() {
             fixture.put_key(seed, seed as u8, offset(seed));
         }
         fixture.advance(41);
-        let first =
-            rebuild_control_region(&fixture.table, true, Some(version(41)), &[], &[], |_| {
-                Ok(true)
-            })
-            .expect("first promotion");
+        let first = rebuild_control_region(
+            &fixture.table,
+            Some((version(41), version(41))),
+            &[],
+            &[],
+            |_| Ok(true),
+        )
+        .expect("first promotion");
         assert!(first.stored, "{threshold:?}: the pass stores a region");
         let (shards, l1) = cell_layout(&fixture.table);
         match threshold {
@@ -101,9 +104,13 @@ fn the_native_shard_threshold_controls_the_promoted_cell_and_no_key_is_lost() {
             fixture.put_key(seed, seed as u8, offset(seed));
         }
         fixture.advance(56);
-        rebuild_control_region(&fixture.table, true, Some(version(56)), &[], &[], |_| {
-            Ok(true)
-        })
+        rebuild_control_region(
+            &fixture.table,
+            Some((version(56), version(56))),
+            &[],
+            &[],
+            |_| Ok(true),
+        )
         .expect("re-promotion");
         let (reshards, _) = cell_layout(&fixture.table);
         match threshold {
@@ -135,8 +142,8 @@ fn stored_replay_from_matches_the_serving_rows_and_starts_a_new_generation_at_ze
     }
     fixture.put(3);
     fixture.advance(4);
-    let pass = rebuild_control_region(&fixture.table, false, None, &[], &[], |_| Ok(true))
-        .expect("cadence pass");
+    let pass =
+        rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true)).expect("cadence pass");
     assert!(pass.stored, "the first store writes a region");
     assert_eq!(
         pass.replay_from, 4096,
@@ -214,8 +221,8 @@ fn reopened_value_byte_seed_does_not_trigger_the_cadence() {
     fixture.cuts.add_bytes(1 << 20);
     fixture.put(3);
     fixture.advance(4);
-    let pass = rebuild_control_region(&fixture.table, false, None, &[], &[], |_| Ok(true))
-        .expect("first store");
+    let pass =
+        rebuild_control_region(&fixture.table, None, &[], &[], |_| Ok(true)).expect("first store");
     assert!(pass.stored, "the first store writes a region");
     assert!(
         fixture.table.index_value_bytes() > 4096,

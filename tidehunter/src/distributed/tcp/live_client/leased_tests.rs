@@ -1156,7 +1156,7 @@ fn leased_frame_bytes_equal_the_descriptor_path() {
     )
     .unwrap();
     let frame =
-        crate::distributed::group::LiveFrame::new(batches, fixture.config.partition.group_limits)
+        crate::distributed::group::LiveFrame::of(batches, fixture.config.partition.group_limits)
             .unwrap();
     let mut bytes = vec![0xa5; frame.len()];
     frame.encode_into(&stream, offset, &mut bytes).unwrap();
@@ -1528,7 +1528,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     );
     assert!(matches!(
         client
-            .submit_leased_group(1, vec![fixture.batch(0)], true)
+            .submit_test_batches(1, vec![fixture.batch(0)], true)
             .unwrap(),
         LeasedSubmit::Submitted(1)
     ));
@@ -1566,7 +1566,7 @@ fn leased_window_defers_and_returns_the_batches() {
     client.leased_test_set_window(1);
     assert!(matches!(
         client
-            .submit_leased_group(1, vec![fixture.page_batch(0, 1)], true)
+            .submit_test_batches(1, vec![fixture.page_batch(0, 1)], true)
             .unwrap(),
         LeasedSubmit::Submitted(1)
     ));
@@ -1574,7 +1574,7 @@ fn leased_window_defers_and_returns_the_batches() {
         smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(1, 1))];
     for _ in 0..3 {
         let LeasedSubmit::Deferred(returned) =
-            client.submit_leased_group(1, batches, true).unwrap()
+            client.submit_test_batches(1, batches, true).unwrap()
         else {
             panic!("full window admitted another frame");
         };
@@ -1622,7 +1622,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     for sequence in 0..4 {
         let batch = fixture.page_batch(sequence, 1);
         ids.push(submitted_id(
-            client.submit_leased_group(1, vec![batch], true).unwrap(),
+            client.submit_test_batches(1, vec![batch], true).unwrap(),
         ));
     }
     let mut released = Vec::new();
@@ -1642,7 +1642,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     let current = client.live_leased.current.as_ref().unwrap();
     assert_eq!((current.cursor(), current.written_end), (16384, 0));
     assert!(
-        matches!(client.submit_leased_group(1, vec![fixture.page_batch(4, 1)], true).unwrap(),
+        matches!(client.submit_test_batches(1, vec![fixture.page_batch(4, 1)], true).unwrap(),
         LeasedSubmit::Deferred(batches) if batches.len() == 1)
     );
     client.leased_test_release_held();
@@ -1676,7 +1676,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         for sequence in 0..4 {
             assert!(matches!(
                 client
-                    .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true,)
+                    .submit_test_batches(1, vec![fixture.page_batch(sequence, 1)], true,)
                     .unwrap(),
                 LeasedSubmit::Submitted(_)
             ));
@@ -1751,7 +1751,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         for sequence in 0..4 {
             assert!(matches!(
                 client
-                    .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true,)
+                    .submit_test_batches(1, vec![fixture.page_batch(sequence, 1)], true,)
                     .unwrap(),
                 LeasedSubmit::Submitted(_)
             ));
@@ -1776,7 +1776,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
             };
             loop {
                 match client
-                    .submit_leased_group(1, vec![batch.clone()], true)
+                    .submit_test_batches(1, vec![batch.clone()], true)
                     .unwrap()
                 {
                     LeasedSubmit::Submitted(_) => break,
@@ -1794,7 +1794,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
             let batch = fixture.page_batch(sequence, 2);
             loop {
                 match client
-                    .submit_leased_group(1, vec![batch.clone()], true)
+                    .submit_test_batches(1, vec![batch.clone()], true)
                     .unwrap()
                 {
                     LeasedSubmit::Submitted(_) => break,
@@ -1988,7 +1988,7 @@ fn releases_completed_frames_and_pops_the_prefix(window: usize) {
     let mut ids = Vec::new();
     for sequence in 0..window as u64 {
         let submit = client
-            .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true)
+            .submit_test_batches(1, vec![fixture.page_batch(sequence, 1)], true)
             .unwrap();
         let LeasedSubmit::Submitted(id) = submit else {
             panic!("frame {sequence} was not sealed");
@@ -2069,7 +2069,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
         let mut ids = Vec::new();
         for sequence in 0..window as u64 {
             let submit = client
-                .submit_leased_group(1, vec![fixture.batch(sequence)], true)
+                .submit_test_batches(1, vec![fixture.batch(sequence)], true)
                 .unwrap();
             let LeasedSubmit::Submitted(id) = submit else {
                 panic!("window {window}: the lone frame {sequence} was not sealed at once");
@@ -2079,7 +2079,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
         assert!(
             matches!(
                 client
-                    .submit_leased_group(
+                    .submit_test_batches(
                         1,
                         vec![fixture.batch(window as u64)],
                         true,
@@ -2123,7 +2123,7 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
     let mut ids = Vec::new();
     for sequence in 0..3 {
         let submit = client
-            .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true)
+            .submit_test_batches(1, vec![fixture.page_batch(sequence, 1)], true)
             .unwrap();
         let LeasedSubmit::Submitted(id) = submit else {
             panic!("frame {sequence} was not submitted on the first grant");
@@ -2132,7 +2132,7 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
     }
     // A two-block frame does not fit the one block the grant has left.
     let LeasedSubmit::Deferred(batches) = client
-        .submit_leased_group(1, vec![fixture.page_batch(3, 2)], true)
+        .submit_test_batches(1, vec![fixture.page_batch(3, 2)], true)
         .unwrap()
     else {
         panic!("the switch ran with page writes in flight");
@@ -2206,7 +2206,7 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     client.wait_closing_extent(true).unwrap();
     for sequence in 0..3 {
         let submit = client
-            .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true)
+            .submit_test_batches(1, vec![fixture.page_batch(sequence, 1)], true)
             .unwrap();
         assert!(
             matches!(submit, LeasedSubmit::Submitted(_)),
@@ -2219,7 +2219,7 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     let original_nsid = successor.binding.nsid;
     successor.binding.nsid += 1;
     let LeasedSubmit::Deferred(batches) = client
-        .submit_leased_group(1, vec![fixture.page_batch(3, 2)], true)
+        .submit_test_batches(1, vec![fixture.page_batch(3, 2)], true)
         .unwrap()
     else {
         panic!("the switch ran across a namespace rebind with slots in flight");

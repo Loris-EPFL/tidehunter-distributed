@@ -1,6 +1,3 @@
-// Copyright (c) Mysten Labs, Inc.
-// SPDX-License-Identifier: Apache-2.0
-
 //! The adapter that gives a native or a remote database one interface, as Sui's
 //! typed store uses it. Committed reads do not borrow the write-progress owner.
 //! Remote writes take no gate, and no flush stops them.
@@ -39,7 +36,7 @@ mod read;
 mod write;
 #[cfg(test)]
 pub(crate) use iter::ScalarTestFault;
-use metrics::{BatchTally, EngineOpMetrics, Stage, record_frame_bytes};
+use metrics::{BatchTally, EngineOpMetrics, record_frame_bytes};
 pub use write::WriteBatch;
 #[cfg(any(test, feature = "test-utils"))]
 mod fixtures;
@@ -94,12 +91,9 @@ pub struct Db {
     engine_ops: Option<EngineOpMetrics>,
     /// The native backend's durability gate; remote commits take no gate.
     writes: RwLock<()>,
-    write_gate_wait: Stage,
     /// Set at startup by [`Self::set_native_durable`]. Relaxed: nothing is
     /// ordered by it.
     durable_native: AtomicBool,
-    /// Remote commits; every writer adds, so it is split per thread.
-    operations: ShardedCounter,
     /// Read by the caller's metrics sampler. Every read adds to both, so each
     /// is split per thread: readers share no counter line.
     pub read_calls: ShardedCounter,
@@ -119,18 +113,14 @@ struct Remote {
     relocator: relocation::RemoteRelocator,
     /// Shared only with the relocation worker, which `relocator` joins.
     db: Arc<ConcurrentRemoteDatabase>,
-    /// Failed commits; `Db::operations` counts every one.
+    /// Failed commits.
     write_commit_errors: AtomicU64,
     /// `RecoveryStats::cut_below_confirmed` of this open, reported as
     /// `recovery_cut_below_confirmed`: non-zero means confirmed writes are
     /// lost.
     cut_below_confirmed: u64,
-    /// Entries skipped by held-checkpoint iterators after a bounded re-resolve
-    /// (see `iter`), reported as `iterator_latched_skips`: a rise means a latch
-    /// may have failed to keep a row. Tombstones are not counted.
-    latched_skips: Arc<AtomicU64>,
-    /// Cumulative iterator read-ahead timing and batch counters.
-    iterator_metrics: Arc<iter::IteratorScanMetrics>,
+    /// Skipped rows and failed pages of iterators (see `iter`).
+    iterator_counters: Arc<iter::IteratorCounters>,
 }
 impl Remote {
     /// Count a failed commit and give its error the adapter's type.
@@ -217,7 +207,7 @@ impl Db {
     }
     /// The native backend's exclusive gate.
     fn write_gate(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
-        self.write_gate_wait.measure(|| self.writes.write())
+        self.writes.write()
     }
     /// The native database; `None` for a remote one.
     pub fn native(&self) -> Option<&Arc<NativeDb>> {
@@ -323,7 +313,7 @@ impl Db {
             Backend::Remote(remote) => iter::live_iterator(
                 &remote.db,
                 Arc::clone(&self.scan_records),
-                Arc::clone(&remote.iterator_metrics),
+                Arc::clone(&remote.iterator_counters),
                 ks,
             ),
         }
@@ -339,8 +329,7 @@ impl Db {
             Backend::Remote(remote) => Checkpoint::Remote(iter::RemoteCheckpoint::new(
                 Arc::clone(&remote.db),
                 Arc::clone(&self.scan_records),
-                Arc::clone(&remote.latched_skips),
-                Arc::clone(&remote.iterator_metrics),
+                Arc::clone(&remote.iterator_counters),
             )),
         }
     }
@@ -436,6 +425,3 @@ impl Checkpoint {
 /// The native iterator over either backend: a native database, or the
 /// coordinator index of a remote one (see `iter`).
 pub use crate::iterators::db_iterator::DbIterator;
-
-#[cfg(test)]
-mod timing_tests;

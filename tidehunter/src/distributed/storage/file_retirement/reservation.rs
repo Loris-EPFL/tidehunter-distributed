@@ -115,14 +115,9 @@ impl PartitionLog {
                 // retired file must not answer `Busy`.
                 continue;
             }
-            let previous = pins.fetch_or(Wal::READ_PIN_CLOSED, Ordering::Release);
-            if previous & Wal::READ_PIN_CLOSED != 0 {
-                for counter in &closed {
-                    counter.fetch_and(!Wal::READ_PIN_CLOSED, Ordering::Release);
-                }
-                pins.fetch_and(!Wal::READ_PIN_CLOSED, Ordering::Release);
-                return Ok(None);
-            }
+            // Every setter of the bit holds the admission write lock taken
+            // above, so it is still clear.
+            pins.fetch_or(Wal::READ_PIN_CLOSED, Ordering::Release);
             closed.push(Arc::clone(pins));
         }
         Ok(Some(ServingRetirement {

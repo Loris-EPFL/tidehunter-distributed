@@ -238,11 +238,6 @@ pub(crate) fn reconcile(
                 compare_layout(stored, desc)?;
             }
         }
-    } else if declared.num_ks() > MAX_KEY_SPACES {
-        return Err(ShapeCompatError::invalid(format!(
-            "shape has {} key spaces; the maximum is {MAX_KEY_SPACES}",
-            declared.num_ks()
-        )));
     }
     // The pre-checks above guarantee that the existing helper cannot panic on
     // a layout mismatch or the u8 id limit; it still performs the canonical

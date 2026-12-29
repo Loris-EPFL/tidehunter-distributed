@@ -9,7 +9,6 @@
 use super::{Backend, Db, Result, error};
 use crate::db::MAX_KEY_LEN;
 use crate::key_shape::{CellRangeError, KeyIndexing, KeySpace};
-use std::sync::atomic::Ordering;
 
 impl Db {
     pub(super) fn drop_remote_cells(&self, ks: KeySpace, from: &[u8], to: &[u8]) -> Result<()> {
@@ -75,7 +74,6 @@ impl Db {
         if first_cell > last_cell {
             return Err(error("drop_cells_in_range: reversed cell range"));
         }
-        self.operations.fetch_add(1, Ordering::Relaxed);
         remote.committed(remote.db.drop_cells(ks, first_cell, last_cell))
     }
 }

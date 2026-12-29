@@ -35,12 +35,12 @@ impl ValueReader {
         let mut wanted = Vec::with_capacity(rows.len());
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
-            if let Some(value) = self.cache.get(position.identity(), ks.0) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+            let cached = self.cache.get(position.identity(), ks.0);
+            self.hooks.looked_up(cached.is_some());
+            if let Some(value) = cached {
                 values[slot] = Some(value);
                 continue;
             }
-            self.misses.fetch_add(1, Ordering::Relaxed);
             slots.push(slot);
             let (node, address) = self.resolve(*position)?;
             wanted.push((node, slot, address));
@@ -269,7 +269,7 @@ impl ValueReader {
                 frame,
             })
             .collect();
-        self.decode_pool.decode(desc, tasks).0
+        self.decode_pool.decode(desc, tasks)
     }
 
     /// Run a read page on the calling thread's private ring.

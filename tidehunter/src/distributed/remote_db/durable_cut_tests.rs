@@ -289,9 +289,7 @@ fn assert_owner_persist_failure(fixture: &Fixture, owner: usize, epoch: u64) {
     log.self_adopt_live_extent()
         .expect("adopt the unsynced live extent");
     let frontier = log.frontier().expect("live owner frontier").clone();
-    let failed = crate::distributed::durability::frontier::flush_all(&[frontier], None)
-        .into_synced()
-        .is_err();
+    let failed = crate::distributed::durability::frontier::flush_all(&[frontier], None).is_err();
     assert!(
         failed,
         "the injected owner persist failure must fire before the unsynced frames are lost"

@@ -342,9 +342,8 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                     // older values copied to a new place, so inserting them would
                     // let the copy at `vR` override a user write `vu < vR` of the
                     // same key after a crash (native replay avoids this by skipping
-                    // relocated records). Nothing is inserted, but the version is a
-                    // processed no-op, so `applied` advances past it and the
-                    // consistent prefix is not stalled behind a batch no one reads.
+                    // relocated records). Nothing is inserted: the version is a
+                    // processed no-op.
                     //
                     // Skipping never leaves an index entry pointing at a retired
                     // file: a re-point reaches disk only through a store that flushed
@@ -353,7 +352,6 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                     // copy is the live location of a key, the stored blob already
                     // names it, and when it is not, the original extent still exists.
                     self.outcome.relocated_skipped += 1;
-                    self.outcome.applied = Some(version);
                     continue;
                 }
             };
@@ -393,7 +391,6 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> ReplaySource<VersionPosition
                 if let Some(frame) = cursor.next_frame()? {
                     return Ok(Some(frame));
                 }
-                self.outcome.applied = Some(cursor.version);
                 self.outcome.tail_bytes = self
                     .outcome
                     .tail_bytes

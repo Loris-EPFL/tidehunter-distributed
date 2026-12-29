@@ -234,7 +234,7 @@ impl HybridTable {
         durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
-        snapshot::rebuild_control_region(self, false, None, older, durable_ends, durable)
+        snapshot::rebuild_control_region(self, None, older, durable_ends, durable)
     }
 
     /// A snapshot that must cover the relocation pass's scan cut `q`.
@@ -267,10 +267,9 @@ impl HybridTable {
                 replay_from: snapshot::stored_serving_replay_from(self),
             });
         }
-        snapshot::rebuild_control_region_for_scan(
+        snapshot::rebuild_control_region(
             self,
-            q,
-            promotion_cut,
+            Some((q, promotion_cut)),
             older,
             durable_ends,
             durable,
