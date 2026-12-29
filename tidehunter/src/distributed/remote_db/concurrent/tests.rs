@@ -2,6 +2,7 @@
 //! control stream mutex pauses append actors, not a mock storage implementation.
 use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
+use super::test_access::one_request;
 use super::*;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::key_shape::{KeyShape, KeyType};

@@ -41,11 +41,7 @@ fn the_coordinator_index_metrics_go_to_the_callers_registry() {
         &fixture.shape,
         fixture.config.clone(),
         metrics,
-        None,
-        None,
-        None,
-        None,
-        Some(false),
+        OpenHooks::local_fixture(false),
     )
     .expect("open with the caller's metrics");
     assert_eq!(

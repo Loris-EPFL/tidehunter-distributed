@@ -15,8 +15,6 @@ use super::codec::{CompleteBatch, Mutation};
 use super::group::FrameBatches;
 pub use super::hybrid::HybridIndexConfig;
 use super::hybrid::StoredSnapshot;
-#[cfg(test)]
-use super::hybrid::loader::CutLatch;
 use super::hybrid::loader::{CutSources, allocation_capacity};
 use super::hybrid::position::VersionPosition;
 use super::hybrid::read::{ValueReader, is_empty_value_position};
@@ -24,8 +22,6 @@ use super::hybrid::region::{HybridRegionStore, StreamFront};
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
 use super::nvmeof::MAX_ARCHIVE_IO_QUEUES;
-#[cfg(test)]
-use super::storage::read_metadata;
 use super::storage::{
     DurableBatch, PartitionConfig, PartitionStats, ScanStart, StaticInventory,
     WAL_REPLAY_WINDOW_BATCHES, check_frame_capacity, decode_metadata, encode_metadata,
@@ -51,13 +47,15 @@ pub(crate) use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod hooks;
+use hooks::*;
 mod callback_starts;
+#[cfg(any(test, feature = "test-utils"))]
+mod fixtures;
 mod stream_positions;
 use stream_positions::{OwnerTail, check_stream_bound, seed_positions};
 mod coordinator_io;
@@ -86,8 +84,6 @@ mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
 use fencing_generations::AuthorityGeneration;
-#[cfg(test)]
-use fencing_generations::GenerationState;
 #[cfg(test)]
 mod checkpoint_read;
 pub(crate) mod pending_read;
@@ -1169,65 +1165,6 @@ impl RecoveryStats {
 
 // Own only reduced key bytes: a dependency must not pin an old value's batch.
 
-#[derive(Clone, Copy)]
-pub(crate) enum OpenInterruption {
-    #[cfg(any(test, feature = "test-utils"))]
-    AfterFences(usize),
-    #[cfg(test)]
-    AfterReadSetup,
-    #[cfg(test)]
-    DuringReplay,
-    /// After the durable-cut record is persisted, before the epoch activates.
-    #[cfg(test)]
-    AfterCutRecord,
-    /// After the reservation is durable, before any owner is fenced.
-    #[cfg(test)]
-    AfterReservation,
-    /// After `Served(g)` is durable, before offline trim maintenance.
-    #[cfg(test)]
-    AfterServed,
-    /// Inside the offline trim transaction.
-    #[cfg(test)]
-    Trim(fencing_generations::TrimCrash),
-}
-
-/// Test-only open hook over a read-only config clone and the read-lane clients.
-#[cfg(test)]
-type ReadHook<'a> = Box<dyn FnOnce(&mut RemoteDatabaseConfig, &mut Vec<Client>) + 'a>;
-
-// Test-only hook that runs on the open thread just before the hybrid table
-// opens, so a test can observe the table open overlapping the archive opens
-// or inject a table-open error.
-#[cfg(test)]
-type TableOpenHook = Box<dyn FnOnce() -> Result<(), LocalDbError>>;
-
-#[cfg(test)]
-thread_local! {
-    static BEFORE_TABLE_OPEN: std::cell::RefCell<Option<TableOpenHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_before_table_open_hook(hook: Option<TableOpenHook>) {
-    BEFORE_TABLE_OPEN.with(|slot| *slot.borrow_mut() = hook);
-}
-
-// Test-only hook that runs in the coordinator archive-open thread, so a test
-// can inject an archive-open panic and check the error path.
-#[cfg(test)]
-type ArchiveOpenHook = Box<dyn FnOnce() + Send>;
-
-#[cfg(test)]
-static ARCHIVE_OPEN_HOOK: std::sync::Mutex<Option<([u8; 16], ArchiveOpenHook)>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(test)]
-pub(crate) fn set_archive_open_hook(database: [u8; 16], hook: Option<ArchiveOpenHook>) {
-    *ARCHIVE_OPEN_HOOK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = hook.map(|hook| (database, hook));
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
     pub append_requests: u64,
@@ -1361,184 +1298,15 @@ impl RemoteDatabase {
         config: RemoteDatabaseConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, LocalDbError> {
-        Self::open_inner(path, shape, config, metrics, None)
-    }
-    /// `open` over the rootless ordinary-file live I/O fixture (`buffered`
-    /// selects buffered fixture I/O). Every client created during open selects
-    /// the fixture before any live I/O, so WAL replay during open and later
-    /// reads of earlier files use it too. No kernel controller or physical NVMe
-    /// device is qualified by this route.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn open_with_local_live_fixture(
-        path: &Path,
-        shape: &KeyShape,
-        config: RemoteDatabaseConfig,
-        buffered: bool,
-    ) -> Result<Self, LocalDbError> {
-        Self::open_inner_with(
-            path,
-            shape,
-            config,
-            Metrics::new(),
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-            Some(buffered),
-        )
-    }
-    /// [`Self::open_with_local_live_fixture`] with caller-owned metrics, so a
-    /// local benchmark can scrape the engine gauges from its own registry.
-    #[cfg(feature = "test-utils")]
-    pub(crate) fn open_with_local_live_fixture_metrics(
-        path: &Path,
-        shape: &KeyShape,
-        config: RemoteDatabaseConfig,
-        buffered: bool,
-        metrics: Arc<Metrics>,
-    ) -> Result<Self, LocalDbError> {
-        Self::open_inner_with(
-            path,
-            shape,
-            config,
-            metrics,
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-            Some(buffered),
-        )
-    }
-    /// Exercise a coordinator failure after a durable Preparing epoch and a
-    /// strict subset of node fences. No serving handle can escape this path.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn open_fail_after_fences(
-        path: &Path,
-        shape: &KeyShape,
-        config: RemoteDatabaseConfig,
-        metrics: Arc<Metrics>,
-        successful_fences: usize,
-    ) -> Result<Self, LocalDbError> {
-        if successful_fences == 0 || successful_fences >= config.endpoints.len() {
-            return Err(LocalDbError::new(
-                "fault injection needs a strict nonempty subset of fences",
-            ));
-        }
-        Self::open_inner(
-            path,
-            shape,
-            config,
-            metrics,
-            Some(OpenInterruption::AfterFences(successful_fences)),
-        )
+        Self::open_inner_with(path, shape, config, metrics, OpenHooks::default())
     }
 
-    fn open_inner(
-        path: &Path,
-        shape: &KeyShape,
-        config: RemoteDatabaseConfig,
-        metrics: Arc<Metrics>,
-        interruption: Option<OpenInterruption>,
-    ) -> Result<Self, LocalDbError> {
-        Self::open_inner_with(
-            path,
-            shape,
-            config,
-            metrics,
-            interruption,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(any(test, feature = "test-utils"))]
-            None,
-        )
-    }
-
-    /// `open` over the unbuffered ordinary-file live I/O fixture (see
-    /// `open_with_local_live_fixture`).
-    #[cfg(test)]
-    pub(crate) fn open_local_live_fixture(
-        path: &Path,
-        shape: &KeyShape,
-        config: RemoteDatabaseConfig,
-    ) -> Result<Self, LocalDbError> {
-        Self::open_inner_local_fixture(path, shape, config, None)
-    }
-
-    /// `open_local_live_fixture` with an injected initiator device budget, so
-    /// a test can exercise the archive budget gate before any connect.
-    #[cfg(test)]
-    pub(crate) fn open_local_live_fixture_with_budget(
-        path: &Path,
-        shape: &KeyShape,
-        config: RemoteDatabaseConfig,
-        budget: super::nvmeof::live_pool::ControllerResourceBudget,
-    ) -> Result<Self, LocalDbError> {
-        Self::open_inner_with(
-            path,
-            shape,
-            config,
-            Metrics::new(),
-            None,
-            None,
-            None,
-            Some(budget),
-            Some(false),
-        )
-    }
-
-    /// `open_inner` over the ordinary-file live I/O fixture (see
-    /// `open_local_live_fixture`), with an optional injected interruption.
-    #[cfg(test)]
-    pub(crate) fn open_inner_local_fixture(
-        path: &Path,
-        shape: &KeyShape,
-        config: RemoteDatabaseConfig,
-        interruption: Option<OpenInterruption>,
-    ) -> Result<Self, LocalDbError> {
-        Self::open_inner_with(
-            path,
-            shape,
-            config,
-            Metrics::new(),
-            interruption,
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-            Some(false),
-        )
-    }
-
-    // The parameter set is the open's whole control surface: the caller's
-    // metrics, the injected interruption, and the test-only read hook, lease
-    // hook and I/O fixture that `#[cfg]` removes from a production build.
-    #[allow(clippy::too_many_arguments)]
     fn open_inner_with(
         path: &Path,
         shape: &KeyShape,
         config: RemoteDatabaseConfig,
         metrics: Arc<Metrics>,
-        interruption: Option<OpenInterruption>,
-        #[cfg(test)] read_hook: Option<ReadHook<'_>>,
-        // Test-only: the renewer's send decision per owner, so a test can stop
-        // one owner's renewals without a stopped owner or a clock.
-        #[cfg(test)] lease_hook: Option<coordinator_lease::SendHook>,
-        // Test-only: inject the initiator device budget the archive open uses.
-        #[cfg(test)] pool_budget: Option<super::nvmeof::live_pool::ControllerResourceBudget>,
-        // `Some(buffered)` selects the ordinary-file live I/O fixture on every
-        // client before any live I/O; `None` uses the real live route.
-        #[cfg(any(test, feature = "test-utils"))] local_fixture: Option<bool>,
+        mut hooks: OpenHooks,
     ) -> Result<Self, LocalDbError> {
         if let Some(error) = super::sys::route_unavailable() {
             return Err(LocalDbError::new(error));
@@ -1603,22 +1371,12 @@ impl RemoteDatabase {
             let controllers = clients
                 .checked_mul(config.read_grants_per_owner + 1)
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
-            let resource_budget = {
-                #[cfg(test)]
-                {
-                    pool_budget
-                }
-                #[cfg(not(test))]
-                {
-                    None
-                }
-            };
             Some(Arc::new(
                 super::nvmeof::live_pool::LiveControllerPool::with_resource_budget(
                     registry,
                     controllers,
                     clients,
-                    resource_budget,
+                    hooks.resource_budget(),
                 )
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("controller pool: {error}"))
@@ -1643,8 +1401,7 @@ impl RemoteDatabase {
             tls_config.clone(),
             live_pool.clone(),
             live_metrics.clone(),
-            #[cfg(any(test, feature = "test-utils"))]
-            local_fixture,
+            hooks.fixture(),
         )?;
         let connected = transports::connect(
             &config,
@@ -1653,8 +1410,7 @@ impl RemoteDatabase {
             1,
             live_pool.clone(),
             live_metrics.clone(),
-            #[cfg(any(test, feature = "test-utils"))]
-            local_fixture,
+            hooks.fixture(),
         )?;
         recovery_stats.connection_setup_ns = connected.elapsed_ns;
         recovery_stats.created_connections = connected.clients.len() as u64;
@@ -1682,29 +1438,17 @@ impl RemoteDatabase {
         // left on owners.
         let epoch = fencing_generations::reserve(&mut manifest, config.storage.database)?;
         persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
-        #[cfg(test)]
-        if matches!(interruption, Some(OpenInterruption::AfterReservation)) {
-            return Err(LocalDbError::new("injected interruption after reservation"));
-        }
+        hooks.after_reservation()?;
         // The stored fronts say where an owner may start scanning an unsealed
         // stream and what that scan must reach; the table open reuses them.
         let region = HybridRegionStore::read(&path.join(CONTROL_REGION_FILE))?;
         let fencing_started = Instant::now();
-        // Fault injection retains a strict partial-fence boundary. Normal opens
-        // fence all endpoints concurrently, after the inactive durable reservation.
-        let _ = interruption; // No fault-injection variants exist in production.
-        #[cfg(any(test, feature = "test-utils"))]
-        let fail_after_fences = match interruption {
-            Some(OpenInterruption::AfterFences(count)) => Some(count),
-            _ => None,
-        };
         // The authority's served retained generations: the streams this open
         // loads and replays, and one recovery entry per served epoch.
         let served_retained = fencing_generations::served_below(&manifest, epoch);
-        #[cfg(not(any(test, feature = "test-utils")))]
-        let fence_count = clients.len();
-        #[cfg(any(test, feature = "test-utils"))]
-        let fence_count = fail_after_fences.unwrap_or(clients.len());
+        // Normal opens fence all endpoints concurrently, after the inactive
+        // durable reservation.
+        let fence_count = hooks.fence_count(clients.len());
         let fenced = endpoint_map(&mut clients[..fence_count], |node, client| {
             let partition = config.endpoints[node].partition;
             let starts = region
@@ -1779,12 +1523,7 @@ impl RemoteDatabase {
             fence_reports.push(report);
             owner_statuses.push(served_status);
         }
-        #[cfg(any(test, feature = "test-utils"))]
-        if fail_after_fences.is_some() {
-            return Err(LocalDbError::new(
-                "injected coordinator interruption during partial fencing",
-            ));
-        }
+        hooks.after_fences()?;
         // The fence prepare reports size the archive shards and gate the
         // coordinator's initiator MR/QP budget before any archive configfs
         // object is created. CPU queue count is a soft preference.
@@ -1927,19 +1666,7 @@ impl RemoteDatabase {
             std::thread::scope(|scope| {
                 let archive_handle = scope.spawn(|| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        #[cfg(test)]
-                        {
-                            let mut slot = ARCHIVE_OPEN_HOOK
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            if slot
-                                .as_ref()
-                                .is_some_and(|(database, _)| *database == config.storage.database)
-                                && let Some((_, hook)) = slot.take()
-                            {
-                                hook();
-                            }
-                        }
+                        hooks::in_archive_open(config.storage.database);
                         let archive_started = Instant::now();
                         let result = endpoint_map(&mut archive_targets, |_, (client, plan)| {
                             if !client.live_nvme_configured() {
@@ -1955,15 +1682,7 @@ impl RemoteDatabase {
                     .unwrap_or_else(|_| (Err(LocalDbError::new("archive open worker panicked")), 0))
                 });
                 let table_result = (|| -> Result<(HybridTable, u64), LocalDbError> {
-                    #[cfg(test)]
-                    {
-                        let table_hook =
-                            BEFORE_TABLE_OPEN.with(|slot| match slot.borrow_mut().take() {
-                                Some(hook) => hook(),
-                                None => Ok(()),
-                            });
-                        table_hook?;
-                    }
+                    hooks::before_table_open()?;
                     let table_started = Instant::now();
                     let table = HybridTable::open_with_region(
                         &path,
@@ -2104,10 +1823,7 @@ impl RemoteDatabase {
             .as_ref()
             .map_or(0, |pool| pool.retired_adoptable_leftovers());
         recovery_stats.below_cut_skipped = report.below_cut_skipped;
-        #[cfg(test)]
-        if matches!(interruption, Some(OpenInterruption::DuringReplay)) {
-            return Err(LocalDbError::new("injected interruption during WAL replay"));
-        }
+        hooks.during_replay()?;
         recovery_stats.cut_discarded_batches = cut_plan.discarded;
         let recovery_result = cut_plan.finish(epoch, &served_retained);
         if let Some(confirmed) = durable_cut::confirmed_mark(&path)
@@ -2201,8 +1917,7 @@ impl RemoteDatabase {
                         config.effective_owner_append_occupancy(),
                         config.leased_seal_policy(),
                     )?,
-                    #[cfg(test)]
-                    before_submit: None,
+                    submit_hook: SubmitHook::default(),
                 },
                 completion.clone(),
                 table.allocation().clone(),
@@ -2247,46 +1962,27 @@ impl RemoteDatabase {
                 client.share_live_archive(Arc::clone(map));
             }
         }
-        #[cfg(test)]
-        let read_config = read_hook.map(|hook| {
-            let mut read_config = config.clone();
-            hook(&mut read_config, &mut prepared_reads.clients);
-            read_config
-        });
-        #[cfg(test)]
-        let read_config = read_config.as_ref().unwrap_or(&config);
-        #[cfg(not(test))]
-        let read_config = &config;
         let reads = ReadService::from_clients(
-            read_config,
+            &config,
             epoch,
             prepared_reads.clients,
             &mut recovery_stats,
             first_failure.clone(),
         )?;
-        #[cfg(test)]
-        if matches!(interruption, Some(OpenInterruption::AfterReadSetup)) {
-            return Err(LocalDbError::new("injected interruption after read setup"));
-        }
+        hooks.after_read_setup()?;
         // The truncation decided above and the tracked epoch are durable before
         // any caller can observe this epoch: a discarded batch never returns.
         if cut_record_changed && let Some(record) = &cut_record {
             durable_cut::persist_open_record(&path, record)?;
         }
         durable_cut::clear_confirmed_mark(&path);
-        #[cfg(test)]
-        if matches!(interruption, Some(OpenInterruption::AfterCutRecord)) {
-            return Err(LocalDbError::new("injected interruption after cut record"));
-        }
+        hooks.after_cut_record()?;
         fencing_generations::mark_served(&mut manifest, epoch)?;
         // Before serving, gate DropCells and the hybrid index: a binary of an
         // older format refuses this authority.
         manifest.format = fencing_generations::AUTHORITY_FORMAT;
         persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
-        #[cfg(test)]
-        if matches!(interruption, Some(OpenInterruption::AfterServed)) {
-            return Err(LocalDbError::new("injected interruption after served"));
-        }
+        hooks.after_served()?;
         let partition_indexes: HashMap<u32, usize, PositionHashBuilder> = config
             .endpoints
             .iter()
@@ -2443,7 +2139,7 @@ impl RemoteDatabase {
             lease_duration_ms,
             core.clone(),
             #[cfg(test)]
-            lease_hook,
+            hooks.lease_hook.take(),
         )?;
         for (index, worker) in core.clients.iter().enumerate() {
             worker
@@ -2462,16 +2158,11 @@ impl RemoteDatabase {
         };
         // Offline fencing-generation maintenance (L1): no handle escaped, no
         // write was admitted and the durable-cut actor has not started.
-        #[cfg(test)]
-        let trim_crash = match interruption {
-            Some(OpenInterruption::Trim(point)) => Some(point),
-            _ => None,
-        };
         fencing_generations::maintain(
             &database.core,
             &mut cut_record,
             #[cfg(test)]
-            trim_crash,
+            hooks.trim_crash(),
         )?;
         let cut = durable_cut::DurableCut::start(
             epoch,
@@ -2518,12 +2209,6 @@ impl RemoteDatabase {
     /// The read's exact error becomes the first recorded cause.
     pub(super) fn poison(&self, cause: &LocalDbError) {
         self.core.fail(write_core::write::copy_error(cause));
-    }
-
-    /// Enqueue without acknowledging durability. Capacity rejection has no effect.
-    #[cfg(test)]
-    fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
-        self.core.submit(mutations)
     }
 
     pub fn drain(&self) -> Result<(), LocalDbError> {
@@ -3348,13 +3033,6 @@ impl ControlHandle {
         Ok(pending)
     }
 
-    #[cfg(test)]
-    fn control<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
-    ) -> Result<T, LocalDbError> {
-        receive(self.start_control(operation)?)
-    }
     /// Queues the control; the caller receives its reply later.
     fn start_control<T: Send + 'static>(
         &self,
@@ -3466,40 +3144,8 @@ struct ClientWorker {
     thread: Mutex<Option<JoinHandle<()>>>,
     queue: Arc<OwnerQueue>,
     accounting: Arc<WorkerAccounting>,
-    #[cfg(test)]
-    failure: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(test)]
-    first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
-    #[cfg(test)]
-    partition: u32,
-    #[cfg(test)]
-    test_completion: Option<Arc<write_core::test_completion::TestCompletion>>,
-    #[cfg(test)]
-    allocation: Arc<super::hybrid::loader::AllocationView>,
-}
-#[cfg(test)]
-type SubmitAction = Box<dyn FnOnce() + Send>;
-#[cfg(test)]
-type SubmitActionCell = Arc<Mutex<Option<SubmitAction>>>;
-
-/// Test-only one-shot action the worker runs inside its frame-submission block,
-/// after the top-of-turn drain and before the pre-submit re-drain. A test arms
-/// it to make a group READY exactly in the window that re-drain exists for; an
-/// unarmed seam is one uncontended lock per submitting turn.
-#[cfg(test)]
-#[derive(Clone, Default)]
-pub(crate) struct SubmitSeam(SubmitActionCell);
-
-#[cfg(test)]
-impl SubmitSeam {
-    pub(crate) fn arm(&self, action: impl FnOnce() + Send + 'static) {
-        *self.0.lock() = Some(Box::new(action));
-    }
-
-    /// Take the armed action, so it runs in exactly one submitting turn.
-    pub(crate) fn take(&self) -> Option<SubmitAction> {
-        self.0.lock().take()
-    }
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
+    hooks: WorkerHooks,
 }
 
 struct WorkerDiagnostics {
@@ -3507,30 +3153,14 @@ struct WorkerDiagnostics {
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
     partition: u32,
     policy: WorkerPolicy,
-    /// Test-only seam inside the frame-submission block: see [`SubmitSeam`].
-    #[cfg(test)]
-    before_submit: Option<SubmitSeam>,
+    submit_hook: SubmitHook,
 }
 impl ClientWorker {
-    /// Test handle on this worker's allocation view (the stream fronts the next
-    /// snapshot would store).
-    #[cfg(test)]
-    pub(crate) fn allocation_fronts(&self) -> Vec<StreamFront> {
-        self.allocation.fronts()
-    }
     fn control_handle(&self) -> ControlHandle {
         ControlHandle {
             sender: self.sender.as_ref().map(Arc::downgrade).unwrap_or_default(),
             worker_wake: Arc::downgrade(&self.worker_wake),
         }
-    }
-
-    #[cfg(test)]
-    fn control<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
-    ) -> Result<T, LocalDbError> {
-        self.control_handle().control(operation)
     }
 
     fn send(&self, command: Command) -> Result<(), LocalDbError> {
@@ -3540,70 +3170,6 @@ impl ClientWorker {
             .send(command)?;
         signal_worker_wake(&self.worker_wake)?;
         Ok(())
-    }
-    #[cfg(test)]
-    fn enqueue_batch(&self, batch: CompleteBatch) -> Result<(), LocalDbError> {
-        if self.failure.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(LocalDbError::unknown(
-                batch.version(),
-                failure_context(
-                    &self.first_failure,
-                    "TCP worker stopped before queue admission",
-                ),
-            ));
-        }
-        let sequence = batch.version().sequence;
-        let (owner_sequence, _) = self.queue.reserve(|| sequence);
-        match self.queue.ready(owner_sequence, sequence, batch) {
-            Some(tidehunter_sync_core::wake::WaitAt::Thread) => self
-                .sender
-                .as_ref()
-                .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-                .unpark_worker(),
-            Some(tidehunter_sync_core::wake::WaitAt::Io) => signal_worker_wake(&self.worker_wake)?,
-            None => {}
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn enqueue(
-        &self,
-        epoch: u64,
-        batches: Vec<CompleteBatch>,
-    ) -> Result<Pending<Vec<DurableBatch>>, LocalDbError> {
-        if self.failure.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(LocalDbError::new(failure_context(
-                &self.first_failure,
-                "TCP worker stopped",
-            )));
-        }
-        let completion = self
-            .test_completion
-            .as_ref()
-            .ok_or_else(|| LocalDbError::new("test completion sink is not installed"))?;
-        if batches.iter().any(|batch| batch.version().epoch != epoch) {
-            return Err(LocalDbError::new("test enqueue crossed writer epochs"));
-        }
-        let receiver = completion.register(&batches).map_err(|error| {
-            LocalDbError::new(failure_context(&self.first_failure, error.message()))
-        })?;
-        for batch in batches {
-            if let Err(error) = self.enqueue_batch(batch) {
-                record_first_failure(
-                    &self.first_failure,
-                    Some(self.partition),
-                    error.uncertain_version,
-                    "test_enqueue",
-                    &error,
-                );
-                self.failure
-                    .store(true, std::sync::atomic::Ordering::Release);
-                completion.failed(self.partition, &[], LocalDbError::new(error.message()));
-                return Err(error);
-            }
-        }
-        Ok(receiver)
     }
     fn seal(&self, epoch: u64) -> Result<Pending<()>, LocalDbError> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -3646,6 +3212,8 @@ mod sui_adapter_tests;
 mod sui_write_gate_tests;
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+use test_access::prelude::*;
 #[cfg(test)]
 mod tests;
 

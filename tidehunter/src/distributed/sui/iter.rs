@@ -34,6 +34,11 @@
 //! reads the view is dropped; there is no separate snapshot lifetime to get
 //! wrong.
 
+mod hooks;
+#[cfg(test)]
+pub(crate) use hooks::ScalarTestFault;
+use hooks::ScanHooks;
+
 use super::remote_error;
 use crate::cell::CellId;
 use crate::db::DbResult;
@@ -122,20 +127,6 @@ impl IteratorScanMetrics {
             self.fallback_records.load(Ordering::Relaxed),
         );
     }
-}
-
-/// A test-only outcome of a scalar fallback read, used to drive the
-/// re-resolved skip accounting and the error-position path without a damaged
-/// owner file.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ScalarTestFault {
-    /// A plain tombstone: `read_entry_with_resolve` returns `Ok(None)` with no
-    /// re-resolve.
-    Tombstone,
-    /// A retired member whose bounded re-resolve ran and left nothing to
-    /// serve: `Ok(None)` after the re-resolve.
-    RetiredGone,
 }
 
 /// Counters accumulated by one `next_entry` call and merged into the
@@ -298,9 +289,7 @@ struct HybridIterSource {
     stop_bound: Option<Bytes>,
     /// End of the previous `next_entry` call, for the caller-work clock.
     last_call_end: Option<Instant>,
-    /// Test-only scalar fallback outcome override.
-    #[cfg(test)]
-    scalar_fault: Option<ScalarTestFault>,
+    hooks: ScanHooks,
 }
 
 /// The live ordered view of `ks`: no latch, so each step returns what is
@@ -336,8 +325,7 @@ pub(super) fn live_iterator_with_prefetch(
         state: PrefetchState::default(),
         stop_bound: None,
         last_call_end: None,
-        #[cfg(test)]
-        scalar_fault: None,
+        hooks: ScanHooks::default(),
     };
     DbIterator::new(IterationSource::Distributed(Box::new(source)), ks)
 }
@@ -383,19 +371,13 @@ impl RemoteCheckpoint {
                 state: PrefetchState::default(),
                 stop_bound: None,
                 last_call_end: None,
-                #[cfg(test)]
-                scalar_fault: None,
+                hooks: ScanHooks::default(),
             }),
         }
     }
 
     pub(super) fn iterator(self, ks: KeySpace) -> DbIterator {
         DbIterator::new(IterationSource::Distributed(self.source), ks)
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_scalar_fault(&mut self, fault: ScalarTestFault) {
-        self.source.scalar_fault = Some(fault);
     }
 }
 
@@ -667,23 +649,13 @@ impl HybridIterSource {
             table.resolve_value(step.ks, key, cut)
         };
         let started = Instant::now();
-        #[cfg(test)]
-        let row = if let Some(fault) = self.scalar_fault {
-            match fault {
-                ScalarTestFault::Tombstone => {
-                    re_resolved = false;
-                    Ok(None)
-                }
-                ScalarTestFault::RetiredGone => {
-                    re_resolved = true;
-                    Ok(None)
-                }
+        let row = match self.hooks.missing_row() {
+            Some(injected) => {
+                re_resolved = injected;
+                Ok(None)
             }
-        } else {
-            reader.read_entry_with_resolve(step.ks, key, position, resolve)
+            None => reader.read_entry_with_resolve(step.ks, key, position, resolve),
         };
-        #[cfg(not(test))]
-        let row = reader.read_entry_with_resolve(step.ks, key, position, resolve);
         timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(started));
         let row = row?;
         if row.is_none()

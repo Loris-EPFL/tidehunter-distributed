@@ -34,6 +34,8 @@ mod drop_cells;
 mod iter;
 #[cfg(test)]
 pub(crate) use iter::ScalarTestFault;
+#[cfg(any(test, feature = "test-utils"))]
+mod fixtures;
 mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
@@ -508,47 +510,6 @@ impl Db {
             RemoteDatabase::open(path, shape, config, metrics)
         })
     }
-    /// Ordinary-file live I/O fixture only; never a hardware qualification route.
-    /// The fixture is selected before open replays the live WAL, so reopening a
-    /// nonempty database never touches the real route.
-    #[cfg(feature = "test-utils")]
-    pub fn open_remote_with_local_live_fixture(
-        path: &Path,
-        shape: KeyShape,
-        config: RemoteDatabaseConfig,
-        buffered: bool,
-    ) -> Result<Arc<Self>> {
-        Self::open_remote_inner(path, shape, config, |path, shape, config| {
-            RemoteDatabase::open_with_local_live_fixture(path, shape, config, buffered)
-        })
-    }
-    /// [`Self::open_remote_with_local_live_fixture`] with caller-owned metrics.
-    #[cfg(feature = "test-utils")]
-    pub fn open_remote_with_local_live_fixture_metrics(
-        path: &Path,
-        shape: KeyShape,
-        config: RemoteDatabaseConfig,
-        buffered: bool,
-        metrics: Arc<Metrics>,
-    ) -> Result<Arc<Self>> {
-        Self::open_remote_inner(path, shape, config, |path, shape, config| {
-            RemoteDatabase::open_with_local_live_fixture_metrics(
-                path, shape, config, buffered, metrics,
-            )
-        })
-    }
-    /// `open_remote` over the unbuffered ordinary-file live I/O fixture;
-    /// never a hardware qualification route.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn open_remote_local_fixture(
-        path: &Path,
-        shape: KeyShape,
-        config: RemoteDatabaseConfig,
-    ) -> Result<Arc<Self>> {
-        Self::open_remote_inner(path, shape, config, |path, shape, config| {
-            RemoteDatabase::open_with_local_live_fixture(path, shape, config, false)
-        })
-    }
     fn open_remote_inner(
         path: &Path,
         shape: KeyShape,
@@ -735,13 +696,6 @@ impl Db {
         match &self.backend {
             Backend::Native(db) => Some(db),
             _ => None,
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn remote_for_test(&self) -> &ConcurrentRemoteDatabase {
-        match &self.backend {
-            Backend::Remote(remote) => &remote.db,
-            Backend::Native(_) => panic!("test requires the remote backend"),
         }
     }
     /// The remote backend returns the reconciled shape; the native backend returns the persisted registry, which omits callback closures on a config-only reopen.
@@ -1035,24 +989,6 @@ impl Db {
             ),
         }
     }
-    /// Test observation: the live iterator with an explicit read-ahead window.
-    #[cfg(test)]
-    pub(crate) fn iterator_with_prefetch(
-        self: &Arc<Self>,
-        ks: KeySpace,
-        prefetch: usize,
-    ) -> DbIterator {
-        match &self.backend {
-            Backend::Native(db) => db.iterator(ks),
-            Backend::Remote(remote) => iter::live_iterator_with_prefetch(
-                &remote.db,
-                Arc::clone(&self.scan_records),
-                Arc::clone(&remote.iterator_metrics),
-                ks,
-                prefetch,
-            ),
-        }
-    }
     /// A held read view of everything acknowledged so far, as native
     /// `DbCheckpoint`. The remote backend drains the coordinator before it pins
     /// the published cut, as `RemoteDatabase::checkpoint` does: under `native`
@@ -1298,15 +1234,6 @@ impl Checkpoint {
             Self::Native(checkpoint) => checkpoint.iterator(ks),
             Self::Remote(checkpoint) => checkpoint.iterator(ks),
         }
-    }
-    /// Test observation: give a remote checkpoint iterator a scalar fallback
-    /// fault.
-    #[cfg(test)]
-    pub(crate) fn with_scalar_fault(mut self, fault: ScalarTestFault) -> Self {
-        if let Self::Remote(checkpoint) = &mut self {
-            checkpoint.set_scalar_fault(fault);
-        }
-        self
     }
 }
 /// The native iterator over either backend: a native database, or the

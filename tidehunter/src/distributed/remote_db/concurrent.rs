@@ -99,17 +99,6 @@ struct WaitQueues {
     live_waiters: usize,
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(in crate::distributed::remote_db) struct AdmissionCharges {
-    pub requests: usize,
-    pub bytes: usize,
-    pub slots: usize,
-    pub partition_batches: usize,
-    pub partition_records: usize,
-    pub partition_bytes: usize,
-}
-
 /// Admission of writes: the charges are atomics in the ledger, and a write that
 /// fits takes no lock. The queue mutex serves a write that does not fit and the
 /// releases made while one waits.
@@ -153,15 +142,6 @@ impl Drop for WriteCredit<'_> {
         self.admission
             .release(&self.charge)
             .expect("a credit holds its charge");
-    }
-}
-
-#[cfg(test)]
-fn one_request(bytes: usize) -> WriteGrant {
-    WriteGrant {
-        requests: 1,
-        bytes,
-        ..WriteGrant::default()
     }
 }
 
@@ -273,53 +253,6 @@ impl Admission {
     /// until its version's terminal state.
     pub(in crate::distributed::remote_db) fn pipeline_peaks(&self) -> (usize, usize) {
         self.ledger.peaks()
-    }
-
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn queued_waiters(&self) -> usize {
-        self.queue.lock().queued()
-    }
-
-    /// Every charged dimension.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn charges(&self) -> AdmissionCharges {
-        let (requests, bytes, slots) = self.ledger.held();
-        let mut charges = AdmissionCharges {
-            requests,
-            bytes,
-            slots,
-            ..AdmissionCharges::default()
-        };
-        for owner in 0..self.ledger.owners() {
-            let (batches, records, bytes) = self.ledger.held_by(owner);
-            charges.partition_batches += batches;
-            charges.partition_records += records;
-            charges.partition_bytes += bytes;
-        }
-        charges
-    }
-
-    /// Waits on the drained condvar until `done` holds. Every release path
-    /// notifies it through grant_waiters once no request credit remains, so
-    /// callers must not hold an unreleased request credit while waiting.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn wait_charges(
-        &self,
-        deadline: Instant,
-        done: impl Fn(AdmissionCharges) -> bool,
-    ) -> bool {
-        let mut queues = self.queue.lock();
-        self.ledger.raise();
-        let done = loop {
-            if done(self.charges()) {
-                break true;
-            }
-            if self.drained.wait_until(&mut queues, deadline).timed_out() {
-                break done(self.charges());
-            }
-        };
-        self.ledger.lower(1);
-        done
     }
 
     /// Returns a charge: a caller's unused grant at its drop, or a version's
@@ -491,15 +424,6 @@ impl Admission {
             waiter,
             claimed: false,
         }
-    }
-
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn reserve(
-        &self,
-        bytes: usize,
-        healthy: impl Fn() -> Result<(), LocalDbError>,
-    ) -> Result<WriteCredit<'_>, LocalDbError> {
-        self.reserve_grant(one_request(bytes), true, healthy)
     }
 
     pub(in crate::distributed::remote_db) fn reserve_grant(
@@ -702,15 +626,6 @@ impl ConcurrentRemoteDatabase {
         self.database.database_id()
     }
 
-    /// Test observation: the shared write engine, for the hooks a crash or
-    /// checkpoint test installs before it drives the adapter.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn core_for_test(
-        &self,
-    ) -> &Arc<super::write_core::core::WriteCore> {
-        &self.database.core
-    }
-
     pub fn register_nvmeof_metrics(
         &self,
         registry: &prometheus::Registry,
@@ -757,11 +672,6 @@ impl ConcurrentRemoteDatabase {
 
     pub(super) fn ensure_healthy(&self) -> Result<(), LocalDbError> {
         self.database.core.ensure_healthy()
-    }
-
-    #[cfg(test)]
-    pub(super) fn database_for_test(&self) -> Arc<RemoteDatabase> {
-        Arc::clone(&self.database)
     }
 
     /// The shared write core, for maintenance passes in sibling modules.
@@ -1096,6 +1006,8 @@ impl Drop for ConcurrentRemoteDatabase {
 
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+pub(in crate::distributed::remote_db) use test_access::AdmissionCharges;
 #[cfg(test)]
 mod tests;
 

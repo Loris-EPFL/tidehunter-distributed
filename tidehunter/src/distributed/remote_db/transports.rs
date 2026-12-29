@@ -51,7 +51,7 @@ pub(super) fn connect(
     lanes: usize,
     pool: Option<Arc<super::super::nvmeof::live_pool::LiveControllerPool>>,
     metrics: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>>,
-    #[cfg(any(test, feature = "test-utils"))] local_fixture: Option<bool>,
+    fixture: LiveFixture,
 ) -> Result<Connections, LocalDbError> {
     let started = Instant::now();
     let mut jobs: Vec<_> = config
@@ -95,10 +95,7 @@ pub(super) fn connect(
             })?;
             // Select the ordinary-file fixture before any live I/O, including
             // WAL replay during open.
-            #[cfg(any(test, feature = "test-utils"))]
-            if let Some(buffered) = local_fixture {
-                client.bench_local_live_fixture(buffered);
-            }
+            fixture.select(&mut client);
             client.set_packed_page_inflight(
                 config
                     .target_inflight
@@ -147,7 +144,7 @@ impl ReadSetup {
         tls_config: super::super::tcp::ClientTlsConfig,
         pool: Option<Arc<super::super::nvmeof::live_pool::LiveControllerPool>>,
         metrics: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>>,
-        #[cfg(any(test, feature = "test-utils"))] local_fixture: Option<bool>,
+        fixture: LiveFixture,
     ) -> Result<Self, LocalDbError> {
         let thread = thread::Builder::new()
             .name("wal-read-setup".to_owned())
@@ -159,8 +156,7 @@ impl ReadSetup {
                     super::RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER,
                     pool,
                     metrics,
-                    #[cfg(any(test, feature = "test-utils"))]
-                    local_fixture,
+                    fixture,
                 )
             })
             .map_err(LocalDbError::component)?;
