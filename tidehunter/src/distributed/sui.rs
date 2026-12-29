@@ -36,7 +36,6 @@ mod drop_cells;
 mod iter;
 #[cfg(test)]
 pub(crate) use iter::ScalarTestFault;
-pub(crate) mod kv_capture;
 mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
@@ -431,7 +430,6 @@ pub struct Db {
     shape: KeyShape,
     /// Declared keyspaces resolved by name against the canonical registry.
     exposed: Option<HashMap<String, KeySpace>>,
-    capture_id: u64,
     /// Engine `db_op` and `write_batch_times` handles of the remote backend;
     /// `None` on native, whose `Db` records them itself.
     engine_ops: Option<EngineOpMetrics>,
@@ -814,8 +812,7 @@ impl Db {
     ) -> Result<Arc<Self>> {
         let db = NativeDb::open(path, shape, config, metrics)?;
         let shape = NativeDb::load_key_shape(path)?;
-        let capture_id = kv_capture::open(path, &shape, None).map_err(DbError::from)?;
-        Ok(Self::new(Backend::Native(db), shape, capture_id, None))
+        Ok(Self::new(Backend::Native(db), shape, None))
     }
     /// Opens a coordinated remote database with metrics built from the index
     /// configuration, as native `Db::open` is given them by its caller: the
@@ -901,15 +898,9 @@ impl Db {
             RemoteDatabaseConfig,
         ) -> std::result::Result<RemoteDatabase, super::storage::LocalDbError>,
     ) -> Result<Arc<Self>> {
-        // Before capture: a refused open must not create capture files.
-        if let Some(unavailable) = super::sys::route_unavailable() {
-            return Err(error(unavailable));
-        }
         let mut db = open(path, &shape, config).map_err(remote_error)?;
         let shape = db.key_shape().clone();
         let exposed = db.exposed_keyspaces().clone();
-        let capture_id =
-            kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
         db.configure_sui_read_cache();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
         let profile = db.read_profile_monitor();
@@ -941,14 +932,12 @@ impl Db {
                 iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),
             }),
             shape,
-            capture_id,
             Some(exposed),
         ))
     }
     fn new(
         backend: Backend,
         shape: KeyShape,
-        capture_id: u64,
         exposed: Option<HashMap<String, KeySpace>>,
     ) -> Arc<Self> {
         let engine_ops = match &backend {
@@ -962,7 +951,6 @@ impl Db {
             backend,
             shape,
             exposed,
-            capture_id,
             engine_ops,
             writes: RwLock::new(()),
             commits: ArmGate::default(),
@@ -1612,12 +1600,6 @@ impl Db {
         }
     }
     pub fn get(&self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::GET, 1) {
-            let result = self.get(ks, key);
-            kv_capture::read(&call, ks, key, &result, 0);
-            call.finish(result.is_ok());
-            return result;
-        }
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
@@ -1632,12 +1614,6 @@ impl Db {
         }
     }
     pub fn traced_get(&self, ks: KeySpace, key: &[u8], caller_id: u64) -> Result<Option<Bytes>> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::GET, 1) {
-            let result = self.traced_get(ks, key, caller_id);
-            kv_capture::read(&call, ks, key, &result, 0);
-            call.finish(result.is_ok());
-            return result;
-        }
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
@@ -1668,12 +1644,6 @@ impl Db {
             })
     }
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::EXISTS, 1) {
-            let result = self.exists(ks, key);
-            kv_capture::exists(&call, ks, key, &result, 0);
-            call.finish(result.is_ok());
-            return result;
-        }
         match &self.backend {
             Backend::Native(db) => {
                 self.read_calls.fetch_add(1, Ordering::Relaxed);
@@ -1728,19 +1698,9 @@ impl Db {
         caller_id: Option<u64>,
     ) -> Vec<Result<Option<Bytes>>> {
         // Sui issues empty `multi_get` pages during catch-up. They are not a
-        // read: skip the capture, the counters and the vector of results.
+        // read: skip the counters and the vector of results.
         if keys.is_empty() {
             return Vec::new();
-        }
-        if let Some(call) =
-            kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_GET, keys.len())
-        {
-            let result = self.multi_get_inner(ks, keys, caller_id);
-            for (position, (key, value)) in keys.iter().zip(&result).enumerate() {
-                kv_capture::read(&call, ks, key.as_ref(), value, position);
-            }
-            call.finish(result.iter().all(Result::is_ok));
-            return result;
         }
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys
@@ -1760,19 +1720,9 @@ impl Db {
     }
     pub fn multi_exists(&self, ks: KeySpace, keys: &[Vec<u8>]) -> Vec<Result<bool>> {
         // As `multi_get`: an empty page is not a call and has no keys to
-        // count, so it never enters the capture or the per-key counters.
+        // count.
         if keys.is_empty() {
             return Vec::new();
-        }
-        if let Some(call) =
-            kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_EXISTS, keys.len())
-        {
-            let result = self.multi_exists(ks, keys);
-            for (position, (key, value)) in keys.iter().zip(&result).enumerate() {
-                kv_capture::exists(&call, ks, key, value, position);
-            }
-            call.finish(result.iter().all(Result::is_ok));
-            return result;
         }
         if self.shape.ks(ks).need_check_index_key()
             && let Backend::Remote(remote) = &self.backend
@@ -1810,14 +1760,6 @@ impl Db {
         key: impl Into<Bytes>,
         value: impl Into<Bytes>,
     ) -> Result<()> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::PUT, 1) {
-            let key = key.into();
-            let value = value.into();
-            call.member(ks, &key, Some(&value), 1, 0);
-            let result = self.insert(ks, key, value);
-            call.finish(result.is_ok());
-            return result;
-        }
         if let Backend::Native(db) = &self.backend {
             let _guard = self
                 .durable_native
@@ -1829,13 +1771,6 @@ impl Db {
         self.commit_one(ks, key.into(), Some(value.into()))
     }
     pub fn remove(self: &Arc<Self>, ks: KeySpace, key: impl Into<Bytes>) -> Result<()> {
-        if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::DELETE, 1) {
-            let key = key.into();
-            call.member(ks, &key, None, 1, 0);
-            let result = self.remove(ks, key);
-            call.finish(result.is_ok());
-            return result;
-        }
         if let Backend::Native(db) = &self.backend {
             let _guard = self
                 .durable_native
@@ -1847,14 +1782,10 @@ impl Db {
         self.commit_one(ks, key.into(), None)
     }
     /// One remote put, or a delete without `value`: one record committed with
-    /// the gate and capture records of a [`WriteBatch`], and no builder. The
+    /// the gate of a [`WriteBatch`], and no builder. The
     /// builder holds an `Arc<Db>`, so each write would change the count that
     /// all writers share. Its metrics are native's `insert` or `remove`.
     fn commit_one(&self, keyspace: KeySpace, key: Bytes, value: Option<Bytes>) -> Result<()> {
-        let mut capture = kv_capture::Batch::begin(self.capture_id);
-        if let Some(capture) = &mut capture {
-            capture.member(keyspace, &key, value.as_deref());
-        }
         let mutation = match value {
             Some(value) => Mutation::Put {
                 keyspace,
@@ -1877,9 +1808,6 @@ impl Db {
             && let Some(metrics) = &self.engine_ops
         {
             metrics.record_single(keyspace, delete, bytes);
-        }
-        if let Some(capture) = capture {
-            capture.finish(result.is_ok());
         }
         result
     }
@@ -1954,7 +1882,6 @@ impl Db {
             native,
             mutations: Vec::new(),
             payload_bytes: 0,
-            capture: kv_capture::Batch::begin(self.capture_id),
         }
     }
     /// Advisory mapped-WAL eviction at a caller-enforced quiescent benchmark boundary.
@@ -2013,7 +1940,7 @@ impl Db {
         }
     }
     pub fn iterator(self: &Arc<Self>, ks: KeySpace) -> DbIterator {
-        let iterator = match &self.backend {
+        match &self.backend {
             Backend::Native(db) => db.iterator(ks),
             Backend::Remote(remote) => iter::live_iterator(
                 &remote.db,
@@ -2021,8 +1948,7 @@ impl Db {
                 Arc::clone(&remote.iterator_metrics),
                 ks,
             ),
-        };
-        kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
+        }
     }
     /// Test observation: the live iterator with an explicit read-ahead window.
     #[cfg(test)]
@@ -2031,7 +1957,7 @@ impl Db {
         ks: KeySpace,
         prefetch: usize,
     ) -> DbIterator {
-        let iterator = match &self.backend {
+        match &self.backend {
             Backend::Native(db) => db.iterator(ks),
             Backend::Remote(remote) => iter::live_iterator_with_prefetch(
                 &remote.db,
@@ -2040,8 +1966,7 @@ impl Db {
                 ks,
                 prefetch,
             ),
-        };
-        kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
+        }
     }
     /// A held read view of everything acknowledged so far, as native
     /// `DbCheckpoint`. The remote backend drains the coordinator before it pins
@@ -2049,7 +1974,7 @@ impl Db {
     /// visibility an acknowledgement does not wait for the global floor, so
     /// only the drain puts every acknowledged write below the pinned cut.
     pub fn checkpoint(self: &Arc<Self>) -> Checkpoint {
-        let checkpoint = match &self.backend {
+        match &self.backend {
             Backend::Native(db) => Checkpoint::Native(db.checkpoint()),
             Backend::Remote(remote) => Checkpoint::Remote(iter::RemoteCheckpoint::new(
                 Arc::clone(&remote.db),
@@ -2057,11 +1982,6 @@ impl Db {
                 Arc::clone(&remote.latched_skips),
                 Arc::clone(&remote.iterator_metrics),
             )),
-        };
-        if kv_capture::enabled() {
-            Checkpoint::Captured(Box::new(checkpoint), self.capture_id)
-        } else {
-            checkpoint
         }
     }
     pub fn remote_counters(
@@ -2219,15 +2139,6 @@ impl Db {
         from: &[u8],
         to: &[u8],
     ) -> Result<()> {
-        if let Some(call) =
-            kv_capture::Call::begin(self.capture_id, ks, kv_capture::RANGE_DELETE, 0)
-        {
-            call.bound(from, false);
-            call.bound(to, true);
-            let result = self.drop_cells_in_range(ks, from, to);
-            call.finish(result.is_ok());
-            return result;
-        }
         if let Backend::Native(db) = &self.backend {
             let _guard = self
                 .durable_native
@@ -2247,15 +2158,11 @@ pub struct WriteBatch {
     native: Option<crate::batch::WriteBatch>,
     mutations: Vec<Mutation>,
     payload_bytes: usize,
-    capture: Option<kv_capture::Batch>,
 }
 impl WriteBatch {
     pub fn write(&mut self, ks: KeySpace, key: impl Into<Bytes>, value: impl Into<Bytes>) {
         let key = key.into();
         let value = value.into();
-        if let Some(capture) = &mut self.capture {
-            capture.member(ks, &key, Some(&value));
-        }
         self.payload_bytes = self
             .payload_bytes
             .saturating_add(key.len())
@@ -2272,9 +2179,6 @@ impl WriteBatch {
     }
     pub fn delete(&mut self, ks: KeySpace, key: impl Into<Bytes>) {
         let key = key.into();
-        if let Some(capture) = &mut self.capture {
-            capture.member(ks, &key, None);
-        }
         self.payload_bytes = self.payload_bytes.saturating_add(key.len());
         if let Some(batch) = &mut self.native {
             batch.delete(ks, key);
@@ -2286,8 +2190,7 @@ impl WriteBatch {
         self.payload_bytes
     }
     pub fn commit(self) -> Result<()> {
-        let call = kv_capture::Call::begin(self.db.capture_id, KeySpace(0), kv_capture::BATCH, 0);
-        let result = if let Some(batch) = self.native {
+        if let Some(batch) = self.native {
             let _guard = self
                 .db
                 .durable_native
@@ -2297,20 +2200,12 @@ impl WriteBatch {
         } else {
             let _guard = self.db.commit_gate();
             self.db.commit_remote(self.mutations, None)
-        };
-        if let Some(capture) = self.capture {
-            capture.finish(result.is_ok());
         }
-        if let Some(call) = call {
-            call.finish(result.is_ok());
-        }
-        result
     }
 
     /// Commit with a caller-provided measurement identity, distinct from the operation ID.
     pub fn commit_traced(self, caller_sample_id: u64) -> Result<()> {
-        let call = kv_capture::Call::begin(self.db.capture_id, KeySpace(0), kv_capture::BATCH, 0);
-        let result = match &self.db.backend {
+        match &self.db.backend {
             Backend::Remote(remote) => {
                 let sample = remote.db.write_timeline.begin(caller_sample_id);
                 let _guard = self.db.commit_gate();
@@ -2330,30 +2225,19 @@ impl WriteBatch {
                 result
             }
             Backend::Native(_) => Err(error("write timeline requires a remote backend")),
-        };
-        if let Some(capture) = self.capture {
-            capture.finish(result.is_ok());
         }
-        if let Some(call) = call {
-            call.finish(result.is_ok());
-        }
-        result
     }
 }
 
 pub enum Checkpoint {
     Native(Arc<crate::checkpoint::DbCheckpoint>),
     Remote(iter::RemoteCheckpoint),
-    Captured(Box<Checkpoint>, u64),
 }
 impl Checkpoint {
     pub fn iterator(self, ks: KeySpace) -> DbIterator {
         match self {
-            Self::Native(checkpoint) => DbIterator::Index(checkpoint.iterator(ks)),
-            Self::Remote(checkpoint) => DbIterator::Index(checkpoint.iterator(ks)),
-            Self::Captured(checkpoint, db) => {
-                kv_capture::CapturedIterator::wrap(checkpoint.iterator(ks), db, ks)
-            }
+            Self::Native(checkpoint) => checkpoint.iterator(ks),
+            Self::Remote(checkpoint) => checkpoint.iterator(ks),
         }
     }
     /// Test observation: give a remote checkpoint iterator a scalar fallback
@@ -2366,58 +2250,9 @@ impl Checkpoint {
         self
     }
 }
-// One iterator lives per scan on the caller's stack; boxing the native variant
-// would add an allocation to every iterator creation on the read path.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "boxing the native iterator costs an allocation per scan creation"
-)]
-pub enum DbIterator {
-    /// The native iterator over either backend: a native database, or the
-    /// coordinator index of a remote one (see `iter`).
-    Index(crate::iterators::db_iterator::DbIterator),
-    Captured(Box<kv_capture::CapturedIterator>),
-}
-impl DbIterator {
-    pub fn set_lower_bound(&mut self, bound: impl Into<Bytes>) {
-        match self {
-            Self::Index(iter) => iter.set_lower_bound(bound),
-            Self::Captured(iter) => {
-                let bound = bound.into();
-                iter.bound(&bound, false);
-                iter.inner.set_lower_bound(bound);
-            }
-        }
-    }
-    pub fn set_upper_bound(&mut self, bound: impl Into<Bytes>) {
-        match self {
-            Self::Index(iter) => iter.set_upper_bound(bound),
-            Self::Captured(iter) => {
-                let bound = bound.into();
-                iter.bound(&bound, true);
-                iter.inner.set_upper_bound(bound);
-            }
-        }
-    }
-    pub fn reverse(&mut self) {
-        match self {
-            Self::Index(iter) => iter.reverse(),
-            Self::Captured(iter) => {
-                iter.reverse();
-                iter.inner.reverse();
-            }
-        }
-    }
-}
-impl Iterator for DbIterator {
-    type Item = Result<(Bytes, Bytes)>;
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Index(iter) => iter.next(),
-            Self::Captured(iter) => iter.next(),
-        }
-    }
-}
+/// The native iterator over either backend: a native database, or the
+/// coordinator index of a remote one (see `iter`).
+pub use crate::iterators::db_iterator::DbIterator;
 
 #[cfg(test)]
 mod timing_tests;
