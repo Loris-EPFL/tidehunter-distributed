@@ -50,7 +50,6 @@ mod tracker;
 pub(super) use guards::ChargeToken;
 
 use super::super::{AuthorityManifest, LocalDbError, StreamPosition};
-use super::completion::Harvested;
 use super::core::PublisherState;
 use super::floor::PublishedFloor;
 use super::hooks::TestRequest;
@@ -92,29 +91,6 @@ type PreparedStarts = Result<Option<(AuthorityManifest, CallbackStartSet)>, Loca
 pub(in crate::distributed::remote_db) struct FencingSnapshot {
     pub retained_epochs: Vec<Vec<u64>>,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
-}
-
-/// One harvested frame handed to [`PublisherHandle::publish_one`] on the
-/// harvesting thread. The receipts move: the
-/// harvester owns the frame until publication consumes it.
-pub(in crate::distributed::remote_db) struct HarvestContext {
-    /// The owner that harvested the frame.
-    pub owner: u32,
-    /// The frame's receipts, `(sequence, receipt)`, in allocation order.
-    pub receipts: Harvested,
-}
-
-/// What [`PublisherHandle::publish_one`] did with one frame. The caller's
-/// acknowledgement is the sequencer slot outcome, which `publish_one`
-/// installs; this is a success signal for the harvester's own bookkeeping,
-/// never a second reply.
-pub(crate) enum PublishOutcome {
-    /// Every receipt published or held for its range or caller; the
-    /// acknowledgements settle as each sequence publishes.
-    Published,
-    /// The authority failed or the publisher is gone; every unresolved outcome
-    /// is already installed unknown by the failure path.
-    Discarded,
 }
 
 /// One consistent view of the checkpoint-visible state (cold paths only).
@@ -171,16 +147,6 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
     /// A test's observation or state edit, serialised like any other request.
     #[allow(dead_code, reason = "no value of the type exists outside tests")]
     Test(TestRequest),
-}
-
-/// What one publication returned to the owner worker.
-pub(crate) enum Offered {
-    /// Every receipt published or held for its range or caller; the
-    /// acknowledgements settle as each sequence publishes.
-    Accepted,
-    /// The authority failed or the publisher is gone: every unresolved outcome
-    /// is already installed unknown by the failure path.
-    Discarded,
 }
 
 /// Shared between the owner (`WriteCore`), the owner workers and the tracker

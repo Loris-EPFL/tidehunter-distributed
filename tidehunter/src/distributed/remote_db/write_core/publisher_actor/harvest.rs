@@ -5,15 +5,14 @@
 use super::super::super::{
     CompleteBatch, DurableBatch, LocalDbError, Mutation, MutationVersion, stream_positions,
 };
+use super::super::completion::Harvested;
 use super::super::core::WriteCore;
 use super::super::range::{Deferred, overflow_error};
 use super::super::sequencer::{Resolution, SlotData};
 use super::guards::{
     ApplyGuard, ChargeToken, HarvesterGuard, PUBLISH_SAMPLE_STRIDE, PublishOneTimer,
 };
-use super::{
-    HarvestContext, PARK_STATE_INDEFINITELY, PARK_STATE_LINGERING, PublishOutcome, PublisherHandle,
-};
+use super::{PARK_STATE_INDEFINITELY, PARK_STATE_LINGERING, PublisherHandle};
 use crate::distributed::native_publication;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use smallvec::SmallVec;
@@ -21,7 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl PublisherHandle {
-    /// Publishes one harvested frame on the calling thread. Each receipt is
+    /// Publishes one harvested frame of `owner`, its receipts in allocation
+    /// order, on the calling thread. Each receipt is
     /// validated (Ready->Durable), fencing admission runs against the cold
     /// ArcSwap snapshot, a bounded CAS claims the generation
     /// (Durable->Inserting), the row inserts, a second CAS releases it
@@ -37,25 +37,22 @@ impl PublisherHandle {
     pub(in crate::distributed::remote_db) fn publish_one(
         &self,
         core: &WriteCore,
-        ctx: HarvestContext,
-    ) -> PublishOutcome {
+        owner: u32,
+        receipts: Harvested,
+    ) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.publish_one_inner(core, ctx)
+            self.publish_one_inner(core, owner, receipts)
         }));
-        match result {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                let error = LocalDbError::new(
-                    "publication callback panicked; unresolved write outcomes require recovery",
-                );
-                core.begin_failure(&error);
-                core.finish_failure();
-                PublishOutcome::Discarded
-            }
+        if result.is_err() {
+            let error = LocalDbError::new(
+                "publication callback panicked; unresolved write outcomes require recovery",
+            );
+            core.begin_failure(&error);
+            core.finish_failure();
         }
     }
 
-    fn publish_one_inner(&self, core: &WriteCore, ctx: HarvestContext) -> PublishOutcome {
+    fn publish_one_inner(&self, core: &WriteCore, owner: u32, receipts: Harvested) {
         // RAII in-flight count: inc before any claim, dec on every exit
         // path (early returns and errors included), so `drain_and_stop`'s
         // bounded quiescence wait never observes zero mid-publish.
@@ -66,19 +63,16 @@ impl PublisherHandle {
             .fetch_add(1, Ordering::Relaxed);
         let _in_flight = HarvesterGuard(&self.shared.harvesters_in_flight);
         if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
-            return PublishOutcome::Discarded;
+            return;
         }
         if core.ensure_healthy().is_err() {
-            return PublishOutcome::Discarded;
+            return;
         }
-        let HarvestContext {
-            owner, receipts, ..
-        } = ctx;
         if !core.partition_indexes.contains_key(&owner) {
             let error = LocalDbError::new("receipt names an unregistered owner");
             core.begin_failure(&error);
             core.finish_failure();
-            return PublishOutcome::Discarded;
+            return;
         }
         let mut worker_applied = false;
         // The frame's terminal charges return together.
@@ -89,14 +83,13 @@ impl PublisherHandle {
                 Err(error) => {
                     core.begin_failure(&error);
                     core.finish_failure();
-                    return PublishOutcome::Discarded;
+                    return;
                 }
             }
         }
         if worker_applied && let Some(counters) = &self.shared.counters {
             counters.record_inline_install();
         }
-        PublishOutcome::Published
     }
 
     /// Accepts one receipt of `owner`'s frame and publishes its batch. While no

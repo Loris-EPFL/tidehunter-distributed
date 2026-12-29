@@ -150,13 +150,9 @@ pub(super) fn hand_off(
     reply: GroupCompletion,
     receipts: Receipts,
 ) -> Result<(), crate::distributed::tcp::TcpError> {
-    match reply.send(Ok(receipts)) {
-        Ok(
-            write_core::publisher_actor::Offered::Accepted
-            | write_core::publisher_actor::Offered::Discarded,
-        ) => Ok(()),
-        Err(error) => Err(std::io::Error::other(error.message()).into()),
-    }
+    reply
+        .send(Ok(receipts))
+        .map_err(|error| std::io::Error::other(error.message()).into())
 }
 
 /// The first unresolved leased version of one owner: the oldest frame in
