@@ -19,7 +19,7 @@ impl PartitionLog {
         self: &Arc<Self>,
         address: PhysicalValueAddress,
     ) -> Result<Option<nvmeof::live_storage::LiveRecordLease>, StorageError> {
-        let captured = {
+        let (extent, file) = {
             let state = self.state.lock();
             self.check_cold_read_state(&state, address)?;
             let Some(open) = Self::record_extent(&state, address) else {
@@ -27,13 +27,6 @@ impl PartitionLog {
             };
             (open.extent.clone(), Arc::clone(&open.allocation.file))
         };
-        let (extent, file) = captured;
-        {
-            let state = self.state.lock();
-            if !self.check_cold_read_extent(&state, address, &extent)? {
-                return Ok(None);
-            }
-        }
         let plan = RecordReadPlan {
             member: crate::wal::WalMemberReadPlan {
                 file,
