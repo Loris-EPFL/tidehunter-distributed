@@ -201,19 +201,6 @@ impl CutCell {
         self.sequence_marker.fetch_add(1, Ordering::Release);
     }
 
-    /// Test-only store that pauses between the odd marker and the fields.
-    #[cfg(test)]
-    fn store_with_pause(&self, cut: BatchVersion, pause: impl FnOnce()) {
-        let _guard = self.lock_writer();
-        self.write_with_marker(cut, pause);
-    }
-
-    /// Test-only marker value, to prove a skipped advance publishes nothing.
-    #[cfg(test)]
-    fn marker(&self) -> u64 {
-        self.sequence_marker.load(Ordering::Acquire)
-    }
-
     fn lock_writer(&self) -> WriterGuard<'_> {
         while self.writer.swap(true, Ordering::Acquire) {
             std::hint::spin_loop();
@@ -1031,18 +1018,6 @@ impl AllocationView {
 
     fn state(&self, stream: u32) -> &StreamState {
         &self.streams[stream as usize]
-    }
-
-    /// Raw `(tail, front, outstanding)` for tests that need to
-    /// model a reader's interleaving.
-    #[cfg(test)]
-    pub(crate) fn raw(&self, stream: u32) -> (u64, u64, u32) {
-        let state = self.state(stream);
-        (
-            state.tail.load(Ordering::Acquire),
-            state.front.load(Ordering::Acquire),
-            state.outstanding.load(Ordering::Acquire),
-        )
     }
 }
 

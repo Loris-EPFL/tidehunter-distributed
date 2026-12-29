@@ -52,6 +52,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg_attr(test, path = "snapshot/tests/hooks.rs")]
+pub(super) mod hooks;
+
 /// Cadence of the snapshot thread. Native hardcodes one death check per second,
 /// sixty per pass, and one timed root per hour; the defaults reproduce that.
 #[derive(Clone, Copy, Debug)]
@@ -278,8 +281,7 @@ fn rebuild(
     // The head this pass stores at. It is `min(applied, lowest held latch)`
     // raised to the stored head, so it never moves back.
     let head = table.stored_target();
-    #[cfg(test)]
-    table.run_pass_pause();
+    table.hooks.after_head_chosen();
     // The frontier the flush actually covers: the relocation clamp on a forced
     // pass, the head otherwise.
     let flush_frontier = promotion_cut.unwrap_or(head);
@@ -336,10 +338,7 @@ fn rebuild(
         None => large_table.flush_and_accumulate(loader, &layout, threshold),
     };
     large_table.flusher.barrier();
-    #[cfg(test)]
-    if let Some(error) = injected(SnapshotBoundary::AfterFlush) {
-        return Err(error);
-    }
+    hooks::after_flush()?;
     // A re-point is in no WAL: a forced store covers it only once a flush wrote
     // it. Read after pass 1 and before pass 2 captures the levels, which only
     // move forward.
@@ -429,10 +428,7 @@ fn rebuild(
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;
     }
-    #[cfg(test)]
-    if let Some(error) = injected(SnapshotBoundary::AfterIndexSync) {
-        return Err(error);
-    }
+    hooks::after_index_sync()?;
 
     // The cut the region names is native's: the minimum `last_processed` over the
     // snapshot's non-empty cells (`snapshot.replay_from`), capped at the head.
@@ -521,10 +517,7 @@ fn rebuild(
         });
     }
     let mut region = table.region().lock();
-    #[cfg(test)]
-    if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
-        return Err(error);
-    }
+    hooks::after_durable_target()?;
     // From the drain until the region is stored a failure stops the database
     // (see `TableInner::pass`): set first, so that a panic leaves it set too.
     *drained_unstored = true;
@@ -534,10 +527,7 @@ fn rebuild(
         // on, including one whose batch has not been published yet. A front
         // above a live extent would leave that extent out of recovery.
         table.drain_owner_streams(cut)?;
-        #[cfg(test)]
-        if let Some(error) = injected(SnapshotBoundary::AfterDrain) {
-            return Err(error);
-        }
+        hooks::after_drain()?;
         // The rows: the serving generation's allocation fronts, plus one row per
         // retained older generation taken from `older` (the manifest's retained
         // set), never from the previous region, so a trimmed generation drops
@@ -680,46 +670,3 @@ fn region_rows(
     rows
 }
 
-/// A durable step of the pass. A pass that fails at one has performed every
-/// side effect up to it and none after, exactly what a process crash at that
-/// boundary leaves on disk.
-#[cfg(test)]
-#[allow(
-    clippy::enum_variant_names,
-    reason = "each variant names the durable step the pass has just completed"
-)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SnapshotBoundary {
-    /// Pass-1 flushes completed; nothing stored.
-    AfterFlush,
-    /// The owners synced every version the store names; nothing stored.
-    AfterDurableTarget,
-    /// Owner allocation views drained to the head; nothing stored.
-    AfterDrain,
-    /// Index WAL files synced; no region stored.
-    AfterIndexSync,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SNAPSHOT_FAULT: std::cell::Cell<Option<SnapshotBoundary>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test hook: fail the next pass at `boundary` on this thread.
-#[cfg(test)]
-pub(crate) fn inject_snapshot_fault(boundary: SnapshotBoundary) {
-    SNAPSHOT_FAULT.with(|slot| slot.set(Some(boundary)));
-}
-
-#[cfg(test)]
-fn injected(boundary: SnapshotBoundary) -> Option<LocalDbError> {
-    if SNAPSHOT_FAULT.with(std::cell::Cell::get) == Some(boundary) {
-        SNAPSHOT_FAULT.with(|slot| slot.set(None));
-        Some(LocalDbError::new(format!(
-            "injected snapshot crash at {boundary:?}"
-        )))
-    } else {
-        None
-    }
-}

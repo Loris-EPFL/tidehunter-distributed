@@ -88,13 +88,15 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
+
+#[cfg_attr(test, path = "table/tests/hooks.rs")]
+mod hooks;
+use hooks::Hooks;
 
 /// The live-read cut of `native` visibility: above every real version, in
 /// every epoch. A position's epoch is its fencing generation, and the sequencer
@@ -106,11 +108,6 @@ const LIVE_CUT: BatchVersion = BatchVersion {
     epoch: u64::MAX,
     sequence: u64::MAX,
 };
-
-/// One-shot test pause after staging a published batch's shard group: the
-/// group ordinal, the entered signal and the resume channel.
-#[cfg(test)]
-type InsertMemberPause = (usize, mpsc::SyncSender<()>, mpsc::Receiver<()>);
 
 /// One staged member of a multi-mutation batch, after key reduction and shard
 /// routing. Owned so it can be sorted by `(keyspace, mutex)` before staging.
@@ -224,14 +221,6 @@ pub(crate) struct TableInner {
     /// held checkpoint) would start replay above batches its region does not
     /// cover, so none may run; the reopen replays from the stored region.
     pass: Mutex<bool>,
-    /// Test hook: park a pass after it chose its head, to prove single-flight.
-    #[cfg(test)]
-    pass_pause: Mutex<
-        Option<(
-            std::sync::mpsc::SyncSender<()>,
-            std::sync::mpsc::Receiver<()>,
-        )>,
-    >,
     cuts: CutSources,
     allocation: Arc<AllocationView>,
     health: Arc<BackgroundHealth>,
@@ -278,60 +267,10 @@ pub(crate) struct TableInner {
     /// Native `commit_pool_size` pool: parallel shard-group staging for one
     /// multi-mutation batch; `None` means sequential on the publishing thread.
     commit_pool: Option<rayon::ThreadPool>,
-    /// See [`HybridTable::set_after_pin_sample`].
-    #[cfg(test)]
-    after_pin_sample: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    /// See [`HybridTable::set_naive_pin`].
-    #[cfg(test)]
-    naive_pin: AtomicBool,
-    /// See [`HybridTable::pause_after_member`].
-    #[cfg(test)]
-    insert_member_pause: Mutex<Option<InsertMemberPause>>,
-    /// Test-only: fail `insert_published` after staging the group containing
-    /// this staged member index (0-based), before `Transaction::commit`.
-    #[cfg(test)]
-    fail_insert_member: AtomicU64,
-    /// Test-only: wait until this many shard groups have staged before failing.
-    #[cfg(test)]
-    fail_after_staged_groups: AtomicUsize,
-    /// Test-only: number of shard groups staged in the current failure run.
-    #[cfg(test)]
-    staged_insert_groups: AtomicUsize,
-    /// Test-only: panic `insert_published` after staging the group containing
-    /// this staged member index (0-based), before `Transaction::commit`.
-    #[cfg(test)]
-    panic_insert_member: AtomicU64,
-    /// Test-only: number of shard-group tasks executed through `commit_pool`.
-    #[cfg(test)]
-    commit_pool_tasks: AtomicUsize,
+    pub(super) hooks: Hooks,
 }
 
 impl HybridTable {
-    /// [`Self::open_with_region`] over the control region stored in `dir`.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_with_partitions(
-        dir: &Path,
-        shape: Arc<KeyShape>,
-        config: &HybridIndexConfig,
-        cuts: CutSources,
-        metrics: Arc<Metrics>,
-        partitions: &[u32],
-        retained_streams: &[(u32, u64)],
-    ) -> Result<Self, LocalDbError> {
-        let region = HybridRegionStore::read(&dir.join(CONTROL_REGION_FILE))?;
-        Self::open_with_region(
-            dir,
-            shape,
-            config,
-            cuts,
-            metrics,
-            partitions,
-            retained_streams,
-            region,
-        )
-    }
-
     /// Opens the index stack for a database whose owner streams are
     /// `partitions`, over the control region the caller read from `dir`.
     ///
@@ -545,8 +484,6 @@ impl HybridTable {
             region_loaded: region.is_some(),
             region_load_ns,
             pass: Mutex::new(false),
-            #[cfg(test)]
-            pass_pause: Mutex::new(None),
             cuts,
             allocation,
             health,
@@ -563,22 +500,7 @@ impl HybridTable {
             pending_flags,
             pending_queues,
             commit_pool,
-            #[cfg(test)]
-            after_pin_sample: Mutex::new(None),
-            #[cfg(test)]
-            naive_pin: AtomicBool::new(false),
-            #[cfg(test)]
-            insert_member_pause: Mutex::new(None),
-            #[cfg(test)]
-            fail_insert_member: AtomicU64::new(u64::MAX),
-            #[cfg(test)]
-            fail_after_staged_groups: AtomicUsize::new(0),
-            #[cfg(test)]
-            staged_insert_groups: AtomicUsize::new(0),
-            #[cfg(test)]
-            panic_insert_member: AtomicU64::new(u64::MAX),
-            #[cfg(test)]
-            commit_pool_tasks: AtomicUsize::new(0),
+            hooks: Default::default(),
         });
         inner.seed_cell_bytes(&stored_cell_bytes, stored_byte_counter);
         // The threads hold only a `Weak`; dropping the handles detaches them and
@@ -613,19 +535,6 @@ impl HybridTable {
             .map_err(|_| LocalDbError::new("flat-promotion thread registered twice"))
     }
 
-    /// Opens an index-only table (no owner streams), for unit tests.
-    #[cfg(test)]
-    pub(crate) fn open(
-        dir: &Path,
-        shape: Arc<KeyShape>,
-        config: &HybridIndexConfig,
-        cuts: CutSources,
-        metrics: Arc<Metrics>,
-        partitions: &[u32],
-    ) -> Result<Self, LocalDbError> {
-        Self::open_with_partitions(dir, shape, config, cuts, metrics, partitions, &[])
-    }
-
     /// One native snapshot pass (the cadence thread's call). `older` names every
     /// retained older generation; the stored region keeps a row for each.
     /// `durable_ends` bounds the replay front of each owner's serving stream.
@@ -637,13 +546,6 @@ impl HybridTable {
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         snapshot::rebuild_control_region(self, false, None, older, durable_ends, durable)
-    }
-
-    /// [`Self::snapshot_with`] for an index-only table, which has no older
-    /// generation.
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_with(&[], &[], |_| Ok(true))
     }
 
     /// A snapshot that must cover the relocation pass's scan cut `q` (A22/A23).
@@ -684,15 +586,6 @@ impl HybridTable {
             durable_ends,
             durable,
         )
-    }
-
-    /// [`Self::snapshot_for_relocation_with`] for an index-only table.
-    #[cfg(test)]
-    pub(crate) fn snapshot_for_relocation(
-        &self,
-        q: BatchVersion,
-    ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
     }
 }
 
@@ -792,84 +685,6 @@ impl TableInner {
     pub(crate) fn fail_drained_store(&self, error: &LocalDbError) {
         let error = DbError::Io(std::io::Error::other(error.message().to_owned()));
         self.health.record_error(BackgroundThread::Snapshot, &error);
-    }
-
-    /// Test hook: park the next pass after it chose its head. Returns
-    /// (entered, resume).
-    #[cfg(test)]
-    pub(crate) fn pause_next_pass(
-        &self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (entered, started) = std::sync::mpsc::sync_channel(1);
-        let (resume, released) = std::sync::mpsc::sync_channel(1);
-        *self.pass_pause.lock() = Some((entered, released));
-        (started, resume)
-    }
-
-    /// Test-only: park the batch insert after staging shard group
-    /// `group_ordinal`, before `Transaction::commit`. Returns the entered and
-    /// resume channels; dropping `resume` unblocks the insert.
-    #[cfg(test)]
-    pub(crate) fn pause_after_member(
-        &self,
-        member: usize,
-    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-        let (entered, started) = mpsc::sync_channel(1);
-        let (resume, released) = mpsc::sync_channel(1);
-        *self.insert_member_pause.lock() = Some((member, entered, released));
-        (started, resume)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_insert_at_member(&self, member: usize) {
-        self.fail_insert_member
-            .store(member as u64, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_insert_after_staged_groups(&self, groups: usize) {
-        self.staged_insert_groups.store(0, Ordering::SeqCst);
-        self.fail_after_staged_groups
-            .store(groups, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn panic_insert_at_member(&self, member: usize) {
-        self.panic_insert_member
-            .store(member as u64, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn commit_pool_task_count(&self) -> usize {
-        self.commit_pool_tasks.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    fn run_insert_member_pause(&self, member: usize) {
-        let pause = {
-            let mut slot = self.insert_member_pause.lock();
-            if slot.as_ref().is_some_and(|(at, _, _)| *at == member) {
-                slot.take()
-            } else {
-                None
-            }
-        };
-        if let Some((_, entered, resume)) = pause {
-            let _ = entered.send(());
-            let _ = resume.recv_timeout(std::time::Duration::from_secs(120));
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_pass_pause(&self) {
-        let pause = self.pass_pause.lock().take();
-        if let Some((entered, resume)) = pause {
-            let _ = entered.send(());
-            let _ = resume.recv_timeout(std::time::Duration::from_secs(120));
-        }
     }
 
     /// The cut the stored region names.
@@ -976,61 +791,24 @@ impl TableInner {
     /// the version this view must still read. Sampling `last_processed()`
     /// instead is wrong for the same reason.
     pub(crate) fn pin_checkpoint(&self) -> (BatchVersion, CutLatch) {
-        // Test-only mutation: skip the low latch, i.e. the naive
-        // sample-then-latch order, so a negative control can run production code.
-        #[cfg(test)]
-        let low = (!self.naive_pin.load(std::sync::atomic::Ordering::Relaxed))
+        let low = self
+            .hooks
+            .pins_low()
             .then(|| self.cuts.pin_cut(<BatchVersion as IndexCut>::NONE));
-        #[cfg(not(test))]
-        let low = self.cuts.pin_cut(<BatchVersion as IndexCut>::NONE);
         // `pin_cut` ends with a SeqCst fence after storing the latch, so this
         // sample cannot be satisfied from before the latch became visible; the
         // flusher's `last_processed` fences the same way before it reads the
         // latch (`CutLatches::publish_min`).
         let cut = self.current();
-        #[cfg(test)]
-        self.run_after_pin_sample();
+        self.hooks.after_pin_sample();
         let latch = self.cuts.pin_cut(cut);
         drop(low);
         (cut, latch)
     }
 
-    /// Test hook run between the publication sample and the real latch of
-    /// [`Self::pin_checkpoint`], where a concurrent flusher would act.
-    #[cfg(test)]
-    pub(crate) fn set_after_pin_sample(&self, hook: Box<dyn Fn() + Send + Sync>) {
-        *self.after_pin_sample.lock() = Some(hook);
-    }
-
-    /// Test-only: make [`Self::pin_checkpoint`] use the naive order (no low
-    /// latch), the mutation the interleaving tests must catch.
-    #[cfg(test)]
-    pub(crate) fn set_naive_pin(&self) {
-        self.naive_pin
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    fn run_after_pin_sample(&self) {
-        if let Some(hook) = &*self.after_pin_sample.lock() {
-            hook();
-        }
-    }
-
-    /// Pins `cut`, clamping promotion for as long as the latch lives (I6).
-    #[cfg(test)]
-    pub(crate) fn pin_cut(&self, cut: BatchVersion) -> CutLatch {
-        self.cuts.pin_cut(cut)
-    }
-
     /// The monotone value-byte counter, native's `wal_writer.position()` in the
     /// byte cadence (A26/A27).
     pub(crate) fn value_bytes(&self) -> u64 {
-        self.cuts.bytes()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_value_bytes(&self) -> u64 {
         self.cuts.bytes()
     }
 
@@ -1064,11 +842,6 @@ impl TableInner {
 
     pub(crate) fn shape(&self) -> &KeyShape {
         &self.shape
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn contexts(&self) -> &KsContextVec {
-        &self.contexts
     }
 
     pub(crate) fn ks_desc(&self, ks: KeySpace) -> &KeySpaceDesc {
@@ -1213,64 +986,6 @@ impl TableInner {
             ))),
             None => Ok(()),
         }
-    }
-
-    /// The index position of `key` as of `cut`, or `None`.
-    ///
-    /// A cut is exclusive: it must be above the version being read. A delete is
-    /// answered by the index itself, which collapses a removed entry to
-    /// `INVALID`, so a returned position is always a live put.
-    ///
-    /// A keyspace with a value cache (`value_cache_size`) can answer from the
-    /// native per-cell LRU instead of a position; callers that read values use
-    /// [`Self::get_value`], which carries both answers. This method is for the
-    /// index-position callers of the test suites, and reports the LRU answer as
-    /// an error rather than a wrong position.
-    #[cfg(test)]
-    pub(crate) fn get(
-        &self,
-        ks: KeySpace,
-        key: &[u8],
-        cut: BatchVersion,
-    ) -> Result<Option<VersionPosition>, LocalDbError> {
-        match self.get_value(ks, key, cut)? {
-            Some(ResolvedValue::Position(position)) => Ok(Some(position)),
-            Some(ResolvedValue::Resident { .. }) => Err(LocalDbError::new(format!(
-                "hybrid index answered from the value cache; {} needs the member position",
-                self.ks_desc(ks).name()
-            ))),
-            None => Ok(None),
-        }
-    }
-
-    /// What the index answers for `key` as of `cut`: a position to fetch, or
-    /// the value already resident in the native per-cell LRU.
-    ///
-    /// The LRU is the native [`LargeTable`] cache, unchanged: it is filled at
-    /// publication and by the read refill, bounded per cell by the keyspace's
-    /// `value_cache_size`, and consulted by `LargeTable::get_checkpoint` only
-    /// when the key's as-of position is also its latest. `value_cache_size = 0`
-    /// allocates no LRU, so a position is always returned.
-    ///
-    /// A live read (the cut [`Self::live_cut`] returns) is native
-    /// `LargeTable::get`: it applies committed pending entries, then answers
-    /// from the LRU before it reads the index. The LRU holds only the value of
-    /// a key's newest applied write: publication skips a stale insert, a
-    /// remove, a relocation-filter drop and a range drop evict, and a refill
-    /// installs only the latest position. A committed batch becomes visible at
-    /// one `Transaction::commit`, so the read sees the batch whole or not at
-    /// all. A cut read (a held checkpoint, a snapshot walk, a relocation view)
-    /// also applies committed pending entries, filters by its cut and serves
-    /// the LRU only when the key is unchanged below it.
-    #[cfg(test)]
-    pub(crate) fn get_value(
-        &self,
-        ks: KeySpace,
-        key: &[u8],
-        cut: BatchVersion,
-    ) -> Result<Option<ResolvedValue>, LocalDbError> {
-        let reduced = self.contexts.ks_context(ks).ks_config.reduce_key(key);
-        self.resolve_value(ks, &reduced, cut)
     }
 
     /// Installs a value the coordinator just fetched from its owner into the
@@ -1781,28 +1496,7 @@ impl TableInner {
             let context = self.contexts.ks_context(keyspace);
             self.table
                 .apply_pending_batch(context, mutex, &ops, &transaction);
-            #[cfg(test)]
-            {
-                let _: usize = self.staged_insert_groups.fetch_add(1, Ordering::SeqCst);
-                let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
-                if fail_at >= start as u64 && fail_at < end as u64 {
-                    let wait_for = self.fail_after_staged_groups.load(Ordering::SeqCst);
-                    for _ in 0..10_000_000 {
-                        if self.staged_insert_groups.load(Ordering::SeqCst) >= wait_for {
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                    self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
-                    return Err(LocalDbError::new("injected insert member failure"));
-                }
-                let panic_at = self.panic_insert_member.load(Ordering::Relaxed);
-                if panic_at >= start as u64 && panic_at < end as u64 {
-                    self.panic_insert_member.store(u64::MAX, Ordering::Relaxed);
-                    panic!("injected insert member panic");
-                }
-            }
-            Ok(())
+            self.hooks.group_staged(start..end)
         };
         if let Some(pool) = &self.commit_pool {
             use rayon::prelude::*;
@@ -1812,27 +1506,16 @@ impl TableInner {
                     .enumerate()
                     .with_min_len(1)
                     .try_for_each(|(group, &range)| {
-                        #[cfg(test)]
-                        {
-                            let _: usize = self.commit_pool_tasks.fetch_add(1, Ordering::Relaxed);
-                        }
+                        self.hooks.commit_pool_task();
                         apply_range(range)?;
-                        #[cfg(test)]
-                        self.run_insert_member_pause(group);
-                        #[cfg(not(test))]
-                        let _ = group;
+                        self.hooks.after_group(group);
                         Ok::<(), LocalDbError>(())
                     })
             })?;
         } else {
-            #[cfg(not(test))]
-            for &range in &ranges {
-                apply_range(range)?;
-            }
-            #[cfg(test)]
             for (group, &range) in ranges.iter().enumerate() {
                 apply_range(range)?;
-                self.run_insert_member_pause(group);
+                self.hooks.after_group(group);
             }
         }
         transaction.commit();
@@ -2075,31 +1758,6 @@ fn empty_snapshot(shape: &KeyShape) -> LargeTableContainer<SnapshotEntryData<Bat
     }
 }
 
-#[cfg(all(test, feature = "experimental-distributed"))]
-std::thread_local! {
-    /// Test-only hook run inside `TableInner::flushed_at_bytes`, i.e. between
-    /// the two reads of the default `Loader::last_processed_with_bytes`.
-    static BEFORE_FLUSHED_AT_BYTES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(all(test, feature = "experimental-distributed"))]
-pub(crate) fn set_before_flushed_at_bytes_hook(hook: impl FnOnce() + 'static) {
-    BEFORE_FLUSHED_AT_BYTES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-}
-
-#[cfg(all(test, feature = "experimental-distributed"))]
-pub(crate) fn clear_before_flushed_at_bytes_hook() {
-    BEFORE_FLUSHED_AT_BYTES.with(|slot| *slot.borrow_mut() = None);
-}
-
-#[cfg(all(test, feature = "experimental-distributed"))]
-fn run_before_flushed_at_bytes_hook() {
-    if let Some(hook) = BEFORE_FLUSHED_AT_BYTES.with(|slot| slot.borrow_mut().take()) {
-        hook();
-    }
-}
-
 impl Loader for TableInner {
     type Position = VersionPosition;
     type Error = LocalDbError;
@@ -2158,8 +1816,7 @@ impl Loader for TableInner {
     }
 
     fn flushed_at_bytes(&self, cut: BatchVersion) -> u64 {
-        #[cfg(all(test, feature = "experimental-distributed"))]
-        run_before_flushed_at_bytes_hook();
+        hooks::before_flushed_at_bytes();
         self.loader.flushed_at_bytes(cut)
     }
 

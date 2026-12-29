@@ -30,10 +30,12 @@ use minibytes::Bytes;
 use std::io;
 use std::sync::Arc;
 use std::sync::LazyLock;
-#[cfg(test)]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg_attr(test, path = "read/tests/hooks.rs")]
+mod hooks;
+use hooks::Hooks;
 
 /// Bytes of the per-member frame header: entry length and entry CRC. The
 /// hybrid read verifies the position's CRC.
@@ -162,24 +164,7 @@ pub(crate) struct ValueReader {
     hits: ShardedCounter,
     misses: ShardedCounter,
     decode_failures: AtomicU64,
-    /// Test-only failure of every batched fetch: 0 none, 1 `NotFound`, 2 any
-    /// other kind. Relaxed: a knob set by the test thread between operations.
-    #[cfg(test)]
-    read_many_fault: AtomicU8,
-    /// Test-only failure of every single fetch.
-    #[cfg(test)]
-    read_fault: std::sync::Mutex<Option<io::ErrorKind>>,
-    /// Test-only one-shot hook of the next single fetch: it runs, then that
-    /// fetch fails as a retired member.
-    #[cfg(test)]
-    retire_next: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test-only owner that never answers, with the batches that asked it.
-    #[cfg(test)]
-    dead_owner: std::sync::Mutex<Option<(usize, usize)>>,
-    /// Test-only count of the members asked from owners by [`Self::fetch`] and
-    /// [`Self::read_many_entries`], the two reads of an iterator.
-    #[cfg(test)]
-    fetched_members: AtomicU64,
+    hooks: Hooks,
 }
 
 impl ValueReader {
@@ -200,70 +185,8 @@ impl ValueReader {
             hits: ShardedCounter::new(),
             misses: ShardedCounter::new(),
             decode_failures: AtomicU64::new(0),
-            #[cfg(test)]
-            read_many_fault: AtomicU8::new(0),
-            #[cfg(test)]
-            read_fault: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            retire_next: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            dead_owner: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            fetched_members: AtomicU64::new(0),
+            hooks: Default::default(),
         }
-    }
-
-    /// Test-only: see `fetched_members`.
-    #[cfg(test)]
-    pub(crate) fn fetched_members_for_test(&self) -> u64 {
-        self.fetched_members.load(Ordering::Relaxed)
-    }
-
-    /// Arm or clear a test-only failure of every single fetch.
-    #[cfg(all(test, feature = "test_methods"))]
-    pub(crate) fn set_read_fault_for_test(&self, kind: Option<io::ErrorKind>) {
-        *self.read_fault.lock().expect("read fault lock") = kind;
-    }
-
-    /// Test-only: see `retire_next`.
-    #[cfg(test)]
-    pub(crate) fn retire_next_read_for_test(&self, before: Box<dyn FnOnce() + Send>) {
-        *self.retire_next.lock().expect("retire hook lock") = Some(before);
-    }
-
-    /// Arm or clear a test-only failure of every [`Self::read_many`] call.
-    /// `TimedOut` fails the whole batch; any other kind makes it re-read per
-    /// slot. Tests only.
-    #[cfg(test)]
-    pub(crate) fn set_read_many_fault_for_test(&self, kind: Option<io::ErrorKind>) {
-        let code = match kind {
-            None => 0,
-            Some(io::ErrorKind::NotFound) => 1,
-            Some(io::ErrorKind::TimedOut) => 3,
-            Some(_) => 2,
-        };
-        self.read_many_fault.store(code, Ordering::Relaxed);
-    }
-
-    /// Resolve the value stored for `position`.
-    ///
-    /// `Ok(None)` means the position holds a tombstone: the newest write for the
-    /// key is a delete, so the value path has nothing to return. A CRC mismatch
-    /// or a failed fetch is an error, never a value.
-    ///
-    /// There is no re-resolve here: a caller that can re-run the lookup uses
-    /// [`Self::read_with_resolve`], and this one fails closed rather than
-    /// retrying an address it cannot re-derive.
-    ///
-    /// `key` is the full key; the member must carry it.
-    #[cfg(test)]
-    pub(crate) fn read(
-        &self,
-        ks: KeySpace,
-        key: &[u8],
-        position: VersionPosition,
-    ) -> Result<Option<Bytes>, LocalDbError> {
-        self.read_position(ks, key, position)
     }
 
     /// Read, looking the key up again while its record is missing.
@@ -477,24 +400,7 @@ impl ValueReader {
 
     /// Fetch one member frame on the calling thread's private ring.
     fn fetch(&self, position: VersionPosition) -> Result<Bytes, LocalDbError> {
-        #[cfg(test)]
-        if let Some(kind) = *self.read_fault.lock().expect("read fault lock") {
-            return Err(LocalDbError::with_kind(kind, "test: injected read failure"));
-        }
-        #[cfg(test)]
-        {
-            // The guard drops with this statement: the hook may read.
-            let hook = self.retire_next.lock().expect("retire hook lock").take();
-            if let Some(hook) = hook {
-                hook();
-                return Err(LocalDbError::with_kind(
-                    io::ErrorKind::NotFound,
-                    "test: the member was retired",
-                ));
-            }
-        }
-        #[cfg(test)]
-        self.fetched_members.fetch_add(1, Ordering::Relaxed);
+        self.hooks.before_fetch()?;
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
         let mut frames = self
@@ -519,8 +425,7 @@ impl ValueReader {
         rows: &[(K, VersionPosition)],
     ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
         Self::check_page_len(rows.len())?;
-        #[cfg(test)]
-        self.injected_read_many_fault()?;
+        self.hooks.before_batch_read()?;
         let mut values: Vec<Option<Bytes>> = vec![None; rows.len()];
         let mut remote: Vec<Option<VersionPosition>> = vec![None; rows.len()];
         let mut wanted = Vec::with_capacity(rows.len());
@@ -536,8 +441,7 @@ impl ValueReader {
             let (node, address) = self.resolve(*position)?;
             wanted.push((node, slot, address));
         }
-        #[cfg(test)]
-        self.injected_dead_owner(&wanted)?;
+        self.hooks.before_batch_submit(&wanted)?;
         let mut batch = ReadBatch::new(
             &self.lanes,
             values,
@@ -671,11 +575,8 @@ impl ValueReader {
     ) -> Result<Vec<Bytes>, LocalDbError> {
         let rows = positions.len();
         Self::check_page_len(rows)?;
-        #[cfg(test)]
-        self.injected_read_many_fault()?;
-        #[cfg(test)]
-        self.fetched_members
-            .fetch_add(rows as u64, Ordering::Relaxed);
+        self.hooks.before_batch_read()?;
+        self.hooks.page_fetch(rows);
         let mut wanted = Vec::with_capacity(rows);
         for (slot, position) in positions.enumerate() {
             Self::check_position(position)?;
@@ -684,8 +585,7 @@ impl ValueReader {
             let (node, address) = self.resolve(position)?;
             wanted.push((node, slot, address));
         }
-        #[cfg(test)]
-        self.injected_dead_owner(&wanted)?;
+        self.hooks.before_batch_submit(&wanted)?;
         let mut batch = ReadBatch::new(
             &self.lanes,
             vec![None; rows],
@@ -742,28 +642,6 @@ impl ValueReader {
             ));
         }
         Ok(())
-    }
-
-    /// The fault a test arms through [`Self::set_read_many_fault_for_test`]: every
-    /// batched fetch fails so a test can drive the fallback without a retired
-    /// owner file.
-    #[cfg(test)]
-    fn injected_read_many_fault(&self) -> Result<(), LocalDbError> {
-        match self.read_many_fault.load(Ordering::Relaxed) {
-            0 => Ok(()),
-            1 => Err(LocalDbError::with_kind(
-                io::ErrorKind::NotFound,
-                "test-injected batched fetch failure",
-            )),
-            3 => Err(LocalDbError::with_kind(
-                io::ErrorKind::TimedOut,
-                "test-injected batched fetch failure",
-            )),
-            _ => Err(LocalDbError::with_kind(
-                io::ErrorKind::PermissionDenied,
-                "test-injected batched fetch failure",
-            )),
-        }
     }
 
     /// Verify and decode one member frame.
@@ -842,44 +720,6 @@ impl ValueReader {
     /// Count a relocation pass deferred by a filter read.
     pub(crate) fn note_relocation_deferral(&self) {
         self.lanes.note_relocation_deferral();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn service_for_test(&self) -> &ReadService {
-        &self.lanes
-    }
-
-    /// Fail every batched read that asks `node` as timed out on it, and count
-    /// those batches.
-    #[cfg(test)]
-    pub(crate) fn set_dead_owner_for_test(&self, node: Option<usize>) {
-        *self.dead_owner.lock().expect("dead owner lock") = node.map(|node| (node, 0));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dead_owner_batches_for_test(&self) -> usize {
-        self.dead_owner
-            .lock()
-            .expect("dead owner lock")
-            .map_or(0, |(_, batches)| batches)
-    }
-
-    #[cfg(test)]
-    fn injected_dead_owner(
-        &self,
-        wanted: &[(usize, usize, PhysicalValueAddress)],
-    ) -> Result<(), LocalDbError> {
-        if let Some((node, batches)) = self.dead_owner.lock().expect("dead owner lock").as_mut()
-            && wanted.iter().any(|(owner, ..)| owner == node)
-        {
-            *batches += 1;
-            return Err(LocalDbError::with_kind(
-                io::ErrorKind::TimedOut,
-                "test-injected dead owner",
-            )
-            .with_late_owners([*node]));
-        }
-        Ok(())
     }
 
     /// Resolves a position to its owner lane and full owner address with one

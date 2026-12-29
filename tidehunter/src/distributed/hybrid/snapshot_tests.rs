@@ -13,10 +13,8 @@
 use super::config::HybridIndexConfig;
 use super::loader::CutSources;
 use super::region::{HybridRegionStore, snapshot_due};
-use super::snapshot::{
-    SnapshotBoundary, inject_snapshot_fault, rebuild_control_region, snapshot_pass_due,
-    stored_serving_replay_from,
-};
+use super::snapshot::hooks::{SnapshotBoundary, inject_snapshot_fault};
+use super::snapshot::{rebuild_control_region, snapshot_pass_due, stored_serving_replay_from};
 use super::table::HybridTable;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordKind};
 use crate::key_shape::{KeyShape, KeyType};

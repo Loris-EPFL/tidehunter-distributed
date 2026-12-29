@@ -41,6 +41,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg_attr(test, path = "region/tests/hooks.rs")]
+mod hooks;
+
 /// Size of the native sentinel + version header.
 const HEADER_LEN: usize = 12;
 /// Native sentinel ("this is a versioned control region, not V1 bincode").
@@ -63,11 +66,7 @@ const SENTINEL: u64 = u64::MAX;
 /// start. At 75 % the open warns, raises the pressure gauge and asks for a
 /// priority relocation. Unit tests use a smaller bound, so that opens at the
 /// bound stay fast.
-pub(crate) const MAX_REGION_STREAMS: usize = if cfg!(test) {
-    4096
-} else {
-    PRODUCTION_REGION_STREAMS
-};
+pub(crate) const MAX_REGION_STREAMS: usize = hooks::REGION_STREAM_BOUND;
 /// [`MAX_REGION_STREAMS`] outside unit tests.
 pub(crate) const PRODUCTION_REGION_STREAMS: usize = 65_536;
 
@@ -192,14 +191,6 @@ impl HybridControlRegion {
         self.region.last_position()
     }
 
-    /// Verifies the stored snapshot against the canonical shape with the
-    /// native verifier (same rules as a native V3 open; a mismatch is a
-    /// configuration/disk disagreement and fails loudly, as native does).
-    #[cfg(test)]
-    pub(crate) fn verify_shape(&self, key_shape: &KeyShape) {
-        self.region.verify_shape(key_shape);
-    }
-
     /// Open preparation: the snapshot extension for newly declared keyspaces,
     /// then the native shape check.
     ///
@@ -266,10 +257,7 @@ pub(crate) struct HybridRegionStore {
     /// The stored location table; a store must extend it by an append-only
     /// prefix and never remove, change or reorder an entry.
     locations: Vec<StreamLocation>,
-    /// Test hook run after the rename and before the directory sync, the same
-    /// crash boundary the native store exposes.
-    #[cfg(test)]
-    after_rename_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    hooks: hooks::Hooks,
 }
 
 impl std::fmt::Debug for HybridRegionStore {
@@ -290,19 +278,8 @@ impl HybridRegionStore {
             stored_head: <BatchVersion as IndexCut>::NONE,
             streams: Vec::new(),
             locations: Vec::new(),
-            #[cfg(test)]
-            after_rename_hook: None,
+            hooks: Default::default(),
         }
-    }
-
-    /// [`Self::loaded`] over the region stored at `path`.
-    #[cfg(test)]
-    pub(crate) fn open(
-        path: PathBuf,
-        key_shape: &KeyShape,
-    ) -> Result<(Self, Option<HybridControlRegion>), LocalDbError> {
-        let region = Self::read(&path)?;
-        Ok(Self::loaded(path, key_shape, region))
     }
 
     /// Prepares the region the caller read from `path` for open: the native
@@ -469,10 +446,7 @@ impl HybridRegionStore {
                 self.path.display()
             ))
         })?;
-        #[cfg(test)]
-        if let Some(hook) = &self.after_rename_hook {
-            hook();
-        }
+        self.hooks.after_rename();
         // Make the new name durable. Until then a crash can reopen the
         // previous control region, which can reference files the caller
         // deletes after this call.
@@ -521,11 +495,6 @@ impl HybridRegionStore {
         Ok(table)
     }
 
-    #[cfg(test)]
-    pub(crate) fn locations(&self) -> &[StreamLocation] {
-        &self.locations
-    }
-
     pub(crate) fn last_position(&self) -> BatchVersion {
         self.last_position
     }
@@ -534,15 +503,6 @@ impl HybridRegionStore {
         &self.streams
     }
 
-    #[cfg(test)]
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_after_rename_hook(&mut self, hook: Box<dyn Fn() + Send + Sync>) {
-        self.after_rename_hook = Some(hook);
-    }
 }
 
 fn read_u64(bytes: &[u8], at: usize) -> u64 {

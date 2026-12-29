@@ -206,9 +206,9 @@ fn promote_dirty_pending_stamps_the_composed_cut_with_its_pin_bytes() {
     // request-time pending stamp is observable, and drop the latch inside the
     // default two-read fallback.
     completion_armed.store(true, Ordering::Release);
-    crate::distributed::hybrid::table::set_before_flushed_at_bytes_hook(move || drop(latch));
+    crate::distributed::hybrid::table::hooks::set_before_flushed_at_bytes_hook(move || drop(latch));
     let promoted = table.large_table().promote_dirty_pending(&*table, 0, 1);
-    crate::distributed::hybrid::table::clear_before_flushed_at_bytes_hook();
+    crate::distributed::hybrid::table::hooks::clear_before_flushed_at_bytes_hook();
     assert!(promoted.is_ok(), "promotion failed: {promoted:?}");
 
     let deadline = Instant::now() + DEADLINE;

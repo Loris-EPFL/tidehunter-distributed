@@ -10,6 +10,8 @@ use crate::wal::position::IndexCut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod access;
+
 fn v(epoch: u64, sequence: u64) -> BatchVersion {
     BatchVersion { epoch, sequence }
 }

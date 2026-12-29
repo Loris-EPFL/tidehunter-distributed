@@ -54,6 +54,9 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+#[cfg_attr(test, path = "decode_pool/tests/hooks.rs")]
+mod hooks;
+
 /// A page decodes on the pool only at or above this payload.
 ///
 /// One pooled page costs two cross-thread wakeups, about 8-10 us on the
@@ -121,13 +124,7 @@ pub(super) struct DecodePool {
     /// First worker of the next batch narrower than the pool. A load-spreading
     /// hint only, so `Relaxed`.
     next_worker: AtomicUsize,
-    /// Test-only hold on the worker loop, so a test can fill the queue and
-    /// observe the `Wait` policy deterministically.
-    #[cfg(test)]
-    gate: Arc<DecodeGate>,
-    /// Test-only count of batches whose chunks were all submitted.
-    #[cfg(test)]
-    submitted: AtomicUsize,
+    hooks: hooks::Hooks,
 }
 
 impl DecodePool {
@@ -164,10 +161,7 @@ impl DecodePool {
             senders,
             workers: handles,
             next_worker: AtomicUsize::new(0),
-            #[cfg(test)]
-            gate: Arc::new(DecodeGate::default()),
-            #[cfg(test)]
-            submitted: AtomicUsize::new(0),
+            hooks: Default::default(),
         }
     }
 
@@ -214,14 +208,11 @@ impl DecodePool {
                 batch: Arc::clone(&batch),
                 part,
                 queued_at: Instant::now(),
-                #[cfg(test)]
-                gate: Arc::clone(&self.gate),
+                hooks: self.hooks.chunk(),
             };
             deliver(sender, chunk, &batch);
         }
-        #[cfg(test)]
-        // Release: publish this submission before the batch waits.
-        self.submitted.fetch_add(1, Ordering::Release);
+        self.hooks.batch_submitted();
         // A panic here unwinds the caller; the workers own their tasks and
         // only fill the batch they share.
         let own: Vec<DecodeTask> = tasks.collect();
@@ -251,9 +242,7 @@ struct Chunk {
     batch: Arc<BatchCompletion>,
     part: usize,
     queued_at: Instant,
-    /// Test-only hold shared with the worker loop.
-    #[cfg(test)]
-    gate: Arc<DecodeGate>,
+    hooks: hooks::ChunkHooks,
 }
 
 /// Hand one chunk to its worker.
@@ -265,8 +254,7 @@ fn deliver(sender: &mpsc::SyncSender<Chunk>, chunk: Chunk, batch: &Arc<BatchComp
     match sender.try_send(chunk) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(chunk)) => {
-            #[cfg(test)]
-            chunk.gate.note_full();
+            chunk.hooks.queue_full();
             match sender.send(chunk) {
                 Ok(()) => {}
                 Err(mpsc::SendError(chunk)) => decode_here(batch, chunk),
@@ -281,56 +269,6 @@ fn deliver(sender: &mpsc::SyncSender<Chunk>, chunk: Chunk, batch: &Arc<BatchComp
 fn decode_here(batch: &BatchCompletion, chunk: Chunk) {
     let outcomes = decode_tasks(&chunk.desc, &chunk.tasks);
     batch.finish(chunk.part, outcomes);
-}
-
-/// Test-only hold on the worker loop.
-///
-/// Lock order: `holding` is a leaf; the worker holds it across its park and
-/// the test releases it, so a worker can never miss the release.
-#[cfg(test)]
-#[derive(Default)]
-struct DecodeGate {
-    holding: parking_lot::Mutex<bool>,
-    changed: parking_lot::Condvar,
-    /// Workers that reached the gate.
-    entered: AtomicUsize,
-    /// Producers that found a full queue and had to wait for a slot.
-    full: AtomicUsize,
-}
-
-#[cfg(test)]
-impl DecodeGate {
-    fn hold(&self) {
-        *self.holding.lock() = true;
-    }
-
-    fn release(&self) {
-        *self.holding.lock() = false;
-        self.changed.notify_all();
-    }
-
-    /// Park after a dequeue while the test holds the pool.
-    fn enter(&self) {
-        // Release: publish this worker's arrival before it can park, so the
-        // test that fills the queue observes it.
-        self.entered.fetch_add(1, Ordering::Release);
-        let mut holding = self.holding.lock();
-        while *holding {
-            self.changed.wait(&mut holding);
-        }
-    }
-
-    fn entered(&self) -> usize {
-        self.entered.load(Ordering::Acquire)
-    }
-
-    fn note_full(&self) {
-        self.full.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn full(&self) -> usize {
-        self.full.load(Ordering::Relaxed)
-    }
 }
 
 /// Per-batch completion: result parts, the first panic, and the wait.
@@ -417,10 +355,7 @@ impl BatchCompletion {
 /// One worker loop: receive a chunk, decode it, publish it.
 fn run(receiver: mpsc::Receiver<Chunk>) {
     while let Ok(chunk) = receiver.recv() {
-        // Test-only: park here so a test can fill the queue before any decode
-        // runs.
-        #[cfg(test)]
-        chunk.gate.enter();
+        chunk.hooks.dequeued();
         chunk.batch.queue_wait_ns.fetch_add(
             u64::try_from(chunk.queued_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,

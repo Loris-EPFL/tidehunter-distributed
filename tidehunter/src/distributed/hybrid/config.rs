@@ -161,13 +161,6 @@ impl Default for HybridIndexConfig {
 }
 
 impl HybridIndexConfig {
-    /// The exact native `Config::default()` index rows, not Sui's production
-    /// values ([`Default`]). Tests use it for the native single-node geometry.
-    #[cfg(test)]
-    pub(crate) fn native_default() -> Self {
-        Self::from_native(&Config::default())
-    }
-
     /// Validates the native field ranges before any index artifact is opened.
     ///
     /// Native `Db::open` asserts these; the hybrid reports them as a typed

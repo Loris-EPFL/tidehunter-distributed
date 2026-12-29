@@ -22,6 +22,7 @@ use minibytes::Bytes;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+mod access;
 mod anchor;
 mod boundary;
 mod health_waits;

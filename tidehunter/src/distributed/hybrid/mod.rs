@@ -40,7 +40,7 @@ mod snapshot;
 pub(crate) use snapshot::{SnapshotConfig, StoredSnapshot, spawn_snapshot_thread};
 // The crash-injection boundary is read only by test modules outside `hybrid`.
 #[cfg(test)]
-pub(crate) use snapshot::{SnapshotBoundary, inject_snapshot_fault};
+pub(crate) use snapshot::hooks::{SnapshotBoundary, inject_snapshot_fault};
 
 #[cfg(test)]
 mod replay_tests;

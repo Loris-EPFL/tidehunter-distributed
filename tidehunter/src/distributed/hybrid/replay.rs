@@ -317,36 +317,9 @@ pub(super) enum ProduceStep {
 /// One producer step. The client guard is released before any channel send:
 /// the merge may wait on another stream of the same partition, whose producer
 /// needs this mutex, while this producer blocks on its rendezvous channel.
-fn produce_step<C, F>(
-    client: &Mutex<C>,
-    from: u64,
-    sender: &SyncSender<ProducedPage>,
-    control: &RecoveryControl,
-    read: F,
-) -> ProduceStep
-where
-    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
-{
-    produce_step_inner(client, from, sender, control, read, || {})
-}
-
-#[cfg(test)]
-pub(super) fn produce_step_with_hook<C, F, H>(
-    client: &Mutex<C>,
-    from: u64,
-    sender: &SyncSender<ProducedPage>,
-    control: &RecoveryControl,
-    read: F,
-    after_lock: H,
-) -> ProduceStep
-where
-    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
-    H: FnOnce(),
-{
-    produce_step_inner(client, from, sender, control, read, after_lock)
-}
-
-fn produce_step_inner<C, F, H>(
+///
+/// `after_lock` runs once the client is held.
+pub(super) fn produce_step<C, F, H>(
     client: &Mutex<C>,
     from: u64,
     sender: &SyncSender<ProducedPage>,
@@ -439,7 +412,7 @@ fn produce_stream(
 ) {
     let mut cursor = Some(stream.from);
     while let Some(from) = cursor {
-        match produce_step(client, from, &sender, control, |client, from| {
+        let read = |client: &mut &mut Client, from| {
             client.replay_live_wal_page_controlled(
                 authority_epoch,
                 stream.generation,
@@ -448,7 +421,8 @@ fn produce_stream(
                 stream.from,
                 control,
             )
-        }) {
+        };
+        match produce_step(client, from, &sender, control, read, || {}) {
             ProduceStep::Continue(next) => cursor = Some(next),
             ProduceStep::Stop => return,
         }

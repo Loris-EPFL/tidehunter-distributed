@@ -12,7 +12,7 @@ use super::location::{LocationTable, StreamLocation};
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use super::replay::{
-    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, produce_step_with_hook,
+    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, produce_step,
     replay_pages, replay_start, stream_starts,
 };
 use super::table::HybridTable;
@@ -1641,7 +1641,7 @@ fn cancelled_producer_releases_client_lock_before_blocking_send() {
     let producer_entered = Arc::clone(&entered);
     let producer_proceed = Arc::clone(&proceed);
     let producer = std::thread::spawn(move || {
-        let _ = produce_step_with_hook(
+        let _ = produce_step(
             producer_client.as_ref(),
             0,
             &sender,

@@ -107,7 +107,7 @@ fn narrow_batches_spread_over_the_workers() {
     let pool = DecodePool::with_workers(4);
     let shape = shape();
     let desc = shape.ks(keyspace(&shape));
-    pool.gate.hold();
+    pool.hooks.gate.hold();
     let (shape, pool) = (&shape, &pool);
     std::thread::scope(|scope| {
         // Each two-member batch hands one member to a worker.
@@ -119,14 +119,14 @@ fn narrow_batches_spread_over_the_workers() {
             });
         }
         let deadline = Instant::now() + WAIT;
-        while pool.gate.entered() < 2 {
+        while pool.hooks.gate.entered() < 2 {
             if Instant::now() >= deadline {
-                pool.gate.release();
+                pool.hooks.gate.release();
                 panic!("two narrow batches queued behind one worker");
             }
             std::thread::yield_now();
         }
-        pool.gate.release();
+        pool.hooks.gate.release();
     });
 }
 
@@ -258,7 +258,7 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
     let shape = shape();
     let desc = shape.ks(keyspace(&shape));
     let finished = AtomicUsize::new(0);
-    pool.gate.hold();
+    pool.hooks.gate.hold();
     let shape = &shape;
     let pool = &pool;
     let finished = &finished;
@@ -273,12 +273,12 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
             finished.fetch_add(1, Ordering::Release);
         });
         let deadline = Instant::now() + WAIT;
-        while pool.gate.entered() < WORKERS {
+        while pool.hooks.gate.entered() < WORKERS {
             if Instant::now() >= deadline {
-                pool.gate.release();
+                pool.hooks.gate.release();
                 panic!(
                     "only {} of {WORKERS} workers reached the gate",
-                    pool.gate.entered()
+                    pool.hooks.gate.entered()
                 );
             }
             std::thread::yield_now();
@@ -297,18 +297,18 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
         }
         let queued = QUEUED_BATCHES_PER_POOL_SIZE * WORKERS + 1;
         let deadline = Instant::now() + WAIT;
-        while pool.submitted.load(Ordering::Acquire) < queued {
+        while pool.hooks.submitted.load(Ordering::Acquire) < queued {
             if Instant::now() >= deadline {
-                pool.gate.release();
+                pool.hooks.gate.release();
                 panic!(
                     "the pool queued {} of {queued} batches: two batches per worker must fit",
-                    pool.submitted.load(Ordering::Relaxed)
+                    pool.hooks.submitted.load(Ordering::Relaxed)
                 );
             }
             std::thread::yield_now();
         }
         assert_eq!(
-            pool.gate.full(),
+            pool.hooks.gate.full(),
             0,
             "two batches per worker queue without a waiting producer"
         );
@@ -326,9 +326,9 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
             finished.fetch_add(1, Ordering::Release);
         });
         let deadline = Instant::now() + WAIT;
-        while pool.gate.full() == 0 {
+        while pool.hooks.gate.full() == 0 {
             if Instant::now() >= deadline {
-                pool.gate.release();
+                pool.hooks.gate.release();
                 panic!("a full pool queue must block the next producer");
             }
             std::thread::yield_now();
@@ -338,7 +338,7 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
             0,
             "no batch completes while the workers are held"
         );
-        pool.gate.release();
+        pool.hooks.gate.release();
     });
     assert_eq!(
         finished.load(Ordering::Acquire),

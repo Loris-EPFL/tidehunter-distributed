@@ -16,6 +16,8 @@ use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::wal::position::IndexPosition;
 use std::io;
 
+mod access;
+
 /// A one-keyspace shape; `ordinary_application_data` is the uniform keyspace
 /// the Sui crosswalk uses for user data.
 fn shape() -> KeyShape {

@@ -363,22 +363,6 @@ impl VersionPosition {
         self.packed == other.packed && self.len == other.len
     }
 
-    /// The same logical write re-pointed at a relocated member copy.
-    #[cfg(test)]
-    pub(crate) fn moved_to(
-        self,
-        location_id: u32,
-        offset: u64,
-        len: u32,
-    ) -> Result<Self, LocalDbError> {
-        let packed = Self::pack(location_id, offset)?;
-        Ok(Self {
-            packed,
-            len,
-            ..self
-        })
-    }
-
     /// Placeholder position at an exclusive cut.
     ///
     /// The native flusher uses the current WAL position as a valid

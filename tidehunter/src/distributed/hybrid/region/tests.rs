@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod access;
+
 fn v(epoch: u64, sequence: u64) -> BatchVersion {
     BatchVersion { epoch, sequence }
 }
