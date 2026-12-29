@@ -33,6 +33,11 @@ impl ControllerResourceBudget {
         }
     }
 
+    /// Whether `(MRs, QPs)` stay within the budget.
+    pub(crate) fn fits(self, (mr, qp): (u64, u64)) -> bool {
+        mr <= self.max_mr && qp <= self.max_qp
+    }
+
     /// Maximum controllers of `geometry` this device budget can hold, bounded
     /// by both the MR and QP limits. The admin queue is part of each
     /// controller's cost.
@@ -43,6 +48,11 @@ impl ControllerResourceBudget {
         }
         (self.max_mr / mr).min(self.max_qp / qp)
     }
+}
+
+/// The saturating sum of two `(MRs, QPs)` amounts.
+pub(crate) fn add_resources((mr, qp): (u64, u64), (add_mr, add_qp): (u64, u64)) -> (u64, u64) {
+    (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
 }
 
 /// `(MRs, QPs)` one controller consumes for `geometry`: one admin queue plus

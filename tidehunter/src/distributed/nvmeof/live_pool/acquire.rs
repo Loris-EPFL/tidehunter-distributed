@@ -58,9 +58,7 @@ pub(super) fn resource_bound_error(
 fn resources_of<'a>(identities: impl Iterator<Item = &'a Identity>) -> (u64, u64) {
     identities
         .map(|identity| controller_resources(identity.target.geometry))
-        .fold((0u64, 0u64), |(mr, qp), (add_mr, add_qp)| {
-            (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
-        })
+        .fold((0, 0), add_resources)
 }
 
 pub(super) fn state_resource_usage(state: &State) -> (u64, u64) {
@@ -384,23 +382,22 @@ impl LiveControllerPool {
                 &identity.host_nqn,
                 identity.host_id,
             )?;
-            let state_used = state_resource_usage(state);
-            let used = (
-                state_used
-                    .0
-                    .saturating_add(reserved.0.saturating_sub(matching.0)),
-                state_used
-                    .1
-                    .saturating_add(reserved.1.saturating_sub(matching.1)),
+            let used = add_resources(
+                state_resource_usage(state),
+                (
+                    reserved.0.saturating_sub(matching.0),
+                    reserved.1.saturating_sub(matching.1),
+                ),
             );
-            if used.0.saturating_add(requested.0) > budget.max_mr
-                || used.1.saturating_add(requested.1) > budget.max_qp
-            {
+            if !budget.fits(add_resources(used, requested)) {
                 // Idle controllers make room, one at a time, if together they
                 // hold enough: otherwise none is disconnected for nothing.
                 let idle = idle_resource_usage(state);
-                if used.0.saturating_sub(idle.0).saturating_add(requested.0) <= budget.max_mr
-                    && used.1.saturating_sub(idle.1).saturating_add(requested.1) <= budget.max_qp
+                let busy = (
+                    used.0.saturating_sub(idle.0),
+                    used.1.saturating_sub(idle.1),
+                );
+                if budget.fits(add_resources(busy, requested))
                     && let Some(victim) = idle_lru(state)
                 {
                     return Ok(Some(victim));

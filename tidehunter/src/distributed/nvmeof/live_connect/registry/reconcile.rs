@@ -215,11 +215,7 @@ impl LiveConnectionRegistry {
             // this open. Retiring it is recovery of our own failure, not
             // evidence that a previous incarnation left a controller behind.
             let own = self.own_intent(&path);
-            let compatible = intent.target.nqn == target.nqn
-                && intent.target.address == target.address
-                && intent.target.service == target.service
-                && intent.target.transport == target.transport
-                && intent.target.geometry == target.geometry;
+            let compatible = intent.target.same_controller(target);
             let counts =
                 self.reconcile_retire_intent(&path, &intent, deadline, !own, compatible)?;
             if !own {

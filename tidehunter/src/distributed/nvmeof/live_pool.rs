@@ -29,7 +29,8 @@ pub(crate) use acquire::{ControllerBudgetExhausted, controller_budget_exhausted}
 mod local_fixture;
 mod rdma;
 pub(crate) use rdma::{
-    ControllerResourceBudget, controller_resources, local_address_to, probe_rdma_budget,
+    ControllerResourceBudget, add_resources, controller_resources, local_address_to,
+    probe_rdma_budget,
 };
 
 #[cfg(test)]

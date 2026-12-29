@@ -41,6 +41,13 @@ pub(super) struct Intent {
     pub(super) owner_incarnation: Option<[u8; 16]>,
 }
 
+impl Intent {
+    /// Whether this intent was recorded for that controller identity.
+    fn is_of(&self, target: &LiveConnectTarget, host_nqn: &str, host_id: [u8; 16]) -> bool {
+        self.target.nqn == target.nqn && self.host_nqn == host_nqn && self.host_id == host_id
+    }
+}
+
 /// A pre-existing intent kept by `enforce_adopt_budget` with the resources
 /// its live controller consumes until the pool adopts or retires it.
 struct KeptAdoptIntent {

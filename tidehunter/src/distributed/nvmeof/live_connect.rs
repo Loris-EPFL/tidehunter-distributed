@@ -77,6 +77,18 @@ pub struct LiveConnectTarget {
     pub geometry: LiveQueueGeometry,
 }
 
+impl LiveConnectTarget {
+    /// Whether both connect one controller the same way; their members may
+    /// differ.
+    fn same_controller(&self, other: &Self) -> bool {
+        self.nqn == other.nqn
+            && self.address == other.address
+            && self.service == other.service
+            && self.transport == other.transport
+            && self.geometry == other.geometry
+    }
+}
+
 /// The controller keep-alive timeout this engine requests, in seconds.
 ///
 /// The kernel default is also 5 s, but a resume reconnects with the same host
