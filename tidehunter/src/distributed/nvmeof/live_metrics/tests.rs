@@ -7,12 +7,6 @@ impl LiveNvmeCounters {
         self.snapshot()
     }
 
-    /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
-    pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
-        // Relaxed: independent wait evidence, not queue-state publication.
-        self.leased_worker_wait_polls
-            .fetch_add(polls, Ordering::Relaxed);
-    }
 }
 
 /// Bucket of every boundary of the three frame-shape histograms.
@@ -157,15 +151,9 @@ fn leased_worker_waits_sum_across_producers() {
     first.record_leased_worker_wait(false);
     first.record_leased_worker_wait(true);
     second.record_leased_worker_wait(true);
-    first.record_leased_worker_wait_polls(4);
-    second.record_leased_worker_wait_polls(3);
     let counts = metrics.snapshot().counts;
     assert_eq!(counts.leased_worker_waits, 3);
     assert_eq!(counts.leased_worker_wait_timeouts, 2);
-    assert_eq!(
-        counts.leased_worker_wait_polls, 7,
-        "poll slices sum across producers"
-    );
 }
 
 /// The controller connect timer sums blocking connects across producers.

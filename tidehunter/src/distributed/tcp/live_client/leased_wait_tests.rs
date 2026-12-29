@@ -227,10 +227,6 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
         counts.leased_worker_wait_timeouts, 0,
         "the wake CQE ended the wait, not the timeout clamp"
     );
-    assert_eq!(
-        counts.leased_worker_wait_polls, 0,
-        "a flight wait polled the work wake instead of entering the ring"
-    );
     assert!(
         waited <= LEASED_WAIT_CLAMP.saturating_mul(50),
         "one flight wait took {waited:?}, past its {:?} outer bound",
@@ -347,11 +343,6 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
             "the wait of frame {sequence} did not enter its queued write first"
         );
     }
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(
-        counts.leased_worker_wait_polls, 0,
-        "{frames} flight waits polled the work wake; the ring enter must claim every CQE"
-    );
     client.close_leased_extent(&mut Vec::new()).expect("close");
     client.clear_worker_wake();
 }
@@ -435,11 +426,6 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
         counts.leased_worker_wait_timeouts, before.leased_worker_wait_timeouts,
         "the ring enter claimed the posted CQE, which is a completion and not a timeout"
     );
-    assert_eq!(
-        counts.leased_worker_wait_polls - before.leased_worker_wait_polls,
-        0,
-        "the authoritative wait spent a poll syscall"
-    );
     let mut released = Vec::new();
     client
         .progress_leased_flights(&mut released)
@@ -494,10 +480,6 @@ fn leased_wait_clamp_bounds_one_flight_call() {
     assert_eq!(
         counts.leased_worker_wait_timeouts, 1,
         "no completion arrived, which is the timeout class"
-    );
-    assert_eq!(
-        counts.leased_worker_wait_polls, 0,
-        "a flight wait polled the work wake instead of entering the ring"
     );
     assert!(
         waited <= LEASED_WAIT_CLAMP.saturating_mul(50),
@@ -563,10 +545,6 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
         counts.leased_worker_waits > before.leased_worker_waits,
         "no wait was counted for the synced write"
     );
-    assert_eq!(
-        counts.leased_worker_wait_polls, before.leased_worker_wait_polls,
-        "an authoritative wait spent a poll syscall"
-    );
     assert_eq!(inert.take(), None, "a wait polled the inert descriptor");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     client.clear_worker_wake();
@@ -614,10 +592,6 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
         .wait_leased_flights()
         .expect("the first window is not an error");
     let first = fixture.metrics.snapshot().counts;
-    assert_eq!(
-        first.leased_worker_wait_polls, 0,
-        "the first window polled the work wake instead of entering the ring"
-    );
     client
         .wait_leased_flights()
         .expect("the second window is not an error");
@@ -642,10 +616,6 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
         after.leased_worker_wait_timeouts,
         before.leased_worker_wait_timeouts + 1,
         "the expired wait ended without a readable wake"
-    );
-    assert_eq!(
-        after.leased_worker_wait_polls, before.leased_worker_wait_polls,
-        "a wait past its flight deadline spent a poll slice"
     );
     client.leased_test_release_held();
     assert!(

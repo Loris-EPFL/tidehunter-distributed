@@ -118,12 +118,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Timed-out waits on the acknowledgement path: at least one leased frame in flight",
         ),
         (
-            "leased_worker_wait_polls_total",
-            c.leased_worker_wait_polls,
-            false,
-            "ppoll slices spent by parked acknowledgement waits, one syscall each, at most 20 per wait",
-        ),
-        (
             "leased_bytes_total",
             c.leased_bytes,
             false,
@@ -284,36 +278,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.control_adoption_wait_ns,
             false,
             "Control request seconds waiting for a pending adoption: closing-extent wait plus adoption round",
-        ),
-        (
-            "publication_lag_seconds_total",
-            c.publication_lag_ns,
-            false,
-            "Receipt hand-off to watermark seconds, summed over published receipt messages",
-        ),
-        (
-            "publication_lag_samples_total",
-            c.publication_lag_samples,
-            false,
-            "Receipt messages whose hand-off to watermark interval was measured",
-        ),
-        (
-            "actor_busy_seconds_total",
-            c.actor_busy_ns,
-            false,
-            "Publication actor busy seconds over its passes",
-        ),
-        (
-            "actor_busy_samples_total",
-            c.actor_busy_samples,
-            false,
-            "Publication passes the actor timed",
-        ),
-        (
-            "actor_passes_total",
-            c.actor_passes,
-            false,
-            "Publication passes the actor ran",
         ),
         (
             "actor_parks_total",

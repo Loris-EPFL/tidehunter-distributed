@@ -145,9 +145,6 @@ counter_fields!(
     /// Waits whose pre-park spin the expected-completion gate turned off: the
     /// oldest flight was further from its predicted CQE than the spin budget.
     leased_worker_spin_skips,
-    /// Poll slices one parked acknowledgement wait spent, one syscall each. A
-    /// wait call is hard-capped at 20 slices (`LEASED_WAIT_POLLS`).
-    leased_worker_wait_polls,
     /// Reads that survived a verified controller loss: the read requeued the
     /// members, evicted the dead lease and re-issued the same bytes on a new
     /// controller (completion requeue or reconnect after a lost namespace open).
@@ -292,16 +289,7 @@ counter_fields!(
     resume_failed_step_declare,
     resume_failed_step_reopen,
     resume_failed_step_bound,
-    // The publication actor: hand-off to watermark lag, its busy time, its
-    // inbox depth peak, and the caller's floor wait.
-    /// Receipt hand-off to the watermark store for the pass that published it.
-    publication_lag_ns,
-    publication_lag_samples,
-    /// Wall time of one publication pass on the actor thread.
-    actor_busy_ns,
-    actor_busy_samples,
-    /// Publication passes the actor ran.
-    actor_passes,
+    // The publication actor.
     /// Blocking control receives of the actor after its linger window.
     actor_parks,
     /// Frames the owner worker published on its own thread.
