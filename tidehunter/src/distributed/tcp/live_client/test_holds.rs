@@ -161,13 +161,13 @@ impl Client {
     /// Holds back the completion of `write` until it is released.
     pub(crate) fn leased_test_hold(&mut self, write: HeldWrite) -> CompletionHold {
         self.leased_test_open_queue();
-        self.live_leased.holds.arm(write)
+        self.live_leased.hooks.holds.arm(write)
     }
 
     /// Releases one hold; the others stay.
     pub(crate) fn leased_test_release(&mut self, hold: CompletionHold) {
         hold.check();
-        let armed = &mut self.live_leased.holds.armed;
+        let armed = &mut self.live_leased.hooks.holds.armed;
         let index = armed
             .iter()
             .position(|entry| entry.key == hold.key)
@@ -181,7 +181,7 @@ impl Client {
 
     /// Releases every hold.
     pub(crate) fn leased_test_release_held(&mut self) {
-        for armed in self.live_leased.holds.armed.drain(..) {
+        for armed in self.live_leased.hooks.holds.armed.drain(..) {
             assert!(
                 armed.matched.load(Ordering::Acquire),
                 "a released hold matched no write"

@@ -1,5 +1,5 @@
 //! Counted tests of the §5.5 seal predicate. They never time a decision.
-use super::seal_now;
+use super::window::seal_now;
 use crate::distributed::remote_db::{LeasedSealMode, LeasedSealPolicy};
 
 /// The latency floor and the zero-deadline rule: with nothing in flight the

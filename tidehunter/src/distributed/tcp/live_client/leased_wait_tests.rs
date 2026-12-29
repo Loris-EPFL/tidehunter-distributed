@@ -2,8 +2,10 @@
 //! CQE or a polled work wake, and the ppoll fallback drains the wake only when
 //! `poll` reported it readable.
 
+use super::HeldWrite;
 use super::leased_tests::{Fixture, submitted_id};
-use super::{HeldWrite, LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
+use super::progress::leased_write_span_ewma;
+use super::wait::{LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET};
 
 use crate::distributed::sys::poll_reported_readable;
 use crate::distributed::tcp::{Client, LeasedSubmit};
