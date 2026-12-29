@@ -1,4 +1,82 @@
 use super::*;
+use crate::distributed::nvmeof::live_metrics::{
+    LiveNamespaceIdentity, LiveNvmeMetrics, LiveRouteEvidence, LiveWriterRoute,
+};
+use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LiveControllerPool};
+
+/// The class of a failed controller acquisition. A first connect can fail while
+/// it verifies the controller it created, before any entry is cached; a cached
+/// Ready lease can also be the dead one a later lane installed. Both are the
+/// resumable lost-controller cause. Any other failure keeps its class.
+fn acquisition_error(
+    pool: &LiveControllerPool,
+    nqn: &str,
+    error: std::io::Error,
+) -> super::TcpError {
+    let lost =
+        crate::distributed::nvmeof::live_namespace::controller_lost(&error) || pool.entry_lost(nqn);
+    if lost {
+        super::TcpError::with_kind(
+            std::io::ErrorKind::ConnectionAborted,
+            format!("live controller pool lost the controller: {error}"),
+        )
+    } else if crate::distributed::nvmeof::live_pool::controller_budget_exhausted(&error) {
+        // The pool's RDMA resource bound is a capacity condition, not a
+        // transient transport break: keep its class.
+        super::TcpError::with_kind(
+            error.kind(),
+            format!("live controller resource bound exhausted: {error}"),
+        )
+    } else if crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection(&error) {
+        // A definitive target rejection with no controller present: the typed
+        // transient class takes the transient-break resume path.
+        super::TcpError::connect_rejected(format!("live controller connect rejected: {error}"))
+    } else {
+        super::TcpError::component(error)
+    }
+}
+
+/// Publish the route of the queue just opened. A shared controller serves every
+/// member of its subsystem: name the member this queue opened, not the one used
+/// to connect.
+fn record_writer_route(
+    metrics: &LiveNvmeMetrics,
+    config: &LiveClientConfig,
+    leased: &super::LiveLeased,
+    opened: &crate::distributed::nvmeof::live_namespace::LiveNamespaceBinding,
+    lease: &LiveControllerLease,
+) {
+    let binding = &leased.binding;
+    let segment = &leased.extent.segment;
+    metrics.record_route(LiveRouteEvidence {
+        transport: opened.transport,
+        address: binding.address.clone(),
+        service: binding.service,
+        host_nqn: config.host_nqn.clone(),
+        host_id: config.host_id,
+        writer: Some(LiveWriterRoute {
+            epoch: segment.epoch,
+            file_index: segment.file_index,
+            file_identity: Some(crate::distributed::nvmeof::live_target::LiveFileIdentity {
+                path: segment.path.clone(),
+                device: segment.device,
+                inode: segment.inode,
+                bytes: segment.bytes,
+                block_size: segment.block_size,
+            }),
+        }),
+        namespace_identity: LiveNamespaceIdentity {
+            namespace_path: opened.namespace_path.clone(),
+            controller_instance: lease.controller_instance(),
+            nqn: opened.nqn.clone(),
+            uuid: opened.uuid,
+            nsid: opened.nsid,
+            bytes: opened.bytes,
+            block_size: opened.block_size,
+            controller: lease.evidence(),
+        },
+    });
+}
 
 impl super::Client {
     /// Open the next extent's file in the background once its binding is known
@@ -289,40 +367,7 @@ impl super::Client {
         );
         let (lease, acquisition, _) = match acquired {
             Ok(found) => found,
-            Err(error) => {
-                // A first connect can fail while it verifies the controller it
-                // created, before any entry is cached; a cached Ready lease can
-                // also be the dead one a later lane installed. Both carry the
-                // same resumable cause. Any other acquisition failure keeps its
-                // class.
-                let lost = crate::distributed::nvmeof::live_namespace::controller_lost(&error)
-                    || pool.entry_lost(&target.nqn);
-                return Err(if lost {
-                    super::TcpError::with_kind(
-                        std::io::ErrorKind::ConnectionAborted,
-                        format!("live controller pool lost the controller: {error}"),
-                    )
-                } else if crate::distributed::nvmeof::live_pool::controller_budget_exhausted(&error)
-                {
-                    // The pool's RDMA resource bound is a capacity condition,
-                    // not a transient transport break: keep its class.
-                    super::TcpError::with_kind(
-                        error.kind(),
-                        format!("live controller resource bound exhausted: {error}"),
-                    )
-                } else if crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection(
-                    &error,
-                ) {
-                    // A definitive target rejection with no controller present:
-                    // keep the typed transient class so the write takes the
-                    // existing transient-break resume path.
-                    super::TcpError::connect_rejected(format!(
-                        "live controller connect rejected: {error}"
-                    ))
-                } else {
-                    super::TcpError::component(error)
-                });
-            }
+            Err(error) => return Err(acquisition_error(pool, &target.nqn, error)),
         };
         // The field is the client's, so the hook cannot take it while the pool
         // and the configuration are borrowed.
@@ -351,43 +396,7 @@ impl super::Client {
             counters.record_namespace_connect();
         }
         if let Some(metrics) = &self.live_metrics {
-            // A shared controller serves every member of its subsystem: name
-            // the member this queue opened, not the one used to connect.
-            let observed = &opened;
-            let segment = &leased.extent.segment;
-            metrics.record_route(
-                crate::distributed::nvmeof::live_metrics::LiveRouteEvidence {
-                    transport: observed.transport,
-                    address: binding.address.clone(),
-                    service: binding.service,
-                    host_nqn: config.host_nqn.clone(),
-                    host_id: config.host_id,
-                    writer: Some(crate::distributed::nvmeof::live_metrics::LiveWriterRoute {
-                        epoch: segment.epoch,
-                        file_index: segment.file_index,
-                        file_identity: Some(
-                            crate::distributed::nvmeof::live_target::LiveFileIdentity {
-                                path: segment.path.clone(),
-                                device: segment.device,
-                                inode: segment.inode,
-                                bytes: segment.bytes,
-                                block_size: segment.block_size,
-                            },
-                        ),
-                    }),
-                    namespace_identity:
-                        crate::distributed::nvmeof::live_metrics::LiveNamespaceIdentity {
-                            namespace_path: observed.namespace_path.clone(),
-                            controller_instance: lease.controller_instance(),
-                            nqn: observed.nqn.clone(),
-                            uuid: observed.uuid,
-                            nsid: observed.nsid,
-                            bytes: observed.bytes,
-                            block_size: observed.block_size,
-                            controller: lease.evidence(),
-                        },
-                },
-            );
+            record_writer_route(metrics, config, leased, &opened, &lease);
         }
         self.live_writer = Some(self.queue_for(previous, target, namespace, Some(lease))?);
         if !reused {
