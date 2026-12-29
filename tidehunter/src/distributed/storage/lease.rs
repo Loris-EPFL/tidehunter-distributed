@@ -194,10 +194,13 @@ impl PartitionLog {
         // Release the sender before seal drops the writer and joins the mapper.
         drop(preparer);
         if allocated.is_err() {
-            self.state
-                .lock()
-                .live_file_preparation
-                .live_file_prepare_failures += 1;
+            #[cfg(test)]
+            {
+                self.state
+                    .lock()
+                    .live_file_preparation
+                    .live_file_prepare_failures += 1;
+            }
             return Ok(None);
         }
         self.hooks.prepare_before_publish();
@@ -207,12 +210,19 @@ impl PartitionLog {
             return Ok(None);
         }
         state.prepared_file = Some(WalFileId::from_u64(target));
-        state.live_file_preparation.live_files_prepared += 1;
+        #[cfg(test)]
+        {
+            state.live_file_preparation.live_files_prepared += 1;
+        }
         Ok(Some(target))
     }
 
+    /// Counts one published file, which only tests observe.
     pub(crate) fn live_file_published(&self) {
-        self.state.lock().live_file_preparation.live_files_published += 1;
+        #[cfg(test)]
+        {
+            self.state.lock().live_file_preparation.live_files_published += 1;
+        }
     }
 
     pub(super) fn lease_live_extent_impl(

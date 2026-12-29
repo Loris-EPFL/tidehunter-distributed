@@ -202,7 +202,8 @@ pub struct PartitionStats {
     pub wal_file_syncs: u64,
 }
 
-/// Owner-local preparation counters; not carried by the statistics protocol.
+/// Owner-local preparation totals. The three file counts are kept in test
+/// builds only; the prewrite totals come from the WAL.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LiveFilePreparationStats {
     pub live_files_prepared: u64,
