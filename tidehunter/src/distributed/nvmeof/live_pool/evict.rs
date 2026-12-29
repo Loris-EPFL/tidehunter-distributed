@@ -73,9 +73,7 @@ impl LiveControllerPool {
             }) else {
                 return Ok(RetirementResult::Completed);
             };
-            let controller = Self::begin_close(&mut state, &key)?;
-            let (next, result) =
-                self.finish_close(state, &key, controller, |c| c.disconnect(deadline))?;
+            let (next, result) = self.delete_entry(state, &key, deadline)?;
             state = next;
             result?;
         }
@@ -112,48 +110,26 @@ impl LiveControllerPool {
         if !lease.controller_lost() {
             return Ok(());
         }
-        let controller = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| invalid("controller pool poisoned"))?;
-            match state.entries.get(&key) {
-                Some(Entry::Ready { lease: current, .. }) if Arc::ptr_eq(current, &lease) => {}
-                // Another lane retired or replaced it between the probe and now.
-                _ => return Ok(()),
-            }
-            Self::begin_close(&mut state, &key)?
-        };
-        let mut controller = controller;
-        let result = controller.disconnect(deadline);
-        let remaining_lost = result.is_err() && lease.controller_lost();
         let mut state = self
             .state
             .lock()
             .map_err(|_| invalid("controller pool poisoned"))?;
-        if result.is_ok() || remaining_lost {
-            state.entries.remove(&key);
-        } else if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
-            // The lease is live again, so the delete failed for another reason:
-            // keep the controller for reconciliation, unusable until then.
-            state.entries.insert(
-                key.clone(),
-                Entry::Ready {
-                    identity,
-                    lease,
-                    controller,
-                    usable: false,
-                    last_used: 0,
-                },
-            );
+        match state.entries.get(&key) {
+            Some(Entry::Ready { lease: current, .. }) if Arc::ptr_eq(current, &lease) => {}
+            // Another lane retired or replaced it between the probe and now.
+            _ => return Ok(()),
         }
-        self.notify_changed();
+        let controller = Self::begin_close(&mut state, &key)?;
+        // A delete that failed while the lease is verifiably lost drops the
+        // entry; while it is live again the controller is kept, unusable.
+        let (state, result) = self.finish_close(state, &key, controller, |controller| {
+            match controller.disconnect(deadline) {
+                Err(_) if lease.controller_lost() => Ok(()),
+                result => result,
+            }
+        })?;
         drop(state);
-        if result.is_ok() || remaining_lost {
-            Ok(())
-        } else {
-            result
-        }
+        result
     }
 
     /// Retire exactly the lease a failed page read used, without a second
@@ -170,7 +146,7 @@ impl LiveControllerPool {
         deadline: Instant,
     ) -> io::Result<()> {
         let key = failed.binding().nqn.clone();
-        let mut state = self
+        let state = self
             .state
             .lock()
             .map_err(|_| invalid("controller pool poisoned"))?;
@@ -180,9 +156,7 @@ impl LiveControllerPool {
             // pending or closing entry belongs to a lane that will decide.
             _ => return Ok(()),
         }
-        let controller = Self::begin_close(&mut state, &key)?;
-        let (state, result) =
-            self.finish_close(state, &key, controller, |c| c.disconnect(deadline))?;
+        let (state, result) = self.delete_entry(state, &key, deadline)?;
         drop(state);
         result
     }
@@ -262,6 +236,34 @@ impl LiveControllerPool {
         }
     }
 
+    /// Delete the idle controller of `key` with the pool lock released.
+    pub(super) fn delete_entry<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        key: &PoolKey,
+        deadline: Instant,
+    ) -> io::Result<(MutexGuard<'a, State>, io::Result<()>)> {
+        let controller = Self::begin_close(&mut state, key)?;
+        self.finish_close(state, key, controller, |c| c.disconnect(deadline))
+    }
+
+    /// Put a `Closing` entry back as a `Ready` one that no caller gets: its
+    /// controller could not be deleted.
+    pub(super) fn restore_unusable(state: &mut State, key: PoolKey, controller: LiveController) {
+        if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
+            state.entries.insert(
+                key,
+                Entry::Ready {
+                    identity,
+                    lease,
+                    controller,
+                    usable: false,
+                    last_used: 0,
+                },
+            );
+        }
+    }
+
     /// Runs `delete` with the pool lock released, then relocks. Success removes
     /// the `Closing` entry. Failure restores it as an unusable `Ready` entry that
     /// keeps its controller and durable intent for retry or reconciliation: the
@@ -281,17 +283,8 @@ impl LiveControllerPool {
             .map_err(|_| invalid("controller pool poisoned"))?;
         if result.is_ok() {
             state.entries.remove(key);
-        } else if let Some(Entry::Closing { identity, lease }) = state.entries.remove(key) {
-            state.entries.insert(
-                key.to_owned(),
-                Entry::Ready {
-                    identity,
-                    lease,
-                    controller,
-                    usable: false,
-                    last_used: 0,
-                },
-            );
+        } else {
+            Self::restore_unusable(&mut state, key.to_owned(), controller);
         }
         self.notify_changed();
         Ok((state, result))

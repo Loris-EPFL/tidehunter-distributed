@@ -154,18 +154,7 @@ impl LiveControllerPool {
                 .lock()
                 .map_err(|_| invalid("controller pool poisoned"))?;
             for (key, controller) in items {
-                if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
-                    state.entries.insert(
-                        key,
-                        Entry::Ready {
-                            identity,
-                            lease,
-                            controller,
-                            usable: false,
-                            last_used: 0,
-                        },
-                    );
-                }
+                Self::restore_unusable(&mut state, key, controller);
             }
             self.changed.notify_all();
             return Err(error);
@@ -210,18 +199,7 @@ impl LiveControllerPool {
                     state.entries.remove(&key);
                 }
                 Err(error) => {
-                    if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
-                        state.entries.insert(
-                            key,
-                            Entry::Ready {
-                                identity,
-                                lease,
-                                controller,
-                                usable: false,
-                                last_used: 0,
-                            },
-                        );
-                    }
+                    Self::restore_unusable(&mut state, key, controller);
                     if first_error.is_none() {
                         first_error = Some(error);
                     }

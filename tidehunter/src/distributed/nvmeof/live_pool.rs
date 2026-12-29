@@ -64,6 +64,31 @@ struct Identity {
     // partition, source epoch and WAL subsystem of the files it serves.
     file: Option<(u32, u64, u64)>,
 }
+impl Identity {
+    /// One controller serves every namespace of a subsystem, so the identity
+    /// names the subsystem, not the member that triggered an acquisition; the
+    /// member resolves through `LiveControllerLease::namespace`. `file` is the
+    /// partition, source epoch and file index of a file grant.
+    fn of_subsystem(
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        file: Option<(u32, u64, u64)>,
+    ) -> Self {
+        let mut identity = Self {
+            target: target.clone(),
+            host_nqn: host_nqn.to_owned(),
+            host_id,
+            access: LiveNamespaceAccess::ReadWrite,
+            serving: file.is_none(),
+            file: file
+                .map(|(partition, epoch, file)| (partition, epoch, file / FILES_PER_SUBSYSTEM)),
+        };
+        identity.target.nsid = 0;
+        identity.target.uuid = [0; 16];
+        identity
+    }
+}
 impl PartialEq for Identity {
     fn eq(&self, other: &Self) -> bool {
         self.target == other.target
