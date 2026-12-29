@@ -3,17 +3,6 @@
 use super::*;
 
 impl PartitionLog {
-    /// End of the contiguous appended (acknowledged-in-memory) WAL prefix.
-    pub fn appended_frontier(&self) -> u64 {
-        self.state.lock().appended_end
-    }
-
-    /// End of the adopted-receipt prefix published by its covering barrier.
-    /// The WAL root's synced end, raised by file seals, can be ahead.
-    pub fn synced_frontier(&self) -> u64 {
-        self.durable_frontier.load(Ordering::Acquire)
-    }
-
     /// The recovery that opened this handle left a hole below its recovered tail: it
     /// ended early at a lost, torn or invalid frame and a valid frame followed. Always
     /// false for a handle created empty.
