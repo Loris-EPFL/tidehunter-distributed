@@ -105,7 +105,6 @@ impl Session {
         deadline: Option<Instant>,
         shutdown: &ServeShutdown,
         close: &WakeFd,
-        profile: Option<&mut ConnectionProfile>,
     ) -> Result<bool, TcpError> {
         if !self.wait_quiet() {
             return Ok(false);
@@ -117,12 +116,7 @@ impl Session {
         if shutdown.is_stopped() {
             return Ok(false);
         }
-        let began = profile.as_ref().map(|_| Instant::now());
         set.wait().map_err(TcpError::wait_unavailable)?;
-        if let Some(profile) = profile {
-            profile.polling.idle_wait_calls += 1;
-            profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
-        }
         Ok(true)
     }
 }
@@ -213,7 +207,6 @@ impl<'a> OwnerProgress<'a> {
         workers: usize,
         polling: PollingPolicy,
         pending: &HashMap<u64, ServerPending>,
-        profile: Option<&mut ConnectionProfile>,
     ) -> Result<bool, TcpError> {
         if polling == PollingPolicy::Busy && (self.long_poll.is_none() || workers != 1) {
             return Ok(false);
@@ -255,15 +248,10 @@ impl<'a> OwnerProgress<'a> {
         if let Some(id) = self.long_poll {
             set.instrument(self.completion.hook.as_ref(), id);
         }
-        let began = profile.as_ref().map(|_| Instant::now());
         // Every outcome sweeps again: shutdown is the loop condition, a
         // completion is harvested, transport readiness is read, and an expired
         // deadline is reported by the deadline checks.
         set.wait().map_err(TcpError::wait_unavailable)?;
-        if let Some(profile) = profile {
-            profile.polling.idle_wait_calls += 1;
-            profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
-        }
         Ok(true)
     }
 }

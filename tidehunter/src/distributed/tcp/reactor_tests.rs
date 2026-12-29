@@ -262,22 +262,15 @@ fn invalid_status_bounds_and_wrong_variants_name_the_failure() {
     );
 }
 
-fn observe_idle_readiness_wait(client: &mut Client) {
-    client.connection_profile(true, true).unwrap();
-    let deadline = Instant::now() + PROGRESS_CAP;
-    loop {
-        // Give the drained owner an idle interval; correctness is established
-        // by readiness counters and successful replies, not a latency threshold.
-        thread::sleep(Duration::from_millis(20));
-        let profile = client.connection_profile(true, false).unwrap();
-        if profile.polling.idle_wait_calls != 0 {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "idle owner did not park on readiness"
-        );
-    }
+/// An idle owner parks on readiness: it does not sweep again and again.
+fn observe_idle_readiness_wait(server: &Running, client: &mut Client) {
+    client.status().unwrap();
+    let before = server.node.paused_sweeps.load(Ordering::Relaxed);
+    // A session that polls while idle pauses thousands of times in this window.
+    thread::sleep(Duration::from_millis(100));
+    client.status().unwrap();
+    let paused = server.node.paused_sweeps.load(Ordering::Relaxed) - before;
+    assert!(paused < 100, "idle owner did not park: {paused} pauses");
 }
 
 #[test]
@@ -285,7 +278,7 @@ fn owner_sleeps_while_its_worker_runs_a_request() {
     let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
     let mut client = server.client();
     client.fence_to(1, Vec::new()).unwrap();
-    client.connection_profile(true, true).unwrap();
+    let before = server.node.paused_sweeps.load(Ordering::Relaxed);
     let (entered, release) = server.node.control.pause_next_stream_request();
     let request = thread::spawn(move || {
         // The stream is not live: the worker answers with an error.
@@ -298,12 +291,12 @@ fn owner_sleeps_while_its_worker_runs_a_request() {
     thread::sleep(Duration::from_millis(100));
     release.send(()).unwrap();
     let mut client = request.join().unwrap();
-    let profile = client.connection_profile(true, false).unwrap();
-    assert!(profile.polling.idle_wait_calls != 0);
+    // One more exchange, so that the session has counted the request's sweeps.
+    client.status().unwrap();
+    let paused = server.node.paused_sweeps.load(Ordering::Relaxed) - before;
     assert!(
-        profile.polling.scheduler_yields < 100,
-        "the owner session polled for its worker: {} yields",
-        profile.polling.scheduler_yields
+        paused < 100,
+        "the owner session polled for its worker: {paused} pauses"
     );
 }
 
@@ -319,10 +312,10 @@ fn adaptive_idle_controls_and_shutdown(transport: Transport) {
     let mut client = server.client();
     client.fence_to(1, Vec::new()).unwrap();
     for _ in 0..3 {
-        observe_idle_readiness_wait(&mut client);
+        observe_idle_readiness_wait(&server, &mut client);
         assert_eq!(client.status().unwrap().active_epoch, Some(1));
     }
-    observe_idle_readiness_wait(&mut client);
+    observe_idle_readiness_wait(&server, &mut client);
     drop(server);
     assert!(client.status().is_err());
 }

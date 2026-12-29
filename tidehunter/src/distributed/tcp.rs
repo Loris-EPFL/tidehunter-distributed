@@ -11,12 +11,11 @@
 
 mod capacity;
 pub mod checkpoint;
-mod diagnostics;
 mod reactor;
 mod transport;
 pub(crate) use client_profile::ClientTlsConfig;
 pub use client_profile::{ClientConnectProfile, LiveInlineExportStats};
-pub use transport::{Transport, TransportProgressStats};
+pub use transport::Transport;
 mod archive_retirement_wait;
 mod client_profile;
 mod control;
@@ -60,7 +59,6 @@ pub(super) mod live_read;
 mod live_recovery;
 pub(crate) use live_recovery::{RecoveryControl, RecoveryStage};
 mod relocation_scan;
-pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
 #[cfg(test)]
 pub(crate) use live_control::ClientLiveArchive;
 mod live_wire;
@@ -200,7 +198,8 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 62 removes the benchmark requests ReadEvidence, ProcessResources, Stats and
 /// StatsDetailed and the retired CheckpointPosition tags; later tags shift.
 /// 63 removes OwnerTimelineArm and OwnerTimelineFetch; later tags shift.
-const PROTOCOL: u32 = 63;
+/// 64 removes ConnectionProfile; later tags shift.
+const PROTOCOL: u32 = 64;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -486,47 +485,6 @@ pub struct NodeStatus {
 pub struct RecoveryPage {
     pub batches: Vec<(ReplayBatch, DurableBatch)>,
     pub next: Option<usize>,
-}
-
-/// Explicit diagnostic timings of control exchanges; ordinary requests take no
-/// extra stage clocks. Exchange starts after queueing and also waits for local
-/// request-output retirement; encode/decode intervals are nested inside it.
-/// Legacy send/header/body clocks are zero: partial multiplexed I/O cannot be
-/// attributed to one request. Socket clocks are collected at connection scope only.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct TcpReadProfile {
-    pub request_encode_ns: u64,
-    pub request_encode_count: u64,
-    pub exchange_ns: u64,
-    pub exchange_count: u64,
-    /// Not attributable per request under multiplexing; zero in protocol v2.
-    pub request_send_ns: u64,
-    pub response_header_ns: u64,
-    pub response_body_ns: u64,
-    pub socket: SocketProfile,
-    pub response_decode_ns: u64,
-    pub response_decode_count: u64,
-    pub record_verify_ns: u64,
-    pub record_verify_count: u64,
-    pub requests: u64,
-}
-
-impl TcpReadProfile {
-    pub(crate) fn add(&mut self, next: Self) {
-        self.request_encode_ns += next.request_encode_ns;
-        self.request_encode_count += next.request_encode_count;
-        self.exchange_ns += next.exchange_ns;
-        self.exchange_count += next.exchange_count;
-        self.request_send_ns += next.request_send_ns;
-        self.response_header_ns += next.response_header_ns;
-        self.response_body_ns += next.response_body_ns;
-        self.socket.add(next.socket);
-        self.response_decode_ns += next.response_decode_ns;
-        self.response_decode_count += next.response_decode_count;
-        self.record_verify_ns += next.record_verify_ns;
-        self.record_verify_count += next.record_verify_count;
-        self.requests += next.requests;
-    }
 }
 
 #[derive(Debug)]
@@ -925,11 +883,6 @@ enum Request {
     Seal {
         epoch: u64,
     },
-    /// Connection-local diagnostics, explicit and disabled by default.
-    ConnectionProfile {
-        enabled: bool,
-        reset: bool,
-    },
     /// Whole-file retirement. `epoch` older than the authority: older
     /// sealed stream (no seals, no witness). `epoch` equal to it: durably
     /// sealed files of the serving stream, with the adopted Exact witness.
@@ -1139,7 +1092,6 @@ impl Request {
             | Self::ProvisionDatabase { .. }
             | Self::DropDatabase { .. } => true,
             Self::PartitionStats
-            | Self::ConnectionProfile { .. }
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
@@ -1196,10 +1148,6 @@ impl Request {
             data_timeout
         }
     }
-
-    fn is_measurement_control(&self) -> bool {
-        matches!(self, Self::PartitionStats | Self::ConnectionProfile { .. })
-    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Receipt {
@@ -1245,8 +1193,6 @@ enum Response {
     Status(StatusReply),
     Sealed,
     Error(WireError),
-    /// Diagnostics must not enlarge every ordinary response value.
-    ConnectionProfile(Box<ConnectionProfile>),
     DurableProgress(DurableProgressReport),
     /// Boxed so ordinary responses do not grow.
     PartitionStats(Box<PartitionStatsReply>),
@@ -1306,6 +1252,9 @@ pub struct StorageNode {
     /// Test-only: later `Status`/host requests that revalidated the TLS peer.
     #[cfg(test)]
     revalidation_checks: AtomicU64,
+    /// Test-only: owner sweeps that paused instead of waiting on readiness.
+    #[cfg(test)]
+    paused_sweeps: AtomicU64,
     pub(super) live_nvme_selected: bool,
 }
 impl StorageNode {
@@ -1397,6 +1346,8 @@ impl StorageNode {
             progress_wait_hook: Mutex::new(None),
             #[cfg(test)]
             revalidation_checks: AtomicU64::new(0),
+            #[cfg(test)]
+            paused_sweeps: AtomicU64::new(0),
             live_nvme_selected,
         }))
     }
@@ -1900,7 +1851,7 @@ impl StorageNode {
 
     #[cfg(test)]
     fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
-        self.control_context.handle_profiled(request, limits)
+        self.control_context.handle(request, limits)
     }
 }
 
@@ -1944,7 +1895,6 @@ pub struct Client {
     frame_limit: usize,
     max_reads: usize,
     page_limit: usize,
-    diagnostics: Option<TcpReadProfile>,
     reactor: reactor::ClientState,
     connected_status: Option<NodeStatus>,
     connect_profile: ClientConnectProfile,
@@ -2243,87 +2193,18 @@ impl Client {
         self.connect_profile
     }
     fn request(&mut self, request: Request) -> Result<Response, TcpError> {
-        self.request_inner(request, None)
+        #[cfg(test)]
+        if let Some(reply) = self.test_replies.pop_front() {
+            self.test_requests.push(request);
+            return reply;
+        }
+        self.exchange_correlated(&request)
     }
 
     /// Drain the reply of an accepted asynchronous control request before
     /// closing the control session, bounded by `deadline`.
     pub(crate) fn drain_pending_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
         self.drain_control(deadline)
-    }
-    fn request_inner(
-        &mut self,
-        request: Request,
-        profile: Option<&mut TcpReadProfile>,
-    ) -> Result<Response, TcpError> {
-        #[cfg(test)]
-        if let Some(reply) = self.test_replies.pop_front() {
-            self.test_requests.push(request);
-            return reply;
-        }
-        if self.diagnostics.is_none() || request.is_measurement_control() {
-            return self.exchange(&request, profile);
-        }
-        let mut measured = TcpReadProfile::default();
-        let response = self.exchange(&request, Some(&mut measured));
-        if let Some(profile) = profile {
-            profile.add(measured);
-        }
-        if response.is_ok()
-            && let Some(total) = &mut self.diagnostics
-        {
-            total.add(measured);
-        }
-        response
-    }
-    fn exchange(
-        &mut self,
-        request: &Request,
-        profile: Option<&mut TcpReadProfile>,
-    ) -> Result<Response, TcpError> {
-        self.exchange_correlated(request, profile)
-    }
-    /// Capture/reset this authenticated connection's server clocks. The caller
-    /// keeps this extra control exchange outside measured data operations.
-    /// # Errors
-    /// Returns transport, protocol or remote errors; failed connections cannot be reused.
-    pub fn connection_profile(
-        &mut self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<ConnectionProfile, TcpError> {
-        // Exclude this diagnostic control exchange from the client transport
-        // snapshot, including the encrypted profile response itself.
-        let client_transport = self.transport_progress_stats();
-        let mut previous = self.diagnostics.take().unwrap_or_default();
-        previous.socket = self.stream.sock.profile.take().unwrap_or_default();
-        // The control exchange is deliberately outside both client timing
-        // windows and the returned transport snapshot.
-        self.stream.configure_transport_stats(false, false);
-        let response = self.request(Request::ConnectionProfile { enabled, reset })?;
-        match response {
-            Response::ConnectionProfile(mut profile) => {
-                self.stream.configure_transport_stats(enabled, reset);
-                self.stream.sock.profile = enabled.then(|| {
-                    if reset {
-                        SocketProfile::default()
-                    } else {
-                        previous.socket
-                    }
-                });
-                self.diagnostics = enabled.then(|| {
-                    if reset {
-                        TcpReadProfile::default()
-                    } else {
-                        previous
-                    }
-                });
-                profile.client = previous;
-                profile.client_transport = client_transport;
-                Ok(*profile)
-            }
-            response => self.wrong_variant("ConnectionProfile", &response, "ConnectionProfile"),
-        }
     }
     fn wrong_response<T>(
         &mut self,

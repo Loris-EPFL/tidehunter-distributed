@@ -18,9 +18,7 @@ fn submit(
         session: 0,
         request,
         limits: TcpLimits::default(),
-        measured: false,
         queued: None,
-        submitted: None,
         charge: 1,
         completed: completed.clone(),
         progress: None,
@@ -651,9 +649,6 @@ fn parked_nudge_on_an_ended_syncer_answers_with_the_stopped_class() {
     let waiter = Waiter {
         id: 1,
         completed,
-        profile: ConnectionProfile::default(),
-        measured: false,
-        began: None,
         identity: PollIdentity {
             database: config.partition.inventory.database,
             partition: config.partition.partition,
@@ -693,9 +688,6 @@ fn barrier_wake_waits_for_the_served_round_not_the_report() {
     let waiter = Waiter {
         id: 1,
         completed,
-        profile: ConnectionProfile::default(),
-        measured: false,
-        began: None,
         identity: PollIdentity {
             database: config.partition.inventory.database,
             partition: config.partition.partition,

@@ -500,7 +500,6 @@ fn mtls_roundtrip_authentication_and_fencing() {
     let mut client =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape()).unwrap();
     client.fence_to(1, Vec::new()).unwrap();
-    assert_eq!(client.connection_profile(true, true).unwrap().requests, 0);
     assert_eq!(client.status().unwrap().active_epoch, Some(1));
     client.fence_to(2, Vec::new()).unwrap();
     assert_eq!(client.status().unwrap().active_epoch, Some(2));

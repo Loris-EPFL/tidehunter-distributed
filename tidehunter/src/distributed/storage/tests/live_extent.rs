@@ -280,11 +280,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     let stats = log.stats();
     let (entered, resume) = log.pause_next_persist();
     let owner = log.clone();
-    let sync = std::thread::spawn(move || {
-        let mut profile = StorageWriteProfile::default();
-        let result = owner.persist_appended_profiled(&mut profile);
-        (result, profile)
-    });
+    let sync = std::thread::spawn(move || owner.persist_appended());
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(log.persistence.is_locked());
     let owner = log.clone();
@@ -298,7 +294,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     let before_resume = (log.synced_frontier(), log.appended_frontier(), log.stats());
     resume.send(()).unwrap();
     grant.join().unwrap();
-    let (result, profile) = sync.join().unwrap();
+    let result = sync.join().unwrap();
     let (next, _) = granted.unwrap().unwrap();
     assert_eq!(next.segment.file_index, 1);
     assert_eq!(
@@ -318,9 +314,6 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
         0
     );
     assert_eq!(before_resume, (0, end, stats));
-    let capture = profile.persistence_capture.unwrap();
-    assert_eq!(capture.durable_end, 0);
-    assert_eq!(capture.captured_appended_end, end);
     assert_eq!(result.unwrap(), end);
     assert_eq!(log.synced_frontier(), end);
 }

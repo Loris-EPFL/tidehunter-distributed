@@ -82,9 +82,6 @@ struct Output {
     offset: usize,
     len: usize,
     retained_bytes: usize,
-    /// Opt-in phase clock: offset zero = queued, else submitting. Reset never
-    /// changes ownership.
-    stage_started: Option<Instant>,
 }
 
 impl Output {
@@ -102,7 +99,6 @@ struct OutputBudget {
     plaintext: usize,
     tls_writes: usize,
     frames: usize,
-    frame_gate_observed: bool,
 }
 
 impl OutputBudget {
@@ -110,7 +106,6 @@ impl OutputBudget {
         self.plaintext = PROGRESS_BYTES;
         self.tls_writes = OUTPUT_TLS_WRITE_BUDGET;
         self.frames = OUTPUT_FRAME_BUDGET;
-        self.frame_gate_observed = false;
     }
 }
 
@@ -122,8 +117,6 @@ pub(super) struct Session {
     output: VecDeque<Output>,
     output_budget: OutputBudget,
     closed: bool,
-    stats: TransportProgressStats,
-    time_work: bool,
     output_bytes: usize,
     spare_output: Vec<u8>,
     header: [u8; 4],
@@ -151,11 +144,8 @@ impl Session {
                 plaintext: PROGRESS_BYTES,
                 tls_writes: OUTPUT_TLS_WRITE_BUDGET,
                 frames: OUTPUT_FRAME_BUDGET,
-                frame_gate_observed: false,
             },
             closed: false,
-            stats: TransportProgressStats::default(),
-            time_work: false,
             output_bytes: 0,
             header: [0; 4],
             header_used: 0,
@@ -184,13 +174,8 @@ impl Session {
         Ok(Self::from_parts(None, sock, 0, false))
     }
     fn queue<T: Serialize>(&mut self, id: u64, body: &T, limit: usize) -> Result<(), TcpError> {
-        // A frame refused by its size counts as a failed encode too.
-        let began = self.time_work.then(Instant::now);
-        let queued = self
-            .queue_size(id, body, limit)
-            .and_then(|size| self.queue_inner(id, body, limit, size));
-        self.stats.frame_encode.record(began, &queued);
-        queued.map(|_| ())
+        let size = self.queue_size(id, body, limit)?;
+        self.queue_inner(id, body, limit, size).map(|_| ())
     }
 
     /// Queues one frame of `size` bytes, which [`Self::queue_size`] returned
@@ -202,10 +187,7 @@ impl Session {
         limit: usize,
         size: usize,
     ) -> Result<(), TcpError> {
-        let began = self.time_work.then(Instant::now);
-        let queued = self.queue_inner(id, body, limit, size);
-        self.stats.frame_encode.record(began, &queued);
-        queued.map(|_| ())
+        self.queue_inner(id, body, limit, size).map(|_| ())
     }
 
     fn queue_response(
@@ -280,10 +262,7 @@ impl Session {
             len,
             retained_bytes: retained,
             offset: 0,
-            stage_started: self.time_work.then(Instant::now),
         });
-        self.stats.peak_output_frames = self.stats.peak_output_frames.max(self.output.len() as u64);
-        self.stats.peak_output_bytes = self.stats.peak_output_bytes.max(self.output_bytes as u64);
         Ok(len)
     }
     /// Tells a TCP peer why this side ends the session before `abort` closes it:
@@ -331,12 +310,10 @@ impl Session {
     }
     fn abort(&mut self) {
         self.send_close_notify();
-        self.stats = self.transport_stats();
         self.closed = true;
         let _ = self.sock.socket.shutdown(Shutdown::Both);
         self.output.clear();
         self.output_bytes = 0;
-        self.stats.retained_reply_credit_bytes = 0;
         self.input.clear();
     }
     fn write_plaintext(&mut self, budget: usize) -> Result<usize, TcpError> {
@@ -355,7 +332,6 @@ impl Session {
                 .saturating_add(budget)
                 .min(output.offset + PROGRESS_BYTES),
         );
-        let began = self.time_work.then(Instant::now);
         let chunk = &output.bytes[output.offset..end];
         // TLS sessions encrypt into rustls; a trusted-network TCP session has no
         // connection and hands the same plaintext frame bytes to the socket.
@@ -363,24 +339,8 @@ impl Session {
             Some(conn) => conn.writer().write(chunk),
             None => NonblockingIo(&mut self.sock).write(chunk),
         };
-        self.stats.plaintext_write.record(began, &result);
         match result {
             Ok(n) => {
-                if n != 0
-                    && output.offset == 0
-                    && let Some(queued) = output.stage_started
-                    && let Some(started) = began
-                {
-                    self.stats.output_queue_ns = self.stats.output_queue_ns.saturating_add(
-                        started
-                            .duration_since(queued)
-                            .as_nanos()
-                            .min(u64::MAX as u128) as u64,
-                    );
-                    self.stats.output_queue_samples =
-                        self.stats.output_queue_samples.saturating_add(1);
-                    output.stage_started = Some(started);
-                }
                 output.offset += n;
                 Ok(n)
             }
@@ -413,9 +373,7 @@ impl Session {
                 && self.output_budget.tls_writes != 0
             {
                 self.output_budget.tls_writes -= 1;
-                let began = self.time_work.then(Instant::now);
                 let result = conn.write_tls(&mut NonblockingIo(&mut self.sock));
-                self.stats.tls_write.record(began, &result);
                 match result {
                     Ok(n) => {
                         transport_progress = n != 0;
@@ -457,26 +415,18 @@ impl Session {
             && self.plaintext_pending == 0
             && !self.peer_closed
         {
-            let began = self.time_work.then(Instant::now);
             let conn = self
                 .conn
                 .as_mut()
                 .ok_or_else(|| TcpError::new("TLS session lost its rustls connection"))?;
-            let result = conn.read_tls(&mut NonblockingIo(&mut self.sock));
-            self.stats.tls_read.record(began, &result);
-            match result {
+            match conn.read_tls(&mut NonblockingIo(&mut self.sock)) {
                 Ok(0) => {
                     return Err(TcpError::new(
                         "TLS session truncated: peer closed the connection without close_notify",
                     ));
                 }
-                Ok(n) => {
-                    let began = self.time_work.then(Instant::now);
-                    let result = conn.process_new_packets();
-                    self.stats
-                        .tls_process
-                        .record(began, &result.as_ref().map(|_| n));
-                    let state = result.map_err(TcpError::component)?;
+                Ok(_) => {
+                    let state = conn.process_new_packets().map_err(TcpError::component)?;
                     self.plaintext_pending = state.plaintext_bytes_to_read();
                     self.peer_closed = state.peer_has_closed();
                     self.input_started.get_or_insert_with(Instant::now);
@@ -491,15 +441,8 @@ impl Session {
     /// Pops the front frame once the socket accepted all of it. Returns whether
     /// a frame was popped.
     fn finish_output(&mut self) -> bool {
-        if !self.output_budget.frame_gate_observed
-            && self.output.len() > 1
-            && self.wants_tls_write()
-        {
-            // Only the active frame's pending TLS ciphertext blocks the next
-            // plaintext frame here.
-            self.stats.frame_gate_stalls = self.stats.frame_gate_stalls.saturating_add(1);
-            self.output_budget.frame_gate_observed = true;
-        }
+        // The active frame's pending TLS ciphertext blocks the next plaintext
+        // frame here.
         if self.wants_tls_write()
             || self
                 .output
@@ -511,13 +454,6 @@ impl Session {
         let Some(output) = self.output.pop_front() else {
             return false;
         };
-        if let Some(started) = output.stage_started {
-            self.stats.output_submit_ns = self
-                .stats
-                .output_submit_ns
-                .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-            self.stats.output_submit_samples = self.stats.output_submit_samples.saturating_add(1);
-        }
         self.output_bytes -= output.retained_bytes;
         if output.bytes.capacity() <= SPARE_OUTPUT_BYTES
             && output.bytes.capacity() > self.spare_output.capacity()
@@ -525,33 +461,7 @@ impl Session {
             self.spare_output = output.bytes;
             self.spare_output.clear();
         }
-        self.stats.frames_submitted = self.stats.frames_submitted.saturating_add(1);
         true
-    }
-    fn transport_stats(&self) -> TransportProgressStats {
-        let mut stats = self.stats;
-        stats.output_frames = self.output.len() as u64;
-        stats.output_bytes = self.output_bytes as u64;
-        stats
-    }
-    pub(super) fn configure_transport_stats(&mut self, enabled: bool, reset: bool) {
-        self.time_work = enabled;
-        if reset || !enabled {
-            // Never attribute a frame crossing a reset/disable to the new window.
-            // Ownership and offsets are left untouched.
-            for output in &mut self.output {
-                output.stage_started = None;
-            }
-        }
-        if reset {
-            self.stats = TransportProgressStats {
-                peak_output_frames: self.output.len() as u64,
-                peak_output_bytes: self.output_bytes as u64,
-                retained_reply_credit_bytes: self.stats.retained_reply_credit_bytes,
-                peak_retained_reply_credit_bytes: self.stats.retained_reply_credit_bytes,
-                ..TransportProgressStats::default()
-            };
-        }
     }
     fn read_transport(
         conn: &mut Option<rustls::Connection>,
@@ -600,13 +510,11 @@ impl Session {
             };
         }
         if self.header_used < 4 {
-            let began = self.time_work.then(Instant::now);
             let result = Self::read_transport(
                 &mut self.conn,
                 &mut self.sock,
                 &mut self.header[self.header_used..],
             );
-            self.stats.plaintext_read.record(began, &result);
             match result {
                 // Plain TCP has no close_notify; EOF before a header is its clean close.
                 Ok(0) if self.conn.is_none() && self.header_used == 0 => {
@@ -632,11 +540,7 @@ impl Session {
                 return Err(TcpError::new("frame length exceeds limit"));
             }
             if self.input.len() < len {
-                let began = self.time_work.then(Instant::now);
                 self.input.resize(len, 0);
-                self.stats
-                    .plaintext_buffer_resize
-                    .record(began, &Ok::<_, TcpError>(len));
             }
             self.input_len = len;
         }
@@ -647,13 +551,11 @@ impl Session {
                 Ok(None)
             };
         }
-        let began = self.time_work.then(Instant::now);
         let result = Self::read_transport(
             &mut self.conn,
             &mut self.sock,
             &mut self.input[self.input_used..self.input_len],
         );
-        self.stats.plaintext_read.record(began, &result);
         match result {
             Ok(0) => return Err(TcpError::new("truncated transport frame")),
             Ok(n) => {
@@ -690,14 +592,9 @@ impl Session {
         frame: &[u8],
         limit: usize,
     ) -> Result<T, TcpError> {
-        let began = self.time_work.then(Instant::now);
-        let result = wire_codec(limit)
+        wire_codec(limit)
             .deserialize(frame)
-            .map_err(TcpError::component);
-        self.stats
-            .frame_decode
-            .record(began, &result.as_ref().map(|_| frame.len()));
-        result
+            .map_err(TcpError::component)
     }
 }
 
@@ -715,15 +612,7 @@ struct NonblockingIo<'a>(&'a mut DeadlineIo);
 impl Read for NonblockingIo<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let length = bytes.len().min(PROGRESS_BYTES);
-        let io = &mut self.0;
-        let began = io.profile.map(|_| Instant::now());
-        let result = io.socket.read(&mut bytes[..length]);
-        if let Some(profile) = io.profile.as_mut() {
-            profile.read_ns += began.map_or(0, elapsed_ns);
-            profile.read_calls += 1;
-            profile.read_bytes += result.as_ref().copied().unwrap_or(0) as u64;
-        }
-        result
+        self.0.socket.read(&mut bytes[..length])
     }
 }
 impl Write for NonblockingIo<'_> {
@@ -731,15 +620,7 @@ impl Write for NonblockingIo<'_> {
         self.write_vectored(&[io::IoSlice::new(bytes)])
     }
     fn write_vectored(&mut self, bytes: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let io = &mut self.0;
-        let began = io.profile.map(|_| Instant::now());
-        let result = io.socket.write_vectored(bytes);
-        if let Some(profile) = io.profile.as_mut() {
-            profile.write_ns += began.map_or(0, elapsed_ns);
-            profile.write_calls += 1;
-            profile.write_bytes += result.as_ref().copied().unwrap_or(0) as u64;
-        }
-        result
+        self.0.socket.write_vectored(bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -755,8 +636,6 @@ pub(super) struct ClientState {
     next_id: u64,
     control: Option<(u64, Instant)>,
     control_result: Option<Response>,
-    control_decode_ns: u64,
-    control_profiled: bool,
     /// Stable request-kind name of the slot occupant, so a spent deadline
     /// error names the request that spent it. Set with the slot and cleared
     /// when the slot retires or the connection fails.
@@ -774,12 +653,6 @@ impl ClientState {
 }
 
 impl Client {
-    /// Local connection transport counters; no RPC or progress is performed.
-    /// Server output/reply ownership is in `ConnectionProfile::transport`.
-    #[must_use]
-    pub fn transport_progress_stats(&self) -> TransportProgressStats {
-        self.stream.transport_stats()
-    }
     fn ensure_connection(&self) -> Result<(), TcpError> {
         let message = "connection requires replacement; request outcome may be unknown";
         if self.broken {
@@ -793,7 +666,6 @@ impl Client {
         self.stream.abort();
         self.reactor.control = None;
         self.reactor.control_result = None;
-        self.reactor.control_profiled = false;
         self.reactor.control_request = None;
     }
     pub(crate) fn has_pending_io(&self) -> bool {
@@ -854,11 +726,8 @@ impl Client {
         // and discard the reply.
         if let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? {
             self.reactor.progressed = true;
-            let measured = self.diagnostics.is_some() || self.reactor.control_profiled;
-            let began = measured.then(Instant::now);
             let envelope: Envelope<Response> =
                 self.stream.decode(&frame[..frame_len], self.frame_limit)?;
-            let decoded = began.map_or(0, elapsed_ns);
             self.stream.recycle_input(frame);
             if envelope.protocol != PROTOCOL {
                 return Err(TcpError::new("invalid response protocol"));
@@ -878,7 +747,6 @@ impl Client {
                 return Err(TcpError::new("duplicate control response"));
             }
             self.reactor.control_result = Some(envelope.body);
-            self.reactor.control_decode_ns += decoded;
         }
         self.reactor.progressed |= self.stream.progress_output()?;
         Ok(())
@@ -919,8 +787,6 @@ impl Client {
             .queue_sized(id, request, self.frame_limit, size)?;
         self.reactor.control = Some((id, deadline));
         self.reactor.control_request = Some(request_kind_name(request));
-        self.reactor.control_decode_ns = 0;
-        self.reactor.control_profiled = false;
         Ok(true)
     }
 
@@ -932,8 +798,6 @@ impl Client {
         let response = self.reactor.control_result.take()?;
         self.reactor.control = None;
         self.reactor.control_request = None;
-        self.reactor.control_profiled = false;
-        self.reactor.control_decode_ns = 0;
         Some(match response {
             Response::Error(error) => Err(error.into()),
             response => Ok(response),
@@ -968,11 +832,7 @@ impl Client {
         }
         Ok(())
     }
-    pub(super) fn exchange_correlated(
-        &mut self,
-        request: &Request,
-        mut profile: Option<&mut TcpReadProfile>,
-    ) -> Result<Response, TcpError> {
+    pub(super) fn exchange_correlated(&mut self, request: &Request) -> Result<Response, TcpError> {
         self.ensure_connection()?;
         #[cfg(test)]
         if let Some(fault) = self.fault.clone()
@@ -991,9 +851,7 @@ impl Client {
         let cap = self.reactor.control_cap.unwrap_or(budget);
         let budget = budget.min(cap);
         let deadline = Instant::now() + budget;
-        let size_began = profile.as_ref().map(|_| Instant::now());
         let queue_size = self.stream.queue_size(id, request, self.frame_limit)?;
-        let size_ns = size_began.map_or(0, elapsed_ns);
         loop {
             if self.stream.can_queue(queue_size) {
                 break;
@@ -1007,18 +865,10 @@ impl Client {
             }
             poll_pause(self.polling, self.reactor.progressed);
         }
-        let queue_began = profile.as_ref().map(|_| Instant::now());
         self.stream
             .queue_sized(id, request, self.frame_limit, queue_size)?;
-        if let Some(profile) = profile.as_deref_mut() {
-            profile.request_encode_ns += size_ns + queue_began.map_or(0, elapsed_ns);
-            profile.request_encode_count += 1;
-        }
         self.reactor.control = Some((id, deadline));
         self.reactor.control_request = Some(request_kind_name(request));
-        self.reactor.control_decode_ns = 0;
-        self.reactor.control_profiled = profile.is_some();
-        let began = profile.as_ref().map(|_| Instant::now());
         loop {
             if let Err(error) = self.progress_correlated() {
                 self.fail_connection();
@@ -1030,14 +880,6 @@ impl Client {
             {
                 self.reactor.control = None;
                 self.reactor.control_request = None;
-                self.reactor.control_profiled = false;
-                if let Some(profile) = profile.as_deref_mut() {
-                    profile.exchange_ns += began.map_or(0, elapsed_ns);
-                    profile.response_decode_ns += self.reactor.control_decode_ns;
-                    profile.exchange_count += 1;
-                    profile.response_decode_count += 1;
-                    profile.requests += 1;
-                }
                 return match response {
                     Response::Error(error) => Err(error.into()),
                     response => Ok(response),
@@ -1058,9 +900,6 @@ struct ServerPending {
     charge: usize,
     response_queued: bool,
     ready_response: Option<Response>,
-    measured: bool,
-    output_started: Option<Instant>,
-    control_queued: Option<Instant>,
     is_append: bool,
 }
 
@@ -1098,7 +937,6 @@ impl ServerPending {
 pub(super) struct WorkCompletion {
     pub(super) id: u64,
     pub(super) response: Result<Response, TcpError>,
-    pub(super) profile: ConnectionProfile,
 }
 
 fn revalidate_client_peer(
@@ -1179,25 +1017,12 @@ pub(super) fn serve_session(
     let mut retained_bytes = 0usize;
     let mut initialized = false;
     let mut last_id = 0;
-    let mut diagnostics = None::<ConnectionProfile>;
     let mut idle_since = Instant::now();
-    let mut previous_sweep = None::<Instant>;
     let mut progress = wait::OwnerProgress::new(node, shutdown);
     let result = (|| {
         while !shutdown.is_stopped() && !node.is_closed() {
             progress.begin_sweep(limits.polling)?;
             let now = Instant::now();
-            let sweep_gap = if let Some(profile) = diagnostics.as_mut() {
-                profile.polling.progress_sweeps += 1;
-                previous_sweep.replace(now).map_or(0, |previous| {
-                    now.duration_since(previous)
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64
-                })
-            } else {
-                previous_sweep = None;
-                0
-            };
             // io_timeout bounds initial Status, partial frames and accepted work;
             // a healthy established connection may remain idle indefinitely.
             if let Some((&id, request)) = pending.iter().find(|(_, read)| now >= read.deadline) {
@@ -1257,7 +1082,6 @@ pub(super) fn serve_session(
                 &mut stream,
                 &mut pending,
                 &mut retained_bytes,
-                diagnostics.as_mut(),
                 &mut replay_stages,
             );
             while let Ok(completion) = completions.try_recv() {
@@ -1274,9 +1098,6 @@ pub(super) fn serve_session(
                 } else {
                     barrier_active = false;
                 }
-                if let Some(profile) = diagnostics.as_mut() {
-                    profile.add(completion.profile);
-                }
                 let response = completion
                     .response
                     .unwrap_or_else(|error| Response::Error(error.into()));
@@ -1291,7 +1112,6 @@ pub(super) fn serve_session(
                 let (envelope, frame_bytes, deadline) = if let Some(request) = held_request.take() {
                     request
                 } else {
-                    let starting_frame = stream.header_used == 0;
                     let received = match stream.receive(limits.max_frame_bytes) {
                         Ok(received) => received,
                         // A peer that closed at a frame boundary neither sends nor
@@ -1310,28 +1130,15 @@ pub(super) fn serve_session(
                         }
                         Err(error) => return Err(error),
                     };
-                    if starting_frame
-                        && (received.is_some() || stream.header_used != 0)
-                        && let Some(profile) = diagnostics.as_mut()
-                    {
-                        profile.polling.request_first_poll_samples += 1;
-                        profile.polling.request_first_poll_gap_ns += sweep_gap;
-                        profile.polling.request_first_poll_gap_max_ns =
-                            profile.polling.request_first_poll_gap_max_ns.max(sweep_gap);
-                    }
                     let Some((frame, frame_len)) = received else {
                         break;
                     };
                     progressed = true;
                     idle_since = Instant::now();
-                    let began = diagnostics.as_ref().map(|_| Instant::now());
                     let envelope: Envelope<Request> =
                         stream.decode(&frame[..frame_len], limits.max_frame_bytes)?;
                     let frame_bytes = frame_len;
                     stream.recycle_input(frame);
-                    if let Some(profile) = diagnostics.as_mut() {
-                        profile.request_decode_ns += began.map_or(0, elapsed_ns);
-                    }
                     let timeout = envelope.body.timeout(limits.io_timeout);
                     (envelope, frame_bytes, Instant::now() + timeout)
                 };
@@ -1388,10 +1195,6 @@ pub(super) fn serve_session(
                 last_id = envelope.id;
                 initialized = true;
                 retained_bytes += charge;
-                let measured = diagnostics.is_some() && !envelope.body.is_measurement_control();
-                if let Some(profile) = diagnostics.as_mut() {
-                    profile.requests += u64::from(measured);
-                }
                 pending.insert(
                     envelope.id,
                     ServerPending {
@@ -1401,10 +1204,7 @@ pub(super) fn serve_session(
                         charge,
                         response_queued: false,
                         ready_response: None,
-                        measured,
                         is_append: control::is_stream_request(&envelope.body),
-                        control_queued: measured.then(Instant::now),
-                        output_started: None,
                     },
                 );
                 if matches!(&envelope.body, Request::ReplayLiveWal { .. }) {
@@ -1450,84 +1250,53 @@ pub(super) fn serve_session(
                     blocked_control = true;
                     continue;
                 }
-                if let Request::ConnectionProfile { enabled, reset } = request {
-                    let mut previous = diagnostics.unwrap_or_default();
-                    previous.socket = stream.sock.profile.take().unwrap_or_default();
-                    previous.transport = stream.transport_stats();
-                    stream.configure_transport_stats(enabled, reset);
-                    if reset || !enabled {
-                        previous_sweep = None;
+                let is_progress = matches!(request, Request::DurableProgress { .. });
+                let notify = progress.notify(limits.polling, &request)?;
+                let work = control::ControlWork {
+                    id,
+                    session: session_id,
+                    request,
+                    limits,
+                    queued: None,
+                    charge: pending[&id].charge,
+                    completed: completed.clone(),
+                    progress: notify,
+                };
+                match node.control.try_submit(work) {
+                    control::Submit::Accepted => {
+                        if is_progress {
+                            progress.submitted(id);
+                        }
+                        if is_append {
+                            active_appends += 1;
+                        } else {
+                            barrier_active = true;
+                        }
+                        workers += 1;
+                        replay_stages.dispatch(id);
                     }
-                    diagnostics = enabled.then(|| {
-                        if reset {
-                            ConnectionProfile::default()
-                        } else {
-                            previous
-                        }
-                    });
-                    stream.sock.profile = enabled.then(|| {
-                        if reset {
-                            SocketProfile::default()
-                        } else {
-                            previous.socket
-                        }
-                    });
-                    queue_response(
-                        &mut pending,
-                        id,
-                        Response::ConnectionProfile(Box::new(previous)),
-                    )?;
-                } else {
-                    let is_progress = matches!(request, Request::DurableProgress { .. });
-                    let notify = progress.notify(limits.polling, &request)?;
-                    let work = control::ControlWork {
-                        id,
-                        session: session_id,
-                        request,
-                        limits,
-                        measured: pending[&id].measured,
-                        queued: pending[&id].control_queued,
-                        submitted: pending[&id].measured.then(Instant::now),
-                        charge: pending[&id].charge,
-                        completed: completed.clone(),
-                        progress: notify,
-                    };
-                    match node.control.try_submit(work) {
-                        control::Submit::Accepted => {
-                            if is_progress {
-                                progress.submitted(id);
-                            }
-                            if is_append {
-                                active_appends += 1;
-                            } else {
-                                barrier_active = true;
-                            }
-                            workers += 1;
-                            replay_stages.dispatch(id);
-                        }
-                        control::Submit::Full(work) => {
-                            // Do not let a later fence/seal pass a backpressured
-                            // stream request on this authenticated lane.
-                            controls.push_back((id, work.request));
-                            blocked_control = true;
-                            continue;
-                        }
-                        control::Submit::Stopped => {
-                            // The owner's workers exited after a failed
-                            // persistence or a shutdown, so a retry could only
-                            // wait out this request's deadline. Answer now and
-                            // let the caller fail fast. Nothing ran, so no
-                            // grant, pin or receipt changes.
-                            #[cfg(test)]
-                            node.control.note_owner_failed();
-                            queue_response(
-                                &mut pending,
-                                id,
-                                Response::Error(super::WireError::owner_failed(
-                                    "log control owner stopped (failed persistence or shutdown)",
-                                )),
-                            )?;
-                        }
+                    control::Submit::Full(work) => {
+                        // Do not let a later fence/seal pass a backpressured
+                        // stream request on this authenticated lane.
+                        controls.push_back((id, work.request));
+                        blocked_control = true;
+                        continue;
+                    }
+                    control::Submit::Stopped => {
+                        // The owner's workers exited after a failed
+                        // persistence or a shutdown, so a retry could only
+                        // wait out this request's deadline. Answer now and
+                        // let the caller fail fast. Nothing ran, so no
+                        // grant, pin or receipt changes.
+                        #[cfg(test)]
+                        node.control.note_owner_failed();
+                        queue_response(
+                            &mut pending,
+                            id,
+                            Response::Error(super::WireError::owner_failed(
+                                "log control owner stopped (failed persistence or shutdown)",
+                            )),
+                        )?;
                     }
                 }
                 progressed = true;
@@ -1536,7 +1305,6 @@ pub(super) fn serve_session(
                 &mut stream,
                 &mut pending,
                 limits,
-                diagnostics.as_mut(),
                 &replay_stages,
                 Some(&node.control_context),
             )? {
@@ -1549,17 +1317,16 @@ pub(super) fn serve_session(
                 idle_since = Instant::now();
             }
             let quiet = held_request.is_none() && controls.is_empty() && adoptions.is_empty();
-            if progress.park(
+            // Wait for a worker's reply or the peer; a sweep that cannot wait
+            // pauses as its polling policy says.
+            if !progress.park(
                 &mut stream,
                 progressed,
                 quiet,
                 workers,
                 limits.polling,
                 &pending,
-                diagnostics.as_mut(),
             )? {
-                // Waited for a worker's reply or the peer.
-            } else {
                 match stream.idle_wait(
                     limits,
                     progressed,
@@ -1568,23 +1335,16 @@ pub(super) fn serve_session(
                     idle_since,
                 ) {
                     IdleWait::Until(deadline) => {
-                        stream.wait_idle(
-                            Some(deadline),
-                            shutdown,
-                            &node.close_wake,
-                            diagnostics.as_mut(),
-                        )?;
+                        stream.wait_idle(Some(deadline), shutdown, &node.close_wake)?;
                     }
                     IdleWait::Forever => {
-                        stream.wait_idle(None, shutdown, &node.close_wake, diagnostics.as_mut())?;
+                        stream.wait_idle(None, shutdown, &node.close_wake)?;
                     }
                     IdleWait::Skip => {
-                        let (yielded, spun) = poll_pause(limits.polling, progressed);
-                        if let Some(profile) = diagnostics.as_mut() {
-                            profile.polling.scheduler_yields += u64::from(yielded);
-                            profile.polling.busy_spin_hints +=
-                                u64::from(spun && limits.polling == PollingPolicy::Busy);
-                        }
+                        poll_pause(limits.polling, progressed);
+                        // Relaxed: a test-only count of sweeps without a wait.
+                        #[cfg(test)]
+                        node.paused_sweeps.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
