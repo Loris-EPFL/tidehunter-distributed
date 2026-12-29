@@ -55,7 +55,6 @@ impl ControlContext {
                 index += 1;
             }
         }
-        *self.archive_stager_epoch.lock() = None;
     }
     /// Queue the deferred teardown of superseded archive shards. Does not
     /// join earlier workers, so ArchiveReady is never delayed by a previous
@@ -106,63 +105,45 @@ impl ControlContext {
     /// lifecycle gate and waits for the stager if it is still running.
     pub(super) fn spawn_archive_stage(&self, epoch: u64) {
         self.reap_finished_stagers();
-        {
-            let mut in_flight = self.archive_stager_epoch.lock();
-            if in_flight.is_some() {
-                // At most one stager in flight; the next open falls back to
-                // the full build if this epoch was not staged.
-                return;
-            }
-            *in_flight = Some(epoch);
+        let mut stagers = self.archive_stager.lock();
+        if !stagers.is_empty() {
+            // At most one stager in flight; the next open falls back to the
+            // full build if this epoch was not staged.
+            return;
         }
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
-        let stager_epoch = self.archive_stager_epoch.clone();
         let mut before_stage = self.hooks.before_stage_shard();
-        if let Ok(handle) = thread::Builder::new()
-            .name("archive-stager".into())
-            .spawn(move || {
+        // Staging only saves time: if the spawn fails, the next open builds
+        // the shard itself.
+        if let Ok(handle) = thread::Builder::new().name("archive-stager".into()).spawn(
+            move || -> Result<(), TcpError> {
                 before_stage.run();
-                let result = (|| -> Result<(), TcpError> {
-                    let segments = {
-                        let mut lifecycle = lifecycle.lock();
-                        let mut inventory = inventory.lock();
-                        NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?
-                    };
-                    let files_per_shard = usize::try_from(
-                        crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
-                    )
-                    .unwrap_or(usize::MAX);
-                    for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
-                        let shard = u32::try_from(shard)
-                            .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
-                        let mut lifecycle = lifecycle.lock();
-                        let mut inventory = inventory.lock();
-                        NodeInventory::stage_next_archive_chunk(
-                            &mut inventory,
-                            &mut lifecycle,
-                            epoch,
-                            shard,
-                            chunk,
-                        )?;
-                    }
-                    Ok(())
-                })();
-                let mut in_flight = stager_epoch.lock();
-                if *in_flight == Some(epoch) {
-                    *in_flight = None;
+                let segments = {
+                    let mut lifecycle = lifecycle.lock();
+                    let mut inventory = inventory.lock();
+                    NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?
+                };
+                let files_per_shard =
+                    usize::try_from(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+                        .unwrap_or(usize::MAX);
+                for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+                    let shard = u32::try_from(shard)
+                        .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
+                    let mut lifecycle = lifecycle.lock();
+                    let mut inventory = inventory.lock();
+                    NodeInventory::stage_next_archive_chunk(
+                        &mut inventory,
+                        &mut lifecycle,
+                        epoch,
+                        shard,
+                        chunk,
+                    )?;
                 }
-                result
-            })
-        {
-            self.archive_stager.lock().push(handle);
-        } else {
-            // Staging only saves time: without it the next open builds the
-            // shard itself.
-            let mut in_flight = self.archive_stager_epoch.lock();
-            if *in_flight == Some(epoch) {
-                *in_flight = None;
-            }
+                Ok(())
+            },
+        ) {
+            stagers.push(handle);
         }
     }
     /// Wait for every background archive stager at shutdown.
@@ -178,7 +159,6 @@ impl ControlContext {
                 }
             }
         }
-        *self.archive_stager_epoch.lock() = None;
     }
     /// The deferred teardown, as a retirement step meets it. The step never
     /// waits for one, which takes one removal per superseded namespace while

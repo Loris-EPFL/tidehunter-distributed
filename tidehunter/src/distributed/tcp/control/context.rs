@@ -47,8 +47,6 @@ pub(in crate::distributed::tcp) struct ControlContext {
     pub(in crate::distributed::tcp) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
     /// Last background staging error, surfaced at the next archive open.
     pub(in crate::distributed::tcp) failed_archive_stage: Mutex<Option<String>>,
-    /// Epoch of the single in-flight background stager, if any.
-    pub(in crate::distributed::tcp) archive_stager_epoch: Arc<Mutex<Option<u64>>>,
     /// The holder of the serving generation. A leaf lock: the fence binds it
     /// and the reactor reads it, never with I/O.
     pub(in crate::distributed::tcp) holder: Arc<holder::HolderCell>,
