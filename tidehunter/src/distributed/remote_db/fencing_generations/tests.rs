@@ -12,6 +12,7 @@
 //! ([`Harness::settle`]) and retires the sealed files; a generation whose files
 //! never retire stays retained, which is asserted too.
 
+use super::super::durable_cut;
 use super::super::pipeline_tests::Fixture;
 use super::super::tests::fail_stop_without_checkpoint;
 use super::super::write_core::write::owner_pin::on_owner;
@@ -304,7 +305,7 @@ fn assert_injected(result: Result<RemoteDatabase, LocalDbError>, marker: &str) {
 }
 
 fn cut_record_entries(harness: &Harness) -> Vec<(u64, u64)> {
-    let path = harness.root.join(super::durable_cut::RECORD);
+    let path = harness.root.join(durable_cut::RECORD);
     if !path.exists() {
         return Vec::new();
     }

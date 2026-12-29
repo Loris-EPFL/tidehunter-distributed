@@ -6,11 +6,12 @@
 //! An empty archive shard is deleted after its controller is disconnected.
 
 use super::fencing_generations::TrimHooks;
+use super::pending_read::transport_error;
 use super::write_core::core::WriteCore;
 use crate::distributed::storage::{LocalDbError, RetireProof};
 use crate::distributed::tcp::{
     ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim, Client,
-    LiveArchiveShard, TcpError,
+    LiveArchiveShard,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,10 +39,6 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_request_id() -> u64 {
     NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-pub(super) fn transport_error(error: TcpError) -> LocalDbError {
-    LocalDbError::with_kind(error.kind(), error.to_string())
 }
 
 fn proofs_for(victims: &[ArchiveRetirementVictim], bytes: u64) -> Vec<RetireProof> {

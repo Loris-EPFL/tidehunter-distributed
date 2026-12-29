@@ -185,7 +185,7 @@ impl RemoteDatabase {
         // The truncation decided above and the tracked epoch are durable before
         // any caller can observe this epoch: a discarded batch never returns.
         if cut_record_changed && let Some(record) = &cut_record {
-            durable_cut::persist_open_record(&path, record)?;
+            record.persist(&path)?;
         }
         durable_cut::clear_confirmed_mark(&path);
         hooks.after_cut_record()?;

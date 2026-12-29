@@ -112,7 +112,12 @@ impl CutRecord {
         Ok(Some(record))
     }
 
-    pub(super) fn persist(&self, path: &Path) -> Result<(), LocalDbError> {
+    /// A crash after this and before the epoch activates is safe: the next
+    /// open finds the same truncation and an empty tracked epoch.
+    pub(in crate::distributed::remote_db) fn persist(
+        &self,
+        path: &Path,
+    ) -> Result<(), LocalDbError> {
         let bytes = encode_metadata(self).map_err(LocalDbError::component)?;
         install_metadata(path, RECORD, &bytes).map_err(|error| {
             LocalDbError::new(format!(
@@ -174,15 +179,6 @@ pub(in crate::distributed::remote_db) fn clear_confirmed_mark(path: &Path) {
     {
         eprintln!("cannot remove {}: {error}", file.display());
     }
-}
-
-/// Persist the open-time record. A crash after this and before activation is
-/// safe: the next open finds the same truncation and an empty tracked epoch.
-pub(in crate::distributed::remote_db) fn persist_open_record(
-    path: &Path,
-    record: &CutRecord,
-) -> Result<(), LocalDbError> {
-    record.persist(path)
 }
 
 /// Refuse an authority directory written under the `committed_witness` recovery
