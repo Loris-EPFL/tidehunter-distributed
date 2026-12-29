@@ -6,7 +6,7 @@ use super::{HybridTable, TableInner};
 use crate::background_health::BackgroundHealth;
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
-use crate::db::CONTROL_REGION_FILE;
+use crate::db::{CONTROL_REGION_FILE, WalEntry};
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::{
     AllocationView, BLOB_TAG_LEN, CutFront, CutSources, HybridLoader, KsContextVec,
@@ -23,11 +23,12 @@ use crate::index_blob_cache::IndexBlobCache;
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::large_table::{LargeTable, SnapshotEntryData};
 use crate::metrics::Metrics;
-use crate::wal::Wal;
-use crate::wal::position::IndexCut;
+use crate::wal::position::{IndexCut, IndexPosition};
 use crate::wal::tracker::SharedLastProcessed;
+use crate::wal::{Wal, WalError};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock, mpsc};
@@ -41,6 +42,66 @@ fn empty_snapshot(shape: &KeyShape) -> LargeTableContainer<SnapshotEntryData<Bat
             .map(|ks| LargeTableContainer::new_keyspace(ks, SnapshotEntryData::empty()))
             .collect(),
     }
+}
+
+/// Native's index blob cache over the index WAL, built as `Db::open` builds it:
+/// reachability and whole-frame reads from the same `Wal`.
+fn index_blob_cache(
+    config: &HybridIndexConfig,
+    index_wal: &Arc<Wal>,
+    metrics: &Metrics,
+) -> Option<Arc<IndexBlobCache>> {
+    let max_bytes = config.index_blob_cache_bytes?;
+    let reachable_indexes = index_wal.clone();
+    let frame_indexes = index_wal.clone();
+    Some(Arc::new(IndexBlobCache::new(
+        max_bytes,
+        config.index_blob_cache_min_bytes,
+        Box::new(move |position| reachable_indexes.is_reachable(position)),
+        Box::new(move |position| {
+            let (_, payload) = frame_indexes.read(position)?;
+            let Some(payload) = payload else {
+                return Ok(None);
+            };
+            let tag_start = WalEntry::INDEX_PREFIX_SIZE;
+            let tag_end = tag_start + BLOB_TAG_LEN;
+            if payload.len() < tag_end {
+                return Err(WalError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "index blob is shorter than its format tag",
+                )));
+            }
+            validate_blob_tag(
+                &payload[tag_start..tag_end],
+                <VersionPosition as IndexPosition>::LENGTH,
+            )
+            .map_err(|error| {
+                WalError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    error.to_string(),
+                ))
+            })?;
+            // The cache strips the 2-byte WAL entry prefix from this slice, so
+            // returning bytes from `BLOB_TAG_LEN` leaves the last 2 tag bytes
+            // as that prefix and lands on the body.
+            Ok(Some(payload.slice(BLOB_TAG_LEN..)))
+        }),
+        metrics,
+    )))
+}
+
+/// Native `commit_pool_size`: the pool that stages one batch's shard groups, or
+/// `None` to stage them on the publishing thread.
+fn commit_pool(threads: usize) -> Result<Option<rayon::ThreadPool>, LocalDbError> {
+    if threads == 0 {
+        return Ok(None);
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|idx| format!("commit-pool-{idx}"))
+        .build()
+        .map(Some)
+        .map_err(|error| LocalDbError::new(format!("build hybrid commit pool: {error}")))
 }
 
 impl HybridTable {
@@ -125,46 +186,7 @@ impl HybridTable {
             metrics.clone(),
             SharedLastProcessed::default(),
         ));
-        // Built exactly as native `Db::open` builds it: one cache over the
-        // index WAL, reachability and whole-frame reads from the same `Wal`.
-        let index_blob_cache = config.index_blob_cache_bytes.map(|max_bytes| {
-            let reachable_indexes = index_wal.clone();
-            let frame_indexes = index_wal.clone();
-            Arc::new(IndexBlobCache::new(
-                max_bytes,
-                config.index_blob_cache_min_bytes,
-                Box::new(move |position| reachable_indexes.is_reachable(position)),
-                Box::new(move |position| {
-                    let (_, payload) = frame_indexes.read(position)?;
-                    let Some(payload) = payload else {
-                        return Ok(None);
-                    };
-                    let tag_start = crate::db::WalEntry::INDEX_PREFIX_SIZE;
-                    let tag_end = tag_start + BLOB_TAG_LEN;
-                    if payload.len() < tag_end {
-                        return Err(crate::wal::WalError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "index blob is shorter than its format tag",
-                        )));
-                    }
-                    validate_blob_tag(
-                        &payload[tag_start..tag_end],
-                        <VersionPosition as crate::wal::position::IndexPosition>::LENGTH,
-                    )
-                    .map_err(|error| {
-                        crate::wal::WalError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            error.to_string(),
-                        ))
-                    })?;
-                    // The cache strips the 2-byte WAL entry prefix from this
-                    // slice, so returning bytes from `BLOB_TAG_LEN` leaves the
-                    // last 2 tag bytes as that prefix and lands on the body.
-                    Ok(Some(payload.slice(BLOB_TAG_LEN..)))
-                }),
-                &metrics,
-            ))
-        });
+        let index_blob_cache = index_blob_cache(config, &index_wal, &metrics);
         let loader = Arc::new(HybridLoader::new(
             index_wal,
             index_writer,
@@ -185,19 +207,10 @@ impl HybridTable {
         let pending_queues = (0..num_promotion_shards)
             .map(|_| DirtyQueue::new(pending_flag_count))
             .collect::<Box<[_]>>();
-        let commit_pool = if config.commit_pool_size > 0 {
-            Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(config.commit_pool_size)
-                    .thread_name(|idx| format!("commit-pool-{}", idx))
-                    .build()
-                    .map_err(|error| {
-                        LocalDbError::new(format!("build hybrid commit pool: {error}"))
-                    })?,
-            )
-        } else {
-            None
-        };
+        let commit_pool = commit_pool(config.commit_pool_size)?;
+        // Unbounded as native: a cell has at most one flush in flight, and a
+        // sender holds the row lock the flusher needs to complete it, so a
+        // bounded queue could deadlock.
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..config.num_flusher_threads)
             .map(|_| mpsc::channel())
             .unzip();
