@@ -333,14 +333,6 @@ impl Db {
                 "write_concurrent_queue_bytes_peak",
                 pipeline.concurrent_queue_bytes_peak as u64,
             );
-            let cache = snapshot.read_cache;
-            set("cache_inserts", cache.inserts);
-            set("cache_bypass_admission", cache.bypass_admission);
-            set("cache_rejected_oversize", cache.rejected_oversize);
-            set("cache_bypass_disabled", cache.bypass_disabled);
-            set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
-            set("cache_admitted_bytes", cache.admitted_bytes);
-            set("cache_entries", cache.entries as u64);
         }
         Some(())
     }

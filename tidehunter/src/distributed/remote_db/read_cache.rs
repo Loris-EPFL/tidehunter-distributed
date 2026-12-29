@@ -381,7 +381,8 @@ impl ReadCache {
                     // table would admit it now; insertion decides again.
                     let refused = shard.lock().admit(&entry).is_none();
                     if refused {
-                        bump(&shard.counters.bypass_admission);
+                        #[cfg(test)]
+                        bump(&shard.counters.decisions.bypass_admission);
                         return false;
                     }
                     entry.value = detach(&entry.value);
@@ -389,10 +390,12 @@ impl ReadCache {
                 }
                 shard.lock().insert(entry)
             }
-            rejected => {
-                shard.counters.record_rejection(&rejected);
+            InsertPreparation::Oversize => {
+                #[cfg(test)]
+                bump(&shard.counters.decisions.rejected_oversize);
                 false
             }
+            InsertPreparation::Disabled => false,
         }
     }
 
@@ -445,16 +448,9 @@ impl ReadCache {
     /// Sum of every shard's counters. Lock-free; a concurrent update may be
     /// counted by some shards and not yet by others.
     pub(super) fn stats(&self) -> ReadCacheStats {
-        let mut total = ReadCacheStats {
-            budget_bytes: self.budget_bytes,
-            ..ReadCacheStats::default()
-        };
+        let mut total = ReadCacheStats::default();
         for shard in self.shards.iter() {
-            total.accumulate(
-                &shard
-                    .counters
-                    .snapshot(self.shard_budget_bytes, self.shard_metadata_bytes),
-            );
+            total.accumulate(&shard.counters.snapshot(self.shard_metadata_bytes));
         }
         total
     }
@@ -503,12 +499,14 @@ mod hooks;
 mod stats;
 mod table;
 pub use stats::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
-use stats::{ShardCounters, bump};
+use stats::{KeyspaceCounters, ShardCounters, bump};
 use table::{AccessHistory, CacheKey, CacheTable, Entry, InsertPreparation, detach};
 
 #[cfg(test)]
 #[path = "read_cache/test_access.rs"]
 mod test_access;
+#[cfg(test)]
+pub(super) use test_access::CacheProbe;
 #[cfg(test)]
 #[path = "read_cache/tests.rs"]
 mod tests;

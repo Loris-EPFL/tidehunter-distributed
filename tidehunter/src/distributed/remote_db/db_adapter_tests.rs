@@ -60,7 +60,8 @@ fn db_adapter_pages_reverse_bounds_snapshot_and_reopen() {
         "the iterator resolves a bounded page per owner request, not one live \
          value per row: rpcs={scan_rpcs} rows=259"
     );
-    assert_eq!(db.remote_counters().unwrap().0.inserts, 0);
+    let remote = db.remote_for_test();
+    assert_eq!(remote.write_core().read_cache.probe().inserts, 0);
     let before_short_scan = db.remote_counters().unwrap().2;
     let mut short = db.iterator(ks);
     assert!(short.next().unwrap().is_ok());
@@ -77,7 +78,6 @@ fn db_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     });
     assert!(timing.contains_key("write_authority_batches"));
     assert!(timing.contains_key("coordinator_io_durable_cut_bytes"));
-    assert!(timing.contains_key("cache_inserts"));
     assert!(timing.contains_key("value_cache_hits"));
     for name in [
         "iterator_next_calls",

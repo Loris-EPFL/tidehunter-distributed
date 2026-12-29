@@ -50,17 +50,17 @@ fn insertion_bypasses_after_bounded_clock_work() {
         assert!(cache.get(&reference).is_none()); // Demand fill, not one-pass writes.
         assert!(cache.insert_verified(reference, &mutation));
         cache.get(&reference).unwrap();
-        if cache.stats().entries >= 128 {
+        if cache.probe().entries >= 128 {
             break;
         }
     }
-    assert!(cache.stats().entries >= 128);
-    let before = cache.stats();
+    assert!(cache.probe().entries >= 128);
+    let before = cache.probe();
     let payload = budget - before.metadata_bytes - ENTRY_BYTES - 8 - 2 * BYTE_OWNER_BYTES;
     let (reference, mutation) = record(10000, &vec![7; payload]);
     assert!(cache.get(&reference).is_none());
     assert!(!cache.insert_verified(reference, &mutation));
-    let after = cache.stats();
+    let after = cache.probe();
     assert_eq!(
         after.bypass_eviction_limit,
         before.bypass_eviction_limit + 1
@@ -108,11 +108,11 @@ fn disabled_and_too_small_budgets_allocate_nothing() {
         assert!(cache.slots.is_empty());
         assert!(!cache.insert_verified(reference, &mutation));
         assert!(cache.get(&reference).is_none());
-        assert_eq!(cache.stats().retained_bytes, 0);
-        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.probe().retained_bytes, 0);
+        assert_eq!(cache.probe().misses, 1);
         let protected_cache = CacheTable::new_with_policy(budget, protected_policy(0));
         assert!(protected_cache.slots.is_empty());
-        assert_eq!(protected_cache.stats().retained_bytes, 0);
+        assert_eq!(protected_cache.probe().retained_bytes, 0);
     }
 }
 
@@ -174,8 +174,8 @@ fn lookup_checks_full_identity_after_fingerprint_collision() {
         cache.get(&reference),
         Some(Bytes::copy_from_slice(b"value"))
     );
-    assert_eq!(cache.stats().hits, 1);
-    assert_eq!(cache.stats().misses, 1);
+    assert_eq!(cache.probe().hits, 1);
+    assert_eq!(cache.probe().misses, 1);
 }
 
 #[test]
@@ -183,10 +183,10 @@ fn duplicate_fill_does_not_reallocate_or_change_accounting() {
     let mut cache = CacheTable::new(16 * 1024);
     let (reference, mutation) = record(1, b"value");
     assert!(cache.insert_verified(reference, &mutation));
-    let before = cache.stats();
+    let before = cache.probe();
     let stored = cache.get(&reference).unwrap();
     assert!(cache.insert_verified(reference, &mutation));
-    let after = cache.stats();
+    let after = cache.probe();
     assert_eq!(before.retained_bytes, after.retained_bytes);
     assert_eq!(after.inserts, 1);
     assert_eq!(after.entries, 1);
@@ -204,7 +204,7 @@ fn every_fill_is_detached_from_large_allocations() {
     assert_ne!(value.as_ptr(), large.as_ptr());
     assert_eq!(value.downcast_ref::<Box<[u8]>>().unwrap().len(), 16);
     assert_eq!(
-        cache.stats().retained_bytes - cache.stats().metadata_bytes,
+        cache.probe().retained_bytes - cache.probe().metadata_bytes,
         16 + BYTE_OWNER_BYTES + ENTRY_BYTES
     );
 }
@@ -224,12 +224,12 @@ fn policy_oversized_demand_preserves_resident_entries() {
         budget - table.metadata_bytes - table.protected_reserve_bytes
     };
     let (reference, mutation) = record_for_keyspace(100, &vec![5; regular_limit + 1], 1);
-    let evictions = cache.stats().evictions;
+    let evictions = cache.probe().evictions;
     for _ in 0..2 {
         let prepared = cache.prepare(reference.identity, reference.keyspace, &mutation);
         assert!(!cache.insert_prepared(prepared));
     }
-    assert_eq!(cache.stats().evictions, evictions);
+    assert_eq!(cache.probe().evictions, evictions);
     for (reference, mutation) in resident {
         assert_eq!(
             cache.get(reference.identity, reference.keyspace),
@@ -246,8 +246,8 @@ fn oversized_fills_leave_existing_data_untouched() {
     let (large_ref, large) = record(2, &[7; 16 * 1024]);
     assert!(!cache.insert_verified(large_ref, &large));
     assert_eq!(cache.get(&reference), Some(mutation));
-    assert_eq!(cache.stats().entries, 1);
-    assert_eq!(cache.stats().rejected_oversize, 1);
+    assert_eq!(cache.probe().entries, 1);
+    assert_eq!(cache.probe().rejected_oversize, 1);
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn sustained_pressure_bounds_payload_plus_all_reserved_metadata() {
         let bytes = vec![i as u8; 256 + (i as usize % 16) * 64];
         let (reference, mutation) = record(i, &bytes);
         assert!(cache.get(&reference).is_none());
-        let before = cache.stats();
+        let before = cache.probe();
         if cache.insert_verified(reference, &mutation) {
             assert_eq!(cache.get(&reference), Some(mutation));
             if held.len() < 4 {
@@ -266,7 +266,7 @@ fn sustained_pressure_bounds_payload_plus_all_reserved_metadata() {
             }
         } else {
             // More slots can require more than the bounded 64 CLOCK steps.
-            let after = cache.stats();
+            let after = cache.probe();
             assert_eq!(after.inserts, before.inserts);
             assert_eq!(
                 after.bypass_admission + after.bypass_eviction_limit,
@@ -274,7 +274,7 @@ fn sustained_pressure_bounds_payload_plus_all_reserved_metadata() {
             );
             assert!(cache.get(&reference).is_none());
         }
-        let stats = cache.stats();
+        let stats = cache.probe();
         assert!(stats.retained_bytes <= stats.budget_bytes);
         assert_eq!(stats.metadata_bytes, cache.slots.len() * FIXED_SLOT_BYTES);
         assert_eq!(stats.entries, cache.slots.iter().flatten().count());
@@ -289,7 +289,7 @@ fn sustained_pressure_bounds_payload_plus_all_reserved_metadata() {
                     .sum::<usize>()
         );
     }
-    assert!(cache.stats().evictions > 0);
+    assert!(cache.probe().evictions > 0);
     assert_eq!(held.len(), 4); // Application-owned clones survive safe eviction.
 }
 
@@ -327,8 +327,8 @@ fn local_clock_protects_reused_entries_before_single_use_collisions() {
     assert!(cache.insert_verified(records[WAYS].0, &records[WAYS].1));
     assert!(cache.get(&records[0].0).is_some());
     assert!(cache.get(&records[1].0).is_none());
-    assert_eq!(cache.stats().entries, WAYS);
-    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(cache.probe().entries, WAYS);
+    assert_eq!(cache.probe().evictions, 1);
 }
 
 #[test]
@@ -352,7 +352,7 @@ fn write_churn_reuses_probation_without_displacing_read_hot_values() {
     }
     for (reference, mutation) in &records[WAYS..] {
         assert!(cache.insert_verified(*reference, mutation));
-        assert!(cache.stats().retained_bytes <= cache.stats().budget_bytes);
+        assert!(cache.probe().retained_bytes <= cache.probe().budget_bytes);
     }
     for (reference, mutation) in &records[..WAYS - 1] {
         assert_eq!(cache.get(reference), Some(mutation.clone()));
@@ -379,10 +379,10 @@ fn repeated_miss_earns_admission_but_one_touch_cannot_replace_a_hot_set() {
         assert!(cache.get(&reference).is_some());
     }
     let (reference, mutation) = record(100, b"new-value");
-    let before = cache.stats();
+    let before = cache.probe();
     assert!(!cache.insert_verified(reference, &mutation));
-    assert_eq!(cache.stats().bypass_admission, before.bypass_admission + 1);
-    assert_eq!(cache.stats().evictions, before.evictions);
+    assert_eq!(cache.probe().bypass_admission, before.bypass_admission + 1);
+    assert_eq!(cache.probe().evictions, before.evictions);
     assert!(cache.get(&reference).is_none());
     assert!(cache.insert_verified(reference, &mutation));
     assert_eq!(cache.get(&reference), Some(mutation));
@@ -423,11 +423,11 @@ fn admission_preflight_skips_detachment_without_double_counting_cold_writes() {
         cache.get(reference.identity, reference.keyspace),
         Some(mutation)
     );
-    assert_eq!(cache.stats().bypass_admission, 1);
+    assert_eq!(cache.probe().bypass_admission, 1);
 }
 
 #[test]
-fn per_keyspace_counters_follow_lookup_and_evicted_entry_ownership() {
+fn per_keyspace_counters_follow_lookups_and_the_cold_entry_is_evicted() {
     let mut cache = CacheTable::new(8 * 1024);
     let (target, target_mutation) = record_for_keyspace(0, b"target", 0);
     let target_set = cache.set_start_for_key(&target);
@@ -465,24 +465,17 @@ fn per_keyspace_counters_follow_lookup_and_evicted_entry_ownership() {
     assert!(cache.get(&overflow_ref).is_none());
     assert!(cache.insert_verified(overflow_ref, &overflow_mutation));
 
+    let resident = |keyspace| {
+        let entries = cache.slots.iter().flatten();
+        entries
+            .filter(|entry| entry.key.keyspace == keyspace)
+            .count()
+    };
+    assert_eq!((resident(0), resident(1)), (0, WAYS));
     let stats = cache.per_keyspace_stats();
-    assert_eq!(
-        stats[0],
-        PerKeyspaceReadCacheStats {
-            misses: 1,
-            inserts: 1,
-            evictions: 1,
-            ..PerKeyspaceReadCacheStats::default()
-        }
-    );
+    assert_eq!(stats[0], PerKeyspaceReadCacheStats { hits: 0, misses: 1 });
     assert_eq!(stats[1].hits, 1);
     assert_eq!(stats[1].misses, (WAYS + 1) as u64);
-    assert_eq!(stats[1].inserts, WAYS as u64);
-    assert_eq!(stats[1].evictions, 0);
-    assert_eq!(
-        cache.stats().per_keyspace_counters_bytes,
-        256 * size_of::<PerKeyspaceReadCacheStats>()
-    );
 }
 #[test]
 fn cached_fill_does_not_retain_a_custom_large_byte_owner() {
@@ -537,8 +530,8 @@ fn hits_clone_only_the_value_and_a_different_identity_misses() {
     );
     let (other_reference, _) = record(2, b"value");
     assert!(cache.get(&other_reference).is_none());
-    assert_eq!(cache.stats().hits, 1);
-    assert_eq!(cache.stats().misses, 2);
+    assert_eq!(cache.probe().hits, 1);
+    assert_eq!(cache.probe().misses, 2);
 }
 
 #[test]
@@ -547,7 +540,7 @@ fn regular_demand_can_fill_before_protected_writes() {
     let (reference, mutation) = record_for_keyspace(1, b"contents", 1);
     assert!(cache.insert_verified(reference, &mutation));
     assert_eq!(cache.get(&reference), Some(mutation));
-    assert!(cache.stats().retained_bytes <= cache.stats().budget_bytes);
+    assert!(cache.probe().retained_bytes <= cache.probe().budget_bytes);
 }
 
 #[test]
@@ -579,9 +572,9 @@ fn protected_summary_entries_survive_streaming_warm_and_demand_churn() {
             cache.insert_verified(reference, &mutation);
         }
         assert_eq!(cache.get(&hot_reference), Some(hot_mutation.clone()));
-        assert!(cache.stats().retained_bytes <= cache.stats().budget_bytes);
+        assert!(cache.probe().retained_bytes <= cache.probe().budget_bytes);
     }
-    let payload_budget = cache.stats().budget_bytes - cache.stats().metadata_bytes;
+    let payload_budget = cache.probe().budget_bytes - cache.probe().metadata_bytes;
     assert!(cache.regular_retained_bytes <= payload_budget - cache.protected_reserve_bytes);
     assert!(cache.protected_retained_bytes > 0);
 }
@@ -743,7 +736,7 @@ fn regular_demand_reclaims_only_protected_capacity_above_the_floor() {
     }
     assert!(reclaimed_borrowed_bytes);
     assert!(cache.protected_retained_bytes >= cache.protected_reserve_bytes);
-    assert!(cache.stats().retained_bytes <= cache.stats().budget_bytes);
+    assert!(cache.probe().retained_bytes <= cache.probe().budget_bytes);
 }
 
 /// Runs `work` on another thread and fails the test, instead of hanging,
@@ -801,12 +794,8 @@ fn disabled_cache_takes_no_lock_and_records_no_counter() {
             "the disabled cache locked a shard"
         );
     }
-    let stats = cache.stats();
+    let stats = cache.probe();
     assert_eq!(stats.misses, 0, "a disabled cache records no miss");
-    assert_eq!(
-        stats.bypass_disabled, 0,
-        "a disabled cache records no bypass"
-    );
     assert_eq!(stats.retained_bytes, 0);
     assert_eq!(
         cache.per_keyspace_stats()[0].misses,
@@ -861,25 +850,16 @@ fn shards_are_independent_and_statistics_sum_across_them() {
     let entries: Vec<usize> = cache
         .shards
         .iter()
-        .map(|shard| {
-            shard
-                .counters
-                .entries
-                .load(std::sync::atomic::Ordering::Relaxed)
-        })
+        .map(|shard| shard.table.lock().slots.iter().flatten().count())
         .collect();
     assert_eq!(entries.len(), 4);
     assert_eq!(entries[0], 10);
     assert_eq!(entries.iter().sum::<usize>(), 40);
-    let stats = cache.stats();
+    let stats = cache.probe();
     assert_eq!(stats.entries, 40);
     assert_eq!(stats.inserts, 40);
     assert_eq!(stats.hits, 30);
     assert_eq!(stats.misses, 40);
-    assert_eq!(
-        stats.per_keyspace_counters_bytes,
-        4 * 256 * size_of::<PerKeyspaceReadCacheStats>()
-    );
     assert!(stats.retained_bytes <= stats.budget_bytes);
     for (reference, mutation) in expected {
         assert_eq!(
@@ -896,9 +876,9 @@ fn clear_resets_entries_and_counters_but_keeps_the_policy() {
         let (reference, mutation) = record(version, b"value");
         assert!(cache.insert_verified(reference, &mutation));
     }
-    assert!(cache.stats().entries > 0);
+    assert!(cache.probe().entries > 0);
     cache.clear();
-    let stats = cache.stats();
+    let stats = cache.probe();
     assert_eq!((stats.entries, stats.inserts, stats.hits), (0, 0, 0));
     assert_eq!(stats.retained_bytes, stats.metadata_bytes);
     let (key, _) = record(1, b"value");
@@ -952,10 +932,10 @@ fn block_backed_fills_never_pin_their_block_and_budget_bounds_retained_memory() 
         drop(block);
         // No cached entry keeps the block alive.
         assert_eq!(LIVE_BLOCKS.load(Ordering::SeqCst), 0);
-        let stats = cache.stats();
+        let stats = cache.probe();
         assert!(stats.retained_bytes <= stats.budget_bytes);
     }
-    let stats = cache.stats();
+    let stats = cache.probe();
     assert!(stats.entries > 0);
     // Retained payload is exactly the charged exact-size copies, far below
     // `entries * BLOCK`.

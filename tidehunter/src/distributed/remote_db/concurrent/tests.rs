@@ -235,7 +235,7 @@ fn unknown_append_fences_cached_absent_reads_until_reopen() {
     original.get(KeySpace(0), &0u32.to_be_bytes()).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     assert!(get(&db, 0).is_some());
-    let cache_inserts_before_unknown = db.read_cache_stats().inserts;
+    let cache_inserts_before_unknown = db.write_core().read_cache.probe().inserts;
     // The owner-1 frame reaches its WAL file but its completion reports EIO:
     // the outcome is unknown to the authority, as for a lost reply.
     db.database.core.clients[1]
@@ -243,7 +243,10 @@ fn unknown_append_fences_cached_absent_reads_until_reopen() {
         .lock()
         .leased_test_fail_write(-libc::EIO);
     let error = on_owner(1, || db.write_batch(vec![put(1, 8), put(2, 8)])).unwrap_err();
-    assert_eq!(db.read_cache_stats().inserts, cache_inserts_before_unknown);
+    assert_eq!(
+        db.write_core().read_cache.probe().inserts,
+        cache_inserts_before_unknown
+    );
     let uncertain = error
         .uncertain_version
         .expect("admitted unknown append keeps its version");
@@ -572,7 +575,7 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
         before_reads,
         "every acknowledged cut stays cache-resident"
     );
-    let cache = db.read_cache_stats();
+    let cache = db.write_core().read_cache.probe();
     // One prime per acknowledged put; the reads above inserted nothing because
     // every read was a hit.
     assert!(cache.inserts >= 2);
