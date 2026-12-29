@@ -94,9 +94,6 @@ pub(in crate::distributed::remote_db) struct Admission {
     pub(super) bounds: WriteBounds,
     pub(super) partition_batches: usize,
     pub(super) reference_bytes: usize,
-    /// How long a write may park waiting for admission credit. The configured
-    /// admission budget; absent config means the outcome timeout.
-    pub(super) timeout: Duration,
     pub(super) first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
 }
 /// What a caller still holds of its grant: the parts not yet handed to a slot.
@@ -228,7 +225,6 @@ impl Admission {
             bounds,
             partition_batches: database.config.storage.max_batches_per_partition.min(1024),
             reference_bytes: database.config.storage.max_reference_metadata_bytes,
-            timeout: database.config.effective_admission_timeout(),
             first_failure: Arc::clone(&database.first_failure),
         })
     }
@@ -423,6 +419,7 @@ impl Admission {
         &self,
         grant: WriteGrant,
         block: bool,
+        deadline: Instant,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<WriteCredit<'_>, LocalDbError> {
         // A grant above the byte budget runs alone; this bound only keeps the
@@ -464,7 +461,6 @@ impl Admission {
         if self.ledger.open() && self.take(&grant) {
             return Ok(credit());
         }
-        let deadline = Instant::now() + self.timeout;
         let mut queues = self.queue.lock();
         // A take that did not fit may have failed a waiter's retry or been
         // seen by a drain watcher: serve them, closed or not.

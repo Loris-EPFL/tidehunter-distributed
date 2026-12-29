@@ -72,6 +72,7 @@ fn the_ledger_is_exact_at_the_largest_bound() {
                 owner: None,
             },
             false,
+            std::time::Instant::now(),
             || Ok(()),
         )
         .err()

@@ -941,7 +941,6 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
         },
         partition_batches: 1024,
         reference_bytes: 1024 * 1024,
-        timeout: Duration::from_secs(30),
         first_failure: Arc::new(std::sync::OnceLock::new()),
     })
 }
@@ -997,7 +996,9 @@ fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
 }
 
 fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit<'_>> {
-    admission.reserve_grant(grant, false, || Ok(())).ok()
+    admission
+        .reserve_grant(grant, false, Instant::now(), || Ok(()))
+        .ok()
 }
 
 fn queue<'a>(admission: &'a Admission, grant: WriteGrant) -> WaitingReservation<'a> {
@@ -1211,6 +1212,21 @@ fn fifo_admission_cancelled_grant_hands_exact_credit_to_successor() {
     assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
     assert_eq!(admission.ledger.held().1, 3);
     drop(second);
+    assert_eq!(held(&admission), (0, 0, 0));
+}
+
+/// The admission wait ends at its caller's deadline: a write that goes round
+/// again gets no new budget.
+#[test]
+fn fifo_admission_wait_ends_at_the_callers_deadline() {
+    let admission = fifo_admission(1, 8);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let error = admission
+        .reserve_grant(one_request(1), true, Instant::now(), || Ok(()))
+        .err()
+        .expect("no credit is free");
+    assert!(error.message().contains("deadline expired"), "{error}");
+    drop(credit);
     assert_eq!(held(&admission), (0, 0, 0));
 }
 

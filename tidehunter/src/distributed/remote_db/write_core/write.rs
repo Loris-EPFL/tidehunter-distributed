@@ -430,7 +430,7 @@ impl WriteCore {
             }
             let credit = self
                 .admission
-                .reserve_grant(grant, block, || self.ensure_writable())?;
+                .reserve_grant(grant, block, deadline, || self.ensure_writable())?;
             let mut queued = QueuedWindow {
                 core: self,
                 owned: None,
