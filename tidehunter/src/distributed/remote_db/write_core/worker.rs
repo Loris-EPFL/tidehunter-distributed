@@ -139,12 +139,8 @@ impl ClientWorker {
                     queue_capacity,
                     worker_wake_fd: std::os::fd::AsRawFd::as_raw_fd(&*thread_wake),
                 };
-                let mut owner = OwnerLoop::new(
-                    shared,
-                    allocations,
-                    leased_write_window,
-                    submit_hook,
-                );
+                let mut owner =
+                    OwnerLoop::new(shared, allocations, leased_write_window, submit_hook);
                 owner.run();
                 owner.finish();
             })?;
