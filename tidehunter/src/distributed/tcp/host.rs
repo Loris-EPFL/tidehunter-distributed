@@ -37,7 +37,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -619,12 +619,6 @@ fn trust_principal(tls: &TlsFiles, trusted: Option<[u8; 32]>) -> Result<[u8; 32]
             )
         });
     }
-    let file = File::open(&tls.ca)?;
-    let mut anchor = Vec::new();
-    file.take(1024 * 1024 + 1).read_to_end(&mut anchor)?;
-    if anchor.len() > 1024 * 1024 {
-        return Err(TcpError::new("TLS material exceeds size bound"));
-    }
-    identity::principal_from_anchors(&[anchor])
+    identity::principal_from_anchors(&[TlsFiles::bounded(&tls.ca)?])
         .map_err(|reason| TcpError::with_kind(io::ErrorKind::InvalidInput, reason))
 }

@@ -230,6 +230,20 @@ impl TlsFiles {
         }
         Ok(trusted)
     }
+    /// One DER credential file, refused above 1 MiB.
+    pub(super) fn bounded(path: &std::path::Path) -> Result<Vec<u8>, TcpError> {
+        let file = fs::File::open(path)?;
+        if file.metadata()?.len() > 1024 * 1024 {
+            return Err(TcpError::new("TLS material exceeds size bound"));
+        }
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(TcpError::new("TLS material exceeds size bound"));
+        }
+        Ok(bytes)
+    }
+
     pub(super) fn material(
         &self,
     ) -> Result<
@@ -240,21 +254,9 @@ impl TlsFiles {
         ),
         TcpError,
     > {
-        fn bounded(path: &std::path::Path) -> Result<Vec<u8>, TcpError> {
-            let file = fs::File::open(path)?;
-            if file.metadata()?.len() > 1024 * 1024 {
-                return Err(TcpError::new("TLS material exceeds size bound"));
-            }
-            let mut bytes = Vec::new();
-            file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > 1024 * 1024 {
-                return Err(TcpError::new("TLS material exceeds size bound"));
-            }
-            Ok(bytes)
-        }
-        let ca = bounded(&self.ca)?;
-        let cert = bounded(&self.cert)?;
-        let key = bounded(&self.key)?;
+        let ca = Self::bounded(&self.ca)?;
+        let cert = Self::bounded(&self.cert)?;
+        let key = Self::bounded(&self.key)?;
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from(ca))
