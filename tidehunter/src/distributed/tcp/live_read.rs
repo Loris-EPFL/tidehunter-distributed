@@ -10,16 +10,17 @@
 use super::live_control::local_fixture;
 use super::{Client, TcpError, controller_teardown_deadline, namespace_open_error};
 use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
-use crate::distributed::nvmeof::live_io::{NamespaceSlot, ReadIoDelta};
+use crate::distributed::nvmeof::live_io::ReadIoDelta;
 use crate::distributed::nvmeof::live_metrics::{
     LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
 };
 use crate::distributed::nvmeof::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LivePoolAcquisition};
-use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
-use crate::distributed::tcp::live_wire::{LiveArchiveEntry, LiveArchiveShard};
+use crate::distributed::nvmeof::live_storage::{
+    FILES_PER_SUBSYSTEM, WalExportName, wal_export_name,
+};
 use crate::distributed::types::PhysicalValueAddress;
-use connect::{ConnectError, connect_budget, failed, failed_io, pool_deadline};
+use connect::{ConnectError, connect_budget, connect_failure, failed, failed_io, namespace_error};
 use hooks::{CacheHooks, GrantHooks};
 use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{AsRawFd, RawFd};
@@ -99,7 +100,7 @@ pub(crate) struct LiveReadCache {
     files: HashMap<(u64, usize), Arc<FileSlot>>,
     pending_retire: Vec<Arc<FileSlot>>,
     /// Grant id and slot of the last file detached for room: the next search
-    /// starts after it.
+    /// starts after it. The same pair keys `files`.
     release_hand: Option<(u64, usize)>,
     hooks: CacheHooks,
     grant_capacity: usize,
@@ -258,15 +259,9 @@ impl LiveReadCache {
 
     /// Whether the slot of a grant has a namespace attached.
     fn slot_attached(&self, grant_index: usize, slot_index: usize) -> bool {
-        let Some(grant) = self.grants.get(grant_index) else {
-            return false;
-        };
-        grant
-            .scope
-            .slots
-            .get(slot_index)
-            .is_some_and(Option::is_some)
-            || self.files.contains_key(&(grant.id, slot_index))
+        self.grants
+            .get(grant_index)
+            .is_some_and(|grant| self.files.contains_key(&(grant.id, slot_index)))
     }
 
     fn has_grant_slot(&self, grant_index: usize, generation: u64, file: u64) -> bool {
@@ -288,41 +283,26 @@ impl LiveReadCache {
         (!file.is_retiring()).then_some(file)
     }
 
-    /// The direct file slot for a grant and slot index.
-    fn direct_file_at(&self, grant_index: usize, slot_index: usize) -> Option<Arc<FileSlot>> {
-        let grant = self.grants.get(grant_index)?;
-        self.files.get(&(grant.id, slot_index)).cloned()
-    }
-
-    /// The current immutable snapshot of attached direct file slots. The
-    /// control actor calls this after every grant or slot mutation.
+    /// The attached file slots a read may use, keyed by
+    /// `(generation, partition, file)`. The control actor publishes them after
+    /// every grant or slot mutation.
     pub(crate) fn direct_snapshot(
         &self,
         authority: u64,
         session: u64,
-    ) -> Vec<((u64, u32, u64), Arc<FileSlot>)> {
-        let mut snapshot = Vec::new();
-        for (index, grant) in self.grants.iter().enumerate() {
-            if !self.grant_usable(grant, authority, session) {
-                continue;
-            }
-            for slot_index in 0..grant.scope.slots.len() {
-                if !self.slot_attached(index, slot_index) {
-                    continue;
-                }
-                let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
-                    continue;
-                };
-                let Some(file_slot) = self.direct_file_at(index, slot_index) else {
-                    continue;
-                };
-                if file_slot.is_retiring() {
-                    continue;
-                }
-                snapshot.push(((generation, grant.scope.partition, file), file_slot));
-            }
-        }
-        snapshot
+    ) -> impl Iterator<Item = ((u64, u32, u64), Arc<FileSlot>)> + '_ {
+        self.files
+            .iter()
+            .filter(move |((grant_id, _), slot)| {
+                !slot.is_retiring()
+                    && self.grants.iter().any(|grant| {
+                        grant.id == *grant_id && self.grant_usable(grant, authority, session)
+                    })
+            })
+            .map(|(_, slot)| {
+                let (_, partition, generation, file) = slot.pin_key();
+                ((generation, partition, file), Arc::clone(slot))
+            })
     }
 
     fn find_grant_key(&self, generation: u64, partition: u32, subsystem: u64) -> Option<usize> {

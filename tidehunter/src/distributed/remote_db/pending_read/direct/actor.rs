@@ -279,11 +279,11 @@ pub(super) fn prefetch_owner(
     }
     let connect_timeout = Duration::from_millis(cache.connect_timeout_ms());
     if exports.is_ok() {
-        cache.prefetch_current_grants(&mut client_guard, epoch, connect_timeout);
+        cache.prefetch_current_grants(&client_guard, epoch, connect_timeout);
     }
     if client_guard.has_archive_plan() {
         cache
-            .prefetch_archive_grants(&mut client_guard, epoch, connect_timeout)
+            .prefetch_archive_grants(&client_guard, epoch, connect_timeout)
             .map_err(transport_error)?;
     }
     if exports.is_ok() {

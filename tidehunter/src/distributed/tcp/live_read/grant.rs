@@ -12,9 +12,6 @@ pub(super) struct Grant {
     /// session's pins when that session closes, so a grant of an older session
     /// is never reused.
     pub(super) session: u64,
-    /// Reads admitted through this grant and not yet harvested; retirement
-    /// keeps a grant with any.
-    pub(super) active: usize,
     /// Cache clock value at the last use; the smallest is evicted first.
     pub(super) last_used: u64,
     /// Its namespace failed: never submit again, retire when drained.
@@ -77,12 +74,27 @@ pub(super) struct GrantScope {
     pub(super) subsystem: u64,
     pub(super) files_per_subsystem: u64,
     pub(super) file_bytes: u64,
-    pub(super) slots: Vec<Option<NamespaceSlot>>,
     /// Archive shard slot map: `(generation, file_index) -> slot index`.
     pub(super) archive_slots: Option<BTreeMap<(u64, u64), u64>>,
 }
 
 impl GrantScope {
+    pub(super) fn new(
+        generation: u64,
+        partition: u32,
+        subsystem: u64,
+        file_bytes: u64,
+        archive_slots: Option<BTreeMap<(u64, u64), u64>>,
+    ) -> Self {
+        Self {
+            generation,
+            partition,
+            subsystem,
+            files_per_subsystem: FILES_PER_SUBSYSTEM,
+            file_bytes,
+            archive_slots,
+        }
+    }
     pub(super) fn slot_index(&self, generation: u64, file: u64) -> Option<usize> {
         let slot = match &self.archive_slots {
             Some(map) => *map.get(&(generation, file))?,
@@ -92,8 +104,7 @@ impl GrantScope {
         usize::try_from(slot).ok()
     }
 
-    /// The `(generation, file_index)` identity of a slot, for owner pin
-    /// detach and idle-slot release.
+    /// The `(generation, file_index)` identity of a slot.
     pub(super) fn slot_identity(&self, slot: usize) -> Option<(u64, u64)> {
         match &self.archive_slots {
             Some(map) => map.iter().find_map(|(&(generation, file), &index)| {
@@ -125,12 +136,6 @@ impl GrantScope {
     }
 }
 
-impl Grant {
-    pub(super) fn outstanding(&self) -> usize {
-        self.active
-    }
-}
-
 /// One owner pin whose release exchange has not completed. `session` names the
 /// control session that owns the pin: the owner drops a closed session's pins
 /// with the session, so a queued release is discarded without an exchange once
@@ -142,47 +147,26 @@ pub(super) struct UnreleasedPin {
     pub(super) token: [u8; 16],
 }
 
-/// Whether a referenced pin is held for the file a read needs.
-#[derive(Debug)]
-pub(super) enum PinReady {
-    /// The shared pin exists and this lease owns one reference for the slot
-    /// the caller is about to attach.
-    Ready {
-        location: PinLocation,
-        lease: PinLease,
-    },
-    /// The owner pin set is full; the requester waits on the release wake and
-    /// retries until its request deadline.
-    Wait,
-}
+/// The shared pin of a file and one reference to it.
+pub(super) type Pinned = (Arc<PinLocation>, PinLease);
 
-pub(super) struct InFlightRequest {
-    pub(super) positions: Vec<PhysicalValueAddress>,
-    pub(super) deadline: Instant,
-    pub(super) waiting_pool: bool,
-    pub(super) waiting_pins: bool,
-    pub(super) connect_since: Option<Instant>,
-}
-
+/// What an open reached.
 pub(super) enum Opened {
-    Grant(usize),
-    /// This pass made no progress: a pin table entry is busy or the
-    /// controller pool had no free slot. The next progress pass retries.
+    Attached,
+    /// The owner's pin set or the controller pool is full; try again.
     Retry,
 }
 
-impl InFlightRequest {
-    /// One-member request used by the direct control actor to reuse the
-    /// existing grant open path.
-    pub(super) fn new_single(position: PhysicalValueAddress, deadline: Instant) -> Self {
-        Self {
-            positions: vec![position],
-            deadline,
-            waiting_pool: false,
-            waiting_pins: false,
-            connect_since: None,
-        }
-    }
+/// Why a subsystem is connected.
+#[derive(Clone, Copy)]
+pub(super) enum ConnectFor {
+    /// A read waits for the target's file: attach it, and evict a controller
+    /// that is lost.
+    Read,
+    /// The open warms a grant: attach nothing.
+    Prefetch,
+    /// As `Prefetch`, and a refused connect is tried again.
+    ArchivePrefetch,
 }
 /// The grant to evict: the least recently used one that is idle and healthy.
 /// Items are `(index, evictable, last_used)`.

@@ -89,15 +89,10 @@ pub(super) fn publish_snapshot(
 ) {
     let session_value = client.read_session();
     session.store(session_value, Ordering::Release);
-    let entries = cache.direct_snapshot(authority, session_value);
-    let mut map = HashMap::with_capacity_and_hasher(entries.len(), PositionHashBuilder);
-    for (key, slot) in entries {
-        map.insert(key, slot);
-    }
     snapshot.store(Arc::new(GrantSnapshot {
         authority,
         session: session_value,
         lost_pins: cache.lost_pins(),
-        map,
+        map: cache.direct_snapshot(authority, session_value).collect(),
     }));
 }

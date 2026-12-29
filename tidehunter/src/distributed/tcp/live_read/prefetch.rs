@@ -10,7 +10,7 @@ impl LiveReadCache {
     /// Called only at open, off the read path.
     pub(crate) fn prefetch_current_grants(
         &mut self,
-        client: &mut Client,
+        client: &Client,
         authority: u64,
         // Of each controller connect and each namespace: the whole prefetch
         // grows with the files.
@@ -19,9 +19,6 @@ impl LiveReadCache {
         let Some((_, info, count)) = client.live_exports.as_ref() else {
             return;
         };
-        let info = info.clone();
-        let count = *count;
-        let files = FILES_PER_SUBSYSTEM;
         let file_bytes = client.expected.wal_file_bytes;
         let partition = client.expected.partition;
         let database = client.expected.inventory.database;
@@ -29,8 +26,8 @@ impl LiveReadCache {
             Some(config) => config.queue_geometry,
             None => return,
         };
-        for file in 0..count {
-            let subsystem = file / files;
+        for file in 0..*count {
+            let subsystem = file / FILES_PER_SUBSYSTEM;
             if let Some(index) = self.find_grant_key(authority, partition, subsystem) {
                 // Pre-open every exported namespace of the current generation
                 // in the cached lease, not only the first namespace that
@@ -38,7 +35,8 @@ impl LiveReadCache {
                 let Some(lease) = self.grants[index].lease.clone() else {
                     continue;
                 };
-                let name = wal_export_name(files, database, partition, authority, file);
+                let name =
+                    wal_export_name(FILES_PER_SUBSYSTEM, database, partition, authority, file);
                 let opened = lease.namespace(
                     name.nsid,
                     name.uuid,
@@ -55,7 +53,7 @@ impl LiveReadCache {
             if self.grants.len() >= self.grant_capacity {
                 break;
             }
-            let name = wal_export_name(files, database, partition, authority, file);
+            let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, authority, file);
             let target = LiveConnectTarget {
                 nqn: name.nqn,
                 uuid: name.uuid,
@@ -67,30 +65,16 @@ impl LiveReadCache {
                 transport: info.transport,
                 geometry,
             };
-            let scope = GrantScope {
-                generation: authority,
-                partition,
-                subsystem,
-                files_per_subsystem: files,
-                file_bytes,
-                slots: vec![None; files as usize],
-                archive_slots: None,
-            };
-            let id = self.next_grant;
+            let scope = GrantScope::new(authority, partition, subsystem, file_bytes, None);
             match self.connect_scope(
                 client,
                 authority,
                 target,
                 scope,
-                id,
-                LiveNamespaceAccess::ReadShared,
+                ConnectFor::Prefetch,
                 Instant::now() + timeout,
-                false,
-                false,
-                false,
             ) {
                 Ok(grant) => {
-                    self.next_grant += 1;
                     self.push_grant(grant);
                 }
                 Err(_) => break,
@@ -104,7 +88,7 @@ impl LiveReadCache {
     /// only at open, off the read path.
     pub(crate) fn prefetch_archive_grants(
         &mut self,
-        client: &mut Client,
+        client: &Client,
         authority: u64,
         // As in `prefetch_current_grants`.
         timeout: Duration,
@@ -128,16 +112,10 @@ impl LiveReadCache {
             // grant.
             return Ok(());
         }
-        let shards: Vec<LiveArchiveShard> = archive.shards().cloned().collect();
         let partition = client.expected.partition;
         let file_bytes = client.expected.wal_file_bytes;
-        let files = FILES_PER_SUBSYSTEM;
-        for shard in shards {
-            let entries: Vec<LiveArchiveEntry> = archive
-                .entries_for_shard(shard.shard)
-                .into_iter()
-                .cloned()
-                .collect();
+        for shard in archive.shards() {
+            let entries = archive.entries_for_shard(shard.shard);
             let Some(first) = entries.first() else {
                 continue;
             };
@@ -152,7 +130,6 @@ impl LiveReadCache {
                     "live read grant capacity cannot hold every archive shard",
                 ));
             }
-            let slot_map = archive.slot_map(shard.shard);
             let target = LiveConnectTarget {
                 nqn: shard.nqn.clone(),
                 uuid: first.uuid,
@@ -164,27 +141,20 @@ impl LiveReadCache {
                 transport: shard.transport,
                 geometry: shard.geometry,
             };
-            let scope = GrantScope {
-                generation: ARCHIVE_GENERATION,
+            let scope = GrantScope::new(
+                ARCHIVE_GENERATION,
                 partition,
-                subsystem: u64::from(shard.shard),
-                files_per_subsystem: files,
+                u64::from(shard.shard),
                 file_bytes,
-                slots: vec![None; files as usize],
-                archive_slots: Some(slot_map),
-            };
-            let id = self.next_grant;
+                Some(archive.slot_map(shard.shard)),
+            );
             let grant = match self.connect_scope(
                 client,
                 authority,
                 target,
                 scope,
-                id,
-                LiveNamespaceAccess::ReadShared,
+                ConnectFor::ArchivePrefetch,
                 Instant::now() + timeout,
-                false,
-                false,
-                true,
             ) {
                 Ok(grant) => grant,
                 Err(ConnectError::PoolFull(error)) => {
@@ -198,7 +168,6 @@ impl LiveReadCache {
                 }
                 Err(ConnectError::Failed(error)) => return Err(error),
             };
-            self.next_grant += 1;
             if let Some(lease) = grant.lease.clone() {
                 for entry in &entries {
                     lease
@@ -208,13 +177,7 @@ impl LiveReadCache {
                             LiveNamespaceAccess::ReadShared,
                             Instant::now() + timeout,
                         )
-                        .map_err(|error| {
-                            if error.kind() == std::io::ErrorKind::TimedOut {
-                                TcpError::with_kind(error.kind(), error.to_string())
-                            } else {
-                                super::namespace_open_error(error)
-                            }
-                        })?;
+                        .map_err(namespace_error)?;
                 }
             }
             self.push_grant(grant);

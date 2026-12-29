@@ -12,13 +12,9 @@ impl LiveReadCache {
             return;
         }
         self.lost_pins = lost;
-        let mut ids = Vec::with_capacity(self.grants.len());
-        for grant in &mut self.grants {
-            grant.broken = true;
-            ids.push(grant.id);
-        }
-        for id in ids {
-            self.retire_direct_grant_slots(id);
+        for index in 0..self.grants.len() {
+            self.fail_grant(index);
+            self.retire_grant_files(index);
         }
         self.retire_broken(client);
         if self.finish_pending_retire() {
@@ -31,124 +27,58 @@ impl LiveReadCache {
         self.lost_pins
     }
 
-    pub(super) fn retire_broken(&mut self, client: &mut Client) {
+    fn retire_broken(&mut self, client: &mut Client) {
         for index in (0..self.grants.len()).rev() {
-            if self.grants[index].broken && self.grants[index].outstanding() == 0 {
+            if self.grants[index].broken {
+                // A grant with an active read stays until a later pass.
                 let _ = self.retire(client, index);
             }
         }
     }
 
-    /// Whether any direct reader holds or is retiring a file slot of this
-    /// grant. A grant with an active direct read cannot be retired or evicted.
-    fn direct_grant_busy(&self, index: usize) -> bool {
-        let Some(grant) = self.grants.get(index) else {
-            return true;
-        };
-        self.files.iter().any(|((grant_id, _), slot)| {
-            *grant_id == grant.id && (slot.active() > 0 || slot.is_retiring())
-        })
-    }
-
-    /// Whether a cached grant can be evicted for capacity: no read outstanding
-    /// and no active file slot.
+    /// Whether a cached grant can be retired or evicted: no reader holds or is
+    /// retiring one of its file slots.
     pub(super) fn grant_evictable(&self, index: usize) -> bool {
         let Some(grant) = self.grants.get(index) else {
             return false;
         };
-        grant.outstanding() == 0 && !self.direct_grant_busy(index)
-    }
-
-    fn grant_idle(&self, index: usize) -> bool {
-        let grant = &self.grants[index];
-        grant.outstanding() == 0 && !self.direct_grant_busy(index)
+        !self.files.iter().any(|((grant_id, _), slot)| {
+            *grant_id == grant.id && (slot.active() > 0 || slot.is_retiring())
+        })
     }
 
     pub(super) fn retire(&mut self, client: &mut Client, index: usize) -> Result<(), TcpError> {
-        if !self.grant_idle(index) {
+        if !self.grant_evictable(index) {
             return Err(TcpError::new("live read grant has I/O in flight"));
         }
-        let grant = self.grants.remove(index);
-        self.release_grant_pin_refs(&grant);
-        drop(grant);
+        self.retire_grant_files(index);
+        self.grants.remove(index);
         self.rebuild_grant_lookup();
-        self.release_pending(client)
-    }
-
-    pub(super) fn release_pending(&mut self, client: &mut Client) -> Result<(), TcpError> {
         self.owner_pins.flush_unreleased(client);
         Ok(())
     }
 
-    /// Release the shared pin references for every namespace slot attached to
-    /// a grant, removing direct file slots first. Called before a grant is
-    /// dropped or its slots are cleared.
-    fn release_grant_pin_refs(&mut self, grant: &Grant) {
-        let scope = &grant.scope;
-        for slot_index in 0..scope.slots.len() {
-            let file_slot = self.files.remove(&(grant.id, slot_index));
-            let attached =
-                file_slot.is_some() || scope.slots.get(slot_index).is_some_and(Option::is_some);
-            if !attached {
-                continue;
-            }
-            let Some((generation, file)) = scope.slot_identity(slot_index) else {
-                continue;
-            };
-            if let Some(file_slot) = file_slot {
-                if file_slot.begin_retire() {
-                    self.owner_pins.detach(file_slot.pin_key());
-                } else {
-                    self.pending_retire.push(file_slot);
-                }
-            } else {
-                self.owner_pins
-                    .detach((grant.authority, scope.partition, generation, file));
+    /// Retire every file attached to the grant at `index`.
+    fn retire_grant_files(&mut self, index: usize) {
+        let grant = &self.grants[index];
+        let (id, slots) = (grant.id, grant.scope.files_per_subsystem);
+        for slot_index in 0..slots as usize {
+            if let Some(file) = self.files.remove(&(id, slot_index)) {
+                self.retire_detached(file);
             }
         }
     }
 
-    /// Ensure the owner-wide shared pin exists for `generation`'s WAL
-    /// `file`. A hit updates its LRU stamp with no owner exchange; a miss
-    /// resolves one token through the owner pin set.
-    ///
-    /// Invariant: a shared pin entry is evicted only with zero slot
-    /// references, so no read can be admitted against a released pin.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the shared pin lookup carries the owner, file identity and request deadline"
-    )]
-    pub(super) fn ensure_pin(
-        &mut self,
-        client: &mut Client,
-        authority: u64,
-        partition: u32,
-        address: crate::distributed::types::PhysicalValueAddress,
-        generation: u64,
-        file: u64,
-        deadline: Instant,
-    ) -> Result<PinReady, TcpError> {
-        let key = (authority, partition, generation, file);
-        match self.owner_pins.resolve(
-            client, authority, partition, generation, file, address, deadline,
-        )? {
-            PinAcquire::Ready { location, lease } => Ok(PinReady::Ready { location, lease }),
-            PinAcquire::Wait => {
-                if Instant::now() >= deadline {
-                    return Err(TcpError::with_kind(
-                        std::io::ErrorKind::TimedOut,
-                        "live owner pin set is full at the read deadline",
-                    ));
-                }
-                // The caller cannot process a release command while blocked
-                // in admission: release the least-recently used idle slot
-                // locally first. A local release consumes the current episode
-                // so the next loop pass does not detach a second slot.
-                if self.release_one_idle_slot(Some(key)) {
-                    let _ = self.owner_pins.take_release_request();
-                }
-                Ok(PinReady::Wait)
-            }
+    /// Start the retirement of a file slot taken out of `files`. Its pin
+    /// reference is dropped now when no read holds the file, else by
+    /// `finish_pending_retire` after the last release. `None` when deferred;
+    /// otherwise whether the pin has no reference left.
+    fn retire_detached(&mut self, file: Arc<FileSlot>) -> Option<bool> {
+        if file.begin_retire() {
+            Some(self.owner_pins.detach(file.pin_key()))
+        } else {
+            self.pending_retire.push(file);
+            None
         }
     }
 
@@ -156,38 +86,27 @@ impl LiveReadCache {
     /// slots intact. A full owner pin set is relieved this way, one slot with
     /// no read in flight at a time, never by retiring a whole subsystem grant.
     /// A file read since the last pass is passed over once (second chance).
+    /// Whether that freed a pin.
     pub(crate) fn release_one_idle_slot(&mut self, keep: Option<PinKey>) -> bool {
         // The first pass clears the flags it passes over. The second takes any
         // idle slot, so files that are all in use cannot block a new one.
-        let Some((index, slot_index)) = self
+        let Some(key) = self
             .idle_slot(keep, true)
             .or_else(|| self.idle_slot(keep, false))
         else {
             return false;
         };
-        let grant = &self.grants[index];
-        let grant_id = grant.id;
-        let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
-            return false;
-        };
-        let key = (grant.authority, grant.scope.partition, generation, file);
-        self.release_hand = Some((grant_id, slot_index));
-        if let Some(file_slot) = self.files.remove(&(grant_id, slot_index)) {
-            if file_slot.begin_retire() {
-                self.owner_pins.detach(key)
-            } else {
-                self.pending_retire.push(file_slot);
-                false
-            }
-        } else {
-            self.owner_pins.detach(key)
-        }
+        self.release_hand = Some(key);
+        self.files
+            .remove(&key)
+            .and_then(|file| self.retire_detached(file))
+            == Some(true)
     }
 
     /// The first attached slot after `release_hand`, once around, with no read
     /// in flight and other than `keep`. With `spare_used`, a file read since an
     /// earlier pass is passed over and its flag cleared.
-    fn idle_slot(&self, keep: Option<PinKey>, spare_used: bool) -> Option<(usize, usize)> {
+    fn idle_slot(&self, keep: Option<PinKey>, spare_used: bool) -> Option<(u64, usize)> {
         let grants = self.grants.len();
         if grants == 0 {
             return None;
@@ -201,12 +120,8 @@ impl LiveReadCache {
             .unwrap_or((0, 0));
         // The grant of the hand is searched twice: after it first, up to it last.
         for step in 0..=grants {
-            let index = (first + step) % grants;
-            let grant = &self.grants[index];
-            if grant.outstanding() != 0 {
-                continue;
-            }
-            let slots = grant.scope.slots.len();
+            let grant = &self.grants[(first + step) % grants];
+            let slots = grant.scope.files_per_subsystem as usize;
             let range = if step == 0 {
                 from.min(slots)..slots
             } else if step == grants {
@@ -215,36 +130,27 @@ impl LiveReadCache {
                 0..slots
             };
             for slot_index in range {
-                if !self.slot_attached(index, slot_index) {
-                    continue;
-                }
-                let file_slot = self.files.get(&(grant.id, slot_index));
-                if file_slot.is_some_and(|slot| slot.active() > 0 || slot.is_retiring()) {
-                    continue;
-                }
-                let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
+                let Some(file) = self.files.get(&(grant.id, slot_index)) else {
                     continue;
                 };
-                if keep == Some((grant.authority, grant.scope.partition, generation, file)) {
+                if file.active() > 0 || file.is_retiring() || keep == Some(file.pin_key()) {
                     continue;
                 }
                 // Relaxed: see `FileSlot::try_acquire`.
-                if spare_used
-                    && file_slot.is_some_and(|slot| slot.used.swap(false, Ordering::Relaxed))
-                {
+                if spare_used && file.used.swap(false, Ordering::Relaxed) {
                     continue;
                 }
-                return Some((index, slot_index));
+                return Some((grant.id, slot_index));
             }
         }
         None
     }
 
-    /// Retire the direct file slots of one generation's victim WAL files.
-    /// Returns true when every victim slot is gone from the grant cache and no
-    /// unrepired pin reference remains; a deferred slot stays in
-    /// `pending_retire` and its last reader (or the reaper) sends the retire
-    /// notice. The control actor never blocks for an active reader here.
+    /// Retire the file slots of one generation's victim WAL files. True when
+    /// every victim slot is gone and no unreleased pin reference remains; a
+    /// deferred slot stays in `pending_retire` and its last reader (or the
+    /// reaper) sends the retire notice. The control actor never blocks for an
+    /// active reader here.
     pub(crate) fn evict_direct_retirement(
         &mut self,
         client: &mut Client,
@@ -258,32 +164,19 @@ impl LiveReadCache {
             .iter()
             .map(|offset| offset / file_bytes)
             .collect();
+        let matched: Vec<(u64, usize)> = self
+            .files
+            .iter()
+            .filter(|(_, slot)| {
+                let (_, _, slot_generation, file) = slot.pin_key();
+                slot_generation == generation && victims.contains(&file)
+            })
+            .map(|(&key, _)| key)
+            .collect();
         let mut deferred = false;
-        let mut matched = Vec::<(u64, usize, u64, u64)>::new();
-        for (index, grant) in self.grants.iter().enumerate() {
-            for slot_index in 0..grant.scope.slots.len() {
-                let Some(file_slot) = self.direct_file_at(index, slot_index) else {
-                    continue;
-                };
-                let Some((slot_generation, slot_file)) = grant.scope.slot_identity(slot_index)
-                else {
-                    continue;
-                };
-                if slot_generation == generation && victims.contains(&slot_file) {
-                    matched.push((grant.id, slot_index, slot_generation, slot_file));
-                    let _ = file_slot;
-                }
-            }
-        }
-        for (grant_id, slot_index, _, _) in matched {
-            let Some(file_slot) = self.files.remove(&(grant_id, slot_index)) else {
-                continue;
-            };
-            if file_slot.begin_retire() {
-                self.owner_pins.detach(file_slot.pin_key());
-            } else {
-                self.pending_retire.push(file_slot);
-                deferred = true;
+        for key in matched {
+            if let Some(file) = self.files.remove(&key) {
+                deferred |= self.retire_detached(file).is_none();
             }
         }
         let pins_released = self.owner_pins.release_retired_files(
@@ -292,25 +185,23 @@ impl LiveReadCache {
             file_bytes,
             files.as_slice(),
         )?;
-        self.release_pending(client)?;
+        self.owner_pins.flush_unreleased(client);
         Ok(!deferred && pins_released)
     }
 
     /// Complete pending retirements whose last active reader has released.
     /// Returns whether any pin was released (the caller publishes/wakes).
     pub(crate) fn finish_pending_retire(&mut self) -> bool {
-        let mut released = false;
-        let mut keep = Vec::new();
-        for file_slot in self.pending_retire.drain(..) {
-            if file_slot.begin_retire() {
-                self.owner_pins.detach(file_slot.pin_key());
-                released = true;
-            } else {
-                keep.push(file_slot);
+        let before = self.pending_retire.len();
+        let pins = &self.owner_pins;
+        self.pending_retire.retain(|file| {
+            let retired = file.begin_retire();
+            if retired {
+                pins.detach(file.pin_key());
             }
-        }
-        self.pending_retire = keep;
-        released
+            !retired
+        });
+        self.pending_retire.len() != before
     }
 
     pub(crate) fn has_pending_retire(&self) -> bool {
@@ -354,10 +245,10 @@ impl LiveReadCache {
             if !target_grant_ids.contains(&grant_id) {
                 target_grant_ids.push(grant_id);
             }
-            if let Some(lease) = grant.lease.clone()
-                && !target_leases.iter().any(|known| Arc::ptr_eq(known, &lease))
+            if let Some(lease) = &grant.lease
+                && !target_leases.iter().any(|known| Arc::ptr_eq(known, lease))
             {
-                target_leases.push(lease);
+                target_leases.push(Arc::clone(lease));
             }
         }
         for lease in &target_leases {
@@ -376,31 +267,33 @@ impl LiveReadCache {
         {
             counters.record_read_controller_resume();
         }
-        let mut ids = Vec::new();
-        for grant in &mut self.grants {
-            let shares_lease = grant.lease.as_ref().is_some_and(|lease| {
+        let on_target = |lease: Option<&Arc<LiveControllerLease>>| {
+            lease.is_some_and(|lease| {
                 target_leases
                     .iter()
                     .any(|target| Arc::ptr_eq(lease, target))
-            });
-            if shares_lease || target_grant_ids.contains(&grant.id) {
-                grant.broken = true;
-                ids.push(grant.id);
-            }
+            })
+        };
+        let failed: Vec<usize> = (0..self.grants.len())
+            .filter(|&index| {
+                let grant = &self.grants[index];
+                on_target(grant.lease.as_ref()) || target_grant_ids.contains(&grant.id)
+            })
+            .collect();
+        for &index in &failed {
+            self.fail_grant(index);
         }
         for ((grant_id, _), slot) in &self.files {
-            if ids.contains(grant_id)
-                || slot.lease().is_some_and(|lease| {
-                    target_leases
-                        .iter()
-                        .any(|target| Arc::ptr_eq(lease, target))
-                })
+            if failed
+                .iter()
+                .any(|&index| self.grants[index].id == *grant_id)
+                || on_target(slot.lease())
             {
                 slot.mark_controller_lost();
             }
         }
-        for grant_id in ids {
-            self.retire_direct_grant_slots(grant_id);
+        for index in failed {
+            self.retire_grant_files(index);
         }
         self.retire_broken(client);
         if self.finish_pending_retire() {
@@ -425,29 +318,7 @@ impl LiveReadCache {
         if let Some(lease) = file_slot.lease() {
             lease.forget_namespace(&file_slot.namespace);
         }
-        if file_slot.begin_retire() {
-            self.owner_pins.detach(file_slot.pin_key());
-        } else {
-            self.pending_retire.push(file_slot);
-        }
-    }
-
-    /// Start retirement of every direct file slot of one grant and wake a
-    /// retirement waiter once a deferred slot may have released.
-    fn retire_direct_grant_slots(&mut self, grant_id: u64) {
-        let Some(index) = self.grants.iter().position(|grant| grant.id == grant_id) else {
-            return;
-        };
-        let slot_count = self.grants[index].scope.slots.len();
-        for slot_index in 0..slot_count {
-            if let Some(file_slot) = self.files.remove(&(grant_id, slot_index)) {
-                if file_slot.begin_retire() {
-                    self.owner_pins.detach(file_slot.pin_key());
-                } else {
-                    self.pending_retire.push(file_slot);
-                }
-            }
-        }
+        self.retire_detached(file_slot);
     }
 
     /// Close every control-cache grant and release its owner pins. Used when
@@ -455,22 +326,13 @@ impl LiveReadCache {
     pub(crate) fn shutdown_control(&mut self, client: &mut Client) -> Result<(), TcpError> {
         let mut index = 0;
         while index < self.grants.len() {
-            if self.grant_idle(index) {
+            if self.grant_evictable(index) {
                 self.retire(client, index)?;
             } else {
                 index += 1;
             }
         }
-        let pending = std::mem::take(&mut self.pending_retire);
-        let mut remain = Vec::new();
-        for slot in pending {
-            if slot.begin_retire() {
-                self.owner_pins.detach(slot.pin_key());
-            } else {
-                remain.push(slot);
-            }
-        }
-        self.pending_retire = remain;
+        self.finish_pending_retire();
         self.release_pins(client)?;
         if self.pending_retire.is_empty() {
             Ok(())

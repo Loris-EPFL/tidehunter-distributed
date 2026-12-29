@@ -49,7 +49,7 @@ pub(crate) struct PinLocation {
 #[derive(Debug)]
 pub(crate) enum PinAcquire {
     Ready {
-        location: PinLocation,
+        location: Arc<PinLocation>,
         lease: PinLease,
     },
     Wait,
@@ -91,16 +91,9 @@ impl std::fmt::Debug for PinLease {
 struct PinEntry {
     token: [u8; 16],
     session: u64,
-    location: PinLocation,
+    location: Arc<PinLocation>,
     refs: usize,
     last_used: u64,
-}
-
-struct UnreleasedQueue {
-    pins: Vec<UnreleasedPin>,
-    /// Flushes currently processing a batch. While nonzero, `pending` stays
-    /// true even if the queue is momentarily empty.
-    active: usize,
 }
 
 pub(crate) struct OwnerPins {
@@ -122,8 +115,7 @@ pub(crate) struct OwnerPins {
     lost_sessions: AtomicU64,
     /// Tokens whose release has not yet succeeded. Their owner reservations
     /// stay counted in `count` until release succeeds or their session dies.
-    unreleased: Mutex<UnreleasedQueue>,
-    unreleased_pending: AtomicBool,
+    unreleased: Mutex<Vec<UnreleasedPin>>,
     /// Owner-held pin reservations: entries in `shards` plus queued releases.
     count: AtomicUsize,
     clock: AtomicU64,
@@ -158,11 +150,7 @@ impl OwnerPins {
             control: Mutex::new(client),
             active_session: AtomicU64::new(active_session),
             lost_sessions: AtomicU64::new(0),
-            unreleased: Mutex::new(UnreleasedQueue {
-                pins: Vec::new(),
-                active: 0,
-            }),
-            unreleased_pending: AtomicBool::new(false),
+            unreleased: Mutex::new(Vec::new()),
             count: AtomicUsize::new(0),
             clock: AtomicU64::new(1),
             release_requested: AtomicBool::new(false),
@@ -233,13 +221,12 @@ impl OwnerPins {
         let session = client.read_session();
         self.active_session.store(session, Ordering::Release);
         if let Ok(mut queue) = self.unreleased.lock() {
-            let before = queue.pins.len();
-            queue.pins.retain(|pin| pin.session == session);
-            let dropped = before - queue.pins.len();
+            let before = queue.len();
+            queue.retain(|pin| pin.session == session);
+            let dropped = before - queue.len();
             if dropped > 0 {
                 self.count.fetch_sub(dropped, Ordering::AcqRel);
             }
-            self.sync_unreleased_flag_locked(&queue);
         }
         self.release_requested.store(false, Ordering::Release);
         Ok(())
@@ -259,13 +246,6 @@ impl OwnerPins {
         self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn sync_unreleased_flag_locked(&self, queue: &UnreleasedQueue) {
-        self.unreleased_pending.store(
-            !queue.pins.is_empty() || queue.active > 0,
-            Ordering::Release,
-        );
-    }
-
     fn enqueue_unreleased(&self, pin: UnreleasedPin) {
         let mut queue = match self.unreleased.lock() {
             Ok(queue) => queue,
@@ -275,13 +255,12 @@ impl OwnerPins {
             self.count.fetch_sub(1, Ordering::AcqRel);
             return;
         }
-        queue.pins.push(pin);
-        self.sync_unreleased_flag_locked(&queue);
+        queue.push(pin);
     }
 
     /// A hit takes one reference under the same shard lock that guards
     /// eviction. No owner exchange and no mutex shared with control RPCs.
-    fn acquire_existing(self: &Arc<Self>, key: PinKey) -> Option<(PinLocation, PinLease)> {
+    fn acquire_existing(self: &Arc<Self>, key: PinKey) -> Option<(Arc<PinLocation>, PinLease)> {
         let mut shard = self.shard(key).lock().ok()?;
         let entry = shard.get_mut(&key)?;
         if self.dedicated {
@@ -292,7 +271,7 @@ impl OwnerPins {
         }
         entry.refs += 1;
         entry.last_used = self.tick();
-        let location = entry.location.clone();
+        let location = Arc::clone(&entry.location);
         drop(shard);
         Some((
             location,
@@ -317,21 +296,14 @@ impl OwnerPins {
     /// no owner exchange. A miss resolves one token through the dedicated
     /// control session, evicting an unreferenced LRU entry whose release
     /// succeeds, or asking for a release if the set is full.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the shared pin resolve carries the owner, file identity and read deadline"
-    )]
     pub(super) fn resolve(
         self: &Arc<Self>,
         lane_client: &mut Client,
-        authority: u64,
-        partition: u32,
-        generation: u64,
-        file: u64,
+        key: PinKey,
         address: crate::distributed::types::PhysicalValueAddress,
         deadline: Instant,
     ) -> Result<PinAcquire, TcpError> {
-        let key = (authority, partition, generation, file);
+        let authority = key.0;
         if let Some((location, lease)) = self.acquire_existing(key) {
             return Ok(PinAcquire::Ready { location, lease });
         }
@@ -381,14 +353,14 @@ impl OwnerPins {
             )
         };
         let (token, location, session) = if let Some(entry) = entry {
-            let location = PinLocation {
+            let location = Arc::new(PinLocation {
                 bytes: entry.binding.bytes,
                 block_size: entry.binding.block_size,
                 address: entry.binding.address,
                 service: entry.binding.service,
                 transport: entry.binding.transport,
                 path: FixturePath::of(entry.segment.path),
-            };
+            });
             (token, location, session)
         } else {
             self.count.fetch_add(1, Ordering::AcqRel);
@@ -436,7 +408,7 @@ impl OwnerPins {
         let mut entry = PinEntry {
             token,
             session,
-            location: location.clone(),
+            location: Arc::clone(&location),
             refs: 1,
             last_used: self.tick(),
         };
@@ -530,15 +502,12 @@ impl OwnerPins {
         lane_client: &mut Client,
         deadline: Instant,
     ) -> Result<(), TcpError> {
-        let batch = {
-            let mut queue = self
+        let batch = std::mem::take(
+            &mut *self
                 .unreleased
                 .lock()
-                .map_err(|_| TcpError::new("owner pin queue poisoned"))?;
-            queue.active += 1;
-            self.sync_unreleased_flag_locked(&queue);
-            std::mem::take(&mut queue.pins)
-        };
+                .map_err(|_| TcpError::new("owner pin queue poisoned"))?,
+        );
         let mut failed = Vec::new();
         let mut first_error: Option<TcpError> = None;
         let mut iter = batch.into_iter();
@@ -616,9 +585,7 @@ impl OwnerPins {
             }
         }
         if let Ok(mut queue) = self.unreleased.lock() {
-            queue.pins.extend(failed);
-            queue.active = queue.active.saturating_sub(1);
-            self.sync_unreleased_flag_locked(&queue);
+            queue.extend(failed);
         }
         match first_error {
             Some(error) => Err(error),
