@@ -1539,6 +1539,8 @@ class ContainerFleet:
                     "--privileged", "--network", "host", "--pid", "host",
                     "--cgroupns", "host", "--memory", memory,
                     "--memory-swap", memory, *quota, *limits,
+                    # The desktop's own work goes first when memory runs out.
+                    "--oom-score-adj", "1000",
                     "--tmpfs", "/run/lock:rw,mode=1777,size=16m",
                     "--ulimit", "nofile=1048576:1048576",
                     "-v", str(self.fixture) + ":" + str(self.fixture),

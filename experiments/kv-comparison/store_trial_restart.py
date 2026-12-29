@@ -50,6 +50,8 @@ DEFAULTS = {
     # K1 this often instead of K1 and K2 once, to count what a kill loses; only
     # a rehearsal sets it. 0: the two tests.
     "kills": 0,
+    # The same for K2, the kill of the application.
+    "application_kills": 0,
 }
 # Of the rate before the kill.
 RECOVERED = 0.9
@@ -223,6 +225,11 @@ def finished(found, t_kill, now, least_after_seconds):
             and now - t_kill >= least_after_seconds)
 
 
+def repeated_turns(chosen):
+    """Whether the tests are turns of one kind of kill, each with its own directory."""
+    return bool(chosen["kills"] or chosen["application_kills"])
+
+
 class Application:
     """One run of the load, killable, with its plan and output in `directory`."""
 
@@ -343,11 +350,17 @@ class Test:
                     application.kill()
                     raise RuntimeError(f"the application did not open the store: {application.tail()}")
                 time.sleep(0.2)
+            opened = {"run": run, "started": round(application.started, 3),
+                      "seconds": round(time.time() - application.started, 2),
+                      "ok": application.ready()}
+            self.record.setdefault("opens", []).append(opened)
             if application.ready():
                 if refused:
                     self.note(f"the store refused {refused} opens")
                 return application
             refused += 1
+            opened["error"] = application.tail()[-600:]
+            application.log.rename(application.log.with_name(f"application-{run}-refused-{refused}.log"))
             # Before a kill nothing explains a refusal that stays.
             if time.monotonic() >= deadline or (refused >= 3 and "kill" not in self.record):
                 raise RuntimeError(f"the application did not open the store: {application.tail()}")
@@ -675,14 +688,16 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
         report["settings"] = chosen = settings(job)
         # The single-node engine has no server beside the application: only the
         # application is killed.
-        numbers = ((1,) if store_trial.STORES[job["store"]]["kind"] == "single"
-                   else (0,) * chosen["kills"] or tuple(range(len(TESTS))))
+        numbers = ((1,) * (chosen["application_kills"] or 1)
+                   if store_trial.STORES[job["store"]]["kind"] == "single"
+                   else (0,) * chosen["kills"] or (1,) * chosen["application_kills"]
+                   or tuple(range(len(TESTS))))
         for turn, number in enumerate(numbers):
             if controller.local_mode is None and controller.remaining() < TEST_SECONDS:
                 report["skipped"] = f"{TESTS[number]}: {controller.remaining():.0f} s are left"
                 break
             test = Test(controller, job, hosts, options, directory / "restart", api_module, number,
-                        turn if chosen["kills"] else None)
+                        turn if repeated_turns(chosen) else None)
             report["tests"].append(test.record)
             try:
                 test.run()
@@ -696,7 +711,7 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
                     test.record["acknowledged_writes"] = log.stat().st_size // 24
                     log.unlink()
                 found = test.record.get("verify") or {}
-                if chosen["kills"] and any(found.get(kind) for kind in ("old", "missing", "wrong")):
+                if repeated_turns(chosen) and any(found.get(kind) for kind in ("old", "missing", "wrong")):
                     try:
                         keep_owner_state(controller.local_mode, job["case_id"], turn)
                     except OSError as error:
@@ -707,7 +722,8 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
                     except Exception as error:  # noqa: BLE001 - evidence only
                         test.note(f"no diagnosis of the server: {error}"[:300])
                 try:
-                    controller.export_cell(job["case_id"], "restart", turn if chosen["kills"] else number,
+                    controller.export_cell(job["case_id"], "restart",
+                                           turn if repeated_turns(chosen) else number,
                                            {"restart_test": test.record, "settings": chosen})
                 except Exception as error:  # noqa: BLE001 - the receipt holds it too
                     test.note(f"not exported: {error!r}"[:300])
