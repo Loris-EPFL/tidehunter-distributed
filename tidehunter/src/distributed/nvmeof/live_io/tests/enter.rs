@@ -1,5 +1,21 @@
 use super::*;
 
+/// Abandoning a queue frees the buffers that its queued entries name, so no
+/// later call may hand those entries to the kernel.
+#[test]
+fn an_abandoned_queue_never_enters_the_kernel_again() {
+    let (_dir, mut io) = fixture();
+    let _ = write_pattern(&mut io, 0, 5);
+    let plan = io.plan_read_request(&[(0, 8)]).unwrap();
+    io.submit_planned_reads_deferred(1, plan, Instant::now() + PROGRESS_CAP)
+        .unwrap();
+    assert!(io.abandon_unsubmitted());
+    assert!(!io.submit_pending_write().unwrap());
+    assert!(io.wait(Duration::from_millis(1)).is_err());
+    assert!(io.shutdown().unwrap().is_empty());
+    assert_eq!(io.ring.queued(), 1, "the entry stays in the queue");
+}
+
 #[test]
 fn wait_times_out_idle_and_submits_without_harvesting() {
     let (_dir, mut io) = fixture();

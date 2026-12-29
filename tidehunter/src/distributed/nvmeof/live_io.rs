@@ -283,6 +283,10 @@ pub struct LiveIo {
     queued: VecDeque<u64>,
     next_token: u64,
     closed: bool,
+    /// Set by [`Self::abandon_unsubmitted`]: the submission queue still holds
+    /// entries whose buffers are freed, so this queue never enters the kernel
+    /// again. Dropping the ring discards them.
+    abandoned: bool,
     shutdown_at: Option<Instant>,
     fatal_at: Option<Instant>,
     /// Kind and text of the first failed enter.
@@ -359,9 +363,9 @@ impl LiveIo {
     /// Forget the operations whose entries the kernel never took, so that the
     /// queue can be dropped without waiting for them. Returns false, and keeps
     /// every operation, when one of them is in flight: its buffer stays until
-    /// its completion. Only for a queue without SQPOLL, where the kernel reads
-    /// entries in an enter of the owning thread alone, and the caller never
-    /// enters this queue again.
+    /// its completion. The queue has no SQPOLL thread, so the kernel reads
+    /// entries only in an enter of the owning thread, and an abandoned queue
+    /// makes none.
     pub(crate) fn abandon_unsubmitted(&mut self) -> bool {
         if self
             .operations
@@ -373,6 +377,7 @@ impl LiveIo {
         self.operations.clear();
         self.requests.clear();
         self.closed = true;
+        self.abandoned = true;
         true
     }
 

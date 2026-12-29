@@ -88,6 +88,7 @@ impl LiveIo {
             queued: VecDeque::with_capacity(max_inflight_slots),
             next_token: 1,
             closed: false,
+            abandoned: false,
             shutdown_at: None,
             fatal_at: None,
             submit_failure: None,

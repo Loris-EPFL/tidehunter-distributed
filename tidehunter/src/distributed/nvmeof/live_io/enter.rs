@@ -42,6 +42,9 @@ impl LiveIo {
     /// Submit queued SQEs and sleep until a CQE or the timeout.
     /// Does not harvest completions; `progress` retains that responsibility.
     pub fn wait(&mut self, timeout: Duration) -> Result<bool, LiveIoError> {
+        if self.abandoned {
+            return Err(LiveIoError::Invalid("queue closed"));
+        }
         let pending = self.ring.queued();
         let started = Instant::now();
         // A refused enter leaves its SQEs queued, as a failed submit does: it
@@ -79,7 +82,7 @@ impl LiveIo {
     /// unconsumed SQEs queued for the next call.
     pub(super) fn flush_submissions(&mut self) -> Result<(), LiveIoError> {
         let pending = self.ring.queued();
-        if pending == 0 {
+        if pending == 0 || self.abandoned {
             return Ok(());
         }
         let started = Instant::now();
