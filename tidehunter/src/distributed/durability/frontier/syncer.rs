@@ -30,7 +30,7 @@ impl Drop for SyncerExit<'_> {
 /// Shutdown: [`Syncer::shutdown`] or drop stops the frontier, drains with one final
 /// fsync of the appended frontier, and joins the thread.
 pub struct Syncer {
-    pub(super) frontier: Arc<Frontier>,
+    frontier: Arc<Frontier>,
     thread: Option<JoinHandle<()>>,
 }
 

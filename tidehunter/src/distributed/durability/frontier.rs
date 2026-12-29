@@ -42,7 +42,7 @@ mod syncer;
 #[cfg(test)]
 mod tests;
 
-pub use flush::{FlushAllError, FlushReport, FlushTarget, flush_all};
+pub use flush::{FlushTarget, flush_all};
 pub use syncer::Syncer;
 
 use parking_lot::{Condvar, Mutex};
@@ -218,12 +218,12 @@ impl Frontier {
                 syncer_exited: false,
                 failure: None,
                 counters: Counters::default(),
-                hooks: hooks::Counts::default(),
+                hooks: Default::default(),
             }),
             synced_cv: Condvar::new(),
             syncer_cv: Condvar::new(),
             space_cv: Condvar::new(),
-            hooks: hooks::Signal::default(),
+            hooks: Default::default(),
         }))
     }
 
@@ -615,4 +615,3 @@ impl Frontier {
         self.wake_all();
     }
 }
-

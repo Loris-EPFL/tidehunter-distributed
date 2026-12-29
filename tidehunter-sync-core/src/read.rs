@@ -374,7 +374,6 @@ impl RingPool {
             // back through the normal return path.
         }
     }
-
 }
 
 #[cfg(all(test, feature = "shuttle"))]

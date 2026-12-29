@@ -168,7 +168,11 @@ impl Frontier {
     /// taken under the state lock right before the writer parks, so a test that sees it
     /// knows the writer is parked. Panics with a message if `deadline` (a hang guard,
     /// never a premise) passes first.
-    pub(in crate::distributed::durability) fn wait_full_waits(&self, count: u64, deadline: Instant) {
+    pub(in crate::distributed::durability) fn wait_full_waits(
+        &self,
+        count: u64,
+        deadline: Instant,
+    ) {
         self.wait_test_counter("completion full waits", count, deadline, |st| {
             st.counters.completion_full_waits
         });
@@ -227,12 +231,5 @@ impl Frontier {
             flush_wait_ns: c.flush_wait_ns,
             flush_wait_max_ns: c.flush_wait_max_ns,
         }
-    }
-}
-
-impl Syncer {
-    #[must_use]
-    pub fn frontier(&self) -> &Arc<Frontier> {
-        &self.frontier
     }
 }

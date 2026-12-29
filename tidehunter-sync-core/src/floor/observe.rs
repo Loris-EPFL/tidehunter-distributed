@@ -11,6 +11,7 @@ pub(super) use enabled::Counters;
 pub(super) struct Counters;
 
 #[cfg(not(any(test, feature = "observation")))]
+#[expect(clippy::unused_self, reason = "the enabled counters are fields")]
 impl Counters {
     pub(super) fn new() -> Self {
         Self
