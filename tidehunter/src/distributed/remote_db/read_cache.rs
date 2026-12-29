@@ -369,7 +369,7 @@ impl ReadCache {
             }
             let mut copied = entry.value.len();
             let mut held = 1;
-            let mut table = self.shards[index].table.lock();
+            let mut table = self.shards[index].lock();
             table.insert(entry);
             while copied < COPY_UNDER_LOCK_BYTES && held < MAX_ENTRIES_UNDER_LOCK {
                 let Some(ShardedPreparation {

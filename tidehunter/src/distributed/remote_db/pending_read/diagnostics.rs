@@ -7,7 +7,6 @@ use super::*;
 pub(super) struct ReadDiagnostics {
     pub(super) batch_pages: AtomicU64,
     pub(super) read_timeouts: AtomicU64,
-    pub(super) read_retries: AtomicU64,
     /// Reads failed by a device error, a short read or a control error.
     pub(super) read_errors: AtomicU64,
     /// Relocation passes deferred by a filter read.
@@ -27,10 +26,6 @@ impl ReadDiagnostics {
         set(
             "read_profile_read_timeouts",
             self.read_timeouts.load(Ordering::Relaxed),
-        );
-        set(
-            "read_profile_read_retries",
-            self.read_retries.load(Ordering::Relaxed),
         );
         set(
             "read_profile_read_errors",
@@ -56,10 +51,6 @@ impl ReadDiagnostics {
             "read_profile_admission_parks",
             self.admission_parks.load(Ordering::Relaxed),
         );
-        set("read_singleflight_coalesced_members", 0);
-        set("read_singleflight_metadata_bytes", 0);
-        set("read_singleflight_index_probe_misses", 0);
-        set("read_singleflight_index_coalesced", 0);
     }
 }
 

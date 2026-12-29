@@ -746,8 +746,7 @@ impl LiveNvmeCounters {
         self.grant_evictions.fetch_add(1, Ordering::Relaxed);
     }
     /// One read that a verified controller loss could not fail: it is re-issued
-    /// on a reconnected controller. Not `read_retries`, which is the
-    /// submission-time `TimedOut` retry.
+    /// on a reconnected controller.
     pub fn record_read_controller_resume(&self) {
         self.read_controller_resumes.fetch_add(1, Ordering::Relaxed);
     }

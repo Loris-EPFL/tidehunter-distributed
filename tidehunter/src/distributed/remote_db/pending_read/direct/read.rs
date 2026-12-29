@@ -2,10 +2,12 @@
 
 use super::*;
 
-/// The distinct positions of one call, inline for a get.
-type Unique = SmallVec<[(usize, PhysicalValueAddress); 1]>;
-/// The file slot and owner of every distinct position.
-type Slots<'s> = SmallVec<[(SlotRef<'s>, usize); 1]>;
+/// The distinct positions of one call: the members themselves unless one
+/// repeats.
+type Unique<'m> = Cow<'m, [(usize, PhysicalValueAddress)]>;
+/// The file slot and owner of every distinct position, inline for a small
+/// batch.
+type Slots<'s> = SmallVec<[(SlotRef<'s>, usize); 8]>;
 /// The distinct file slots of one call, each with its owner.
 type Distinct<'s> = SmallVec<[(&'s Arc<FileSlot>, usize); 4]>;
 
@@ -21,34 +23,40 @@ struct Attempts {
     retire_races: u32,
 }
 
-/// The distinct positions of `members` and, for each member, the index of its
-/// position among them. Cross-caller coalescing is deliberately absent.
-fn distinct_positions(members: &[(usize, PhysicalValueAddress)]) -> (Unique, SmallVec<[usize; 1]>) {
-    let mut unique = Unique::with_capacity(members.len());
-    let mut slots_for_member = SmallVec::<[usize; 1]>::with_capacity(members.len());
+/// Whether two members name the same position of the same owner.
+fn has_repeats(members: &[(usize, PhysicalValueAddress)]) -> bool {
+    // Comparing each pair allocates nothing and is the cheaper way up to here.
     if members.len() <= 32 {
-        for &(node, position) in members {
-            let index = unique
-                .iter()
-                .position(|(known_node, known)| *known_node == node && *known == position)
-                .unwrap_or_else(|| {
-                    unique.push((node, position));
-                    unique.len() - 1
-                });
-            slots_for_member.push(index);
-        }
-    } else {
-        let mut index: HashMap<(usize, PhysicalValueAddress), usize, PositionHashBuilder> =
-            HashMap::with_capacity_and_hasher(members.len(), PositionHashBuilder);
-        for &(node, position) in members {
-            let index = *index.entry((node, position)).or_insert_with(|| {
-                unique.push((node, position));
-                unique.len() - 1
-            });
-            slots_for_member.push(index);
-        }
+        return members
+            .iter()
+            .enumerate()
+            .any(|(index, member)| members[..index].contains(member));
     }
-    (unique, slots_for_member)
+    let mut seen = HashSet::with_capacity_and_hasher(members.len(), PositionHashBuilder);
+    !members.iter().all(|member| seen.insert(member))
+}
+
+/// The distinct positions of `members` and, when one repeats, the index of
+/// each member's position among them. Cross-caller coalescing is deliberately
+/// absent.
+fn distinct_positions(
+    members: &[(usize, PhysicalValueAddress)],
+) -> (Unique<'_>, Option<Vec<usize>>) {
+    if !has_repeats(members) {
+        return (Cow::Borrowed(members), None);
+    }
+    let mut unique = Vec::with_capacity(members.len());
+    let mut index = HashMap::with_capacity_and_hasher(members.len(), PositionHashBuilder);
+    let of_member = members
+        .iter()
+        .map(|&member| {
+            *index.entry(member).or_insert_with(|| {
+                unique.push(member);
+                unique.len() - 1
+            })
+        })
+        .collect();
+    (Cow::Owned(unique), Some(of_member))
 }
 
 /// Block bytes the call holds per owner, as the ring plans them: members of
@@ -61,7 +69,7 @@ fn held_bytes(
 ) -> Result<SmallVec<[OwnerBytes; 2]>, LocalDbError> {
     let block = u64::from(LIVE_BLOCK_SIZE);
     // `(owner, generation, partition, file, start, end)` of each member.
-    let mut spans = SmallVec::<[(usize, u64, u32, u64, u64, u64); 1]>::with_capacity(unique.len());
+    let mut spans = SmallVec::<[(usize, u64, u32, u64, u64, u64); 8]>::with_capacity(unique.len());
     for &(node, position) in unique {
         check_frame_bound(&position)?;
         let offset = position.offset % wal_file_bytes;
@@ -267,21 +275,21 @@ impl DirectReads {
         let _active = self.active_reads.enter(shard());
         self.slab.hooks.read_entered();
         // Duplicate positions read once and expand in input order.
-        let (unique, slots_for_member) = distinct_positions(members);
+        let (unique, of_member) = distinct_positions(members);
         let mut attempts = self.admit(&unique, budget, deadline)?;
         let records = loop {
             if let Some(records) = self.attempt(&unique, &mut attempts, deadline)? {
                 break records;
             }
         };
-        // Without duplicates the records are the members, in order.
-        if unique.len() == members.len() {
-            return Ok(Frames::from_vec(records));
-        }
-        Ok(slots_for_member
-            .iter()
-            .map(|&index| records[index].clone())
-            .collect())
+        Ok(match of_member {
+            // Without repeats the records are the members, in order.
+            None => Frames::from_vec(records),
+            Some(of_member) => of_member
+                .into_iter()
+                .map(|index| records[index].clone())
+                .collect(),
+        })
     }
 
     /// Take from the byte gate what the call's ring does not hold. The ring
