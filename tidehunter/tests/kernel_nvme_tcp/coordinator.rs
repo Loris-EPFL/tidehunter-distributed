@@ -1,8 +1,8 @@
 //! The coordinator process: opens the database of the configuration named by
 //! [`COORDINATOR_ENV`] and runs one command per input line.
 //!
-//! `put FROM TO`, `check FROM TO`, `flush`, `stats` and `exit`. Every command
-//! answers with one line, `@reply ok <value>` or `@reply error <cause>`.
+//! `put FROM TO`, `check FROM TO`, `flush` and `exit`. Every command answers
+//! with one line, `@reply ok <value>` or `@reply error <cause>`.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -71,10 +71,6 @@ fn run(db: &Arc<Db>, ks: KeySpace, words: &[&str]) -> Result<String, String> {
             }
         }
         "flush" => db.flush().map_err(|error| format!("{error:?}"))?,
-        "stats" => {
-            let stats = db.live_nvmeof_stats().ok_or("no live statistics")?;
-            return serde_json::to_string(&stats).map_err(|error| error.to_string());
-        }
         other => return Err(format!("unknown command {other}")),
     }
     Ok(String::new())
