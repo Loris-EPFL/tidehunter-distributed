@@ -1,0 +1,13 @@
+{
+ "source": "mtidehunter-window-2114, C4096-tidehunter-window/reread-aw2a: config.json and result/manifest.json, the parts the check reads",
+ "config": {"backend": {"options": {"external_remote_config": {"target_inflight": 2}}}},
+ "manifest": {"backend_info": {"configuration": {
+   "backend": "tidehunter_live_nvmeof",
+   "client": {"leased_min_batches_per_frame": 2.0, "leased_seal_mode": "work_conserving",
+              "leased_submit_redrain": true, "lifecycle_timeout_ms": 61000,
+              "max_pending_batches": 128, "max_pending_bytes": 67108864,
+              "max_pending_read_bytes": 67108864, "max_pending_reads": 256, "max_wait_us": 0,
+              "outcome_timeout_ms": 61000, "owner_append_occupancy": 8, "read_cache_bytes": 0,
+              "read_grants_per_owner": 32, "read_memory_allowance_bytes": 536870912,
+              "target_inflight": 2, "timeout_ms": 10000, "write_profile_limit": 0}}}}
+}

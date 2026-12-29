@@ -90,11 +90,14 @@ def required_containers(*, focused=False):
         return {entry['image'] for entry in monitoring.values()}
     root = Path(__file__).resolve().parent.parent / 'kv-comparison'
     tree = ast.parse((root / 'local.py').read_text())
-    assignments = [node for node in tree.body if isinstance(node, ast.Assign)
-                   and any(isinstance(target, ast.Name) and target.id == 'IMAGES' for target in node.targets)]
-    if len(assignments) != 1:
-        raise ValueError('comparison image inventory is ambiguous')
-    comparison = ast.literal_eval(assignments[0].value)
+    comparison = {}
+    # The golden image keeps some comparison images at an older version.
+    for name in ('IMAGES', 'GOLDEN_OVERRIDES'):
+        assignments = [node for node in tree.body if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)]
+        if len(assignments) != 1:
+            raise ValueError('comparison image inventory is ambiguous')
+        comparison.update(ast.literal_eval(assignments[0].value))
     monitoring = json.loads((root / 'observability' / 'images.lock.json').read_text())['images']
     return set(comparison.values()) | {entry['image'] for entry in monitoring.values()}
 

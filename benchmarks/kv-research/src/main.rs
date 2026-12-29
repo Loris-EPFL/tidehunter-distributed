@@ -33,6 +33,12 @@ fn entry() -> BackendResult<()> {
         return Ok(());
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|arg| arg.starts_with("--restart-"))
+    {
+        return kv_research::restart_load::main(&arguments);
+    }
     #[cfg(all(feature = "test-utils", target_os = "linux"))]
     if kv_research::adoption_crash::maybe_run(&arguments)? {
         return Ok(());
@@ -96,6 +102,15 @@ fn entry() -> BackendResult<()> {
                 Path::new(&arguments[3]),
             ));
     }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "sui-trace")
+    {
+        if arguments.len() != 3 || arguments[1] != "--config" {
+            return Err("usage: kv-research sui-trace --config FILE".into());
+        }
+        return kv_research::sui_trace::run(Path::new(&arguments[2]));
+    }
     let mut args = arguments.into_iter();
     let mut config_path = None;
     let mut output = None;
@@ -119,7 +134,7 @@ fn entry() -> BackendResult<()> {
                 println!(
                     "Usage: kv-research --config FILE --output FRESH_DIR [--validate-config]\n\
                     External owner prep: kv-research --prepare-external-case INPUT.json --output FRESH_DIR\n\
-                    Backends: native, tidehunter (structured TCP transport), valkey_tcp (feature valkey-tcp), valkey_rdma (feature valkey-rdma), garnet, kvrocks, rocksdb, tikv, cassandra, foundationdb."
+                    Backends: native, tidehunter (structured TCP transport), valkey_tcp (feature valkey-tcp), valkey_rdma (feature valkey-rdma), garnet, kvrocks, rocksdb, tikv, cassandra, foundationdb, aerospike."
                 );
                 return Ok(());
             }
@@ -173,7 +188,9 @@ fn entry() -> BackendResult<()> {
         let registry = Registry::new();
         match config.backend.kind.as_str() {
             "native" => {
-                let backend = backends::native::open(&config.backend.options, &registry).await?;
+                let mut backend =
+                    backends::native::open(&config.backend.options, &registry).await?;
+                backend.set_read_width(config.execution.concurrency)?;
                 runner::run(backend, config, &output, registry).await
             }
             #[cfg(feature = "valkey-tcp")]
@@ -225,6 +242,17 @@ fn entry() -> BackendResult<()> {
                     backends::industry::Store::Kvrocks,
                 )
                 .await?;
+                runner::run(backend, config, &output, registry).await
+            }
+            #[cfg(feature = "aerospike")]
+            "aerospike" => {
+                let backend =
+                    backends::aerospike::AerospikeBackend::open(&config.backend.options).await?;
+                runner::run(backend, config, &output, registry).await
+            }
+            #[cfg(feature = "test-utils")]
+            "null" => {
+                let backend = backends::null::NullBackend::default();
                 runner::run(backend, config, &output, registry).await
             }
             "tidehunter" => {

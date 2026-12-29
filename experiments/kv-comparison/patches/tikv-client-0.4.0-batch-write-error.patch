@@ -1,0 +1,77 @@
+--- a/src/raw/requests.rs
++++ b/src/raw/requests.rs
+@@ -222,7 +222,9 @@
+                 ))
+                 .map(move |batch| Ok((batch, region.clone())))
+                 .boxed(),
+-                Err(e) => stream::iter(Err(e)).boxed(),
++                // `stream::iter` of an `Err` is empty: the keys would be dropped
++                // and the call reported as done.
++                Err(e) => stream::once(async move { Err(e) }).boxed(),
+             })
+             .boxed()
+     }
+@@ -315,7 +317,9 @@
+                 ))
+                 .map(move |batch| Ok((batch, region.clone())))
+                 .boxed(),
+-                Err(e) => stream::iter(Err(e)).boxed(),
++                // `stream::iter` of an `Err` is empty: the keys would be dropped
++                // and the call reported as done.
++                Err(e) => stream::once(async move { Err(e) }).boxed(),
+             })
+             .boxed()
+     }
+--- a/src/mock.rs
++++ b/src/mock.rs
+@@ -174,6 +174,12 @@
+ 
+     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
+         let bytes: &[_] = key.into();
++        // A key whose region cannot be located, as during a split or merge.
++        if bytes == b"unlocatable" {
++            return Err(Error::RegionForKeyNotFound {
++                key: bytes.to_vec(),
++            });
++        }
+         let region = if bytes.is_empty() || bytes < &[10][..] {
+             Self::region1()
+         } else if bytes >= &[10][..] && bytes < &[250, 250][..] {
+--- a/src/raw/client.rs
++++ b/src/raw/client.rs
+@@ -951,6 +951,35 @@
+     }
+ 
+     #[tokio::test]
++    async fn test_batch_write_reports_a_key_without_a_region() {
++        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
++            move |req: &dyn Any| {
++                if req.downcast_ref::<kvrpcpb::RawBatchPutRequest>().is_some() {
++                    Ok(Box::new(kvrpcpb::RawBatchPutResponse::default()) as Box<dyn Any>)
++                } else if req.downcast_ref::<kvrpcpb::RawBatchDeleteRequest>().is_some() {
++                    Ok(Box::new(kvrpcpb::RawBatchDeleteResponse::default()) as Box<dyn Any>)
++                } else {
++                    unreachable!()
++                }
++            },
++        )));
++        let client = Client {
++            rpc: pd_client,
++            cf: Some(ColumnFamily::Default),
++            backoff: DEFAULT_REGION_BACKOFF,
++            atomic: false,
++            keyspace: Keyspace::Disable,
++        };
++        let pairs = vec![
++            KvPair(vec![1].into(), vec![1]),
++            KvPair(b"unlocatable".to_vec().into(), vec![2]),
++        ];
++        assert!(client.batch_put(pairs).await.is_err());
++        let keys = vec![vec![1], b"unlocatable".to_vec()];
++        assert!(client.batch_delete(keys).await.is_err());
++    }
++
++    #[tokio::test]
+     async fn test_raw_coprocessor() -> Result<()> {
+         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+             move |req: &dyn Any| {

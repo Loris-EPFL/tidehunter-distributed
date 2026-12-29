@@ -1122,6 +1122,44 @@ class CampaignBWindowTest(unittest.TestCase):
             manual._check_config(CONFIG, rehearsal, ceiling - compute + 1)
 
 
+class DeadLoginTest(unittest.IsolatedAsyncioTestCase):
+    async def run_across(self, tokens, failures, seconds=60):
+        """`tokens`: what each login check finds; `failures`: what each attempt
+        raises before the one that succeeds."""
+        attempts, running = [], []
+
+        async def operation():
+            self.assertFalse(running, 'two attempts at once')
+            running.append(True)
+            try:
+                await asyncio.sleep(0)
+                attempts.append(True)
+                if len(attempts) <= len(failures):
+                    raise failures[len(attempts) - 1]
+                return 'deleted'
+            finally:
+                running.pop()
+
+        found = iter(tokens)
+        result = await manual._across_login('deletion', operation, time.time() + seconds,
+                                            works=lambda: next(found), pause=0)
+        return result, len(attempts)
+
+    async def test_it_waits_for_a_new_login_and_tries_again(self):
+        # Dead before the first attempt, dies during it, back again.
+        result = await self.run_across([False, True, False, False, True],
+                                       [RuntimeError('cleanup incomplete')])
+        self.assertEqual(result, ('deleted', 2))
+
+    async def test_a_failure_with_a_working_login_is_not_tried_again(self):
+        with self.assertRaisesRegex(RuntimeError, 'still present'):
+            await self.run_across([True, True], [RuntimeError('still present')])
+
+    async def test_a_login_that_stays_dead_ends_with_the_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'auth'):
+            await self.run_across([False] * 4, [RuntimeError('auth')] * 2, seconds=-1)
+
+
 class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # The gate has its own tests; these cases exercise the run lifecycle.
@@ -4199,6 +4237,21 @@ class WindowExtensionRuntimeTest(unittest.TestCase):
                 run_preflight(patch.object(
                     manual.qualify, 'admit_fleet_startup',
                     side_effect=ValueError('qualification lifetime exceeds bound')))
+
+
+class PlacementRoleTests(unittest.TestCase):
+    def test_the_coordinator_gets_a_server_of_its_own_and_owners_spread(self):
+        servers = dict(zip('abcdefg', 'xxyyzzw'))
+        chosen = manual.choose_roles(servers, 6, 2)
+        self.assertEqual(len(set(chosen)), 6)
+        home = servers[chosen[0]]
+        self.assertTrue(all(servers[name] != home for name in chosen[1:]))
+        self.assertTrue(all([servers[n] for n in chosen[1:]].count(s) <= 2 for s in servers.values()))
+
+    def test_strict_owners_need_as_many_servers_as_hosts(self):
+        self.assertIsNone(manual.choose_roles(dict(zip('abcd', 'xxyy')), 3, 1))
+        self.assertEqual(manual.choose_roles(dict(zip('abcd', 'xxyz')), 3, 1),
+                         ['a', 'c', 'd'])
 
 if __name__ == '__main__':
     unittest.main()

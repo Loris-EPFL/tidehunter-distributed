@@ -182,11 +182,40 @@ fn latency_summary_is_bounded_and_uses_bucket_upper_bounds() {
     }
     let summary = summary.summary();
     assert_eq!(summary.count, 11);
-    assert_eq!(summary.p50_upper_bound_ns, Some(7));
+    assert_eq!(summary.p50_upper_bound_ns, Some(6));
     assert_eq!(summary.max_ns, Some(100));
     let mut exact = LatencyAccumulator::default();
     exact.observe(3);
     assert_eq!(exact.quantile_upper_bound(99, 100), Some(3));
+}
+
+#[test]
+fn latency_quantile_is_within_one_percent_above_the_value() {
+    for value in [
+        1_u64,
+        255,
+        256,
+        1_000,
+        49_999,
+        1_000_000,
+        3_000_000_001,
+        u64::MAX,
+    ] {
+        let mut one = LatencyAccumulator::default();
+        one.observe(value);
+        let upper = one.quantile_upper_bound(50, 100).unwrap();
+        assert!(
+            upper >= value && upper - value <= value / 100,
+            "{value} -> {upper}"
+        );
+    }
+    // A merge keeps buckets that only the other side has.
+    let mut low = LatencyAccumulator::default();
+    low.observe(10);
+    let mut high = LatencyAccumulator::default();
+    high.observe(1_000_000);
+    low.merge(high);
+    assert!(low.quantile_upper_bound(99, 100).unwrap() >= 1_000_000);
 }
 
 #[tokio::test]

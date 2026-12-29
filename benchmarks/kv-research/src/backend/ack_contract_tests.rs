@@ -22,7 +22,7 @@ fn contracts_serialize_and_reject_unsupported_stores() {
                     (
                         "valkey_tcp" | "valkey_rdma",
                         AckContract::OsBuffered | AckContract::PeriodicSync
-                    ) | ("kvrocks", AckContract::PageCache)
+                    ) | ("kvrocks" | "garnet", AckContract::PageCache)
                 );
             assert_eq!(contract.validate_for(store).is_ok(), expected);
         }

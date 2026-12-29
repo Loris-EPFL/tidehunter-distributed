@@ -1,6 +1,8 @@
 //! Option document of this backend and its admission.
 use super::backend_name;
 use crate::backend::BackendResult;
+use crate::backends::engine_shape::EngineShape;
+use crate::backends::relocation_driver::RelocationSchedule;
 use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -54,6 +56,16 @@ pub(super) struct Options {
     /// relocation phase writes a marker into it.
     #[serde(default)]
     pub(super) relocation_marker: bool,
+    /// Large-table shape and index settings; absent keeps the small shape.
+    #[serde(default)]
+    pub(super) engine: Option<EngineShape>,
+    /// Relocation passes on an interval; none by default.
+    #[serde(default)]
+    pub(super) relocation: Option<RelocationSchedule>,
+    /// Share of the log one relocation pass may reclaim, in percent; absent:
+    /// the engine's default.
+    #[serde(default)]
+    pub(super) relocation_max_reclaim_pct: Option<u8>,
 }
 
 /// Local ordinary-file fixture owner WAL geometry. The fixture's default is the
@@ -131,6 +143,22 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
             .into());
         }
     }
+    if options
+        .relocation_max_reclaim_pct
+        .is_some_and(|percent| !(1..=100).contains(&percent))
+    {
+        return Err(format!("{name} relocation_max_reclaim_pct must be between 1 and 100").into());
+    }
+    if let Some(engine) = options.engine {
+        engine.validate(name)?;
+    }
+    if options
+        .relocation
+        .as_ref()
+        .is_some_and(|relocation| relocation.interval_seconds == 0)
+    {
+        return Err(format!("{name} relocation.interval_seconds must be positive").into());
+    }
     if options.value_cache_size > 1_000_000 {
         return Err(format!(
             "{name} value_cache_size must not exceed 1000000 entries per keyspace"
@@ -155,8 +183,8 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
     {
         return Err(format!("{name} path and evidence path must not be empty").into());
     }
-    if !matches!(options.owners, 1 | 2 | 4 | 5 | 16) {
-        return Err(format!("{name} owners must be one of 1, 2, 4, 5, or 16").into());
+    if !(1..=16).contains(&options.owners) {
+        return Err(format!("{name} owners must be in 1..=16").into());
     }
     if options.key_count == 0 || options.max_batches_per_partition == 0 {
         return Err("key_count and max_batches_per_partition must be positive".into());

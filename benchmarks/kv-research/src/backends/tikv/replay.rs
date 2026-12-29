@@ -145,7 +145,7 @@ impl TikvReplayBackend {
             }
             configs.push(config);
         }
-        if !timeout(duration, backend.client.scan_keys(Vec::<u8>::new().., 1))
+        if !timeout(duration, backend.client().scan_keys(Vec::<u8>::new().., 1))
             .await??
             .is_empty()
         {
@@ -199,7 +199,7 @@ impl ReplayBackend for TikvReplayBackend {
         let result: BackendResult<()> = self.runtime.block_on(async {
             timeout(
                 self.duration,
-                self.backend.client.batch_put(
+                self.backend.client().batch_put(
                     entries
                         .iter()
                         .map(|r| (r.backend_key.to_vec(), r.value.to_vec())),
@@ -255,7 +255,7 @@ impl ReplayBackend for TikvReplayBackend {
                     .ok_or("TiKV verification deadline")?;
                 let keys = timeout(
                     remaining.min(self.duration),
-                    self.backend.client.scan_keys(start.clone().., 256),
+                    self.backend.client().scan_keys(start.clone().., 256),
                 )
                 .await??;
                 if keys.is_empty() {

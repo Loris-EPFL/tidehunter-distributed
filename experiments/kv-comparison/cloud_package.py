@@ -23,7 +23,7 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-FEATURES = ["tikv", "cassandra", "foundationdb", "valkey-tcp", "garnet", "kvrocks", "test-utils"]
+FEATURES = ["tikv", "cassandra", "foundationdb", "valkey-tcp", "garnet", "kvrocks", "aerospike", "test-utils"]
 FOCUSED_FEATURES = ["test-utils"]
 ADMISSION_OPTIONS_SOURCES = frozenset({
     "tidehunter/examples/admission_options.rs",
@@ -315,7 +315,11 @@ def allowed(name):
         return False
     if any("credential" in x or "secret" in x for x in lowered):
         return False
-    return name in REPLAY_FIXTURE_FILES or path.suffix in SUFFIXES or path.name in {".gitignore", "Dockerfile", "LICENSE"} or path.name.startswith("Dockerfile.")
+    return (name in REPLAY_FIXTURE_FILES or path.suffix in SUFFIXES
+            # The store comparison's Sui row replays this trace on the guest.
+            or name == "experiments/kv-comparison/sui-trace.bin.xz"
+            or path.name in {".gitignore", "Dockerfile", "LICENSE", "SHA256SUMS"}
+            or path.name.startswith("Dockerfile."))
 
 
 def source_paths(repo):
@@ -922,7 +926,7 @@ def _stage_case_binaries(output, packages, seals):
 
 def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None, spdk_prefix=None, nvmet_fix_prefix=None,
           *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None, sui_tool=None,
-          sui_tool_native=None):
+          sui_tool_native=None, server_images=()):
     source, receipt = admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source,
                                   focused=focused, focused_valkey=focused_valkey)
     profile = "focused_valkey" if focused_valkey else "focused"
@@ -993,6 +997,12 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
             shutil.copyfile(original, output / "nvmet-fix" / name)
         if nvmet_fix_identity(output / "source", output / "nvmet-fix") != nvmet_fix:
             raise ValueError("nvmet fix identity changed while staging")
+    if "aerospike" in server_images:
+        import aerospike_store
+        aerospike_store.save_image(output / aerospike_store.ARCHIVE)
+    if "garnet" in server_images:
+        import shipped_images
+        shipped_images.save(shipped_images.GARNET, output / shipped_images.GARNET.archive)
     if case_packages is not None or case_binaries is not None:
         if not focused or focused_valkey:
             raise ValueError("Q0 case binaries require a focused TideHunter package")

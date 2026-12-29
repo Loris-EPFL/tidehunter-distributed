@@ -26,6 +26,7 @@ for _extra in (HERE, HERE.parent / "gcp-rdma"):
         sys.path.append(str(_extra))
 
 import cloud_package
+import fleet_roles
 import gcp_lease
 import gcp_runtime
 import manual_campaign
@@ -246,10 +247,7 @@ def check_quota(pair, args):
     for go in pair.gos:
         config, spec = go["arguments"]["config"], go["arguments"]["spec"]
         machine = config.get("machine_type", "z4m-highmem-16")
-        hosts = spec.get("owner_hosts", 5) + 1
-        reservations.append({
-            "instances": hosts, "vcpus": int(machine.rsplit("-", 1)[-1]) * hosts,
-            "local_ssd_gib": gcp_runtime.LOCAL_SSD_COUNTS[machine] * hosts * 14000})
+        reservations.append(fleet_roles.shape(fleet_roles.machine_types(spec, machine)))
         projects.add(config["project_id"])
     _require(len(projects) == 1, "the two GOs name different projects")
     region = json.loads(_gcloud("compute", "regions", "describe", "us-central1",

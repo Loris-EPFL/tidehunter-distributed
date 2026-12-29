@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -65,9 +66,27 @@ class _ExpiredSession(Exception):
     """The resumable session no longer exists; restart it from offset zero."""
 
 
+# The workstation's login lapses every few hours and is renewed by a person: a
+# command refused meanwhile never reached the API and waits this long.
+LOGIN_WAIT_SECONDS = 900
+LOGIN_RETRY_SECONDS = 20
+
+
+def login_lapsed(stderr):
+    return 'gcloud auth login' in (stderr or '')
+
+
 def local_token(project):
-    # 120 s: a token refresh over a degraded workstation uplink exceeded 30 s (12 November 2026).
-    return subprocess.check_output(['gcloud', 'auth', 'print-access-token', '--project=' + project, '--quiet'], text=True, timeout=120).strip()
+    give_up = time.monotonic() + LOGIN_WAIT_SECONDS
+    while True:
+        try:
+            # 120 s: a token refresh over a degraded workstation uplink exceeded 30 s (12 November 2026).
+            return subprocess.check_output(['gcloud', 'auth', 'print-access-token', '--project=' + project, '--quiet'], text=True, stderr=subprocess.PIPE, timeout=120).strip()
+        except subprocess.CalledProcessError as error:
+            if not login_lapsed(error.stderr) or time.monotonic() >= give_up:
+                sys.stderr.write(error.stderr or '')
+                raise
+        time.sleep(LOGIN_RETRY_SECONDS)
 
 
 def metadata_token():

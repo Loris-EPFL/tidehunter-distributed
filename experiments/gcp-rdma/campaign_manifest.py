@@ -195,7 +195,8 @@ REVISIONS = dict(
 
 TOPOLOGY = dict(
     hosts=3,
-    placement='group placement, COLLOCATED, max_distance 3',
+    placement='group placement as gcp_manual_compute creates it: spread, one availability domain per machine'
+              ' where the spec asks for spread domains, else COLLOCATED',
     roles=dict(H0='Sui node, coordinator, producer, checkpoint driver',
                H1='owner 1, NVMe-oF target', H2='owner 2, NVMe-oF target'),
     control_transport='tcp',

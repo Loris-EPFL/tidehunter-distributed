@@ -33,7 +33,8 @@ from portable_transport import runtime_backend, transport_for_case, validate_tra
 from nvmeof import spdk_measurement
 
 BACKENDS = ("native", "tikv", "cassandra", "foundationdb", "valkey_tcp", "garnet", "kvrocks")
-PORTABLE_BACKENDS = {"valkey_rdma"}
+# Admitted by name, but not part of the default matrix.
+PORTABLE_BACKENDS = {"valkey_rdma", "aerospike"}
 NVME_BACKENDS = {"tidehunter_nvme_tcp", "tidehunter_nvme_rdma"}
 TCP_CONTROL = "tidehunter_tcp"
 CONTROL_TRANSPORT = transport_for_case(TCP_CONTROL)
@@ -85,6 +86,9 @@ def is_parallel_selection(selection):
     if selection.startswith("fair_nextfleet_"):
         import next_fleet_campaign
         return selection in next_fleet_campaign.PAPER_SELECTIONS
+    if selection.startswith("fair_scaling_"):
+        import next_fleet_campaign
+        return selection in (*next_fleet_campaign.SCALING, next_fleet_campaign.QUEUE_TEST)
     if not selection.startswith("fair_parallel_"):
         return False
     import parallel_campaign
@@ -160,7 +164,7 @@ def active_owner_count(job):
     count = job.get("owner_count", 5)
     if type(count) is not int or count not in LOGICAL_OWNER_COUNTS:
         raise ValueError("unsupported logical owner_count")
-    if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") == "1" and count in (1, 2, 5):
+    if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") == "1" and count in (1, 2, 3, 5):
         # Local single-host rehearsal only: the operator states that this cell
         # is not a reviewed fleet case (the paid-fleet guard is unchanged).
         return count
@@ -1672,7 +1676,16 @@ def selection_owner_hosts(selection):
     if selection in ("campaign_b_twin", "campaign_b_w4_k_twin",
                      "campaign_b_w4_k_twin_k3", CAMPAIGN_B_REHEARSAL_SELECTION):
         return 0
-    if selection == "fair_sui_restore":
+    if selection == "fair_store_trial":
+        return 3
+    if selection.startswith("fair_store_matrix_"):
+        import next_fleet_campaign
+        return next_fleet_campaign.FLEET_BY_SELECTION[selection]["owners"]
+    if selection == "fair_scaling_queues":
+        return 1
+    if selection.startswith("fair_scaling_o"):
+        return int(selection.removeprefix("fair_scaling_o"))
+    if selection in ("fair_sui_restore", "fair_store_rerun"):
         return 5
     if selection == "fair_sui_restore_native":
         return 0
@@ -1694,6 +1707,8 @@ def job_owner_hosts(job):
         raise ValueError("unsupported logical owner_count")
     if count not in (1, 5) or job.get("selection") in WRITE_ENGINE_SELECTIONS:
         active_owner_count(job)
+    if job.get("owner_topology") == "spread":
+        return count // job["owners_per_host"]
     return 1 if job.get("owner_topology") == "colocated" else count
 
 
@@ -2546,7 +2561,13 @@ def admit_publication_arm(job, executed_remote):
             raise mismatch
         for key, value in overrides.items():
             actual = executed_remote.get(key)
-            if type(actual) is not type(value) or actual != value:
+            # A table override is merged into the prepared table: its entries
+            # are what must have run.
+            if isinstance(value, dict) and isinstance(actual, dict):
+                if any(name not in actual or actual[name] != entry
+                       for name, entry in value.items()):
+                    raise mismatch
+            elif type(actual) is not type(value) or actual != value:
                 raise mismatch
 
 
@@ -3721,6 +3742,13 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
                                                 or options["native_shards"] != shards):
                 raise ValueError("native_shards differs from the planned case")
             options["native_shards"] = shards
+        if "native_read_width" in job:
+            width = job["native_read_width"]
+            if type(width) is not int or not 1 <= width <= 16:
+                raise ValueError("native_read_width must be an integer in 1..16")
+            if "native_read_width" in options and options["native_read_width"] != width:
+                raise ValueError("native_read_width differs from the planned case")
+            options["native_read_width"] = width
     if job["backend"] in TRANSPORTS:
         if "durability_tier" in options:
             raise ValueError("durability_tier was removed from the main line")
@@ -4064,9 +4092,18 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
             mixed_puts = any(job.get("mix", {}).get(name, 0) for name in ("put", "put_batch"))
             # Each read lane opens one grant per owner. A cell without warmup
             # (a cold-cache row) opens them inside the measurement: 4 lanes x 5
-            # owners = 20 exchanges in the W4-K cold cell. A payload read over
-            # owner RPC would add one request per read, far above this bound.
-            metadata_bound = job["read_lanes"] * job.get("owner_count", 5) + 1
+            # owners = 20 exchanges in the W4-K cold cell. After the read-lane
+            # setting was removed, one private read ring per caller opens the
+            # grants; use the caller count when the job has no read_lanes
+            # field. A payload read over owner RPC would add one request per
+            # read, far above this bound.
+            lanes = job.get("read_lanes")
+            if lanes is None:
+                lanes = job.get("concurrency", 1)
+            if type(lanes) is not int or lanes < 1:
+                reasons.append("invalid live NVMe read-lane bound")
+                lanes = 1
+            metadata_bound = lanes * job.get("owner_count", 5) + 1
             read_metadata = counters["metadata_requests"]
             if mixed_puts:
                 valid = True
@@ -4077,7 +4114,7 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                         reasons.append("invalid live NVMe counter " + name)
                         valid = False
                 if valid:
-                    metadata_bound += job["read_lanes"] * counters["extents_leased"]
+                    metadata_bound += lanes * counters["extents_leased"]
                     read_metadata -= sum(counters[name] for name in WRITE_METADATA_EXCHANGES)
                 # `read_rpc_count` keeps its schema name but, since owner-RPC
                 # payload reads were removed (2d49a9cc, 7955e78d), it counts live
@@ -5210,7 +5247,8 @@ def summarize_case(directory, *, local_mode=False):
         options = normalized["backend"]["options"]
         for planned, option in (("native_durability", "durability"),
                                 ("native_wal_geometry", "native_wal_geometry"),
-                                ("native_shards", "native_shards")):
+                                ("native_shards", "native_shards"),
+                                ("native_read_width", "native_read_width")):
             if planned in job and options.get(option) != job[planned]:
                 raise ValueError(f"native {option} differs from the planned case")
     admit_durability_tier(job, runtime_options(normalized), result / "manifest.json")
@@ -6076,6 +6114,20 @@ def aborted_report(root):
             "interpretation": ["The campaign stopped on a failed case; this bounded report records receipts only and does not re-analyze measurements."]}
 
 
+def store_report(root):
+    """The report of a store-comparison window: each case's recorded status.
+
+    A case's measurements are its own receipt and cells; the case runner judges
+    them, and it namespaces the job, which the reviewed-cell check refuses."""
+    rows = aborted_report(root)
+    failed = [row["case_id"] for row in rows["cases"] if row["status"] == "failed"]
+    return {"schema_version": 1, "complete": rows["completed_cases"] == rows["planned_cases"],
+            "planned_cases": rows["planned_cases"], "completed_cases": rows["completed_cases"],
+            "failed_cases": failed, "skipped_case_ids": [], "cases": rows["cases"],
+            "interpretation": ["Statuses from the case receipts; the store comparison is analysed "
+                               "from each case's receipt and cells."]}
+
+
 def report(root):
     root = Path(root)
     planned = json.loads((root / "matrix.json").read_text())
@@ -6087,6 +6139,9 @@ def report(root):
         # in-flight, reopen spans, fill rate and the owner hit ratio.
         import paper_campaign
         return paper_campaign.report(root)
+    jobs = planned.get("jobs", [])
+    if jobs and all(job.get("case_kind") == "store_trial" for job in jobs):
+        return store_report(root)
     q0_seals = None
     if q0_spec.get("selection") == Q0_SELECTION:
         q0_seals = q0_spec["case_binaries"]

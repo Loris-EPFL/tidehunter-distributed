@@ -54,7 +54,7 @@ def admit_selected_features(spec, manifest):
                     else cloud_package.FOCUSED_FEATURES)
         if manifest.get('build_profile') != profile or manifest.get('features') != features:
             raise ValueError('focused package requires exact selected build features')
-    required = set(spec['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks'}
+    required = set(spec['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks', 'aerospike'}
     if not required <= set(manifest.get('features', [])):
         raise ValueError('packaged binary lacks selected industry backend features')
     artifacts = set()
@@ -187,7 +187,7 @@ def wants_paper_client(spec, paper_client=None):
 
 def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_container=None,
             manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None,
-            sui_tool_native=None):
+            sui_tool_native=None, server_images=()):
     engine = Path(engine).resolve(strict=True)
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
@@ -281,6 +281,7 @@ def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_co
     package = output / 'package'
     cloud_package.stage(engine, snapshot, build, fdb, package,
                         valkey_source=valkey_source, nvmet_fix_prefix=nvmet_fix_prefix,
+                        server_images=server_images,
                         sui_tool=sui_tool, sui_tool_native=sui_tool_native, **profile_args)
     if nvmet_fix_prefix is not None:
         staged = json.loads((package / 'manifest.json').read_text()).get('nvmet_fix') or {}
@@ -391,6 +392,8 @@ def main():
         help='statically admitted nvmet kernel fix prefix; the campaign reseal uses '
              'checkpoint-work/benchmark-results/pinned-artifacts/nvmet-fix (nvmet.ko '
              'SHA-256 5ba7b96c...) and a campaign package without it is refused')
+    parser.add_argument('--server-image', action='append', default=[], choices=['aerospike', 'garnet'],
+                        help='put this server image into the package (docker save)')
     parser.add_argument('--admit-transfer', action='store_true')
     parser.add_argument('--manual-allow-dirty', action='store_true',
                         help='allow a frozen dirty checkout only for the reviewed manual KV campaign')
@@ -405,6 +408,7 @@ def main():
         result = prepare(args.engine, args.output, args.revision, args.deadline, args.spec,
                          args.build_container, manual_allow_dirty=args.manual_allow_dirty,
                          nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool,
+                         server_images=args.server_image,
                          sui_tool_native=args.sui_tool_native)
     print(json.dumps(result, sort_keys=True))
 

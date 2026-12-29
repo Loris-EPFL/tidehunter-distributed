@@ -265,6 +265,36 @@ def admit_case_setup(config, job):
             raise ValueError(name + " must be a nonnegative integer")
 
 
+# The case runners that replace the standard path, and how a refusal names them.
+CASE_HANDLERS = {"tool": ("fleet_tools", "F9 tool selection"),
+                 "paper": ("paper_campaign", "paper selection"),
+                 "sui_restore": ("sui_restore_case", "Sui restore selection"),
+                 "store_trial": ("store_trial_case", "store-comparison selection")}
+
+
+def case_route(job):
+    """The runner of one case: a key of CASE_HANDLERS, or "standard"."""
+    if job.get("selection") in cloud_campaign.TOOL_SELECTIONS:
+        return "tool"
+    # The parallel fair windows run the same paper client; their replay cells
+    # carry another case kind and keep the normal replay path.
+    if (job.get("case_kind") == "paper_case"
+            and cloud_campaign.requires_paper_client(job.get("selection"))):
+        return "paper"
+    if job.get("case_kind") in ("sui_restore", "store_trial"):
+        return job["case_kind"]
+    return "standard"
+
+
+def admit_case_dispatch(job):
+    """Refuse, before any host exists, a case no runner can set up."""
+    if case_route(job) == "standard":
+        if job.get("case_kind") == "paper_case":
+            raise ValueError("no runner admits the paper case of selection "
+                             + str(job.get("selection")))
+        admit_case_setup({}, job)
+
+
 def admit_case_fleet(config, job):
     """Admit a case's physical fleet size and logical owner layout.
 
@@ -311,9 +341,20 @@ def logical_owner_hosts(config, job):
     hosts = config["fleet"]["nodes"]
     if job.get("owner_topology") == "colocated":
         return [hosts[0]] * count
+    if job.get("owner_topology") == "spread":
+        # Several owner processes per storage host: owner p on host p modulo
+        # the storage hosts.
+        used = count // job["owners_per_host"]
+        if used > len(hosts) or used * job["owners_per_host"] != count:
+            raise SafetyError("logical owners do not spread over the owner hosts")
+        return [hosts[owner % used] for owner in range(count)]
     if count > len(hosts):
         raise SafetyError("logical owners exceed separate owner hosts")
     return hosts[:count]
+
+
+# The store fleet with several owner processes per storage host.
+OWNER_STREAMS_SELECTION = "fair_store_matrix_owner-streams"
 
 
 def resolve_case_binary(config, job):
@@ -344,6 +385,12 @@ def resolve_case_binary(config, job):
 
 
 def case_owner_job(config, case):
+    """The case's job where its logical owners are not the fleet's hosts, one
+    each, and `{}` otherwise."""
+    if (selection := config.get("spec", {}).get("selection")) == OWNER_STREAMS_SELECTION:
+        import next_fleet_campaign
+        return next((job for job in next_fleet_campaign.fleet_cells(selection)
+                     if job["case_id"] == case and job.get("owner_topology")), {})
     if config.get("spec", {}).get("selection") in cloud_campaign.M3_SELECTIONS:
         job = cloud_campaign._m3_cases().get(case, {})
         if job and cloud_campaign.job_owner_hosts(job) == len(config["fleet"]["nodes"]):
@@ -2403,10 +2450,14 @@ def live_data_address_field(config, *, transport, live=True):
     """The fleet address field a live data plane binds.
 
     The GCP RDMA fabric binds each host's `rdma_address`; NVMe/TCP and any
-    non-GCP platform bind `address`. Live preparation, owner target setup and the
-    NIC snapshot share this one rule, so a captured interface is always the one
-    the workload uses.
+    non-GCP platform bind `address`. The store matrix compares stores on one data
+    network, so its TCP arm binds `rdma_address` too, where the TCP competitors
+    are. Live preparation, owner target setup and the NIC snapshot share this one
+    rule, so a captured interface is always the one the workload uses.
     """
+    if (live and transport == "tcp"
+            and str(config.get("spec", {}).get("selection", "")).startswith("fair_store_matrix")):
+        return "rdma_address"
     if platform_module(config) and transport == "rdma" and live:
         return "rdma_address"
     return "address"
@@ -2443,7 +2494,8 @@ def nic_counter_snapshot(index, config, job=None):
         raise ValueError("fleet identity required for NIC counters")
     field = live_data_address_field(
         config,
-        transport="rdma" if (job or {}).get("backend") == "tidehunter_nvme_rdma" else None,
+        transport={"tidehunter_nvme_rdma": "rdma",
+                   "tidehunter_nvme_tcp": "tcp"}.get((job or {}).get("backend")),
         live=bool(job and job.get("nvmeof_route") == "live"))
     def address(host):
         value = host.get(field)
@@ -3601,7 +3653,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         command(["systemctl", "is-active", "--quiet", timer], timeout=10)
         if timestamp(receipt["deadline_utc"]) < timestamp(config["deadline_utc"]):
             raise SafetyError("guest independent TTL ends before campaign deadline")
-        images = {name: json.loads(command(["docker", "image", "inspect", image], timeout=30)) for name, image in local.IMAGES.items()}
+        images = local.image_inventory(lambda argv: command(argv, timeout=30))
         monitor_images_path = Path("/mnt/tidehunter") / config["prefix"] / "monitor-image-proof.json"
         monitor_images = (json.loads(monitor_images_path.read_text()) if monitor_images_path.is_file()
                           else {"complete": False, "gaps": ["bootstrap monitoring image receipt missing"]})
@@ -4186,6 +4238,20 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 observed["monitoring"] = {"complete": False, "error": type(exc).__name__ + ": " + str(exc)}
             observed["monitoring"]["elapsed_seconds"] = time.monotonic() - started
         return observed
+    if action == "app_peer":
+        import fleet_app_hosts
+        return fleet_app_hosts.serve(config, request)
+    if action == "store_trial":
+        operation = request["operation"]
+        import store_trial_host
+        if operation not in store_trial_host.ACTIONS:
+            raise SafetyError("invalid store comparison operation")
+        script = Path(config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:
+            json.dump(request["request"], stream)
+            stream.flush()
+            return json.loads(command([sys.executable, "-B", script, operation, stream.name],
+                                      timeout=request["operation_timeout"], env=environment(config)))
     if action == "layout":
         backend, operation = request["backend"], request["operation"]
         if backend not in cloud_layout.BACKENDS or operation not in ("prepare", "start", "probe", "stop", "export", "reset-data"):
@@ -5012,6 +5078,11 @@ class Controller:
         self.skipped_case_ids = []
         self.case_checkpoints = {}
         self.retried_cases = []
+        self.repeats_started = []
+        self.repeat_stop = None
+        self.repeat_wall_seconds = {}
+        self.repeat_started_clock = {}
+        self.current_repeat = None
 
     def _deadline_epoch(self, monotonic):
         return utc().timestamp() + (monotonic - self.clock())
@@ -5136,7 +5207,7 @@ class Controller:
         request = {**request, "index": index}
         if self.local_mode is not None:
             return self.local_mode.request(index, request, case=case, timeout=timeout, export=export)
-        if request.get("action") == "layout":
+        if request.get("action") in ("layout", "store_trial"):
             request["operation_timeout"] = timeout
         if request.get("action") == "layout" and request.get("operation") == "probe":
             request["timeout"] = min(request["timeout"], timeout)
@@ -7187,24 +7258,12 @@ class Controller:
 
 
     def run_case(self, job):
-        if job.get("selection") in cloud_campaign.TOOL_SELECTIONS:
-            import fleet_tools
+        route = case_route(job)
+        if route != "standard":
+            module, name = CASE_HANDLERS[route]
             if self.config["spec"].get("selection") != job["selection"]:
-                raise SafetyError("F9 tool selection differs from admitted fleet")
-            return fleet_tools.run_case(self, job, sys.modules[__name__])
-        if (job.get("case_kind") == "paper_case"
-                and cloud_campaign.requires_paper_client(job.get("selection"))):
-            # The parallel fair windows run the same paper client; their replay
-            # cells carry another case kind and keep the normal replay path.
-            import paper_campaign
-            if self.config["spec"].get("selection") != job["selection"]:
-                raise SafetyError("paper selection differs from admitted fleet")
-            return paper_campaign.run_case(self, job, sys.modules[__name__])
-        if job.get("case_kind") == "sui_restore":
-            import sui_restore_case
-            if self.config["spec"].get("selection") != job["selection"]:
-                raise SafetyError("Sui restore selection differs from admitted fleet")
-            return sui_restore_case.run_case(self, job, sys.modules[__name__])
+                raise SafetyError(name + " differs from admitted fleet")
+            return importlib.import_module(module).run_case(self, job, sys.modules[__name__])
         admit_case_setup(self.config, job)
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)
@@ -8338,6 +8397,12 @@ class Controller:
         for index in range(-1, len(self.config["fleet"]["nodes"])):
             self.request(index, {"action": "case_reset", "case_id": case}, case=case, timeout=600)
 
+    def export_cell(self, case, session, number, value):
+        """Retain one finished cell at once: a store case runs for hours and its
+        archive is uploaded only when it ends."""
+        key = f"{self.config['prefix']}/results/partial-cells/{case}/{session}-{number:03d}.json"
+        persist_json(self.clients, self.config, key, value, replace=True)
+
     def checkpoint_case(self, job, receipt, name=None):
         """Retain a finished or failed case independently of the final fleet archive."""
         case = name or job["case_id"]
@@ -8629,6 +8694,42 @@ class Controller:
             time.sleep(1)
         return False
 
+    def record_network_distance(self):
+        """Ping each owner on both networks before the first case of a store or
+        scaling window: a spread fleet may sit farther apart than a compact one.
+
+        A probe that fails is recorded and stops nothing.
+        """
+        selection = self.config["spec"].get("selection")
+        if not isinstance(selection, str) or not selection.startswith(("fair_store_", "fair_scaling_")):
+            return
+        rows = []
+        for index, node in enumerate(self.config["fleet"]["nodes"]):
+            for network in ("address", "rdma_address"):
+                if network not in node:
+                    continue
+                row = {"owner": index, "network": network}
+                try:
+                    result = subprocess.run(
+                        ["ping", "-n", "-c", "100", "-i", "0.01", node[network]],
+                        capture_output=True, text=True, timeout=20)
+                    times = sorted(float(value) for value in
+                                   re.findall(r"time=([0-9.]+) ms", result.stdout))
+                    if times:
+                        row.update(replies=len(times), rtt_p50_us=round(times[len(times) // 2] * 1000, 1),
+                                   rtt_min_us=round(times[0] * 1000, 1))
+                    else:
+                        row["error"] = (result.stderr or result.stdout)[-200:]
+                except (OSError, subprocess.SubprocessError) as exc:
+                    row["error"] = repr(exc)[:200]
+                rows.append(row)
+        self.persist("network-distance.json", {"probe": "icmp from the coordinator", "owners": rows})
+
+    def completed_repeats(self, repeat_jobs):
+        completed = set(self.completed_case_ids)
+        return sorted(repeat for repeat, case_ids in repeat_jobs.items()
+                      if case_ids and all(case_id in completed for case_id in case_ids))
+
     def run(self):
         error = None
         case_finalization_error = None
@@ -8636,6 +8737,7 @@ class Controller:
         report = {"complete": False}
         time_limit_reached = False
         self.stop_requested = False
+        repeat_jobs = {}
         continue_on_case_failure = self.config["spec"].get("continue_on_case_failure", False)
         max_failed_cases = self.config["spec"].get("max_failed_cases", 0)
         try:
@@ -8643,6 +8745,8 @@ class Controller:
             if isinstance(self.config.get("placement"), dict):
                 dump(self.root / "placement.json", self.config["placement"])
             jobs = controller_matrix(self.config["spec"])
+            for job in jobs:
+                repeat_jobs.setdefault(job["repeat"], []).append(job["case_id"])
             archive_limit = cloud_campaign.WRITE_ENGINE_ARCHIVE_LIMIT_BYTES.get(
                 self.config["spec"].get("selection"))
             if archive_limit is not None:
@@ -8703,7 +8807,9 @@ class Controller:
                         request["read_ahead_kb"] = read_ahead_kb
                     result = self.request(index, request, timeout=300)
                     dump(directory / ("host-%d.json" % (index + 1)), result)
+            self.record_network_distance()
             active_block = None
+            ordered_repeats = set()
             queue = deque((position, job, 1) for position, job in enumerate(jobs))
             while queue:
                 position, job, self.case_attempt = queue.popleft()
@@ -8713,7 +8819,38 @@ class Controller:
                     print("case " + job["case_id"] + " skipped: completed in an earlier window", flush=True)
                     self.skipped_case_ids.append(job["case_id"])
                     continue
+                if job["repeat"] not in ordered_repeats:
+                    if self.current_repeat is not None and job["repeat"] != self.current_repeat:
+                        self.repeat_wall_seconds[self.current_repeat] = round(
+                            self.clock() - self.repeat_started_clock[self.current_repeat], 3)
+                    base = job.get("repeat_estimate_seconds")
+                    if base is not None:
+                        if type(base) is not int or base <= 0:
+                            raise ValueError("repeat_estimate_seconds must be a positive integer")
+                        estimate = base
+                        longest = max(self.repeat_wall_seconds.values(), default=None)
+                        if job["repeat"] > 0 and longest is not None:
+                            estimate = max(base, math.ceil(longest * 1.15))
+                        try:
+                            remaining = self.remaining()
+                        except DeadlineError as exc:
+                            raise CampaignTimeLimit("campaign time limit reached") from exc
+                        if remaining < estimate:
+                            self.repeat_stop = {
+                                "repeat": job["repeat"],
+                                "repeat_estimate_seconds": estimate,
+                                "base_repeat_estimate_seconds": base,
+                                "longest_finished_repeat_seconds": longest,
+                                "remaining_seconds": round(remaining, 3),
+                            }
+                            raise CampaignTimeLimit("repeat boundary budget reached")
                 self.client_runtime_seconds(self.config["spec"]["case_deadline_seconds"])
+                if job["repeat"] not in ordered_repeats:
+                    ordered_repeats.add(job["repeat"])
+                    if job["repeat"] not in self.repeats_started:
+                        self.repeats_started.append(job["repeat"])
+                    self.repeat_started_clock[job["repeat"]] = self.clock()
+                    self.current_repeat = job["repeat"]
                 if not self.monitoring_complete:
                     raise InfrastructureError("monitoring failed; refusing the next benchmark case")
                 attempt_started = self.clock()
@@ -8726,7 +8863,9 @@ class Controller:
                         database = guarded(prepared["database_path"], self.root, must_exist=True)
                         shutil.rmtree(database)
                     self.shared_native.clear()
-                desired = backend if backend in cloud_layout.BACKENDS else None
+                # A store-comparison case starts and removes its own servers.
+                desired = (backend if backend in cloud_layout.BACKENDS
+                           and job.get("case_kind") != "store_trial" else None)
                 contract = contracts.selected(backend, job.get("ack_contract", "synced"))
                 block = (backend, job["repeat"], contract)
                 if block != active_block:
@@ -8765,15 +8904,17 @@ class Controller:
                         if failure is not None:
                             # The probe and wrong data stop the window; any other
                             # first failure runs once more on this fleet.
-                            if job.get("probe"):
+                            if job.get("probe") or job.get("check_case"):
                                 fatal = "check case failed: " + failure
                             elif reports_wrong_data(self.root / "cases" / job["case_id"]):
                                 fatal = "the engine returned wrong data: " + failure
                             elif self.case_attempt == 2 and "storage provider" in failure:
                                 fatal = "an owner cannot start: " + failure
-                            # A restore runs once: hours on six hosts, same outcome.
+                            # A restore runs once: hours on six hosts, same outcome. So
+                            # does a store case: its stop rules would fire again after
+                            # another long fill.
                             retry = (fatal is None and self.case_attempt == 1
-                                     and job.get("case_kind") != "sui_restore")
+                                     and job.get("case_kind") not in ("sui_restore", "store_trial"))
                             if retry:
                                 # A retry repeats the whole attempt: it starts
                                 # only if the work time still holds one.
@@ -8853,7 +8994,13 @@ class Controller:
                 raise RuntimeError("case finalization: " + case_finalization_error)
         except CampaignTimeLimit:
             time_limit_reached = True
-            self.persist("campaign-outcome.json", {"outcome": "campaign time limit reached"})
+            outcome = {"outcome": "campaign time limit reached",
+                       "repeats_started": sorted(self.repeats_started),
+                       "repeats_completed": self.completed_repeats(repeat_jobs),
+                       "repeat_wall_seconds": dict(self.repeat_wall_seconds)}
+            if self.repeat_stop is not None:
+                outcome["repeat_stop"] = self.repeat_stop
+            self.persist("campaign-outcome.json", outcome)
             if case_finalization_error:
                 error = "case finalization: " + case_finalization_error
         except CampaignStopRequested:
@@ -8903,8 +9050,15 @@ class Controller:
                     name = "lifecycle-owner.json" if termination.get("external_lifecycle_owner") else "termination-request.json"
                     dump(self.root / name, termination)
         if isinstance(report, dict):
+            if self.current_repeat is not None and self.current_repeat in self.repeat_started_clock:
+                if self.current_repeat not in self.repeat_wall_seconds:
+                    self.repeat_wall_seconds[self.current_repeat] = round(
+                        self.clock() - self.repeat_started_clock[self.current_repeat], 3)
             report["failed_cases"] = self.failed_cases
             report["skipped_case_ids"] = list(self.skipped_case_ids)
+            report["repeats_started"] = sorted(self.repeats_started)
+            report["repeats_completed"] = self.completed_repeats(repeat_jobs)
+            report["repeat_wall_seconds"] = dict(self.repeat_wall_seconds)
         # A continued window that ran every case to an outcome is not aborted:
         # the failed and skipped cases stay listed in the report, and the
         # receipt keeps the truthful incomplete status of the case rows.

@@ -85,7 +85,6 @@ HYBRID_INDEX_FIELDS = (
     "index_auto_shard_threshold", "batch_codec", "compressed_batch_cache_bytes",
     "index_blob_cache_bytes", "index_blob_cache_min_bytes", "wal_generations",
 )
-
 # RemoteDatabaseConfig top-level fields.  The shared index rows live in its
 # nested `index` field and are checked by the HybridIndexConfig table.
 REMOTE_CONFIG_FIELDS = (
@@ -359,6 +358,7 @@ WINDOW_PROFILES = {
     "fair_nextfleet_w1b": "paper_w1_w3",
     "fair_nextfleet_w3a": "paper_w1_w3",
     "fair_nextfleet_w3b": "paper_w1_w3",
+    **{f"fair_scaling_o{owners}": "paper_w1_w3" for owners in (1, 3, 5)},
 }
 
 SHARED_NATIVE_KEYS = frozenset(

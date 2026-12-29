@@ -25,7 +25,7 @@ MAX_CGROUP_FILE = 256 * 1024
 # read-evidence/read-evidence.json, never consumed by these metrics.
 MAX_READ_DIAGNOSTIC_BYTES = 256 * 1024
 # Match the admitted physical owner fleet layouts (pinned in tests).
-SEALED_OWNER_COUNTS = (1, 2, 4, 5)
+SEALED_OWNER_COUNTS = (1, 2, 3, 4, 5)
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
 METRIC = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]*")
 LABEL = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("(?:[^"\\]|\\.)*")')

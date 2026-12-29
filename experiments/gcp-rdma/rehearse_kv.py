@@ -59,6 +59,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -116,7 +117,11 @@ CASE_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
 # The local route keeps the five-owner fleet, but a cell may address one or two
 # logical owners inside it. The reviewed fleet path still admits only exact
 # reviewed cases; see TH_LOCAL_UNREVIEWED_CELLS.
-LOCAL_OWNER_COUNTS = (1, 2, OWNER_COUNT)
+LOCAL_OWNER_COUNTS = (1, 2, 3, OWNER_COUNT)
+# Several owner processes per storage host (`owner_topology` "spread"), as the
+# owner-streams fleet runs them: this many hosts, two owners each, owner p on
+# address p modulo them. 0: one owner per address.
+SPREAD_HOSTS = int(os.environ.get("TH_REHEARSAL_SPREAD_HOSTS", "0"))
 TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,11}")
 
 
@@ -207,9 +212,10 @@ class Scope:
 
     def ports(self):
         values = []
-        for index in range(OWNER_COUNT):
+        for index in range(2 * SPREAD_HOSTS or OWNER_COUNT):
             values.append((LIVE_PORT_ID_BASE + 2 * index,
-                           self.addresses[index], LIVE_SERVICE_BASE + 2 * index))
+                           self.addresses[index % (SPREAD_HOSTS or OWNER_COUNT)],
+                           LIVE_SERVICE_BASE + 2 * index))
             values.append((LIVE_PORT_ID_BASE + 2 * index + 1,
                            "127.0.0.1", LIVE_SERVICE_BASE + 2 * index + 1))
         return tuple(values)
@@ -358,13 +364,19 @@ def rehearsal_owner_count(job):
         raise RehearsalError(
             "a cell with a non-default owner count needs TH_LOCAL_UNREVIEWED_CELLS=1")
     if count not in LOCAL_OWNER_COUNTS:
-        raise RehearsalError("the local rehearsal admits 1, 2 or 5 owners")
+        raise RehearsalError("the local rehearsal admits 1, 2, 3 or 5 owners")
     return count
 
 
 def prepare_cell(job, tag, max_keys):
     """Bind a selected campaign cell to the TCP live route and the local budget."""
     cell = copy.deepcopy(job)
+    if cell.get("case_kind") == "store_trial":
+        # The jobs file states its reduced sizes; only the live route changes.
+        if cell["backend"] == "tidehunter_nvme_rdma":
+            cell["backend"] = "tidehunter_nvme_tcp"
+        cell["case_id"] = rehearsal_case_id(job, tag)
+        return cell
     cell["backend"] = "tidehunter_nvme_tcp"
     cell["nvmeof_route"] = "live"
     cell["nvmeof_target"] = cell.get("nvmeof_target", "kernel")
@@ -1504,8 +1516,11 @@ class ContainerFleet:
             # The coordinator container hosts the campaign client and the
             # campaign-B read charge: 4 lanes x 5 owners x 8 grants x 16 MiB +
             # 64 MiB pending window = 2624 MiB, or the replay client's ~4.2 GiB.
+            # A series of repeated owner kills writes more than one cell's
+            # worth; its page cache does not fit the usual limit.
             memory = (f"{self.coordinator_memory_mib}m"
-                      if role == COORDINATOR else "900m")
+                      if role == COORDINATOR
+                      else os.environ.get("TH_REHEARSAL_OWNER_MEMORY", "900m"))
             # The coordinator quota can be lifted to measure the engine
             # instead of the cgroup
             # (TH_REHEARSAL_COORDINATOR_CPUS: a number, or "none").
@@ -1538,7 +1553,8 @@ class ContainerFleet:
             self.started.append(self.name(role))
 
     def container(self, index):
-        return self.name(COORDINATOR if index == -1 else f"o{index}")
+        # A sixth logical owner shares the first owner's container.
+        return self.name(COORDINATOR if index == -1 else f"o{index % OWNER_COUNT}")
 
     def exec_argv(self, index, argv, pidfile=None, environment=None):
         command = ["docker", "exec", "-i", "--workdir", str(self.fixture)]
@@ -1650,9 +1666,11 @@ class ContainerMode:
         self.qualification = None
         self.original_unit_status = cloud_controller.unit_status
         self.original_command = cloud_controller.command
+        self.original_case_owner_job = cloud_controller.case_owner_job
         self.original_admit = campaign.admit_config
         cloud_controller.unit_status = self.unit_status
         cloud_controller.command = self.command
+        cloud_controller.case_owner_job = self.case_owner_job
         campaign.admit_config = self.admit_config
         self.layout_fleet = {
             "schema_version": 1, "run_id": config["prefix"],
@@ -1688,6 +1706,7 @@ class ContainerMode:
         self.owner_processes = []
         self.cloud.unit_status = self.original_unit_status
         self.cloud.command = self.original_command
+        self.cloud.case_owner_job = self.original_case_owner_job
         import campaign
         campaign.admit_config = self.original_admit
 
@@ -1732,6 +1751,12 @@ class ContainerMode:
         return next((job for job in self.config.get("jobs", [])
                      if job.get("case_id") == case), None)
 
+    def case_owner_job(self, config, case):
+        job = self.planning_job(case)
+        if job and job.get("owner_topology") == "spread":
+            return job
+        return self.original_case_owner_job(config, case)
+
     def monitor_spec(self, results):
         return {"schema_version": 1, "run_id": self.config["prefix"],
                 "state_dir": str(self.fixture / "monitor-state"),
@@ -1742,12 +1767,22 @@ class ContainerMode:
     def request(self, index, request, *, case, timeout, export):
         del export
         action = request["action"]
+        # A spread owner is addressed by its host; its logical index travels
+        # beside it.
         if action == "tide_start":
-            return self.start_owner(index, request, case, timeout)
+            return self.start_owner(request.get("owner_index", index), request, case, timeout)
         if action == "tide_stop":
-            return self.stop_owner(index, request, case)
+            return self.stop_owner(request.get("owner_index", index), request, case)
         if action == "owner_nvmet_ports":
             return {"nvmet_ports": campaign.nvmet_rdma_ports()}
+        if action == "store_trial":
+            # The store servers are containers of this kernel, beside the owners.
+            script = Path(self.config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
+            with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:
+                json.dump(request["request"], stream)
+                stream.flush()
+                return json.loads(self.original_command([sys.executable, "-B", script, request["operation"],
+                                                         stream.name], timeout=timeout))
         if action == "snapshot":
             return self.snapshot_host(index, request)
         if action in ("monitor_start", "monitor_stop"):
@@ -1852,7 +1887,7 @@ class ContainerMode:
         import nvme_campaign_owner
         import yaml
         job = self.planning_job(case) or self.cloud.case_owner_job(self.config, case)
-        if index not in range(OWNER_COUNT) or case != request["case_id"]:
+        if index not in range(job.get("owner_count", OWNER_COUNT)) or case != request["case_id"]:
             raise RehearsalError("invalid rehearsal owner identity")
         expected_key = f"{self.config['prefix']}/deploy/cells/{case}/storage-{index}.tar.gz"
         if request["key"] != expected_key:
@@ -2322,6 +2357,10 @@ def qualification_cell(job):
     small["measurement_seconds"] = None
     small["warmup_seconds"] = None
     small["offered_ops_per_second"] = None
+    # A paper cell states its load inside its paper block, not on the job.
+    small.pop("paper", None)
+    small.setdefault("distribution", "uniform")
+    small.setdefault("concurrency", 1)
     return small
 
 
@@ -2503,7 +2542,7 @@ def build_config(*, scope, spec, cells, binary, libs, engine, revision, deadline
                   "coordinator": {"instance_id": "rehearsal-client",
                                   "address": COORDINATOR_ADDRESS,
                                   "rdma_address": COORDINATOR_ADDRESS},
-                  "nodes": [{"instance_id": f"rehearsal-{index}",
+                  "nodes": [{"index": index, "instance_id": f"rehearsal-{index}",
                              "address": address, "rdma_address": address}
                             for index, address in enumerate(OWNER_ADDRESSES)],
                   "client_cpus": 2, "client_memory_mib": coordinator_memory_mib(cells),
@@ -2744,10 +2783,15 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     if os.environ.get("TH_REHEARSAL_CGROUP_PARENT"):
         limits += ["--cgroup-parent", os.environ["TH_REHEARSAL_CGROUP_PARENT"]]
     forwarded = []
-    for key in ("TH_REHEARSAL_CGROUP_PARENT",
+    for key in ("TH_REHEARSAL_CGROUP_PARENT", "TH_REHEARSAL_SPREAD_HOSTS", "TH_REHEARSAL_OWNER_MEMORY",
                 "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
         if os.environ.get(key):
             forwarded += ["-e", f"{key}={os.environ[key]}"]
+    # The image has no systemd; a paper client scope runs through a shim.
+    shims = os.environ.get("TH_REHEARSAL_SHIMS")
+    if shims:
+        forwarded += ["-v", f"{shims}:{shims}:ro", "-e",
+                      f"PATH={shims}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
     argv = ["docker", "run", "--rm", "-i", "--name", name,
             "--privileged", "--network", "host", "--pid", "host", "--cgroupns", "host",
             *limits, *forwarded,
@@ -2915,8 +2959,10 @@ def run_rehearsal(args, scope, spec, cells):
         (controller.root / "image-receipt.json").write_text(
             json.dumps({"image": args.image, "id": image}, indent=2) + "\n")
         print("[PASS] containers and store: " + ", ".join(fleet.started), flush=True)
-        mode.qualification = run_qualification(controller, mode, cells[0])
-        print("[PASS] five-owner live qualification: " + mode.qualification["cell"], flush=True)
+        # A store case has no live paper cell to derive the probe from.
+        if cells[0].get("case_kind") != "store_trial":
+            mode.qualification = run_qualification(controller, mode, cells[0])
+            print("[PASS] five-owner live qualification: " + mode.qualification["cell"], flush=True)
         progress = []
         for job in cells:
             print("$ cell " + job["case_id"], flush=True)

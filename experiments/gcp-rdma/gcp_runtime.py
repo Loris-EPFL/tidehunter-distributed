@@ -269,7 +269,7 @@ def validate_runtime(config):
                         and config['spec']['selection'].startswith('fair_'))
         if (mode != 'focused' and not fair_compact) or config['spec'].get('suite') != 'kv':
             raise RuntimeSafetyError('compact fleet requires a focused KV selection')
-        forbidden = {'tikv', 'cassandra', 'foundationdb', 'valkey_tcp', 'garnet', 'kvrocks'}
+        forbidden = {'tikv', 'cassandra', 'foundationdb', 'valkey_tcp', 'garnet', 'kvrocks', 'aerospike'}
         if config['spec'].get('selection') != 'valkey_rdma_reads':
             forbidden.add('valkey_rdma')
         if set(backends) & forbidden:
@@ -323,7 +323,8 @@ def validate_runtime(config):
             if any(ip.is_loopback or ip.is_multicast or ip.is_unspecified for ip in addresses):
                 raise RuntimeSafetyError('invalid live pair addresses')
         pair_run = reference['object'].split('/')[1]
-        if ({host['name'] for host in pair} != {pair_run + '-0', pair_run + '-1'}
+        if (len({host['name'] for host in pair
+                 if re.fullmatch(re.escape(pair_run) + r'-[0-9]{1,2}', host['name'])}) != 2
                 or str(pair[0]['id']) == str(pair[1]['id'])
                 or pair[0]['zone'] != pair[1]['zone'] or pair[0]['zone'] != config['fleet'][0]['zone']
                 or len({host[key] for host in pair for key in ('internal_ip', 'rdma_ip')}) != 4):
@@ -361,7 +362,8 @@ def _placement(value):
     if not isinstance(value, dict) or set(value) != {'max_distance', 'policy', 'instances'}:
         raise RuntimeSafetyError('placement requires max_distance, policy and instances')
     distance = value['max_distance']
-    if type(distance) is not int or distance not in (1, 2, 3):
+    # None records a spread policy, which bounds no distance.
+    if distance is not None and (type(distance) is not int or distance not in (1, 2, 3)):
         raise RuntimeSafetyError('placement max_distance must be 1, 2 or 3')
     policy = value['policy']
     if (not isinstance(policy, dict) or set(policy) != {'name', 'id'}
@@ -662,18 +664,20 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
     r = config['platform']['runtime']
     if not isinstance(r.get('machine_type'), str) or r['machine_type'] not in LOCAL_SSD_COUNTS:
         raise RuntimeSafetyError('machine type must have an admitted local SSD layout')
-    expected_ssds = LOCAL_SSD_COUNTS[r['machine_type']]
     placement = r.get('placement_policy')
     if placement is not None:
         region = r['fleet'][0]['zone'].rsplit('-', 1)[0]
         observed_policy = clients['platform'].request('GET', f'beta/regions/{region}/resourcePolicies/{placement["name"]}')
         group = observed_policy.get('groupPlacementPolicy', {})
-        if (str(observed_policy.get('id')) != str(placement['id'])
-                or group.get('collocation') != 'COLLOCATED'
-                or group.get('maxDistance') not in (1, 2, 3)):
-            raise RuntimeSafetyError('live compact placement policy differs from admitted identity')
+        domains = group.get('availabilityDomainCount')
+        compact = group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') in (1, 2, 3)
+        spread = group.get('collocation') != 'COLLOCATED' and type(domains) is int and 2 <= domains <= 8
+        if str(observed_policy.get('id')) != str(placement['id']) or not (compact or spread):
+            raise RuntimeSafetyError('live placement policy differs from admitted identity')
     observed = {}
     for host in r['fleet']:
+        machine = host.get('machine_type', r['machine_type'])
+        expected_ssds = LOCAL_SSD_COUNTS[machine]
         instance = clients['platform'].request('GET', f'beta/zones/{host["zone"]}/instances/{host["name"]}')
         meta = {item['key']: item.get('value') for item in instance.get('metadata', {}).get('items', [])}
         schedule = instance.get('scheduling', {})
@@ -690,7 +694,7 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
             or _deadline(meta.get('bench-expiry')) != _deadline(r['deadline_utc'])
             or schedule.get('instanceTerminationAction') != 'DELETE'
             or _deadline(schedule.get('terminationTime')) != _deadline(r['deadline_utc'])
-            or instance.get('machineType', '').split('/')[-1] != r['machine_type']
+            or instance.get('machineType', '').split('/')[-1] != machine
             or len(networks) != 2 or networks[0].get('networkIP') != host['internal_ip']
             or networks[1].get('networkIP') != host['rdma_ip']
             or networks[0].get('nicType') != 'GVNIC' or networks[1].get('nicType') != 'IRDMA'
@@ -1145,8 +1149,7 @@ def bootstrap_guest(config, index, clients):
     unit = 'tidehunter-expire-' + config['prefix'] + '.timer'
     subprocess.run(['systemctl', 'is-active', '--quiet', unit], check=True, timeout=10)
     images = ({} if config['spec'].get('mode') == 'focused' else
-              {name: json.loads(subprocess.check_output(['docker', 'image', 'inspect', image], text=True, timeout=30))
-               for name, image in local.IMAGES.items()})
+              local.image_inventory(lambda argv: subprocess.check_output(argv, text=True, timeout=30)))
     fabrics = admit_fabrics(config, index, clients, Path(config['fleet']['data_root']))
     monitor_images = cloud_bootstrap.cache_monitor_images(config['repository_root'], 5 if index == -1 else index,
         datetime.fromtimestamp(_deadline(config['deadline_utc']), timezone.utc), pull=False)
@@ -1187,7 +1190,8 @@ def _controller_config(runtime, *, package_root=None):
         import cloud_package
         if manifest.get('build_profile') != 'focused' or manifest.get('features') != cloud_package.FOCUSED_FEATURES:
             raise RuntimeSafetyError('focused campaign requires exact TideHunter build features')
-    required_features = set(runtime['spec']['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks'}
+    required_features = set(runtime['spec']['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks',
+                                                            'aerospike'}
     if not required_features <= set(manifest.get('features', [])):
         raise RuntimeSafetyError('packaged binary lacks selected industry backend features')
     required_artifacts = set()
@@ -1206,7 +1210,12 @@ def _controller_config(runtime, *, package_root=None):
                 'rdma_address': item['rdma_ip']}
     nodes = [{**host(item), 'index': i} for i, item in enumerate(raw_hosts[1:])]
     region = raw_hosts[0]['zone'].rsplit('-', 1)[0]
-    cpus = int(runtime['machine_type'].rsplit('-', 1)[-1])
+    # The coordinator is the application machine; the first other host stores.
+    cpus = int(raw_hosts[0].get('machine_type', runtime['machine_type']).rsplit('-', 1)[-1])
+    server_cpus = (int(raw_hosts[1].get('machine_type', runtime['machine_type']).rsplit('-', 1)[-1])
+                   if len(raw_hosts) > 1 else cpus)
+    # A fleet may hold its owners below their machine's processors.
+    server_cpus = runtime['spec'].get('fleet_server_cpus', server_cpus)
     # The W4 paper replica caps no host: an owner gets the host RAM minus the
     # host reserve, not the 16 GiB campaign default. At 16 GiB every owner of
     # the distributed 64 B fill reached its cap, re-read 24-43 GB from disk,
@@ -1220,7 +1229,7 @@ def _controller_config(runtime, *, package_root=None):
     fleet = {'schema_version': 1, 'run_id': runtime['run_id'], 'provider': 'gcp', 'replication_factor': 1,
              'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
-             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
+             'server_cpus': server_cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
              'client_memory_mib': client_memory_mib}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True

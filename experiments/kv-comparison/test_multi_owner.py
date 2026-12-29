@@ -104,10 +104,10 @@ class MultiOwnerTests(unittest.TestCase):
         # The local single-host rehearsal states that its cells are not
         # reviewed fleet cases; the paid-fleet admission is unchanged.
         with patch.dict(os.environ, {'TH_LOCAL_UNREVIEWED_CELLS': '1'}):
-            for count in (1, 2, 5):
+            for count in (1, 2, 3, 5):
                 self.assertEqual(campaign.active_owner_count({**job, 'owner_count': count}),
                                  count)
-            for count in (0, 3):
+            for count in (0, 4):
                 with self.assertRaises(ValueError):
                     campaign.active_owner_count({**job, 'owner_count': count})
 

@@ -63,6 +63,10 @@ PARAMETERS_NAME = "rehearsal-parameters.yaml"
 def _small_job(selection, value_size, entries, measurement_seconds):
     source = next(job for job in campaign.fleet_cells(selection)
                   if job["value_size"] == value_size and not job.get("probe"))
+    return _shrunk(source, selection, entries, measurement_seconds)
+
+
+def _shrunk(source, selection, entries, measurement_seconds):
     job = copy.deepcopy(source)
     if entries % REHEARSAL_WRITE_THREADS:
         raise RuntimeError("rehearsal entries must divide by write threads")
@@ -78,14 +82,17 @@ def _small_job(selection, value_size, entries, measurement_seconds):
     job["paper"]["cooldown_seconds"] = 0
     job["paper"]["measure_open"] = True
     if job["backend"] != "native":
-        job["owner_count"] = 1
+        # A scaling cell is rehearsed with its own owner count.
+        owners = (job["owner_count"]
+                  if selection in (*campaign.SCALING, campaign.QUEUE_TEST) else 1)
+        job["owner_count"] = owners
         job["owner_wal_geometry"] = "research"
         job["owner_wal_file_bytes"] = matched_settings.DESKTOP_REHEARSAL_VALUES[
             "owner_wal_file_bytes"]
         job["coordinator_cache_bytes"] = 0
         job["coordinator_read_memory_allowance_bytes"] = (
             read_allowance.coordinator_read_allowance_bytes(
-                owners=1, cache_bytes=0, max_pending_reads=256,
+                owners=owners, cache_bytes=0, max_pending_reads=256,
                 pending_read_bytes=64 * 1024**2))
         job.pop("cpu_dma_latency", None)
     else:
@@ -105,6 +112,16 @@ def rehearsal_jobs(entries=REHEARSAL_ENTRIES, measurement_seconds=REHEARSAL_SECO
         for value_size, _ in campaign.FLEET_BY_SELECTION[selection]["fills"]:
             jobs.append(_small_job(selection, value_size, entries, measurement_seconds))
     return jobs
+
+
+def scaling_jobs(entries=REHEARSAL_ENTRIES, measurement_seconds=REHEARSAL_SECONDS):
+    """Every owner-scaling cell at rehearsal size, and every cell of the queue
+    panel: each queue count is its own case."""
+    return ([_small_job(selection, value_size, entries, measurement_seconds)
+             for selection in campaign.SCALING
+             for value_size, _ in campaign.FLEET_BY_SELECTION[selection]["fills"]]
+            + [_shrunk(source, campaign.QUEUE_TEST, entries, measurement_seconds)
+               for source in campaign.fleet_cells(campaign.QUEUE_TEST)])
 
 
 def rehearsal_parameters():
@@ -614,6 +631,8 @@ def _parse_arguments(argv):
                         help="keys per paper cell")
     parser.add_argument("--measurement-seconds", type=int, default=REHEARSAL_SECONDS,
                         help="length of each paper workload")
+    parser.add_argument("--scaling", action="store_true",
+                        help="rehearse the owner-scaling windows instead of the six")
     return parser.parse_args(argv)
 
 
@@ -628,9 +647,10 @@ def main(argv=None):
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (
         UNIT_NOFILE if hard == resource.RLIM_INFINITY else min(UNIT_NOFILE, hard), hard))
-    jobs = rehearsal_jobs(args.entries, args.measurement_seconds)
+    build = scaling_jobs if args.scaling else rehearsal_jobs
+    jobs = build(args.entries, args.measurement_seconds)
     restores = [selection for selection, case_id in RESTORE_CASE_IDS.items()
-                if args.only is None or args.only in case_id]
+                if not args.scaling and (args.only is None or args.only in case_id)]
     if args.only is not None:
         jobs = [job for job in jobs if args.only in job["case_id"]]
     if restores:
@@ -662,7 +682,8 @@ def main(argv=None):
                                      parameters, errors))
             if errors:
                 break
-        if not errors and args.only is None:
+        # The owner-scaling cells have no native arm to compare with.
+        if not errors and args.only is None and not args.scaling:
             try:
                 settings = _compare_all_settings(records)
                 errors.extend(

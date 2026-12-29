@@ -19,9 +19,11 @@ import cloud_campaign
 import device_tier_campaign as device_tier
 import fair_campaign
 import manual_campaign
+import fleet_roles
 import paper_campaign
 import parallel_campaign
 import read_allowance
+import store_matrix
 
 W2 = "fair_sui_restore"
 W1A = "fair_nextfleet_w1a"
@@ -29,10 +31,22 @@ W1B = "fair_nextfleet_w1b"
 W3A = "fair_nextfleet_w3a"
 W3B = "fair_nextfleet_w3b"
 W2N = "fair_sui_restore_native"
+# The old store-comparison cases on both engines; launched alone, so it is in no pair.
+STORE = "fair_store_rerun"
+# The first trial of the new store comparison; its profile is the store one.
+TRIAL = "fair_store_trial"
+# Owner scaling: one fleet per owner count, each launched alone.
+SCALING_OWNERS = (1, 3, 5)
+SCALING = tuple(f"fair_scaling_o{owners}" for owners in SCALING_OWNERS)
 PAPER_SELECTIONS = (W1A, W1B, W3A, W3B)
 SELECTIONS = (W2, W1A, W1B, W3A, W3B, W2N)
 PROFILE = "next-fleet"
 SUI_PROFILE = "sui-restore"
+STORE_PROFILE = "store-rerun"
+SCALING_PROFILE = "owner-scaling"
+# One hour less than the 30 percent margin asks: the owner limited the three
+# fleets to USD 145 together, and the modeled time still has 20 percent to spare.
+SCALING_RESERVATION_HOURS = 3
 LAUNCH_ORDER = ("w2", "w2n", "w1a", "w1b", "w3a", "w3b")
 PINNED_IMAGE_RECEIPT = {W1B: W1A, W3A: W1A, W3B: W1A}
 RESTORE_PINNED_IMAGE_RECEIPT = {W2N: W2}
@@ -83,8 +97,101 @@ SUI_NATIVE_FLEET = {
     "window": 2, "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
     "fills": (),
 }
+STORE_FLEET = {
+    "key": "store", "selection": STORE, "label": "store-rerun", "hosts": 6, "owners": 5,
+    "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+    "backend": "tidehunter_nvme_rdma",
+    "client_backend": None, "mode": "standard-with-live-nvmeof", "group": "STORE",
+    "window": 7,
+    # No host setup and no memory settings: the old runs had none, and the data
+    # is at most 256 MiB.
+    "host_setup": None,
+    "fills": (),
+}
+TRIAL_FLEET = {
+    "key": "trial", "selection": TRIAL, "label": "store-trial", "hosts": 4, "owners": 3,
+    "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+    "backend": "tidehunter_nvme_rdma",
+    "client_backend": None, "mode": "standard-with-live-nvmeof", "group": "TRIAL",
+    "window": 12,
+    # Host settings stay as the image has them; only the memory limits are set.
+    "host_setup": None,
+    "fills": (),
+}
+SCALING_FLEETS = tuple(
+    {**DIST_BASE, "key": f"s{owners}", "selection": selection,
+     "label": f"scaling-o{owners}", "group": f"SCALE{owners}", "hosts": owners + 1,
+     "owners": owners, "window": 7 + rank, "fills": ((4096, False), (16384, False))}
+    for rank, (owners, selection) in enumerate(zip(SCALING_OWNERS, SCALING), start=1))
+# One owner: does it read faster with more NVMe-oF I/O queues?
+QUEUE_TEST = "fair_scaling_queues"
+QUEUE_TEST_FLEET = {
+    **DIST_BASE, "key": "queues", "selection": QUEUE_TEST, "label": "queue-test",
+    "group": "QUEUE", "hosts": 2, "owners": 1, "window": 11, "fills": ((4096, False),),
+}
+
+
+def _matrix_fleets():
+    """The full store comparison, one window per packed fleet of the matrix.
+    None of them is approved: each budget entry has a watch stop of zero."""
+    fleets = []
+    for number, packed in enumerate(store_matrix.fleets(), start=1):
+        alone = packed["vms"] == store_matrix.FLEET_VMS["single"]
+        # A second application machine is one more host after the storage hosts.
+        extra = packed.get("application_hosts", 1) - 1
+        machine = packed.get("machine", "z4m-highmem-16")
+        fleets.append({
+            "key": f"m{number:02d}", "selection": f"fair_store_matrix_{number:02d}",
+            "label": f"store-matrix-{number:02d}", "group": f"MATRIX{number:02d}",
+            "hosts": packed["vms"] + extra,
+            "owners": 1 if alone else TRIAL_FLEET["owners"] + extra,
+            "machine": machine, "storage_machine": packed.get("storage_machine", machine),
+            "application_hosts": extra + 1, "local_ssds": 1, "native": False,
+            "backend": "native" if alone else "tidehunter_nvme_rdma", "client_backend": None,
+            "mode": "standard-with-live-nvmeof",
+            "window": 12 + number, "host_setup": None, "fills": (),
+            "value_size": packed["value_size"], "stores": tuple(packed["cases"]),
+            "reservation_hours": packed["reservation_hours"],
+        })
+    return tuple(fleets)
+
+
+MATRIX_FLEETS = _matrix_fleets()
+MATRIX = tuple(fleet["selection"] for fleet in MATRIX_FLEETS)
+# The next number after the packed fleets: cells the matrix does not have.
+def _custom_fleet(rank, name, value_size, cases):
+    """A fleet of cells the packed matrix does not have, shaped like its first."""
+    base = MATRIX_FLEETS[0]
+    fields = store_matrix.CUSTOM_FLEET_FIELDS.get(name, {})
+    extra = fields.get("application_hosts", 1) - base["application_hosts"]
+    found = cases()
+    return {**base, "key": name, "selection": f"fair_store_matrix_{name}",
+            "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
+            "value_size": value_size, "custom": name, **fields,
+            "hosts": fields.get("hosts", base["hosts"] + extra),
+            "owners": fields.get("owners", base["owners"] + extra),
+            "stores": tuple(dict.fromkeys(case[1] for case in found)),
+            "sizes": tuple(dict.fromkeys(case[4].get("value_size", value_size) for case in found)),
+            "reservation_hours": fields.get("reservation_hours", store_matrix.MAX_FLEET_HOURS)}
+
+
+CUSTOM_FLEETS = tuple(
+    _custom_fleet(rank, name, value_size, cases)
+    for rank, (name, (value_size, cases)) in enumerate(store_matrix.CUSTOM_CASES.items()))
+CUSTOM = tuple(fleet["selection"] for fleet in CUSTOM_FLEETS)
+
+
+def _compares_stores(fleet):
+    """The fleets whose cases are store-comparison cases."""
+    return fleet["key"] == "trial" or "stores" in fleet
+
+
+# Launched by selection, outside the launch order of the six windows.
+ALONE = ("store", "queues", "trial", *(fleet["key"] for fleet in SCALING_FLEETS),
+         *(fleet["key"] for fleet in MATRIX_FLEETS), *(fleet["key"] for fleet in CUSTOM_FLEETS))
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
-          SUI_NATIVE_FLEET)
+          SUI_NATIVE_FLEET, STORE_FLEET, QUEUE_TEST_FLEET, *SCALING_FLEETS, TRIAL_FLEET,
+          *MATRIX_FLEETS, *CUSTOM_FLEETS)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
@@ -119,6 +226,16 @@ PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
 MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
 MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
 W2_MODELED_SECONDS = (45 + 65) * 60
+# The store window is a fixed hour: the controller starts a repeat only
+# while its measured estimate fits, so the whole reservation is priced.
+STORE_RESERVATION_HOURS = 1
+STORE_CASE_DEADLINE_SECONDS = 1800
+TRIAL_RESERVATION_HOURS = 3
+# The longest store: start, a fill at TiKV's floor, five cells, removal.
+TRIAL_CASE_DEADLINE_SECONDS = 3000
+# Wall seconds expected of one 38-case repeat, stamped on the first job of each
+# repeat. Later repeats use the longest finished one when that is longer.
+STORE_REPEAT_ESTIMATE_SECONDS = 720
 W2_RESERVATION_HOURS = 4
 W2_DEADLINE_SECONDS = 4 * 3600
 W2_SUI_TOOL_SHA256 = "df4df0d577686005bfcfafc76ed0146975df8252a44e63ce0dc89e10cb640894"
@@ -169,10 +286,10 @@ W2N_JOB.update({
 })
 
 
-def _read_allowance():
-    """The allowance covering the direct ring pool for five owners."""
+def _read_allowance(owners):
+    """The allowance covering the direct ring pool for `owners` owners."""
     return read_allowance.coordinator_read_allowance_bytes(
-        owners=5, cache_bytes=0, max_pending_reads=256, pending_read_bytes=64 * 1024**2)
+        owners=owners, cache_bytes=0, max_pending_reads=256, pending_read_bytes=64 * 1024**2)
 
 
 def _named(kind, callers, name):
@@ -225,29 +342,95 @@ def _case_workloads(fleet, value_size, wide):
     return workloads
 
 
+def _scaling_workloads():
+    """One control read, then three repeats of the reads and of the overwrites.
+
+    All reads run before the first write, on the freshly filled state.
+    """
+    reads = [("read", 64), ("batch-read", 16)]
+    writes = [("write", 64), ("batch-write", 16)]
+    workloads = [paper_campaign._parallel_workload("read", 1)]
+    for group in (reads, writes):
+        for repeat in (1, 2, 3):
+            for kind, callers in group:
+                if kind.startswith("batch-"):
+                    workload = paper_campaign._device_batch_workload(
+                        kind.removeprefix("batch-"), callers, 16)
+                else:
+                    workload = paper_campaign._parallel_workload(kind, callers)
+                workload["name"] += f"-r{repeat}"
+                workloads.append(workload)
+    return workloads
+
+
+def _paper_cell(fleet, value_size, workloads, label, data_bytes=None):
+    kind = "native" if fleet["native"] else "dist"
+    packing = "pack" if not fleet["native"] else "off"
+    job = paper_campaign.parallel_job(
+        fleet["selection"], kind,
+        backend=fleet["backend"], value_size=value_size,
+        client_backend=fleet["client_backend"], group=fleet["group"],
+        label=label, workloads=workloads, frame_packing=packing,
+        fill_rate=FILL_RATES[(kind, value_size, packing)], data_bytes=data_bytes,
+        coordinator_cache_bytes=(device_tier.COORDINATOR_READ_CACHE_BYTES
+                                 if not fleet["native"] else None),
+        fair_question="next-fleet", device_read_evidence=True,
+        batch_limits=(dict(device_tier.DEVICE_BATCH_LIMITS)
+                      if not fleet["native"] else None))
+    if not fleet["native"]:
+        job["coordinator_read_memory_allowance_bytes"] = _read_allowance(fleet["owners"])
+        # The engine default; the controller's own default is off.
+        job["owner_wal_prewrite"] = True
+    if fleet["selection"] in (*SCALING, QUEUE_TEST):
+        job["owner_count"] = fleet["owners"]
+    return job
+
+
 def _device_jobs(fleet):
     jobs = []
     for value_size, wide in fleet["fills"]:
-        kind = "native" if fleet["native"] else "dist"
-        packing = "pack" if not fleet["native"] else "off"
-        workloads = _case_workloads(fleet, value_size, wide)
-        job = paper_campaign.parallel_job(
-            fleet["selection"], kind,
-            backend=fleet["backend"], value_size=value_size,
-            client_backend=fleet["client_backend"], group=fleet["group"],
-            label=f"paper-{fleet['label']}-{value_size}",
-            workloads=workloads, frame_packing=packing,
-            fill_rate=FILL_RATES[(kind, value_size, packing)],
-            coordinator_cache_bytes=(device_tier.COORDINATOR_READ_CACHE_BYTES
-                                     if not fleet["native"] else None),
-            fair_question="next-fleet", device_read_evidence=True,
-            batch_limits=(dict(device_tier.DEVICE_BATCH_LIMITS)
-                          if not fleet["native"] else None))
-        if not fleet["native"]:
-            job["coordinator_read_memory_allowance_bytes"] = _read_allowance()
-            # The engine default; the controller's own default is off.
-            job["owner_wal_prewrite"] = True
+        workloads = (_scaling_workloads() if fleet["selection"] in SCALING
+                     else _case_workloads(fleet, value_size, wide))
+        if fleet["selection"] == SCALING[-1]:
+            # 64 callers cannot drive five owners: a lone caller's latency bounds
+            # them below the fleet's rate. These rows follow all the others.
+            workloads += [_named("read", 256, f"read-c256-r{repeat}")
+                          for repeat in (1, 2, 3)]
+        jobs.append(_paper_cell(fleet, value_size, workloads,
+                                f"paper-{fleet['label']}-{value_size}"))
+    return jobs
+
+
+# Live I/O queues per owner, one cell each, the base count again third to
+# show a drift of the fleet. The device may refuse the last count (it has fewer
+# completion vectors); that is a result and the window ends with the others. Each cell fills anew: more than the owner's page
+# cache, little enough to fill in minutes.
+QUEUE_TEST_QUEUES = (4, 8, 4, 16)
+QUEUE_TEST_DATA_BYTES = 48 * 10**9
+QUEUE_TEST_GAP_SECONDS = 5
+
+
+def _queue_jobs(fleet):
+    jobs = []
+    for index, queues in enumerate(QUEUE_TEST_QUEUES):
+        workloads = [paper_campaign._parallel_workload("read", 64),
+                     paper_campaign._device_batch_workload("read", 16, 16)]
+        if index == 2:
+            # Rows for a short kernel trace each; they are not measurements.
+            batch = paper_campaign._device_batch_workload("read", 16, 16)
+            batch["name"] += "-diagnostic"
+            workloads += [_named("read", 64, "read-c64-diagnostic"), batch]
+        job = _paper_cell(fleet, 4096, workloads, f"paper-queues{queues}-{index}",
+                          QUEUE_TEST_DATA_BYTES)
+        job["paper"]["gap_seconds"] = QUEUE_TEST_GAP_SECONDS
+        job["live_io_queues"] = queues
+        # The reads after a reopen go through the archive read controller, whose
+        # own default on RDMA is 16 whatever the write queues are: the panel
+        # sets both to the count.
+        job["remote_config_overrides"] = {**job.get("remote_config_overrides", {}),
+                                          "live_nvme": {"archive_io_queues": queues}}
         jobs.append(job)
+    jobs[0]["check_case"] = True
     return jobs
 
 
@@ -269,6 +452,36 @@ def _sui_jobs(fleet):
     return [job]
 
 
+# The 512 B and 4 KiB cells of the store comparison first ran with other engine
+# settings (contract cells). This window repeats them with exactly the settings
+# of the 1 KiB cells, which run again beside them as the control.
+STORE_SIZES = (1024, 512, 4096)
+STORE_ROWS = (("read-concurrent", 1), ("write-concurrent", 16), ("read-concurrent", 16))
+
+
+def _store_jobs(fleet):
+    import store_comparison_rerun
+    template = {job["profile"]: job for job in store_comparison_rerun.make_new_jobs(1)
+                if job["backend"] == fleet["backend"] and job["value_size"] == 1024}
+    jobs = []
+    for repeat in range(2):
+        for index, (size, (profile, shards)) in enumerate(
+                (size, row) for size in STORE_SIZES for row in STORE_ROWS):
+            job = copy.deepcopy(template[profile])
+            job.update(value_size=size, client_shards=shards, repeat=repeat,
+                       selection=fleet["selection"], owner_count=fleet["owners"],
+                       value_cache_size=0,
+                       case_id=f"R8-{repeat}-{index:02d}-{size}-{profile}-c{shards}")
+            job.pop("repeat_estimate_seconds", None)
+            if index == 0:
+                job["repeat_estimate_seconds"] = STORE_REPEAT_ESTIMATE_SECONDS
+            jobs.append(job)
+    # The first two cells prove the fleet: a failure there ends the run.
+    for job in jobs[:2]:
+        job["check_case"] = True
+    return jobs
+
+
 _CACHE = {}
 
 
@@ -277,10 +490,30 @@ def fleet_cells(selection):
     if fleet is None:
         raise ValueError("not a next-fleet selection: " + str(selection))
     if selection not in _CACHE:
-        jobs = (_sui_jobs(fleet) if fleet["key"] in ("w2", "w2n")
-                else _device_jobs(fleet))
+        if fleet["key"] == "trial":
+            import store_trial_case
+            jobs = store_trial_case.trial_jobs(selection)
+        elif "stores" in fleet:
+            jobs = (store_matrix.custom_jobs(selection, fleet["custom"]) if "custom" in fleet
+                    else store_matrix.jobs(selection, fleet["value_size"], fleet["stores"]))
+            # Minutes into the window: the images the fleet needs are present.
+            # The TideHunter block's cases are independent, each with its own
+            # fill: one that fails must not end the fleet before the next runs.
+            jobs[0].update(check_case=fleet.get("custom") not in store_matrix.HELD_FLEETS,
+                           image_stores=list(fleet["stores"]))
+        elif fleet["key"] == "queues":
+            jobs = _queue_jobs(fleet)
+        elif fleet["key"] == "store":
+            jobs = _store_jobs(fleet)
+        elif fleet["key"] in ("w2", "w2n"):
+            jobs = _sui_jobs(fleet)
+        else:
+            jobs = _device_jobs(fleet)
         if selection in (W1A, W1B):
             jobs.insert(0, _probe_job(jobs[0]))
+        if selection in SCALING:
+            # A window whose first case cannot run measures nothing: end it.
+            jobs[0]["check_case"] = True
         ids = [job["case_id"] for job in jobs]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate next-fleet case ID")
@@ -365,12 +598,18 @@ def matrix(profile_name=None):
 
 
 def _model_fleet_key(fleet):
+    if fleet["selection"] in (*SCALING, QUEUE_TEST):
+        return "w1"
     return fleet["key"][:2] if fleet["key"].startswith(("w1", "w3")) else fleet["key"]
 
 
 def selection_profile(selection):
     if selection in (W2, W2N):
         return SUI_PROFILE
+    if selection in (STORE, TRIAL, *MATRIX, *CUSTOM):
+        return STORE_PROFILE
+    if selection in (*SCALING, QUEUE_TEST):
+        return SCALING_PROFILE
     if selection in PAPER_SELECTIONS:
         return PROFILE
     raise ValueError("not a next-fleet selection: " + str(selection))
@@ -392,7 +631,8 @@ def modeled_case_seconds(selection, value_size, workloads=None):
     if value_size not in fills:
         raise ValueError(f"{selection} has no {value_size} B fill")
     if workloads is None:
-        workloads = _case_workloads(fleet, value_size, fills[value_size])
+        workloads = (_scaling_workloads() if selection in SCALING
+                     else _case_workloads(fleet, value_size, fills[value_size]))
     else:
         workloads = list(workloads)
     kind = "native" if fleet["native"] else "dist"
@@ -428,6 +668,23 @@ def modeled_case_seconds(selection, value_size, workloads=None):
 def _modeled_seconds(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
+    if fleet["key"] in ("store", "queues"):
+        # A fixed hour, priced whole.
+        return 3600
+    if fleet["key"] == "trial":
+        return TRIAL_RESERVATION_HOURS * 3600
+    if "stores" in fleet:
+        # TideHunter over TCP at sizes other than 4 KiB takes as long as over
+        # RDMA: without it such a fleet's model is zero hours.
+        # A store whose job runs a few cells only states its hours (`job_hours`):
+        # the model below charges every store its whole matrix at every size.
+        stated = fleet.get("job_hours", {})
+        return int(3600 * (sum(stated.values()) + sum(
+            store_matrix.case_hours(store, size)
+            for size in fleet.get("sizes", (fleet["value_size"],))
+            for store in ("tidehunter" if found == "tidehunter-tcp" and size != 4096 else found
+                          for found in fleet["stores"] if found not in stated)
+            if store in store_matrix.stores_of(size))))
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
@@ -437,6 +694,16 @@ def _modeled_seconds(fleet, cells):
 def _reservation_hours(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_RESERVATION_HOURS
+    if fleet["key"] == "store":
+        return STORE_RESERVATION_HOURS
+    if fleet["key"] == "trial":
+        return TRIAL_RESERVATION_HOURS
+    if "stores" in fleet:
+        return fleet["reservation_hours"]
+    if fleet["key"] == "queues":
+        return 1
+    if fleet["selection"] in SCALING:
+        return SCALING_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet, cells) + PLAN_FLEET_SECONDS) / 3600
     hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
     if hours + 1e-9 < modeled_hours * PLAN_MARGIN:
@@ -451,10 +718,27 @@ def _case_deadline_seconds(selection, cells):
     fleet = FLEET_BY_SELECTION[selection]
     if fleet["key"] in ("w2", "w2n"):
         return W2_DEADLINE_SECONDS
+    if fleet["key"] in ("store", "queues"):
+        return STORE_CASE_DEADLINE_SECONDS
+    if fleet["key"] == "trial":
+        return TRIAL_CASE_DEADLINE_SECONDS
+    if "stores" in fleet:
+        return max(cell["case_limit_seconds"] for cell in cells)
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
                                        cell["paper"]["workloads"])
                   for cell in cells if not cell.get("probe"))
     return max(7200, math.ceil(modeled * 1.05))
+
+
+def _store_backends(fleet, cells):
+    """The backends of a store-comparison fleet. A fleet with owner hosts is
+    admitted only with a live NVMe proof between two hosts, and the guests make
+    one for the TideHunter transports their spec lists: a fleet that runs only
+    other stores lists one for that proof."""
+    backends = {cell["backend"] for cell in cells}
+    if fleet["owners"] and not any(name.startswith("tidehunter_nvme_") for name in backends):
+        backends.add("tidehunter_nvme_rdma")
+    return sorted(backends)
 
 
 def cloud_spec(selection, drops=()):
@@ -467,28 +751,45 @@ def cloud_spec(selection, drops=()):
         "schema_version": 1, "suite": "kv", "mode": fleet["mode"],
         "selection": selection, "matrix_sha256": fair_campaign._canonical(cells),
         "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
-        "seed": 1775, "repeats": 1, "backends": [fleet["backend"]],
+        "seed": 1775, "repeats": 1,
+        "backends": ([fleet["backend"], "kvrocks", "tikv"] if fleet["key"] == "trial"
+                     else _store_backends(fleet, cells) if "stores" in fleet
+                     else [fleet["backend"]]),
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
         "case_deadline_seconds": _case_deadline_seconds(selection, cells),
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
-        "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
+        # The store and scaling windows have fixed money limits: never extended.
+        "max_extension_seconds": (0 if fleet["key"] in ALONE
+                                  else fair_campaign.MAX_EXTENSION_SECONDS),
         "reservation_hours": hours, "owner_hosts": fleet["owners"],
         # A failed case is retried once and then listed; the window stops only on an
         # infrastructure error, a failed check case or wrong data.
         "continue_on_case_failure": True, "max_failed_cases": len(cells),
-        "case_telemetry": True,
-        "host_setup": {"apply": True,
-                       "dirty_bytes": 2 * fair_campaign.GIB,
-                       "dirty_background_bytes": 512 * 1024**2,
-                       **fleet["host_setup"]},
     }
-    if not fleet["native"]:
-        spec["fleet_memory_mib"] = device_tier.DIST_FLEET_MEMORY_MIB
-    else:
-        spec["fleet_memory_mib"] = device_tier.NATIVE_FLEET_MEMORY_MIB
-    spec["client_memory_mib"] = device_tier.CLIENT_FLEET_MEMORY_MIB
+    # The old store runs took no per-case host snapshots.
+    if fleet["key"] != "store" and not _compares_stores(fleet):
+        spec["case_telemetry"] = True
+    if fleet.get("storage_machine", fleet["machine"]) != fleet["machine"]:
+        spec["storage_machine_type"] = fleet["storage_machine"]
+    if fleet.get("application_hosts", 1) != 1:
+        spec["application_hosts"] = fleet["application_hosts"]
+    if _compares_stores(fleet) and fleet["owners"] and fleet["backend"] != "native":
+        import store_trial
+        memory = store_trial.memory_plan("tidehunter", fleet.get("value_size", 4096))
+        spec["fleet_memory_mib"] = fleet.get("owner_memory_mib", memory["server_memory_mib"])
+        spec["client_memory_mib"] = memory["coordinator_memory_mib"]
+        if "owner_cpus" in fleet:
+            spec["fleet_server_cpus"] = fleet["owner_cpus"]
+    if fleet["host_setup"] is not None:
+        spec["host_setup"] = {"apply": True,
+                              "dirty_bytes": 2 * fair_campaign.GIB,
+                              "dirty_background_bytes": 512 * 1024**2,
+                              **fleet["host_setup"]}
+        spec["fleet_memory_mib"] = (device_tier.NATIVE_FLEET_MEMORY_MIB if fleet["native"]
+                                    else device_tier.DIST_FLEET_MEMORY_MIB)
+        spec["client_memory_mib"] = device_tier.CLIENT_FLEET_MEMORY_MIB
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {"native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}
@@ -516,19 +817,22 @@ def _window(fleet, drops=()):
     modeled = _modeled_seconds(fleet, cells)
     hours = _reservation_hours(fleet, cells)
     spec = cloud_spec(fleet["selection"], drops)
-    overhead = 0 if fleet["key"] in ("w2", "w2n") else PLAN_FLEET_SECONDS
+    overhead = (0 if fleet["key"] in ("w2", "w2n", "store", "queues") or _compares_stores(fleet)
+                else PLAN_FLEET_SECONDS)
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
         "owners": fleet["owners"], "native": fleet["native"],
         "local_ssds": fleet["local_ssds"],
-        "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
+        "local_ssd_gib": (fleet_roles.shape(fleet_roles.machine_types(spec))["local_ssd_gib"]
+                          if "storage_machine_type" in spec
+                          else fleet["hosts"] * fleet["local_ssds"] * 14_000),
         "reservation_hours": hours,
         "cases": [cell["case_id"] for cell in cells],
         "skip_case_ids": [], "case_count": len(cells),
         "workloads": sum(len(cell.get("paper", {}).get("workloads", ())) for cell in cells)
                       if fleet["key"] not in ("w2", "w2n") else 1,
-        "host_setup": spec["host_setup"], "modeled_seconds": modeled,
+        "host_setup": spec.get("host_setup"), "modeled_seconds": modeled,
         "modeled_hours": modeled / 3600,
         "modeled_hours_with_overhead": (modeled + overhead) / 3600,
         "reservation_margin": hours / ((modeled + overhead) / 3600),
@@ -552,7 +856,11 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") in (W2, W2N) else PLAN_FLEET_SECONDS)
+        0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST, TRIAL, *MATRIX, *CUSTOM)
+        else PLAN_FLEET_SECONDS)
+    if "storage_machine_type" in window["spec"]:
+        return sum(parallel_campaign._price_cents(seconds, 1, machine, campaign)
+                   for machine in fleet_roles.machine_types(window["spec"]))
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 
@@ -640,8 +948,9 @@ def plan(*, value=None, spent_cents=0, rows=None):
     campaign = fair_campaign.fair_budget_document(
         value, selection=FLEET_BY_KEY[LAUNCH_ORDER[0]]["selection"])["campaign"]
     planned, spent = [], spent_cents
-    order = [key for key in LAUNCH_ORDER
-             if rows is None or FLEET_BY_KEY[key]["selection"] in rows]
+    order = (list(LAUNCH_ORDER) if rows is None else
+             [key for key in (*LAUNCH_ORDER, *ALONE)
+              if FLEET_BY_KEY[key]["selection"] in rows])
     for rank, key in enumerate(order, start=1):
         fleet = FLEET_BY_KEY[key]
         window = _window(fleet, () if rows is None else rows[fleet["selection"]])

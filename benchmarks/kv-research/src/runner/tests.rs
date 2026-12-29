@@ -2562,6 +2562,288 @@ fn capacity_step_verdict_reports_each_reason_code() {
 }
 
 #[tokio::test]
+async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
+    let guard = result_directory("cells");
+    let output = guard.path().join("result");
+    let cell = |name: &str, read, put| crate::config::CellConfig {
+        name: name.to_owned(),
+        concurrency: 2,
+        seconds: 1,
+        mix: crate::config::OperationMix {
+            read,
+            put,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+        key_range: None,
+    };
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![cell("read-c2", 1, 0), cell("overwrite-c2", 0, 1)];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 4;
+    config.phases.measurement_operations = 1_000_000;
+    config.limits.max_operations = 3_000_000;
+    config.raw_samples = false;
+    let backend = InterferenceBackend {
+        inner: Arc::new(MemoryBackend::new(false, false)),
+        read_delay: Duration::from_millis(2),
+        put_delay: Duration::from_millis(2),
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap();
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    assert_eq!(cells.len(), 2);
+    for (cell, (name, operation)) in cells
+        .iter()
+        .zip([("read-c2", "read"), ("overwrite-c2", "put")])
+    {
+        assert_eq!(cell["name"], name);
+        assert_eq!(cell["errors_or_wrong_values"], 0);
+        assert!(cell["succeeded"].as_u64().unwrap() > 0);
+        let api = &cell["distributions"][format!("{operation}.api.success")];
+        assert_eq!(api["count"], cell["succeeded"]);
+        assert!(api["p99_upper_bound_ns"].as_u64().unwrap() >= 2_000_000);
+        assert!(cell["exposure_ns"].as_u64().unwrap() >= 1_000_000_000);
+        assert!(output.join(format!("rate-trace-{name}.csv")).exists());
+    }
+    // A cell's populations leave the run summary, and no raw row is written.
+    assert_eq!(
+        std::fs::read_to_string(output.join("samples.csv"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_cell_gate_line_names_the_waiting_cell_and_says_go_or_skip() {
+    assert_eq!(cell_gate("a-c1", "go a-c1\n").unwrap(), CellGate::Go(None));
+    assert_eq!(
+        cell_gate("a-c1", "go a-c1 2500.5\n").unwrap(),
+        CellGate::Go(Some(2500.5))
+    );
+    assert_eq!(cell_gate("a-c1", "skip a-c1\n").unwrap(), CellGate::Skip);
+    for wrong in [
+        "",
+        "go a-c2\n",
+        "skip a-c2\n",
+        "goa-c1\n",
+        "run a-c1\n",
+        "skip a-c1 5\n",
+        "go a-c1 0\n",
+        "go a-c1 inf\n",
+        "go a-c1 5 6\n",
+    ] {
+        assert!(cell_gate("a-c1", wrong).is_err(), "{wrong:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cell_with_a_rate_measures_latency_from_the_planned_start() {
+    let guard = result_directory("cells-offered");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![crate::config::CellConfig {
+        name: "offered".to_owned(),
+        concurrency: 32,
+        seconds: 1,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: Some(crate::config::KeyDistribution::Zipf { exponent: 0.99 }),
+        offered_ops_per_second: Some(500.0),
+        key_range: None,
+    }];
+    config.dataset.keys = 64;
+    config.execution.concurrency = 32;
+    config.execution.queue_capacity = 128;
+    config.phases.measurement_operations = 100_000;
+    config.limits.max_operations = 300_000;
+    let backend = InterferenceBackend {
+        inner: Arc::new(MemoryBackend::new(false, false)),
+        read_delay: Duration::from_millis(3),
+        put_delay: Duration::ZERO,
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap();
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    let cell = &cells[0];
+    // Every planned arrival of the second, whatever the calls take.
+    assert_eq!(cell["succeeded"], 500);
+    assert_eq!(cell["offered_ops_per_second"], 500.0);
+    assert_eq!(cell["distribution"]["zipf"]["exponent"], 0.99);
+    // The response time runs from the planned start, so it holds the 3 ms call.
+    let response = cell["distributions"]["read.response.success"]["min_ns"]
+        .as_u64()
+        .unwrap();
+    assert!(response >= 3_000_000, "{response}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_paced_call_counts_from_its_planned_start() {
+    let guard = result_directory("cells-late");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    // Two callers of 50 ms calls can make 40 calls a second; 200 are planned.
+    config.phases.cells = vec![crate::config::CellConfig {
+        name: "late".to_owned(),
+        concurrency: 2,
+        seconds: 1,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: Some(100.0),
+        key_range: None,
+    }];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 2;
+    config.execution.queue_capacity = 8;
+    // Counted from the planned start, as the latency is.
+    config.execution.request_timeout_ms = 10_000;
+    config.phases.measurement_operations = 100_000;
+    config.limits.max_operations = 300_000;
+    let backend = InterferenceBackend {
+        inner: Arc::new(MemoryBackend::new(false, false)),
+        read_delay: Duration::from_millis(50),
+        put_delay: Duration::ZERO,
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap();
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    // Every planned call is made, the late ones after the window.
+    assert_eq!(cells[0]["succeeded"], 100);
+    let longest = cells[0]["distributions"]["read.response.success"]["max_ns"]
+        .as_u64()
+        .unwrap();
+    // The last call of each caller was planned near 1 s and ends near 2.5 s.
+    assert!(longest >= 1_000_000_000, "{longest}");
+}
+
+#[tokio::test]
+async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
+    let guard = result_directory("cells-failure");
+    let output = guard.path().join("result");
+    let cell = |name: &str| crate::config::CellConfig {
+        name: name.to_owned(),
+        concurrency: 2,
+        seconds: 3,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+        key_range: None,
+    };
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![cell("first"), cell("never")];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 4;
+    config.phases.measurement_operations = 1_000_000;
+    config.limits.max_operations = 3_000_000;
+    // Qualification reads five times; the twentieth read fails once.
+    let mut store = MemoryBackend::new(false, false);
+    store.read_failure_at = Some(20);
+    let store = Arc::new(store);
+    let backend = InterferenceBackend {
+        inner: Arc::clone(&store),
+        read_delay: Duration::from_millis(2),
+        put_delay: Duration::ZERO,
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    let error = run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cell first"), "{error}");
+    // No call is offered after the failed one is seen, long before the 3 s end.
+    assert!(store.read_count.load(Ordering::Relaxed) <= 24);
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    assert_eq!(cells.len(), 1);
+    assert!(cells[0]["error"].is_string());
+    assert_eq!(cells[0]["timeouts_or_unknown_mutations"], 1);
+    for field in ["exposure_ns", "completed", "succeeded", "distributions"] {
+        assert!(cells[0].get(field).is_none(), "{field} would give a rate");
+    }
+    assert!(!output.join("rate-trace-first.csv").exists());
+}
+
+/// The store-trial controller tells wrong data from other failures by this
+/// counter in `live.prom`, so a corrupted read must reach it under this label.
+#[tokio::test]
+async fn a_corrupted_read_in_a_cell_is_counted_as_a_wrong_value_in_live_metrics() {
+    let guard = result_directory("cells-wrong-value");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![crate::config::CellConfig {
+        name: "read".to_owned(),
+        concurrency: 1,
+        seconds: 3,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+        key_range: None,
+    }];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 4;
+    config.phases.measurement_operations = 1_000_000;
+    config.limits.max_operations = 3_000_000;
+    let mut backend = MemoryBackend::new(true, false);
+    // Qualification reads five times; every measured read is corrupted.
+    backend.fault_from_read = 5;
+    let error = run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cell read"), "{error}");
+    let metrics = std::fs::read_to_string(output.join("live.prom")).unwrap();
+    assert!(
+        metrics.lines().any(|line| {
+            line.starts_with("kv_comparison_error_total{")
+                && line.contains("outcome=\"wrong_value\"")
+                && !line.ends_with(" 0")
+        }),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
 async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
     let guard = result_directory("measurement-seconds-bound");
     let output = guard.path().join("result");
@@ -4285,9 +4567,9 @@ async fn the_relocation_marker_is_written_before_the_request() {
     );
 }
 
-/// A single-flight shard runs the same call on its own thread only when the
-/// cell opts in and the adapter completes calls on its caller; the artifact and
-/// the receipt say which path the window used.
+/// A single-flight shard runs the call on its own thread when the cell opts in,
+/// for every adapter alike; the artifact and the receipt say which path the
+/// window used.
 #[tokio::test]
 async fn caller_dispatch_keeps_measurement_semantics_and_drops_worker_threads() {
     // (adapter capability, execution.caller_dispatch)
@@ -4311,7 +4593,7 @@ async fn caller_dispatch_keeps_measurement_semantics_and_drops_worker_threads() 
             thread_cpu["scope"], "measurement_window",
             "the table states its window: {thread_cpu}"
         );
-        let direct_expected = on_caller && caller_dispatch;
+        let direct_expected = caller_dispatch;
         let expected_direct = u64::from(u8::from(direct_expected));
         let expected_workers = u64::from(u8::from(!direct_expected));
         assert_eq!(

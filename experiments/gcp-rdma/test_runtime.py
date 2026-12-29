@@ -1143,6 +1143,15 @@ class FairFleetRuntimeTests(unittest.TestCase):
             with self.subTest(mode=spec['mode'], hosts=fleet['hosts']):
                 config = self.build(spec, fleet['hosts'])
                 self.assertIs(runtime.validate_runtime(config), config)
+    def test_every_store_comparison_fleet_is_admitted(self):
+        import next_fleet_campaign as campaign
+        for selection in (*campaign.MATRIX, *campaign.CUSTOM, campaign.TRIAL):
+            spec = campaign.cloud_spec(selection)
+            hosts = campaign.FLEET_BY_SELECTION[selection]['hosts']
+            with self.subTest(selection=selection, backends=spec['backends']):
+                config = self.build(spec, hosts)
+                self.assertIs(runtime.validate_runtime(config), config)
+
     def test_w1b_live_binding_uses_its_own_receipt_run_id(self):
         import next_fleet_campaign as campaign
         spec = campaign.cloud_spec(campaign.W1B)

@@ -380,6 +380,78 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
     assert_eq!(remote["storage"]["fragment_bytes"], 134217728);
 }
 
+/// Several streams per storage server: three servers with `k` owner processes
+/// each. The owners of one server share its address, so their control sockets,
+/// nvmet port IDs and services, initiator names and state roots must differ.
+#[test]
+fn several_owners_of_one_server_get_their_own_sockets_ports_names_and_roots() {
+    let guard = tempfile::TempDir::with_prefix("kv-external-streams-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let input = root.join("input.json");
+    let server = |owner: usize| format!("10.1.0.{}", 1 + owner % 3);
+    for owners in [6_usize, 12] {
+        let mut live = test_live_nvmeof(owners);
+        live["addresses"] = serde_json::json!((0..owners).map(server).collect::<Vec<_>>());
+        let config = serde_json::json!({
+            "guest_root": root.join("guest"),
+            "addresses": (0..owners)
+                .map(|owner| format!("{}:{}", server(owner), 9400 + owner))
+                .collect::<Vec<_>>(),
+            "transport": {"kind": "tcp"},
+            "owner_wal_geometry": "research",
+            "max_batches_per_partition": 16384,
+            "coordinator_cache_bytes": 0,
+            "owner_wal_member_read": "async",
+            "polling": "adaptive",
+            "live_nvmeof": live
+        });
+        fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+        let output = root.join(format!("streams-{owners}"));
+        prepare_external_case_file(&input, &output).unwrap();
+        let remote: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
+        assert_eq!(
+            remote["storage"]["partitions"],
+            serde_json::json!((0..owners).collect::<Vec<_>>())
+        );
+        // What one server has once: port IDs, services, sockets and roots.
+        let (mut ports, mut services, mut sockets) =
+            (HashSet::new(), HashSet::new(), HashSet::new());
+        let (mut nqns, mut roots) = (HashSet::new(), HashSet::new());
+        for owner in 0..owners {
+            let launch: serde_yaml::Value = serde_yaml::from_slice(
+                &fs::read(output.join(format!("node-{owner}/launch.yaml"))).unwrap(),
+            )
+            .unwrap();
+            let host: tidehunter::distributed::tcp::OwnerHostConfig =
+                serde_yaml::from_value(launch["host"].clone()).unwrap();
+            host.validate().unwrap();
+            let pool = &host.live_target_pool;
+            assert_eq!(pool.address, server(owner));
+            let slots = u16::try_from(host.max_databases).unwrap();
+            for base in [pool.public_port_base, pool.commissioning_port_base] {
+                for port in base..base + slots {
+                    assert!(ports.insert((server(owner), port)), "port ID {port}");
+                }
+            }
+            for base in [pool.public_service_base, pool.commissioning_service_base] {
+                for service in base..base + slots {
+                    assert!(
+                        services.insert((server(owner), service)),
+                        "service {service}"
+                    );
+                }
+            }
+            let listen = launch["listen"].as_str().unwrap().to_owned();
+            assert_eq!(remote["endpoints"][owner]["address"], listen.as_str());
+            assert!(sockets.insert(listen), "control socket");
+            assert!(roots.insert(host.root.clone()), "owner root");
+            let identity = &remote["live_nvme"]["owner_identities"][owner.to_string()];
+            assert!(nqns.insert(identity["host_nqn"].as_str().unwrap().to_owned()));
+        }
+    }
+}
+
 #[test]
 fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_value() {
     let guard = tempfile::TempDir::with_prefix("kv-external-cache-budget-").expect("test tree");
@@ -681,7 +753,7 @@ fn coordinator_interval_requires_monotone_complete_boundary_snapshots() {
 #[test]
 fn value_cache_size_reaches_the_synthetic_shape() {
     for cache in [0, 1_000] {
-        let shape = super::synthetic_shape(cache, false);
+        let shape = super::synthetic_shape(cache, false, None);
         let document = serde_json::to_value(&shape).expect("keyspace shape serializes");
         assert_eq!(
             document["key_spaces"][0]["inner"]["config"]["value_cache_size"],
@@ -764,7 +836,7 @@ fn value_cache_option_is_admitted_and_bounded() {
 /// construction); this test pins the harness shape and the option.
 #[test]
 fn only_relocation_cells_declare_the_marker_keyspace() {
-    let plain = super::synthetic_shape(0, false);
+    let plain = super::synthetic_shape(0, false, None);
     let keyspaces: Vec<_> = plain.iter_ks().collect();
     assert_eq!(
         keyspaces.len(),
@@ -773,7 +845,7 @@ fn only_relocation_cells_declare_the_marker_keyspace() {
     );
     assert_eq!(keyspaces[0].name(), "root");
 
-    let marker = super::synthetic_shape(0, true);
+    let marker = super::synthetic_shape(0, true, None);
     let keyspaces: Vec<_> = marker.iter_ks().collect();
     assert_eq!(keyspaces.len(), 2, "the marker shape adds one keyspace");
     assert_eq!(keyspaces[0].name(), "root");
@@ -887,4 +959,29 @@ fn external_preparation_omits_removed_contract_mode_keys() {
         "the prepared document must not name removed modes: {raw}"
     );
     let _: RemoteDatabaseConfig = serde_json::from_value(raw).unwrap();
+}
+
+#[test]
+fn an_engine_shape_reaches_the_large_table_and_bad_ones_are_refused() {
+    let engine = crate::backends::engine_shape::EngineShape {
+        mutexes: 1 << 17,
+        cells_per_mutex: 1,
+        flushers: 8,
+        max_dirty_keys: 1024,
+        snapshot_written_bytes: 8 << 30,
+        snapshot_unload_threshold: 15 << 29,
+        index_format: Default::default(),
+    };
+    let shape = serde_json::to_value(super::synthetic_shape(0, false, Some(engine)))
+        .expect("keyspace shape serializes");
+    assert_eq!(
+        shape["key_spaces"][0]["inner"]["mutexes"],
+        serde_json::json!(1 << 17)
+    );
+    assert!(engine.validate("tidehunter").is_ok());
+    let odd = crate::backends::engine_shape::EngineShape {
+        mutexes: 3,
+        ..engine
+    };
+    assert!(odd.validate("tidehunter").is_err());
 }

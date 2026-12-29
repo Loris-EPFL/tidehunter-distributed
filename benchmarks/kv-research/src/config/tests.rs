@@ -152,6 +152,8 @@ fn config() -> RunConfig {
                 ..OperationMix::default()
             },
             batch_size: 32,
+            group: None,
+            key_range: None,
             put_key_policy: PutKeyPolicy::Overwrite,
             oracle_presence: OraclePresence::Strict,
             capacity_step: None,
@@ -164,10 +166,16 @@ fn config() -> RunConfig {
             request_timeout_ms: 1000,
             offered_ops_per_second: None,
             caller_dispatch: false,
+            generator_stream: 0,
+            paced_ops_per_second: None,
         },
         phases: PhaseConfig {
+            preload_batch: None,
+            key_range: None,
+            cell_gate_stdio: false,
             preload: true,
             verify_existing_dataset: false,
+            reopen_unverified: false,
             evict_mapped_wal_before_measurement: false,
             warmup_operations: 1,
             warmup_seconds: 0,
@@ -176,6 +184,7 @@ fn config() -> RunConfig {
             aging_operations: 0,
             measurement_operations: 2,
             measurement_seconds: 0,
+            cells: Vec::new(),
             relocation: RelocationPhase::Enabled(false),
         },
         qualification_only: false,
@@ -190,7 +199,167 @@ fn config() -> RunConfig {
             deadline_seconds: 60,
             shutdown_grace_seconds: 5,
         },
+        raw_samples: true,
     }
+}
+
+#[test]
+fn cells_validate_each_cell_and_budget_every_cells_calls() {
+    let cell = |name: &str, concurrency| CellConfig {
+        name: name.to_owned(),
+        concurrency,
+        seconds: 1,
+        mix: OperationMix {
+            get_many: 1,
+            ..OperationMix::default()
+        },
+        batch_size: Some(4),
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+        key_range: None,
+    };
+    let mut two = config();
+    two.phases.cells = vec![cell("batch-c2", 2), cell("batch-c4", 4)];
+    // 1 warm-up + 100 prepared keys + 2 calls for each of the two cells.
+    two.limits.max_operations = 105;
+    two.validate().unwrap();
+    let one = two.cell_config(&two.phases.cells[1]);
+    assert_eq!((one.execution.concurrency, one.workload.batch_size), (4, 4));
+    assert!(one.phases.cells.is_empty());
+
+    let mut short = two.clone();
+    short.limits.max_operations = 104;
+    assert!(short.validate().is_err(), "every cell's calls are budgeted");
+    let mut twice = two.clone();
+    twice.phases.cells[1].name = "batch-c2".to_owned();
+    assert!(twice.validate().is_err(), "cell names are distinct");
+    let mut over = two.clone();
+    over.phases.cells[1].concurrency = 5;
+    assert!(over.validate().is_err(), "callers stay within the queue");
+    let mut unprepared = two;
+    unprepared.phases.preload = false;
+    assert!(
+        unprepared.validate().is_err(),
+        "cells need a prepared dataset"
+    );
+}
+
+#[test]
+fn a_cell_with_a_rate_is_paced_with_a_caller_per_shard_and_only_it() {
+    let mut run = config();
+    run.execution.queue_capacity = 64;
+    run.execution.concurrency = 64;
+    run.execution.client_shards = Some(16);
+    run.execution.caller_dispatch = true;
+    run.phases.warmup_operations = 0;
+    run.phases.measurement_operations = 1_000_000;
+    run.limits.max_operations = 10_000_000;
+    let closed = CellConfig {
+        name: "closed".to_owned(),
+        concurrency: 64,
+        seconds: 1,
+        mix: OperationMix {
+            read: 1,
+            ..OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+        key_range: None,
+    };
+    let offered = CellConfig {
+        name: "offered".to_owned(),
+        distribution: Some(KeyDistribution::Zipf { exponent: 0.99 }),
+        offered_ops_per_second: Some(500.0),
+        ..closed.clone()
+    };
+    run.phases.cells = vec![closed.clone(), offered.clone()];
+    run.validate().unwrap();
+
+    let one = run.cell_config(&closed);
+    assert_eq!(one.execution.paced_ops_per_second, None);
+    assert_eq!(one.execution.client_shards, Some(16));
+    assert!(matches!(
+        one.workload.distribution,
+        KeyDistribution::Uniform
+    ));
+
+    let one = run.cell_config(&offered);
+    assert_eq!(one.execution.mode, ExecutionMode::ClosedLoop);
+    assert_eq!(one.execution.paced_ops_per_second, Some(500.0));
+    assert!(one.execution.caller_dispatch);
+    assert_eq!(one.execution.client_shards, Some(64));
+    assert!(matches!(
+        one.workload.distribution,
+        KeyDistribution::Zipf { .. }
+    ));
+}
+
+#[test]
+fn an_unverified_reopen_runs_write_cells_only() {
+    let cell = |mix| CellConfig {
+        name: "cell".to_owned(),
+        concurrency: 2,
+        seconds: 1,
+        mix,
+        batch_size: Some(4),
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+        key_range: None,
+    };
+    let writes = OperationMix {
+        read: 0,
+        put_batch: 1,
+        ..OperationMix::default()
+    };
+    let read = OperationMix {
+        read: 1,
+        put_batch: 0,
+        ..OperationMix::default()
+    };
+    let mut reopened = config();
+    reopened.phases.preload = false;
+    reopened.phases.reopen_unverified = true;
+    reopened.phases.cells = vec![cell(writes.clone())];
+    reopened.validate().unwrap();
+
+    let mut reads = reopened.clone();
+    reads.phases.cells = vec![cell(read)];
+    assert!(reads.validate().is_err(), "nothing checked what it reads");
+    let mut twice = reopened;
+    twice.phases.preload = true;
+    assert!(twice.validate().is_err(), "a fill is not a reopen");
+}
+
+#[test]
+fn a_cell_draws_only_its_key_range_and_without_one_the_same_keys_as_before() {
+    let draw = |range| {
+        let mut generator = crate::workload::WorkloadGenerator::new(
+            7,
+            256,
+            OperationMix {
+                read: 1,
+                get_many: 1,
+                ..OperationMix::default()
+            },
+            4,
+            KeyDistribution::Uniform,
+            PutKeyPolicy::Overwrite,
+            std::sync::Arc::default(),
+        )
+        .with_group(Some(64))
+        .with_key_range(range);
+        (0..200)
+            .flat_map(|_| generator.next_item().unwrap().keys)
+            .collect::<Vec<_>>()
+    };
+    let half = draw(Some([128, 256]));
+    assert!(half.iter().all(|key| (128..256).contains(key)));
+    assert_eq!(draw(None), draw(Some([0, 256])));
+    assert!(draw(None).iter().any(|key| *key < 128));
 }
 
 #[test]
@@ -919,6 +1088,33 @@ fn existing_dataset_verification_requires_read_only_owned_namespace() {
         config.validate().is_err(),
         "existing-data checks consume the operation budget"
     );
+}
+
+#[test]
+fn a_cell_may_write_the_dataset_that_was_verified_first() {
+    let mut config = config();
+    config.phases.preload = false;
+    config.phases.verify_existing_dataset = true;
+    config.key_namespace_hex = Some("09090909090909090909090909090909".into());
+    config.phases.warmup_operations = 0;
+    config.phases.cells = vec![CellConfig {
+        name: "overwrite".to_owned(),
+        concurrency: 1,
+        seconds: 1,
+        mix: OperationMix {
+            put: 1,
+            ..OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+        key_range: None,
+    }];
+    config.validate().unwrap();
+    // The run's own mix still may not write.
+    config.workload.mix.put = 1;
+    assert!(config.validate().is_err());
 }
 
 /// Caller dispatch is opt-in per cell and only meaningful in closed loop; the

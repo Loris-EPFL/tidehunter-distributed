@@ -31,6 +31,7 @@ import gcp_image_receipt
 import gcp_lease
 import gcp_manual_preflight
 import gcp_qualify_bootstrap as qualify
+import fleet_roles
 import gcp_runtime
 import prepare
 import workflow_input
@@ -1078,6 +1079,9 @@ def reservation_seconds(spec):
     if type(hours) is int and reviewed_hours == 1 and hours == 1:
         # One explicitly reviewed one-hour window: the parallel rehearsal.
         return 3600
+    if type(hours) is int and hours == 1 and spec.get('selection') in ('fair_store_rerun', 'fair_scaling_queues'):
+        # The distributed store cells alone take a fraction of an hour.
+        return 3600
     if type(hours) is not int or not 2 <= hours <= 6:
         raise ValueError('reservation_hours must be an integer from 2 to 6')
     return hours * 3600
@@ -1087,9 +1091,8 @@ def reservation_quote(spec, machine, seconds=None):
     duration = reservation_seconds(spec) if seconds is None else seconds
     if type(duration) is not int or duration <= 0:
         raise ValueError('a reservation window must be a positive integer')
-    hosts = spec.get('owner_hosts', 5) + 1
-    rate = MACHINE_RATE_NANODOLLARS[machine]
-    compute = (rate * hosts * duration * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
+    rate = sum(MACHINE_RATE_NANODOLLARS[item] for item in fleet_roles.machine_types(spec, machine))
+    compute = (rate * duration * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
     ceiling = (compute * CEILING_CENTS + COMPUTE_CENTS - 1) // COMPUTE_CENTS
     return duration, compute, ceiling
 
@@ -1372,6 +1375,9 @@ def _check_config(config, spec, surcharge_cents):
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
         raise ValueError('manual campaign requires the reviewed single zonal configuration')
+    spread = config.get('spread_domains')
+    if spread is not None and (type(spread) is not int or not 2 <= spread <= 8):
+        raise ValueError('spread_domains must be 2 to 8 availability domains')
     pinned_image_receipt(spec, config)
     if spec.get('perf_variant') == PERF_SPEC['perf_variant']:
         # The perf plan resolves automatic lanes from the reviewed coordinator
@@ -1390,6 +1396,8 @@ def _check_config(config, spec, surcharge_cents):
     machine = config.get('machine_type', 'z4m-highmem-16')
     if machine != spec.get('machine_type', 'z4m-highmem-16'):
         raise ValueError('machine type differs from reviewed specification')
+    if spec.get('storage_machine_type', machine) not in MACHINE_RATE_NANODOLLARS:
+        raise ValueError('unreviewed storage machine type')
     if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
             and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
         raise ValueError('five-owner matrix requires the reviewed two-and-a-half-hour window')
@@ -1512,7 +1520,7 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     if (isinstance(submitted, dict)
             and isinstance(submitted.get('selection'), str)
             and (submitted['selection'].startswith('fair_nextfleet_')
-                 or submitted['selection'].startswith('fair_sui_restore'))):
+                 or submitted['selection'].startswith(('fair_sui_restore', 'fair_store_', 'fair_scaling_')))):
         import next_fleet_campaign
         return next_fleet_campaign.dry_run(submitted)
     if (isinstance(submitted, dict)
@@ -1950,6 +1958,53 @@ def _stage(store, state, receipt, wheels=None):
         prep = _put_json(store, prefix + 'preparation.json', {'wheels': entries})
         return package, prep['sha256']
     return package, None
+
+
+def admit_placement(fleet, placements, *, owners_per_server):
+    """Refuse a fleet whose network path would stay inside one physical server.
+
+    The coordinator (the first host) may share no server with an owner, and no
+    server may hold more than `owners_per_server` owners (None: any number).
+    """
+    servers = [placements.get(host['name'], {}).get('physical_host') for host in fleet]
+    listing = ', '.join(f"{host['name']}={server}" for host, server in zip(fleet, servers))
+    if None in servers:
+        raise ValueError('placement refused, a physical host is unknown: ' + listing)
+    coordinator, owners = servers[0], servers[1:]
+    crowded = owners_per_server is not None and any(
+        owners.count(server) > owners_per_server for server in owners)
+    if coordinator in owners or crowded:
+        raise ValueError('placement refused, hosts share a physical server: ' + listing)
+
+
+def placement_candidates(selection, host_count):
+    """VMs to create before the roles are chosen by physical server."""
+    if not isinstance(selection, str) or host_count < 2:
+        return host_count
+    if selection.startswith('fair_scaling_'):
+        return 2 * host_count
+    return host_count + 1 if selection.startswith('fair_store_') else host_count
+
+
+def choose_roles(servers, host_count, owners_per_server):
+    """The coordinator and owners among candidates, as names in slot order, or None.
+
+    `servers` maps each candidate to its physical server, in creation order. No
+    owner shares the coordinator's server; owners spread one per server first.
+    """
+    for coordinator, home in servers.items():
+        if home is None:
+            continue
+        for limit in range(1, owners_per_server + 1):
+            used, owners = {}, []
+            for name, server in servers.items():
+                if (server is not None and server != home and used.get(server, 0) < limit
+                        and len(owners) < host_count - 1):
+                    used[server] = used.get(server, 0) + 1
+                    owners.append(name)
+            if len(owners) == host_count - 1:
+                return [coordinator, *owners]
+    return None
 
 
 def _gate(bucket, state):
@@ -2464,7 +2519,10 @@ def _record_verified_spend(store, parent, child):
     if not isinstance(instances, list) or not instances:
         raise ValueError('verified fleet teardown has no instance records')
     host_count = child.get('host_count')
-    if type(host_count) is not int or host_count != len(instances):
+    # Candidates that placement did not choose ran too and cost money.
+    instances = instances + child.get('discarded_instances', [])
+    limit = child.get('candidate_limit') or host_count
+    if type(host_count) is not int or not host_count <= len(instances) <= limit:
         raise ValueError('fleet host count does not match the instance records')
     lifetimes = gcp_budget.verified_lifetimes(instances)
     if lifetimes is None:
@@ -3026,27 +3084,78 @@ async def _finish_campaign(config, parent, path, store, execute, output, error):
         raise
 
 
+# The operator's login expires at times nobody can tell, and is renewed by hand.
+# Export and deletion after a fleet's end wait for it this long.
+LOGIN_WAIT_SECONDS = 3600
+LOGIN_RETRY_SECONDS = 15
+
+
+def _login_works():
+    """Whether the operator's login gives a token; the token is not kept."""
+    try:
+        gcp_api.local_token(PROJECT)
+    except subprocess.SubprocessError:
+        return False
+    return True
+
+
+async def _across_login(what, operation, until, *, works=_login_works,
+                        pause=LOGIN_RETRY_SECONDS):
+    """Run `operation()`, and once more after each failure that left the login
+    dead, until `until`. One attempt at a time; a failure with a working login
+    is the operation's own. No `until`: the store needs no login."""
+    if not until:
+        return await operation()
+    while True:
+        while not await _blocking(works):
+            if time.time() >= until:
+                break
+            print(f'login expired: {what} waits for a new one', file=sys.stderr, flush=True)
+            await asyncio.sleep(pause)
+        try:
+            return await operation()
+        except Exception as error:
+            if time.time() >= until or await _blocking(works):
+                raise
+            print(f'login expired during {what}, which is tried again: {error}'[:500],
+                  file=sys.stderr, flush=True)
+
+
 async def _finish_campaign_body(config, parent, path, store, execute, output, error):
     """Use early teardown only after a terminal, durably bound export."""
     failures = [error] if error is not None else []
+    # Only the delegated store reaches the cloud with the operator's login.
+    until = time.time() + LOGIN_WAIT_SECONDS if isinstance(store, DelegatedArtifacts) else 0
+
+    def outlive():
+        # Offline transfers must not end before the login is back.
+        if until:
+            store.deadline = max(store.deadline, until + 7200)
 
     async def cleanup():
         if parent.get('lease_token'):
             try:
-                await _cleanup_joined(config, parent, path, store, execute)
+                outlive()
+                await _across_login(
+                    'deletion', lambda: _cleanup_joined(config, parent, path, store, execute), until)
             except BaseException as exc:
                 failures.append(exc)
 
     async def collect():
+        outlive()
         try:
-            await _blocking(_collect_qualification, store, parent['children'], output)
+            await _across_login(
+                'export', lambda: _blocking(_collect_qualification, store, parent['children'], output),
+                until)
         except BaseException as exc:
             failures.append(exc)
         if 'fleet' in parent['children']:
             try:
                 fleet_state = parent['children']['fleet']
                 saved = _restore_inventory(fleet_state['run_id'], output)
-                await _blocking(_collect, store, fleet_state['run_id'], output, saved)
+                await _across_login(
+                    'export', lambda: _blocking(_collect, store, fleet_state['run_id'], output, saved),
+                    until)
                 for key, expected in fleet_state.get('terminal_export', {}).items():
                     actual = saved.get(key)
                     if actual is None or any(actual[field] != expected[field] for field in ('generation', 'size', 'sha256')):
@@ -3130,6 +3239,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     expected_cases = expected_case_count(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
+    slot_types = fleet_roles.machine_types(spec, config['machine_type'])
     if spec.get('native_twin') is not None:
         # One host cannot mint the two-guest RDMA receipt. The native campaign
         # reuses the full-profile receipt of the exact image it boots; the
@@ -3212,7 +3322,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     out.mkdir(parents=True, exist_ok=False)
     # Preflight does not make mutations or allocate and can refresh local credentials.
     await asyncio.to_thread(gcp_manual_preflight.permission_preflight, config, api=preflight_api)
-    image_info = await gcp_manual_preflight.infrastructure_preflight(config, base_image, execute)
+    image_info = await gcp_manual_preflight.infrastructure_preflight(
+        config, base_image, execute, machine_types=sorted(set(slot_types)))
     if (not isinstance(image_info, dict) or str(image_info.get('id')) != str(base_image_id)
             or image_info.get('status') != 'READY'
             or not str(image_info.get('selfLink', '')).endswith('/' + base_image)):
@@ -3228,10 +3339,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                          'non_compute_quote_cents': surcharge_cents, 'weekly_limit_cents': weekly_limit,
                          'reservation_hours': duration / 3600},
               'reservation': {'cents': ceiling, 'region': 'us-central1',
-                              'instances': host_count,
-                              'vcpus': int(config['machine_type'].rsplit('-', 1)[-1]) * host_count,
-                              'local_ssds': gcp_runtime.LOCAL_SSD_COUNTS[config['machine_type']] * host_count,
-                              'local_ssd_gib': gcp_runtime.LOCAL_SSD_COUNTS[config['machine_type']] * host_count * 14000},
+                              **fleet_roles.shape(slot_types)},
               'base_image': {'path': base_image, 'id': str(base_image_id)},
               'package': {'sha256': receipt['sha256'], 'manifest_sha256': receipt['manifest_sha256'],
                           'source_revision': revision, 'source_tree_sha256': frozen_source['tree_sha256'],
@@ -3291,20 +3399,69 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         await fleet_compute.create_policy()
         fleet = []
         gated = _gate(config['bucket'], fleet_state)
-        for i in range(host_count):
+        selection = spec.get('selection')
+        # A spread policy already puts every VM on hardware of its own.
+        role_typed = fleet_roles.mixed(spec, config['machine_type'])
+        candidates = (host_count if config.get('spread_domains')
+                      else host_count + 1 if role_typed
+                      else placement_candidates(selection, host_count))
+        if role_typed:
+            fleet_compute.config = dict(config, slot_machine_types=fleet_roles.creation_types(
+                slot_types, candidates))
+        # Scaling compares owner counts, so each owner needs its own server;
+        # two store owners may share one, as the receipt then shows.
+        owners_per_server = None
+        if isinstance(selection, str):
+            owners_per_server = (1 if selection.startswith('fair_scaling_')
+                                 else 2 if selection.startswith('fair_store_') else None)
+        if candidates > host_count:
+            fleet_state['candidate_limit'] = candidates
+        chosen = None
+        for i in range(candidates):
             await _blocking(_lease_owned, store, parent)
             fleet.append(await fleet_compute.create_vm(i, base_image, fleet_state['deadline'], gated))
+            if candidates > host_count and len(fleet) >= host_count:
+                await fleet_compute.admit_guests()
+                placements = fleet_state['placement_instances']
+                servers = {host['name']: placements[host['name']]['physical_host']
+                           for host in fleet}
+                if role_typed:
+                    chosen = fleet_roles.choose_roles(
+                        servers, {name: fleet_compute.slot_machine(int(name.rsplit('-', 1)[1]))
+                                  for name in servers},
+                        config['machine_type'], spec['storage_machine_type'],
+                        fleet_roles.application_hosts(spec), owners_per_server or 1)
+                else:
+                    chosen = choose_roles(servers, host_count, owners_per_server)
+                if chosen is not None:
+                    break
+        if candidates > host_count:
+            (out / 'placement-candidates.json').write_bytes(_json(fleet_state['placement_instances']))
+            if chosen is None:
+                raise ValueError('placement refused: no fleet with a lone coordinator among '
+                                 f'{len(fleet)} candidates')
+            fleet = await fleet_compute.assign_roles(chosen)
         if await fleet_compute.admit_guests() != fleet:
             raise RuntimeError('guest fleet identity changed before admission')
+        if len(fleet) > 1 and isinstance(selection, str) and selection.startswith('fair_'):
+            placements = fleet_state['placement_instances']
+            # Not placement.json: the runtime's placement record takes that name.
+            (out / 'placement-admission.json').write_bytes(_json(
+                {host['name']: {**placements[host['name']], 'slot': host['index']} for host in fleet}))
+            # Before any preparation: a refused fleet is deleted by the cleanup.
+            admit_placement(fleet, placements, owners_per_server=owners_per_server)
         image = {'path': base_image, 'id': str(base_image_id)}
         await _admit_boot_images(fleet_compute, fleet_state, image)
-        pair_hosts = fleet[:2]
+        # Image qualification compares two hosts of one machine type, so a
+        # role-typed fleet qualifies its first two storage hosts.
+        pair_hosts = fleet[1:3] if role_typed else fleet[:2]
+        members = ([*pair_hosts, fleet[0], *fleet[3:]] if role_typed else fleet)
         live_transports = ([backend.removeprefix('tidehunter_nvme_') for backend in spec['backends']
                             if backend in ('tidehunter_nvme_tcp', 'tidehunter_nvme_rdma')]
                            if gcp_runtime.live_mode(spec) else [])
         script = qualify.fleet_startup_script(
             config['bucket'], fleet_state['run_id'], source, fleet_state['deadline'],
-            receipt['manifest_sha256'], prep_sha, members=fleet, rdma_device=rdma_device,
+            receipt['manifest_sha256'], prep_sha, members=members, rdma_device=rdma_device,
             machine_type=config['machine_type'], lifetime_seconds=lifetime,
             live_transports=live_transports,
             **({'qualification_profile': 'focused', 'selection': spec.get('selection')}
@@ -3342,7 +3499,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                 _wait_status(store, fleet_state, host['name'], receipt['manifest_sha256'], host=host)
                 for host in fleet)
             for index, status in enumerate(statuses):
-                expected_pair = not single and index < 2
+                expected_pair = not single and fleet[index] in pair_hosts
                 if (status.get('cleanup_complete') is not True
                         or status.get('pair') is not expected_pair):
                     raise ValueError('guest qualification cleanup proof missing or mismatched')
