@@ -5,6 +5,15 @@
 use super::*;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::Receiver;
+
+mod hooks;
+#[cfg(test)]
+mod tests;
+
+/// Pause after a failed accept or session spawn: an exhaustion that lasts must
+/// not spin, and it logs at most ten lines a second.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Serves one accepted session to completion. Called on a bounded worker.
 pub(super) type SessionHandler = Arc<
@@ -32,29 +41,12 @@ pub(super) fn serve_listener(
     let server = tls.server_config()?;
     let transport = tls.transport;
     listener.set_nonblocking(true)?;
-    struct ConnectionPermit(Arc<AtomicUsize>);
-    impl Drop for ConnectionPermit {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
     let connections = Arc::new(AtomicUsize::new(0));
     // One identity per accepted connection. Owner read pins are recorded under
     // it, so a disconnect can release them (`release_session_pins`).
     let sessions = Arc::new(AtomicU64::new(1));
     let worker_exited = Arc::new(AtomicBool::new(false));
     let worker_exit = Arc::new(WakeFd::for_progress("listener worker exit wake")?);
-    struct WorkerExit {
-        exited: Arc<AtomicBool>,
-        wake: Arc<WakeFd>,
-    }
-    impl Drop for WorkerExit {
-        fn drop(&mut self) {
-            // Release publishes the exit before the wake makes it visible.
-            self.exited.store(true, Ordering::Release);
-            let _ = self.wake.signal();
-        }
-    }
     let (accepted, sockets) =
         std::sync::mpsc::sync_channel::<(TcpStream, ConnectionPermit)>(limits.max_connections);
     let sockets = Arc::new(Mutex::new(sockets));
@@ -69,7 +61,7 @@ pub(super) fn serve_listener(
             accept_error = Some(io::Error::other("session worker exited unexpectedly"));
             break;
         }
-        match listener.accept() {
+        match hooks::accept(&listener) {
             Ok((socket, _)) => {
                 let active = connections.load(Ordering::Acquire);
                 if active >= limits.max_connections {
@@ -77,51 +69,36 @@ pub(super) fn serve_listener(
                     continue;
                 }
                 if active >= threads.len() {
-                    let handler = handler.clone();
-                    let server = server.clone();
-                    let sessions = Arc::clone(&sessions);
-                    let shutdown = shutdown.clone();
-                    let sockets = sockets.clone();
-                    let transport = transport.clone();
-                    let exit = WorkerExit {
-                        exited: Arc::clone(&worker_exited),
-                        wake: Arc::clone(&worker_exit),
+                    let worker = Worker {
+                        handler: handler.clone(),
+                        server: server.clone(),
+                        sessions: Arc::clone(&sessions),
+                        shutdown: shutdown.clone(),
+                        sockets: sockets.clone(),
+                        transport: transport.clone(),
+                        limits,
                     };
-                    match thread::Builder::new()
-                        .name("wal-mtls-session".into())
-                        .spawn(move || {
-                            let _exit = exit;
-                            // The listener closes this bounded channel at
-                            // shutdown. A worker retains one session owner
-                            // at a time and is reused across disconnects.
-                            loop {
-                                let work = sockets.lock().recv();
-                                let Ok((socket, _permit)) = work else {
-                                    break;
-                                };
-                                if shutdown.is_stopped() {
-                                    continue;
-                                }
-                                let session_id = sessions.fetch_add(1, Ordering::Relaxed);
-                                let result =
-                                    accept_session(socket, server.clone(), limits, &transport)
-                                        .and_then(|(session, verifier)| {
-                                            handler(
-                                                session_id,
-                                                session,
-                                                verifier.as_deref(),
-                                                &shutdown,
-                                            )
-                                        });
-                                if let Err(error) = result {
-                                    eprintln!("storage control connection closed: {error}");
-                                }
-                            }
-                        }) {
+                    let exit = (Arc::clone(&worker_exited), Arc::clone(&worker_exit));
+                    let builder = thread::Builder::new().name("value-wal-session".into());
+                    let body = move || {
+                        // Built in the thread: a closure that never starts is
+                        // dropped, and that is no worker exit.
+                        let (exited, wake) = exit;
+                        let _exit = WorkerExit { exited, wake };
+                        worker.run();
+                    };
+                    match hooks::spawn(&listener, builder, body) {
                         Ok(handle) => threads.push(handle),
                         Err(error) => {
-                            accept_error = Some(error);
-                            break;
+                            eprintln!(
+                                "storage control connection refused, no session thread: {error}"
+                            );
+                            drop(socket);
+                            if let Err(error) = pause_after_failure(&shutdown) {
+                                accept_error = Some(error);
+                                break;
+                            }
+                            continue;
                         }
                     }
                 }
@@ -143,9 +120,18 @@ pub(super) fn serve_listener(
                     break;
                 }
             }
-            Err(error) => {
+            Err(error) if listener_broken(&error) => {
                 accept_error = Some(error);
                 break;
+            }
+            // A pending network error of the new socket, or exhaustion that
+            // ends when other connections close (accept(2), "Error handling").
+            Err(error) => {
+                eprintln!("storage control accept failed, retrying: {error}");
+                if let Err(error) = pause_after_failure(&shutdown) {
+                    accept_error = Some(error);
+                    break;
+                }
             }
         }
     }
@@ -161,6 +147,82 @@ pub(super) fn serve_listener(
         Some(error) => Err(error.into()),
         None => Ok(()),
     }
+}
+
+/// One of the listener's connections, counted until its session ends.
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Tells the accept loop that a worker thread ended.
+struct WorkerExit {
+    exited: Arc<AtomicBool>,
+    wake: Arc<WakeFd>,
+}
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        // Release publishes the exit before the wake makes it visible.
+        self.exited.store(true, Ordering::Release);
+        let _ = self.wake.signal();
+    }
+}
+
+/// What one session worker takes from its listener.
+struct Worker {
+    handler: SessionHandler,
+    server: ServerTlsConfig,
+    sessions: Arc<AtomicU64>,
+    shutdown: Arc<ServeShutdown>,
+    sockets: Arc<Mutex<Receiver<(TcpStream, ConnectionPermit)>>>,
+    transport: Transport,
+    limits: TcpLimits,
+}
+
+impl Worker {
+    /// Serve one connection after another until the listener closes the
+    /// bounded socket channel.
+    fn run(self) {
+        loop {
+            let work = self.sockets.lock().recv();
+            let Ok((socket, _permit)) = work else {
+                break;
+            };
+            if self.shutdown.is_stopped() {
+                continue;
+            }
+            let session_id = self.sessions.fetch_add(1, Ordering::Relaxed);
+            let result = accept_session(socket, &self.server, self.limits, &self.transport)
+                .and_then(|(session, verifier)| {
+                    (self.handler)(session_id, session, verifier.as_deref(), &self.shutdown)
+                });
+            if let Err(error) = result {
+                eprintln!("storage control connection closed: {error}");
+            }
+        }
+    }
+}
+
+/// Whether an accept error says that the listening socket itself is unusable.
+fn listener_broken(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::EFAULT | libc::EINVAL | libc::ENOTSOCK)
+    )
+}
+
+/// Wait `ACCEPT_RETRY_DELAY`, or less if the server stops.
+fn pause_after_failure(shutdown: &ServeShutdown) -> io::Result<()> {
+    let mut set = progress_wait::WaitSet::new(Instant::now() + ACCEPT_RETRY_DELAY);
+    set.stop(shutdown.wake())?;
+    if !shutdown.is_stopped() {
+        set.wait()?;
+    }
+    Ok(())
 }
 
 /// Wait for a connection, shutdown, or a worker exit. Arm the descriptors,
@@ -189,7 +251,7 @@ type Verifier = Arc<dyn rustls::server::danger::ClientCertVerifier>;
 /// transport, otherwise the TLS handshake with client authentication.
 fn accept_session(
     socket: TcpStream,
-    config: ServerTlsConfig,
+    config: &ServerTlsConfig,
     limits: TcpLimits,
     transport: &Transport,
 ) -> Result<(reactor::Session, Option<Verifier>), TcpError> {
@@ -200,11 +262,13 @@ fn accept_session(
     }
     let server_config = config
         .config
+        .as_ref()
         .ok_or_else(|| TcpError::new("TLS transport has no server credentials"))?;
     let verifier = config
         .verifier
+        .as_ref()
         .ok_or_else(|| TcpError::new("TLS transport has no peer verifier"))?;
-    let mut conn = ServerConnection::new(server_config).map_err(TcpError::component)?;
+    let mut conn = ServerConnection::new(Arc::clone(server_config)).map_err(TcpError::component)?;
     conn.set_buffer_limit(Some(reactor::TLS_BUFFER_BYTES));
     while conn.is_handshaking() {
         conn.complete_io(&mut io)?;
@@ -215,7 +279,7 @@ fn accept_session(
     let stream = StreamOwned::new(conn, io);
     Ok((
         reactor::Session::new(stream.conn.into(), stream.sock)?,
-        Some(verifier),
+        Some(Arc::clone(verifier)),
     ))
 }
 

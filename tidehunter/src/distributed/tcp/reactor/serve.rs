@@ -2,6 +2,7 @@
 //! byte and slot credits, dispatch to the control owner and reply delivery.
 
 use super::*;
+use std::ops::ControlFlow;
 
 /// Adoptions this owner session holds in its own lane, waiting behind a control
 /// request. One writer session issues one adoption at a time (its reply owns
@@ -108,6 +109,462 @@ pub(super) fn merge_adoption_lane(
     }
 }
 
+/// A decoded request: its envelope, its frame length and the owner deadline
+/// stamped at receipt.
+type DecodedRequest = (Envelope<Request>, usize, Instant);
+
+/// The request window of one database session under its credits. The session
+/// thread drives it: deadlines, output, completions, admission, dispatch, then
+/// a wait.
+struct SessionLoop<'a> {
+    node: &'a Arc<StorageNode>,
+    session_id: u64,
+    limits: TcpLimits,
+    shutdown: &'a ServeShutdown,
+    client_verifier: Option<&'a dyn rustls::server::danger::ClientCertVerifier>,
+    stream: Session,
+    progress: wait::OwnerProgress<'a>,
+    completed: mpsc::SyncSender<WorkCompletion>,
+    completions: mpsc::Receiver<WorkCompletion>,
+    /// Every admitted request whose reply has not left.
+    pending: HashMap<u64, ServerPending>,
+    replay_stages: replay_page::ReplayStages,
+    /// Admitted requests that wait for dispatch, in arrival order.
+    controls: VecDeque<(u64, Request)>,
+    /// Live extent adoptions wait in their own bounded lane, so an adoption
+    /// never takes a dispatch slot ahead of a control request that has already
+    /// arrived (see `merge_adoption_lane`).
+    adoptions: VecDeque<(u64, Request)>,
+    /// One decoded request may await credits; no input is read behind it. Its
+    /// deadline still applies.
+    held_request: Option<DecodedRequest>,
+    /// Stream requests on the control workers.
+    active_appends: usize,
+    /// An exclusive control is on the control workers.
+    barrier_active: bool,
+    /// Dispatched requests whose completion has not arrived.
+    workers: usize,
+    retained_bytes: usize,
+    initialized: bool,
+    last_id: u64,
+    idle_since: Instant,
+}
+
+impl SessionLoop<'_> {
+    /// Sweep until the peer, the database or the server ends the session.
+    fn run(&mut self) -> Result<(), TcpError> {
+        while !self.shutdown.is_stopped() && !self.node.is_closed() {
+            self.progress.begin_sweep()?;
+            self.check_deadlines(Instant::now())?;
+            let mut progressed = self.stream.progress()?;
+            retire_responses(
+                &mut self.stream,
+                &mut self.pending,
+                &mut self.retained_bytes,
+                &mut self.replay_stages,
+            );
+            progressed |= self.harvest_completions()?;
+            match self.admit_requests()? {
+                ControlFlow::Continue(received) => progressed |= received,
+                ControlFlow::Break(()) => return Ok(()),
+            }
+            progressed |= self.dispatch()?;
+            progressed |= self.flush_replies()?;
+            if progressed {
+                self.idle_since = Instant::now();
+            }
+            self.wait(progressed)?;
+        }
+        Ok(())
+    }
+
+    /// `io_timeout` bounds the initial `Status`, partial frames and accepted
+    /// work; a healthy established connection may remain idle indefinitely.
+    fn check_deadlines(&self, now: Instant) -> Result<(), TcpError> {
+        let control = &self.node.control_context;
+        let timeout = self.limits.io_timeout;
+        if let Some((&id, request)) = self.pending.iter().find(|(_, read)| now >= read.deadline) {
+            let stage = if request.response_queued {
+                "was still sending its response"
+            } else if request.ready_response.is_some() {
+                "had a response ready to send"
+            } else {
+                "was still executing"
+            };
+            return Err(request.deadline_error(
+                Some(control),
+                id,
+                stage,
+                now,
+                format!(
+                    "{}{}",
+                    self.replay_stages.describe(id, request, now),
+                    self.node.owner_queue_note()
+                ),
+            ));
+        }
+        if let Some((envelope, _, _)) = self
+            .held_request
+            .as_ref()
+            .filter(|(_, _, deadline)| now >= *deadline)
+        {
+            let kind = request_kind_code(&envelope.body);
+            control.record_deadline_close(kind);
+            return Err(TcpError::new(format!(
+                "owner request deadline expired: request {} (kind {kind}) was still waiting \
+                 for session byte credits; the session is closed",
+                envelope.id
+            )));
+        }
+        if self.stream.partial_expired(now, timeout) {
+            control.record_deadline_close(0);
+            return Err(TcpError::new(format!(
+                "owner I/O deadline expired: a request frame stayed incomplete for {timeout:?}; \
+                 the session is closed"
+            )));
+        }
+        if !self.initialized
+            && self.pending.is_empty()
+            && now.duration_since(self.idle_since) >= timeout
+        {
+            control.record_deadline_close(0);
+            return Err(TcpError::new(format!(
+                "owner I/O deadline expired: no Status request within {timeout:?} of connect; \
+                 the session is closed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Turn the control workers' completions into ready replies.
+    fn harvest_completions(&mut self) -> Result<bool, TcpError> {
+        let mut progressed = false;
+        while let Ok(completion) = self.completions.try_recv() {
+            progressed = true;
+            self.workers -= 1;
+            self.progress.completed(completion.id);
+            if self
+                .pending
+                .get(&completion.id)
+                .is_some_and(|request| request.is_append)
+            {
+                self.active_appends = self.active_appends.checked_sub(1).ok_or_else(|| {
+                    TcpError::new("stream completion without active session admission")
+                })?;
+            } else {
+                self.barrier_active = false;
+            }
+            let response = completion
+                .response
+                .unwrap_or_else(|error| Response::Error(error.into()));
+            queue_response(&mut self.pending, completion.id, response)?;
+        }
+        Ok(progressed)
+    }
+
+    /// Admit requests while the window and the credits allow. Continues with
+    /// whether a new frame arrived; breaks when the peer closed and nothing is
+    /// outstanding.
+    fn admit_requests(&mut self) -> Result<ControlFlow<(), bool>, TcpError> {
+        let mut received = false;
+        for _ in 0..SESSION_REQUESTS {
+            // Peer receipt can precede local TX completion. Backpressure,
+            // rather than reject, the next valid window while credits live.
+            if self.pending.len() == SESSION_REQUESTS {
+                break;
+            }
+            let request = match self.held_request.take() {
+                Some(held) => held,
+                None => match self.receive_request()? {
+                    ControlFlow::Continue(Some(request)) => {
+                        received = true;
+                        request
+                    }
+                    ControlFlow::Continue(None) => break,
+                    ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
+                },
+            };
+            if let Some(held) = self.admit(request)? {
+                self.held_request = Some(held);
+                break;
+            }
+        }
+        Ok(ControlFlow::Continue(received))
+    }
+
+    /// The next request, or `None` while no frame is complete. Breaks when the
+    /// peer closed at a frame boundary with nothing outstanding.
+    fn receive_request(&mut self) -> Result<ControlFlow<(), Option<DecodedRequest>>, TcpError> {
+        let received = match self.stream.receive(self.limits.max_frame_bytes) {
+            Ok(received) => received,
+            // A peer that closed at a frame boundary neither sends nor reads
+            // again. End the session; report only cut-off work.
+            Err(_) if self.stream.peer_finished() && self.pending.is_empty() => {
+                return Ok(ControlFlow::Break(()));
+            }
+            Err(_) if self.stream.peer_finished() => {
+                let note = self.replay_stages.closed_session_note(&self.pending);
+                return Err(TcpError::new(format!(
+                    "peer closed the session with {} accepted requests outstanding{note}{}",
+                    self.pending.len(),
+                    self.node.owner_queue_note()
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        let Some((frame, frame_len)) = received else {
+            return Ok(ControlFlow::Continue(None));
+        };
+        self.idle_since = Instant::now();
+        let envelope: Envelope<Request> = self
+            .stream
+            .decode(&frame[..frame_len], self.limits.max_frame_bytes)?;
+        self.stream.recycle_input(frame);
+        let deadline = Instant::now() + envelope.body.timeout(self.limits.io_timeout);
+        Ok(ControlFlow::Continue(Some((envelope, frame_len, deadline))))
+    }
+
+    /// Check one decoded request, take its credits and queue or answer it.
+    /// Returns it unchanged if it must wait for credits.
+    fn admit(&mut self, request: DecodedRequest) -> Result<Option<DecodedRequest>, TcpError> {
+        let (envelope, frame_bytes, deadline) = request;
+        self.check_session_rules(&envelope)?;
+        let charge = request_charge(&envelope.body, frame_bytes, self.limits.max_frame_bytes);
+        if charge > SESSION_BYTES {
+            return Err(TcpError::new("request exceeds session byte credits"));
+        }
+        let adoption = matches!(&envelope.body, Request::AdoptLiveExtent { .. });
+        // A full adoption lane holds the request like missing byte credits
+        // do: it is never dropped, and its deadline bounds the wait.
+        if charge > SESSION_BYTES.saturating_sub(self.retained_bytes)
+            || adoption && self.adoptions.len() == ADOPTION_LANE_DEPTH
+        {
+            return Ok(Some((envelope, frame_bytes, deadline)));
+        }
+        self.last_id = envelope.id;
+        self.initialized = true;
+        self.retained_bytes += charge;
+        self.pending.insert(
+            envelope.id,
+            ServerPending {
+                deadline,
+                kind: request_kind_code(&envelope.body),
+                timeout: envelope.body.timeout(self.limits.io_timeout),
+                charge,
+                response_queued: false,
+                ready_response: None,
+                is_append: control::is_stream_request(&envelope.body),
+            },
+        );
+        if matches!(&envelope.body, Request::ReplayLiveWal { .. }) {
+            self.replay_stages.accept(envelope.id);
+        }
+        // A lease renewal must not wait behind an exclusive control, and a
+        // session probe must not wait for the control queue or its owner-wide
+        // flush barrier.
+        let control = &self.node.control_context;
+        if reply::answer_renewal(&mut self.pending, &envelope, control)?
+            || reply::answer_session_probe(&mut self.pending, &envelope, control, self.limits)?
+        {
+            return Ok(None);
+        }
+        let lane = if adoption {
+            &mut self.adoptions
+        } else {
+            &mut self.controls
+        };
+        lane.push_back((envelope.id, envelope.body));
+        Ok(None)
+    }
+
+    /// The protocol, ID order, handshake and credential rules of a request.
+    fn check_session_rules(&self, envelope: &Envelope<Request>) -> Result<(), TcpError> {
+        if envelope.protocol != PROTOCOL || envelope.id <= self.last_id {
+            return Err(TcpError::new(
+                "invalid, duplicate or nonmonotonic request ID",
+            ));
+        }
+        if !self.initialized
+            && !matches!(
+                &envelope.body,
+                Request::Status {
+                    protocol: PROTOCOL,
+                    ..
+                } | Request::SessionProbe {
+                    protocol: PROTOCOL,
+                    ..
+                }
+            )
+        {
+            return Err(TcpError::new("status/protocol handshake required"));
+        }
+        if self.initialized && matches!(&envelope.body, Request::Status { .. }) {
+            // Reusing a live TLS channel must not let an expired client
+            // credential create a new authority. Initial status already
+            // follows a fresh mTLS handshake; ordinary I/O stays unchanged.
+            // A probe-first session is initialized, so its later Status
+            // takes this same check.
+            self.node.note_peer_revalidation();
+            revalidate_client_peer(
+                self.stream.conn.as_ref(),
+                self.client_verifier,
+                rustls::pki_types::UnixTime::now(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Offer each queued request to the control owner once, in the sweep that
+    /// decoded it. A busy control owner cannot block unrelated requests.
+    fn dispatch(&mut self) -> Result<bool, TcpError> {
+        merge_adoption_lane(&mut self.controls, &mut self.adoptions);
+        let mut progressed = false;
+        let mut blocked = false;
+        // Each pass pops one entry and pushes back at most one.
+        for _ in 0..self.controls.len() {
+            let Some((id, request)) = self.controls.pop_front() else {
+                break;
+            };
+            let is_append = control::is_stream_request(&request);
+            // A sealed-epoch page reads immutable bytes: no stream wait.
+            let waits_for_appends =
+                !is_append && !control::is_sealed_replay_page(&request) && self.active_appends != 0;
+            if blocked || self.barrier_active || waits_for_appends {
+                self.controls.push_back((id, request));
+                blocked = true;
+                continue;
+            }
+            let long_poll = LongPoll::follows(&request);
+            let work = control::ControlWork {
+                id,
+                session: self.session_id,
+                request,
+                limits: self.limits,
+                queued: None,
+                charge: self.pending[&id].charge,
+                completed: self.completed.clone(),
+                progress: Some(self.progress.notify()?),
+            };
+            match self.node.control.try_submit(work) {
+                control::Submit::Accepted => {
+                    if long_poll {
+                        self.progress.submitted(id);
+                    }
+                    if is_append {
+                        self.active_appends += 1;
+                    } else {
+                        self.barrier_active = true;
+                    }
+                    self.workers += 1;
+                    self.replay_stages.dispatch(id);
+                }
+                control::Submit::Full(work) => {
+                    // Do not let a later fence or seal pass a backpressured
+                    // stream request on this authenticated lane.
+                    self.controls.push_back((id, work.request));
+                    blocked = true;
+                    continue;
+                }
+                control::Submit::Stopped => {
+                    // The owner's workers exited after a failed persistence or
+                    // a shutdown, so a retry could only wait out this request's
+                    // deadline. Answer now and let the caller fail fast.
+                    // Nothing ran, so no grant, pin or receipt changes.
+                    self.node.control.hooks().owner_failed_answer();
+                    queue_response(
+                        &mut self.pending,
+                        id,
+                        Response::Error(super::WireError::owner_failed(
+                            "log control owner stopped (failed persistence or shutdown)",
+                        )),
+                    )?;
+                }
+            }
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+
+    /// Queue the ready replies and give them an output turn at once, not
+    /// behind the next sweep's socket read.
+    fn flush_replies(&mut self) -> Result<bool, TcpError> {
+        let queued = flush_responses(
+            &mut self.stream,
+            &mut self.pending,
+            self.limits,
+            &self.replay_stages,
+            Some(&self.node.control_context),
+        )?;
+        if queued {
+            self.stream.progress_output()?;
+        }
+        Ok(queued)
+    }
+
+    /// Wait for a worker's reply or the peer; a sweep that cannot wait only
+    /// yields.
+    fn wait(&mut self, progressed: bool) -> Result<(), TcpError> {
+        let quiet =
+            self.held_request.is_none() && self.controls.is_empty() && self.adoptions.is_empty();
+        if self.progress.park(
+            &mut self.stream,
+            progressed,
+            quiet,
+            self.workers,
+            &self.pending,
+        )? {
+            return Ok(());
+        }
+        let deadline = match self.stream.idle_wait(
+            self.limits,
+            progressed,
+            !self.pending.is_empty() || self.held_request.is_some(),
+            self.initialized,
+            self.idle_since,
+        ) {
+            IdleWait::Until(deadline) => Some(deadline),
+            IdleWait::Forever => None,
+            IdleWait::Skip => {
+                poll_pause(progressed);
+                self.node.note_paused_sweep();
+                return Ok(());
+            }
+        };
+        self.stream
+            .wait_idle(deadline, self.shutdown, &self.node.close_wake)?;
+        Ok(())
+    }
+
+    /// End the session: tell a live peer why, close the transport, wait for the
+    /// dispatched work and release the session's pins.
+    fn close(mut self, result: &Result<(), TcpError>) {
+        // The peer's error then names the owner's deadline or failure instead
+        // of a bare connection close. `Ok` with a live peer means the server or
+        // the database is shutting down.
+        if !self.stream.peer_closed {
+            let limit = self.limits.max_frame_bytes;
+            match result {
+                Err(error) => self.stream.send_close_notice(&error.to_string(), limit),
+                Ok(()) => self
+                    .stream
+                    .send_close_notice("owner node is shutting down", limit),
+            }
+        }
+        self.stream.abort();
+        // A disconnected caller cancels delivery, not accepted control work.
+        // Without the session's own sender, a request that died with its
+        // worker closes the channel instead of being waited for.
+        drop(self.completed);
+        while self.workers != 0 && self.completions.recv().is_ok() {
+            self.workers -= 1;
+        }
+        // The session can no longer release its own pins: drop them here so a
+        // zombie coordinator cannot defer a retirement forever.
+        self.node.release_session_pins(self.session_id);
+    }
+}
+
+/// Serve one database session until it ends.
 #[allow(
     clippy::too_many_arguments,
     reason = "the session context is one connection's fixed inputs; a struct only renames them"
@@ -115,372 +572,37 @@ pub(super) fn merge_adoption_lane(
 pub(in crate::distributed::tcp) fn serve_session(
     node: &Arc<StorageNode>,
     session_id: u64,
-    mut stream: Session,
+    stream: Session,
     limits: TcpLimits,
-    shutdown: &super::ServeShutdown,
+    shutdown: &ServeShutdown,
     client_verifier: Option<&dyn rustls::server::danger::ClientCertVerifier>,
-    first_request: Option<(Envelope<Request>, usize, Instant)>,
+    first_request: Option<DecodedRequest>,
 ) -> Result<(), TcpError> {
-    let (completed, completions) = mpsc::sync_channel::<WorkCompletion>(SESSION_REQUESTS);
-    let mut pending = HashMap::<u64, ServerPending>::new();
-    let mut replay_stages = replay_page::ReplayStages::new();
-    let mut controls = VecDeque::<(u64, Request)>::new();
-    // Live extent adoptions wait in their own bounded lane, so an adoption
-    // request never takes a dispatch slot ahead of a control request that has
-    // already arrived (see `merge_adoption_lane`).
-    let mut adoptions = VecDeque::<(u64, Request)>::new();
-    // One decoded input frame may await byte credits; never drain more input
-    // behind it. Its original deadline and the negotiated frame bound apply.
-    let mut held_request = first_request;
-    let mut active_appends = 0usize;
-    let mut barrier_active = false;
-    let mut workers = 0usize;
-    let mut retained_bytes = 0usize;
-    let mut initialized = false;
-    let mut last_id = 0;
-    let mut idle_since = Instant::now();
-    let mut progress = wait::OwnerProgress::new(node, shutdown);
-    let result = (|| {
-        while !shutdown.is_stopped() && !node.is_closed() {
-            progress.begin_sweep()?;
-            let now = Instant::now();
-            // io_timeout bounds initial Status, partial frames and accepted work;
-            // a healthy established connection may remain idle indefinitely.
-            if let Some((&id, request)) = pending.iter().find(|(_, read)| now >= read.deadline) {
-                let stage = if request.response_queued {
-                    "was still sending its response"
-                } else if request.ready_response.is_some() {
-                    "had a response ready to send"
-                } else {
-                    "was still executing"
-                };
-                return Err(request.deadline_error(
-                    Some(&node.control_context),
-                    id,
-                    stage,
-                    now,
-                    format!(
-                        "{}{}",
-                        replay_stages.describe(id, request, now),
-                        node.owner_queue_note()
-                    ),
-                ));
-            }
-            if let Some((envelope, _, _)) = held_request
-                .as_ref()
-                .filter(|(_, _, deadline)| now >= *deadline)
-            {
-                node.control_context
-                    .record_deadline_close(request_kind_code(&envelope.body));
-                return Err(TcpError::new(format!(
-                    "owner request deadline expired: request {} (kind {}) was still waiting \
-                     for session byte credits; the session is closed",
-                    envelope.id,
-                    request_kind_code(&envelope.body)
-                )));
-            }
-            if stream.partial_expired(now, limits.io_timeout) {
-                node.control_context.record_deadline_close(0);
-                return Err(TcpError::new(format!(
-                    "owner I/O deadline expired: a request frame stayed incomplete for {:?}; \
-                     the session is closed",
-                    limits.io_timeout
-                )));
-            }
-            if !initialized
-                && pending.is_empty()
-                && now.duration_since(idle_since) >= limits.io_timeout
-            {
-                node.control_context.record_deadline_close(0);
-                return Err(TcpError::new(format!(
-                    "owner I/O deadline expired: no Status request within {:?} of connect; \
-                     the session is closed",
-                    limits.io_timeout
-                )));
-            }
-            let mut progressed = stream.progress()?;
-            retire_responses(
-                &mut stream,
-                &mut pending,
-                &mut retained_bytes,
-                &mut replay_stages,
-            );
-            while let Ok(completion) = completions.try_recv() {
-                progressed = true;
-                workers -= 1;
-                progress.completed(completion.id);
-                if pending
-                    .get(&completion.id)
-                    .is_some_and(|request| request.is_append)
-                {
-                    active_appends = active_appends.checked_sub(1).ok_or_else(|| {
-                        TcpError::new("stream completion without active session admission")
-                    })?;
-                } else {
-                    barrier_active = false;
-                }
-                let response = completion
-                    .response
-                    .unwrap_or_else(|error| Response::Error(error.into()));
-                queue_response(&mut pending, completion.id, response)?;
-            }
-            for _ in 0..SESSION_REQUESTS {
-                // Peer receipt can precede local TX completion. Backpressure,
-                // rather than reject, the next valid window while credits live.
-                if pending.len() == SESSION_REQUESTS {
-                    break;
-                }
-                let (envelope, frame_bytes, deadline) = if let Some(request) = held_request.take() {
-                    request
-                } else {
-                    let received = match stream.receive(limits.max_frame_bytes) {
-                        Ok(received) => received,
-                        // A peer that closed at a frame boundary neither sends nor
-                        // reads again. End the session; report only cut-off work.
-                        Err(_) if stream.peer_finished() && pending.is_empty() => {
-                            return Ok(());
-                        }
-                        Err(_) if stream.peer_finished() => {
-                            let note = replay_stages.closed_session_note(&pending);
-                            return Err(TcpError::new(format!(
-                                "peer closed the session with {} accepted requests outstanding\
-                                 {note}{}",
-                                pending.len(),
-                                node.owner_queue_note()
-                            )));
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let Some((frame, frame_len)) = received else {
-                        break;
-                    };
-                    progressed = true;
-                    idle_since = Instant::now();
-                    let envelope: Envelope<Request> =
-                        stream.decode(&frame[..frame_len], limits.max_frame_bytes)?;
-                    let frame_bytes = frame_len;
-                    stream.recycle_input(frame);
-                    let timeout = envelope.body.timeout(limits.io_timeout);
-                    (envelope, frame_bytes, Instant::now() + timeout)
-                };
-                if envelope.protocol != PROTOCOL || envelope.id <= last_id {
-                    return Err(TcpError::new(
-                        "invalid, duplicate or nonmonotonic request ID",
-                    ));
-                }
-                if !initialized
-                    && !matches!(
-                        &envelope.body,
-                        Request::Status {
-                            protocol: PROTOCOL,
-                            ..
-                        } | Request::SessionProbe {
-                            protocol: PROTOCOL,
-                            ..
-                        }
-                    )
-                {
-                    return Err(TcpError::new("status/protocol handshake required"));
-                }
-                if initialized && matches!(&envelope.body, Request::Status { .. }) {
-                    // Reusing a live TLS channel must not let an expired client
-                    // credential create a new authority. Initial status already
-                    // follows a fresh mTLS handshake; ordinary I/O stays unchanged.
-                    // A probe-first session is initialized, so its later Status
-                    // takes this same check.
-                    node.note_peer_revalidation();
-                    revalidate_client_peer(
-                        stream.conn.as_ref(),
-                        client_verifier,
-                        rustls::pki_types::UnixTime::now(),
-                    )?;
-                }
-                let charge = request_charge(&envelope.body, frame_bytes, limits.max_frame_bytes);
-                if charge > SESSION_BYTES {
-                    return Err(TcpError::new("request exceeds session byte credits"));
-                }
-                if charge > SESSION_BYTES.saturating_sub(retained_bytes) {
-                    held_request = Some((envelope, frame_bytes, deadline));
-                    break;
-                }
-                if matches!(&envelope.body, Request::AdoptLiveExtent { .. })
-                    && adoptions.len() == ADOPTION_LANE_DEPTH
-                {
-                    // The adoption lane is full: hold this decoded request and
-                    // stop reading input this sweep. It is never dropped, and
-                    // the deadline above still bounds the wait.
-                    held_request = Some((envelope, frame_bytes, deadline));
-                    break;
-                }
-                last_id = envelope.id;
-                initialized = true;
-                retained_bytes += charge;
-                pending.insert(
-                    envelope.id,
-                    ServerPending {
-                        deadline,
-                        kind: request_kind_code(&envelope.body),
-                        timeout: envelope.body.timeout(limits.io_timeout),
-                        charge,
-                        response_queued: false,
-                        ready_response: None,
-                        is_append: control::is_stream_request(&envelope.body),
-                    },
-                );
-                if matches!(&envelope.body, Request::ReplayLiveWal { .. }) {
-                    replay_stages.accept(envelope.id);
-                }
-                // A lease renewal must not wait behind an exclusive control,
-                // and a session probe must not wait for the control queue or
-                // its owner-wide flush barrier.
-                if reply::answer_renewal(&mut pending, &envelope, &node.control_context)? {
-                    continue;
-                }
-                if reply::answer_session_probe(
-                    &mut pending,
-                    &envelope,
-                    &node.control_context,
-                    limits,
-                )? {
-                    continue;
-                }
-                if matches!(&envelope.body, Request::AdoptLiveExtent { .. }) {
-                    adoptions.push_back((envelope.id, envelope.body));
-                } else {
-                    controls.push_back((envelope.id, envelope.body));
-                }
-            }
-            // Dispatch newly decoded requests in this sweep, not after another
-            // socket poll. Each queued request gets one bounded attempt; a
-            // busy control owner cannot block unrelated requests.
-            merge_adoption_lane(&mut controls, &mut adoptions);
-            let mut blocked_control = false;
-            for _ in 0..controls.len() {
-                let Some((id, request)) = controls.pop_front() else {
-                    // Unreachable: each pass pops one entry and pushes at most one
-                    // back, so `controls.len()` at loop entry bounds the pops.
-                    break;
-                };
-                let is_append = control::is_stream_request(&request);
-                // A sealed-epoch page reads immutable bytes: no stream wait.
-                let waits_for_appends =
-                    !is_append && !control::is_sealed_replay_page(&request) && active_appends != 0;
-                if blocked_control || barrier_active || waits_for_appends {
-                    controls.push_back((id, request));
-                    blocked_control = true;
-                    continue;
-                }
-                let long_poll = LongPoll::follows(&request);
-                let notify = progress.notify()?;
-                let work = control::ControlWork {
-                    id,
-                    session: session_id,
-                    request,
-                    limits,
-                    queued: None,
-                    charge: pending[&id].charge,
-                    completed: completed.clone(),
-                    progress: Some(notify),
-                };
-                match node.control.try_submit(work) {
-                    control::Submit::Accepted => {
-                        if long_poll {
-                            progress.submitted(id);
-                        }
-                        if is_append {
-                            active_appends += 1;
-                        } else {
-                            barrier_active = true;
-                        }
-                        workers += 1;
-                        replay_stages.dispatch(id);
-                    }
-                    control::Submit::Full(work) => {
-                        // Do not let a later fence/seal pass a backpressured
-                        // stream request on this authenticated lane.
-                        controls.push_back((id, work.request));
-                        blocked_control = true;
-                        continue;
-                    }
-                    control::Submit::Stopped => {
-                        // The owner's workers exited after a failed
-                        // persistence or a shutdown, so a retry could only
-                        // wait out this request's deadline. Answer now and
-                        // let the caller fail fast. Nothing ran, so no
-                        // grant, pin or receipt changes.
-                        node.control.hooks().owner_failed_answer();
-                        queue_response(
-                            &mut pending,
-                            id,
-                            Response::Error(super::WireError::owner_failed(
-                                "log control owner stopped (failed persistence or shutdown)",
-                            )),
-                        )?;
-                    }
-                }
-                progressed = true;
-            }
-            if flush_responses(
-                &mut stream,
-                &mut pending,
-                limits,
-                &replay_stages,
-                Some(&node.control_context),
-            )? {
-                // Do not defer a bounded resident reply behind the next sweep's
-                // socket read. This is output-only; cold I/O stays off-owner.
-                stream.progress_output()?;
-                progressed = true;
-            }
-            if progressed {
-                idle_since = Instant::now();
-            }
-            let quiet = held_request.is_none() && controls.is_empty() && adoptions.is_empty();
-            // Wait for a worker's reply or the peer; a sweep that cannot wait
-            // only yields.
-            if !progress.park(&mut stream, progressed, quiet, workers, &pending)? {
-                match stream.idle_wait(
-                    limits,
-                    progressed,
-                    !pending.is_empty() || held_request.is_some(),
-                    initialized,
-                    idle_since,
-                ) {
-                    IdleWait::Until(deadline) => {
-                        stream.wait_idle(Some(deadline), shutdown, &node.close_wake)?;
-                    }
-                    IdleWait::Forever => {
-                        stream.wait_idle(None, shutdown, &node.close_wake)?;
-                    }
-                    IdleWait::Skip => {
-                        poll_pause(progressed);
-                        node.note_paused_sweep();
-                    }
-                }
-            }
-        }
-        Ok(())
-    })();
-    // Tell a live peer why its session ends, so its error names the owner's
-    // deadline or failure instead of a bare connection close. `Ok` with a live
-    // peer means the node's shutdown flag ended the session.
-    if !stream.peer_closed {
-        match &result {
-            Err(error) => stream.send_close_notice(&error.to_string(), limits.max_frame_bytes),
-            Ok(()) => {
-                stream.send_close_notice("owner node is shutting down", limits.max_frame_bytes)
-            }
-        }
-    }
-    stream.abort();
-    // A disconnected caller cancels delivery, not accepted control work. Join
-    // the bounded worker completions before releasing this session's credits.
-    while workers != 0 {
-        completions.recv().map_err(TcpError::component)?;
-        workers -= 1;
-    }
-    // The session can no longer release its own pins: drop them here so a
-    // zombie coordinator cannot defer a retirement forever.
-    node.release_session_pins(session_id);
+    let (completed, completions) = mpsc::sync_channel(SESSION_REQUESTS);
+    let mut session = SessionLoop {
+        node,
+        session_id,
+        limits,
+        shutdown,
+        client_verifier,
+        stream,
+        progress: wait::OwnerProgress::new(node, shutdown),
+        completed,
+        completions,
+        pending: HashMap::new(),
+        replay_stages: replay_page::ReplayStages::new(),
+        controls: VecDeque::new(),
+        adoptions: VecDeque::new(),
+        held_request: first_request,
+        active_appends: 0,
+        barrier_active: false,
+        workers: 0,
+        retained_bytes: 0,
+        initialized: false,
+        last_id: 0,
+        idle_since: Instant::now(),
+    };
+    let result = session.run();
+    session.close(&result);
     result
 }

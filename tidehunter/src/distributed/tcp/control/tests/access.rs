@@ -27,6 +27,13 @@ impl ControlOwner {
         (started, resume)
     }
 
+    /// The worker that takes the next stream request dies with it, without a
+    /// reply.
+    pub(in crate::distributed::tcp) fn panic_next_stream_request(&self) {
+        *self.shared.hooks.before_stream_request.lock() =
+            Some(Box::new(|| panic!("injected control worker death")));
+    }
+
     pub(in crate::distributed::tcp) fn stopped_for_test(&self) -> bool {
         self.shared.queue.lock().stopped
     }

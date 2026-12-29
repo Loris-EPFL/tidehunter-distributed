@@ -157,6 +157,8 @@ impl ControlContext {
         {
             self.archive_stager.lock().push(handle);
         } else {
+            // Staging only saves time: without it the next open builds the
+            // shard itself.
             let mut in_flight = self.archive_stager_epoch.lock();
             if *in_flight == Some(epoch) {
                 *in_flight = None;

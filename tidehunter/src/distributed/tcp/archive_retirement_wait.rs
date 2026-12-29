@@ -7,6 +7,8 @@
 //! notifies a status change or at the deadline, without holding a control FIFO
 //! slot.
 
+use super::inventory::NodeInventory;
+use super::live_wire::LiveArchiveRetirementStatusReply;
 use super::*;
 use std::sync::mpsc;
 
@@ -22,11 +24,9 @@ pub(super) fn capped_wait(max_wait_ms: u32) -> Duration {
     Duration::from_millis(u64::from(max_wait_ms)).min(ARCHIVE_RETIREMENT_WAIT_MAX)
 }
 
-/// A parked status wait, owned by the hub until it is answered.
-pub(super) struct Waiter {
-    pub(super) id: u64,
-    pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
-    pub(super) context: Arc<control::ControlContext>,
+/// The status one wait asks for and the revision it has already seen.
+#[derive(Clone, Copy)]
+pub(super) struct StatusWait {
     pub(super) epoch: u64,
     pub(super) include_carryover: bool,
     pub(super) after_status_revision: Option<u64>,
@@ -34,29 +34,47 @@ pub(super) struct Waiter {
     pub(super) limit: u16,
     pub(super) wait_after_revision: u64,
     pub(super) frame_limit: usize,
-    pub(super) deadline: Instant,
-    pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
-impl Waiter {
-    fn outcome(&self, now: Instant) -> Option<Result<Response, TcpError>> {
-        let inventory = self.context.inventory.lock();
-        let reply = match inventory.live_archive_retirement_status(
+impl StatusWait {
+    pub(super) fn read(
+        &self,
+        inventory: &NodeInventory,
+    ) -> Result<LiveArchiveRetirementStatusReply, TcpError> {
+        inventory.live_archive_retirement_status(
             self.epoch,
             self.include_carryover,
             self.after_status_revision,
             self.after_retired,
             self.limit,
             self.frame_limit,
-        ) {
+        )
+    }
+
+    /// Whether `reply` is news to the caller.
+    pub(super) fn moved(&self, reply: &LiveArchiveRetirementStatusReply) -> bool {
+        reply.status_revision > self.wait_after_revision
+    }
+}
+
+/// A parked status wait, owned by the hub until it is answered.
+pub(super) struct Waiter {
+    pub(super) id: u64,
+    pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
+    pub(super) context: Arc<control::ControlContext>,
+    pub(super) query: StatusWait,
+    pub(super) deadline: Instant,
+    pub(super) progress: Option<super::progress_wait::CompletionNotify>,
+}
+
+impl Waiter {
+    fn outcome(&self, now: Instant) -> Option<Result<Response, TcpError>> {
+        let reply = match self.query.read(&self.context.inventory.lock()) {
             Ok(reply) => reply,
             Err(error) => return Some(Err(error)),
         };
-        if reply.status_revision > self.wait_after_revision || now >= self.deadline {
-            Some(Ok(Response::LiveArchiveRetirementStatus(reply)))
-        } else {
-            None
-        }
+        (self.query.moved(&reply) || now >= self.deadline)
+            .then_some(Ok(Response::LiveArchiveRetirementStatus(reply)))
     }
 
     fn answer(self, response: Result<Response, TcpError>) {

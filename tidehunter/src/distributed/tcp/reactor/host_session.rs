@@ -167,44 +167,75 @@ pub(in super::super) fn serve_host_session(
             "invalid, duplicate or nonmonotonic request ID",
         ));
     }
-    let bound = first_request_binding(&first.body)?;
-    if let Some(database) = bound {
-        let Some((node, lease)) = core.route_for_session(&database) else {
-            // Typed absence for the coordinator, then close the session.
-            let error = kind_error(
-                io::ErrorKind::NotFound,
-                format!(
-                    "database {} is not provisioned",
-                    super::super::host_identity::database_hex(&database)
-                ),
-            );
-            send_response(
-                &mut stream,
-                first.id,
-                Response::Error(error.into()),
-                limits,
-                shutdown,
-            )?;
-            stream.abort();
-            return Ok(());
-        };
-        let deadline = Instant::now() + first.body.timeout(limits.io_timeout);
-        let result = serve_session(
-            &node,
-            session_id,
+    let Some(database) = first_request_binding(&first.body)? else {
+        return serve_host_scope(
+            core,
+            actor,
             stream,
             limits,
             shutdown,
             client_verifier,
-            Some((first, frame_len, deadline)),
+            first,
         );
-        // Drop the node before the lease: the close waiter wakes only after
-        // the session has released its Arc.
-        drop(node);
-        drop(lease);
-        return result;
-    }
-    // The first request already passed the handshake checks above.
+    };
+    let Some((node, lease)) = core.route_for_session(&database) else {
+        // Typed absence for the coordinator, then close the session.
+        let error = kind_error(
+            io::ErrorKind::NotFound,
+            format!(
+                "database {} is not provisioned",
+                super::super::host_identity::database_hex(&database)
+            ),
+        );
+        return refuse(stream, first.id, error, limits, shutdown);
+    };
+    let deadline = Instant::now() + first.body.timeout(limits.io_timeout);
+    let result = serve_session(
+        &node,
+        session_id,
+        stream,
+        limits,
+        shutdown,
+        client_verifier,
+        Some((first, frame_len, deadline)),
+    );
+    // Drop the node before the lease: the close waiter wakes only after the
+    // session has released its Arc.
+    drop(node);
+    drop(lease);
+    result
+}
+
+/// Answer `error` and close the session.
+fn refuse(
+    mut stream: Session,
+    id: u64,
+    error: TcpError,
+    limits: TcpLimits,
+    shutdown: &ServeShutdown,
+) -> Result<(), TcpError> {
+    send_response(
+        &mut stream,
+        id,
+        Response::Error(error.into()),
+        limits,
+        shutdown,
+    )?;
+    stream.abort();
+    Ok(())
+}
+
+/// Serve a host-scope session, one request at a time. `first` already passed
+/// the handshake checks.
+fn serve_host_scope(
+    core: &Arc<HostCore>,
+    actor: &ActorHandle,
+    mut stream: Session,
+    limits: TcpLimits,
+    shutdown: &ServeShutdown,
+    client_verifier: Option<&dyn rustls::server::danger::ClientCertVerifier>,
+    first: Envelope<Request>,
+) -> Result<(), TcpError> {
     let mut last_id = 0;
     let mut request = Some(first);
     loop {
@@ -231,72 +262,75 @@ pub(in super::super) fn serve_host_session(
         }
         last_id = envelope.id;
         let deadline = Instant::now() + envelope.body.timeout(limits.io_timeout);
-        let response = match envelope.body {
-            Request::Status {
-                protocol: PROTOCOL,
-                database: None,
-            } => core
-                .host_status()
-                .map(|status| Response::Status(StatusReply::Host(status))),
-            Request::ProvisionDatabase {
-                database,
-                partition,
-                shape_yaml,
-                live_target,
-            } => core.serving().and_then(|(_, principal)| {
-                let reply = actor.submit_provision(
-                    ProvisionRequest {
-                        database,
-                        spec: DatabaseProvisionSpec {
-                            partition,
-                            shape_yaml,
-                            live_target,
-                        },
-                    },
-                    principal,
-                )?;
-                wait_reply(&reply, deadline, shutdown).map(|ack| Response::ProvisionDatabase {
-                    database: ack.database,
-                    partition: ack.partition,
-                })
-            }),
-            Request::DropDatabase {
-                database,
-                authority,
-                generation,
-            } => core.serving().and_then(|(_, principal)| {
-                let reply = actor.submit_drop(
-                    DropRequest {
-                        database,
-                        authority,
-                        generation,
-                    },
-                    principal,
-                )?;
-                wait_reply(&reply, deadline, shutdown).map(|ack| Response::DropDatabase {
-                    database: ack.database,
-                    generation: ack.generation,
-                })
-            }),
-            _ => {
-                let error = kind_error(
-                    io::ErrorKind::InvalidInput,
-                    "host session accepts only provision, drop and status".into(),
-                );
-                send_response(
-                    &mut stream,
-                    envelope.id,
-                    Response::Error(error.into()),
-                    limits,
-                    shutdown,
-                )?;
-                stream.abort();
-                return Ok(());
-            }
+        let Some(response) = host_request(core, actor, envelope.body, deadline, shutdown) else {
+            let error = kind_error(
+                io::ErrorKind::InvalidInput,
+                "host session accepts only provision, drop and status".into(),
+            );
+            return refuse(stream, envelope.id, error, limits, shutdown);
         };
         let response = response.unwrap_or_else(|error| Response::Error(error.into()));
         send_response(&mut stream, envelope.id, response, limits, shutdown)?;
     }
+}
+
+/// The answer to a host-scope request, or `None` for any other request.
+fn host_request(
+    core: &Arc<HostCore>,
+    actor: &ActorHandle,
+    request: Request,
+    deadline: Instant,
+    shutdown: &ServeShutdown,
+) -> Option<Result<Response, TcpError>> {
+    Some(match request {
+        Request::Status {
+            protocol: PROTOCOL,
+            database: None,
+        } => core
+            .host_status()
+            .map(|status| Response::Status(StatusReply::Host(status))),
+        Request::ProvisionDatabase {
+            database,
+            partition,
+            shape_yaml,
+            live_target,
+        } => core.serving().and_then(|(_, principal)| {
+            let reply = actor.submit_provision(
+                ProvisionRequest {
+                    database,
+                    spec: DatabaseProvisionSpec {
+                        partition,
+                        shape_yaml,
+                        live_target,
+                    },
+                },
+                principal,
+            )?;
+            wait_reply(&reply, deadline, shutdown).map(|ack| Response::ProvisionDatabase {
+                database: ack.database,
+                partition: ack.partition,
+            })
+        }),
+        Request::DropDatabase {
+            database,
+            authority,
+            generation,
+        } => core.serving().and_then(|(_, principal)| {
+            let reply = actor.submit_drop(
+                DropRequest {
+                    database,
+                    authority,
+                    generation,
+                },
+                principal,
+            )?;
+            wait_reply(&reply, deadline, shutdown).map(|ack| Response::DropDatabase {
+                database: ack.database,
+                generation: ack.generation,
+            })
+        }),
+        _ => return None,
+    })
 }
 
 /// Wait for the actor's reply within the request deadline. A timeout is an

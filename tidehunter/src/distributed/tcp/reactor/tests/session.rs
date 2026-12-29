@@ -3,6 +3,26 @@ use super::super::*;
 use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::tests::multiplexed::Running;
 
+/// A session waits for the replies of its accepted requests before it ends. A
+/// request that died with its worker never gets one, and must not keep the
+/// session, and so the server's shutdown, waiting.
+#[test]
+fn a_session_ends_when_a_control_worker_dies_with_its_request() {
+    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    server.node.control.panic_next_stream_request();
+    let mut client = server.client();
+    client
+        .durable_progress(1, 1, 0, Duration::ZERO, false)
+        .unwrap_err();
+    let (stopped, done) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        drop(server);
+        let _ = stopped.send(());
+    });
+    done.recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+        .expect("the server stopped");
+}
+
 #[test]
 fn owner_deadline_close_names_the_expired_request_to_the_client() {
     // The owner ends a TLS session whose accepted request outlives its
