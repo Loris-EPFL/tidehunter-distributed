@@ -497,8 +497,7 @@ impl ValueReader {
         self.fetched_members.fetch_add(1, Ordering::Relaxed);
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
-        let mut frames = self
-            .lanes.read_member_before(node, &address, deadline)?;
+        let mut frames = self.lanes.read_member_before(node, &address, deadline)?;
         frames
             .pop()
             .ok_or_else(|| LocalDbError::new("direct member read returned no value"))

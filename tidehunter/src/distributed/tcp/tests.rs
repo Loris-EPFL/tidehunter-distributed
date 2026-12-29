@@ -249,7 +249,9 @@ fn wire_frame_rejects_oversize_truncation_and_trailing_bytes() {
     ));
     bytes.pop();
     assert!(read_frame::<Request>(&mut bytes.as_slice(), 1024).is_err());
-    let mut encoded = wire_codec(1024).serialize(&Request::PartitionStats).unwrap();
+    let mut encoded = wire_codec(1024)
+        .serialize(&Request::PartitionStats)
+        .unwrap();
     encoded.push(0);
     assert!(wire_codec(1024).deserialize::<Request>(&encoded).is_err());
 }
