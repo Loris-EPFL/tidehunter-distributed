@@ -197,46 +197,17 @@ impl RemoteDatabase {
     /// full key with the same reduction answers absent, and the page costs one
     /// owner read per owner while one wave of members fits the read byte gate
     /// (`pending_read/admission.rs`). A wave above it is split, so one call can
-    /// issue several owner reads per owner (see [`Self::get_many_with`]). A
-    /// failed owner page re-reads every slot through the scalar path so one bad
-    /// member fails only its own slot; the reduced scalar read also verifies the
-    /// full key. A page that met its deadline is not re-read per slot (see
-    /// [`Self::after_deadline`]).
+    /// issue several owner reads per owner. A failed owner page re-reads every
+    /// slot through the scalar path, which looks each missing record up again,
+    /// so one bad member fails only its own slot, matching native `multi_get`;
+    /// the reduced scalar read also verifies the full key. A page deadline
+    /// fails only the keys that needed the read that missed it: they are not
+    /// re-read per slot (see [`Self::after_deadline`]).
     ///
     /// Every key is resolved at the one sampled `cut`: a publication landing
     /// mid-call must not let different slots observe different publication
     /// points, and the batch has no per-key cut to fall back on.
     pub(super) fn get_many_at_cut<K: AsRef<[u8]>>(
-        &self,
-        ks: KeySpace,
-        keys: &[K],
-        cut: BatchVersion,
-        refill: bool,
-    ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, cut, refill)
-    }
-
-    /// The batch read of the adapter at the live cut: the keys are resolved
-    /// at that one cut, a resident value answers inline, and
-    /// every miss is fetched in one batched owner read per owner while one
-    /// wave of members fits the read byte gate; a wave above it is split, so one
-    /// call can issue several owner reads per owner.
-    /// Native
-    /// `multi_get` runs one `Db::get` per key, so a retired member is retried
-    /// per slot (see [`Self::get_many_with`]).
-    pub(super) fn get_many_live<K: AsRef<[u8]>>(
-        &self,
-        ks: KeySpace,
-        keys: &[K],
-    ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, self.core.table.live_cut(), true)
-    }
-
-    /// Both batch reads. A failed owner page is re-read through the scalar path
-    /// per slot, which looks each missing record up again and reports the error
-    /// only on the slot whose member failed, matching native `multi_get`. A
-    /// page deadline fails only the keys that needed the read that missed it.
-    fn get_many_with<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
         keys: &[K],

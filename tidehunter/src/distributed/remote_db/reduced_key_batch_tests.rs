@@ -4,7 +4,7 @@
 //! still costs one owner read per owner per page.
 //!
 //! Every test writes and reads through the adapter over the leased fixture,
-//! so the batch under test is the one Sui calls (`get_many_live`).
+//! so the batch under test is the one Sui calls (`get_many`).
 
 use super::pipeline_tests::Fixture;
 use super::*;
@@ -385,7 +385,7 @@ fn assert_a_shared_reduction_binds_the_own_key(cache: usize) {
 /// kills. The owner reads are counted per page.
 #[test]
 fn a_reduced_multi_get_across_a_page_boundary_keeps_every_slot() {
-    /// The page bound of `RemoteDatabase::get_many_with`.
+    /// The page bound of `RemoteDatabase::get_many_at_cut`.
     const PAGE_KEYS: usize = 256;
     // No native value cache: every slot resolves a member position.
     let fixture = fixture("reduced-batch-pages", reduced_shape(0));
