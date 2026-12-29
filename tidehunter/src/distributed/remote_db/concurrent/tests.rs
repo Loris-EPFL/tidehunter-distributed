@@ -941,10 +941,7 @@ fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
 fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
     Arc::new(Admission {
         ledger: Ledger::new(0),
-        queue: crate::lock_metrics::ProbedMutex::new(
-            WaitQueues::default(),
-            crate::lock_metrics::LockClass::AdmissionBudget,
-        ),
+        queue: parking_lot::Mutex::new(WaitQueues::default()),
         drained: parking_lot::Condvar::new(),
         limits: Limits {
             requests,
