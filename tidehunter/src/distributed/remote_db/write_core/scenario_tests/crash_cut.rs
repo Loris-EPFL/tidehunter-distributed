@@ -190,10 +190,7 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
         core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     for index in 0..100u32 {
-        on_owner(1 + index % 4, || {
-            core.write(vec![put(2000 + index, 0x80)], None)
-        })
-        .unwrap();
+        on_owner(1 + index % 4, || core.write(vec![put(2000 + index, 0x80)])).unwrap();
     }
     core.begin_failure(&LocalDbError::new("test: coordinator crash"));
     core.finish_failure();
@@ -226,7 +223,7 @@ fn a_crash_that_loses_the_held_frame_recovers_the_prefix_below_it() {
     let core = Arc::clone(&db.core);
     crash_on_fail_stop(&core);
     for index in 0..3u32 {
-        on_owner(1 + index, || core.write(vec![put(index, 1)], None)).unwrap();
+        on_owner(1 + index, || core.write(vec![put(index, 1)])).unwrap();
     }
     // Owner 0's worker cannot take its queue while its client is locked, so
     // the frame is never written.
@@ -236,10 +233,7 @@ fn a_crash_that_loses_the_held_frame_recovers_the_prefix_below_it() {
         core.next_sequence() == 4
     });
     for index in 0..20u32 {
-        on_owner(1 + index % 4, || {
-            core.write(vec![put(2000 + index, 1)], None)
-        })
-        .unwrap();
+        on_owner(1 + index % 4, || core.write(vec![put(2000 + index, 1)])).unwrap();
     }
     core.begin_failure(&LocalDbError::new("test: coordinator crash"));
     core.finish_failure();

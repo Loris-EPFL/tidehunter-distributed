@@ -1,5 +1,4 @@
 use super::*;
-use crate::distributed::write_timeline::WriteTimeline;
 
 #[test]
 fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
@@ -9,18 +8,16 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
         client.leased_test_set_window(4);
         let mut released = Vec::with_capacity(9);
         let mut first_binding = None;
-        let timeline = WriteTimeline::default();
+
         for sequence in 0..9 {
             let mut batches: crate::distributed::group::FrameBatches =
                 smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
             loop {
-                match client.submit_leased_group(1, batches, &timeline, 2, true)
-                    .unwrap()
-                {
+                match client.submit_leased_group(1, batches, true).unwrap() {
                     LeasedSubmit::Submitted(_) => break,
                     LeasedSubmit::Deferred(deferred) => {
                         batches = deferred;
-                        client.drain_leased_flights(&mut released, None).unwrap();
+                        client.drain_leased_flights(&mut released).unwrap();
                         client.wait_closing_extent(true).unwrap();
                     }
                 }
@@ -29,7 +26,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
                 first_binding = Some(client.live_writer.as_ref().unwrap().target.uuid);
             }
         }
-        client.drain_leased_flights(&mut released, None).unwrap();
+        client.drain_leased_flights(&mut released).unwrap();
         let mut receipts: Vec<_> = released
             .into_iter()
             .map(|(_, receipts)| receipts[0])
@@ -93,7 +90,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
                 batch.mutations()
             );
         }
-        client.close_leased_extent(&mut Vec::new(), None).unwrap();
+        client.close_leased_extent(&mut Vec::new()).unwrap();
         // Closing the new-file extent adopts its frame if the syncer or the
         // reads above did not, and never adopts it a second time.
         let owner = fixture.node.log_for_test(1);
@@ -129,25 +126,23 @@ fn per_owner_rebind_route_names_the_opened_member() {
     client.set_live_pool(pool.clone());
     // The ordinary-file queue caches both members under one shared lease
     // and records no route; drive it into member 2.
-    let timeline = WriteTimeline::default();
+
     let mut released = Vec::new();
     for sequence in 0..9 {
         let mut batches: crate::distributed::group::FrameBatches =
             smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
         loop {
-            match client.submit_leased_group(1, batches, &timeline, 2, true)
-                .unwrap()
-            {
+            match client.submit_leased_group(1, batches, true).unwrap() {
                 LeasedSubmit::Submitted(_) => break,
                 LeasedSubmit::Deferred(deferred) => {
                     batches = deferred;
-                    client.drain_leased_flights(&mut released, None).unwrap();
+                    client.drain_leased_flights(&mut released).unwrap();
                     client.wait_closing_extent(true).unwrap();
                 }
             }
         }
     }
-    client.drain_leased_flights(&mut released, None).unwrap();
+    client.drain_leased_flights(&mut released).unwrap();
     assert!(fixture.metrics.snapshot().routes.is_empty());
     let lease = &client.live_leased.current.as_ref().unwrap().lease;
     assert_eq!(lease.extent.segment.file_index, 1);
@@ -197,7 +192,7 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
         let batch = fixture.page_batch(sequence, 1);
         receipts.push(
             client
-                .submit_and_drain_leased_group(1, vec![batch], &WriteTimeline::default(), 2)
+                .submit_and_drain_leased_group(1, vec![batch])
                 .unwrap()[0],
         );
     }
@@ -224,7 +219,7 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
             batch.mutations()
         );
     }
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -233,16 +228,16 @@ fn leased_receipts_use_new_epoch_generation_after_clean_close_and_fence() {
     let mut client = fixture.writer();
     let first = fixture.page_batch(0, 1);
     client
-        .submit_and_drain_leased_group(1, vec![first], &WriteTimeline::default(), 2)
+        .submit_and_drain_leased_group(1, vec![first])
         .unwrap();
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     client.fence_to(2, Vec::new()).unwrap();
     let batch = super::super::tests::batch(&fixture.config, 2, 0);
     let receipts = client
-        .submit_and_drain_leased_group(2, vec![batch.clone()], &WriteTimeline::default(), 2)
+        .submit_and_drain_leased_group(2, vec![batch.clone()])
         .unwrap();
     assert_eq!(receipts[0].appended().address().segment_generation, 2);
-    client.settle_leased_extent(&mut Vec::new(), None).unwrap();
+    client.settle_leased_extent(&mut Vec::new()).unwrap();
     assert_eq!(
         client.live_leased.current.as_mut().unwrap().adopted.count,
         1
@@ -258,5 +253,5 @@ fn leased_receipts_use_new_epoch_generation_after_clean_close_and_fence() {
             .unwrap(),
         batch.mutations()[0]
     );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }

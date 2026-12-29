@@ -1,6 +1,6 @@
 use super::*;
-use crate::distributed::remote_db::Reply;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
+use crate::distributed::remote_db::Reply;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
@@ -138,7 +138,7 @@ fn explicit_close_wakes_full_sender_and_retains_only_admitted_commands() {
 }
 
 #[test]
-fn control_handles_preserve_closed_and_deadline_admission_errors() {
+fn control_handles_preserve_closed_admission_errors() {
     use crate::distributed::remote_db::pipeline_tests::Fixture;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -150,29 +150,15 @@ fn control_handles_preserve_closed_and_deadline_admission_errors() {
     let sender = Arc::new(sender);
     handle.sender = Arc::downgrade(&sender);
     let invoked = Arc::new(AtomicBool::new(false));
-    let observed = invoked.clone();
-    let error = handle
-        .control_until(Instant::now(), move |_| {
-            observed.store(true, Ordering::Relaxed);
-            Ok(())
-        })
-        .unwrap_err();
-    assert_eq!(
-        error.message(),
-        "owner control deadline expired before admission"
-    );
     sender.close();
-    assert_eq!(
-        handle.owner_timeline_arm(1).unwrap_err().message(),
-        "TCP worker stopped"
-    );
-    let observed = invoked.clone();
+    let below_every_batch = BatchVersion {
+        epoch: 0,
+        sequence: 0,
+    };
     assert_eq!(
         handle
-            .control(move |_| {
-                observed.store(true, Ordering::Relaxed);
-                Ok(())
-            })
+            .drain_to(below_every_batch)
+            .map(drop)
             .unwrap_err()
             .message(),
         "TCP worker stopped"
@@ -180,7 +166,7 @@ fn control_handles_preserve_closed_and_deadline_admission_errors() {
     let observed = invoked.clone();
     assert_eq!(
         handle
-            .control_until(Instant::now() + Duration::from_secs(1), move |_| {
+            .control(move |_| {
                 observed.store(true, Ordering::Relaxed);
                 Ok(())
             })

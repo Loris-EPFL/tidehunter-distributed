@@ -472,9 +472,7 @@ impl NodeInventory {
                 .released(|| log.unlink_pending_retirements(&pending_entries))
                 .map_err(TcpError::component)?;
             inventory
-                .released(|| {
-                    super::retirement::finish_tombstones(target, &log, &pending_entries)
-                })
+                .released(|| super::retirement::finish_tombstones(target, &log, &pending_entries))
                 .map_err(TcpError::component)?;
             inventory
                 .released(|| log.clear_retirement_cleanup(&pending_entries))

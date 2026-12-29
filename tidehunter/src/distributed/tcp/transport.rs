@@ -27,17 +27,6 @@ impl Transport {
         matches!(self, Self::TcpTrusted)
     }
 
-    /// Receipt label for the transport's security class: `mutual_tls` or
-    /// `trusted_network_no_tls`. Experiments must record it beside `label()`.
-    #[must_use]
-    pub fn security_label(&self) -> &'static str {
-        if self.is_native() {
-            "trusted_network_no_tls"
-        } else {
-            "mutual_tls"
-        }
-    }
-
     pub fn label(&self) -> &'static str {
         match self {
             Self::Tcp => "tcp",

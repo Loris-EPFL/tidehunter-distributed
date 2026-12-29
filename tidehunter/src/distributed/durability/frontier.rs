@@ -67,15 +67,6 @@ pub struct FrontierConfig {
 impl FrontierConfig {
     /// Default capacity of the out-of-order completion buffer (about 96 KiB).
     pub const DEFAULT_MAX_PENDING: usize = 4096;
-
-    #[must_use]
-    pub fn new(start: u64, fragment_bytes: u64) -> Self {
-        Self {
-            start,
-            max_pending: Self::DEFAULT_MAX_PENDING,
-            fragment_bytes,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -249,13 +240,6 @@ pub struct Frontier {
 }
 
 impl Frontier {
-    /// A frontier with the default capacity and the native sync cadence for owner WAL
-    /// fragments of `fragment_bytes`, starting at `start`.
-    #[cfg(test)]
-    pub fn new(start: u64, fragment_bytes: u64) -> Result<Arc<Self>, FrontierError> {
-        Self::with_config(FrontierConfig::new(start, fragment_bytes))
-    }
-
     pub fn with_config(config: FrontierConfig) -> Result<Arc<Self>, FrontierError> {
         if config.max_pending == 0 || config.fragment_bytes == 0 {
             return Err(FrontierError::InvalidConfig);

@@ -221,22 +221,6 @@ fn a_failed_drop_keeps_the_typed_remote_error() {
     );
 }
 
-#[test]
-fn sui_drop_takes_only_the_shared_write_gate() {
-    let fixture = Fixture::new_with_shape(128, uniform_shape());
-    let db = open(&fixture);
-    let ks = db.ks("root");
-    db.insert(ks, spread(1, 16), vec![1]).unwrap();
-    let (from, to) = integer_bounds(&db, ks, 0, 15);
-    // Another holder of the shared gate (a foreground writer) stays inside
-    // it for the whole drop: an exclusive acquisition would block here.
-    let shared = db.shared_write_gate_for_test();
-    let dropping = Arc::clone(&db);
-    within_deadline(move || dropping.drop_cells_in_range(ks, &from, &to)).unwrap();
-    drop(shared);
-    assert!(db.iterator(ks).next().is_none());
-}
-
 /// Keyspaces of the native-equivalence fixture: 16 uniform cells, 2-byte
 /// prefixes with three cluster bits (non-byte-aligned cells), and 12-byte
 /// keys reduced to their first 8 bytes (colliding full-key suffixes).
