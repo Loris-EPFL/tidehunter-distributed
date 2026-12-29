@@ -330,8 +330,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// relocation pass: the watermark is computed from the stored terms under
     /// this lock. It holds only the owner sessions of the retries of left files.
     pub(in crate::distributed::remote_db) retirement: Mutex<OwnerConnections>,
-    /// Opt-in ordered R1 evidence stream; inert until enabled.
-    pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
     pub read_resolve_ns: AtomicU64,
     /// Files below an adopted start that the last retirement left; while it is
@@ -456,7 +454,6 @@ impl WriteCore {
             floor,
             range,
             retirement: Default::default(),
-            r1_events: Default::default(),
             stats: CoreCounters::new(open.recovery),
             admission,
             read_resolve_ns: AtomicU64::new(0),

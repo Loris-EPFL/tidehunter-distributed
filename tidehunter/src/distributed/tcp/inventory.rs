@@ -21,7 +21,6 @@ mod file_maintenance;
 mod health;
 pub(super) use health::ActiveStream;
 pub(super) mod lease;
-pub(super) mod r1_events;
 mod ready_binding;
 mod relocation;
 mod retirement;
@@ -356,8 +355,6 @@ pub struct NodeInventory {
     value_wal_unlinks: u64,
     /// Changed only under this mutex; see `FileMaintenanceStats`.
     pub(super) file_maintenance: FileMaintenanceStats,
-    /// Ordered R1 evidence stream of this owner incarnation, when enabled.
-    pub(super) r1_events: Option<r1_events::OwnerR1Events>,
     /// Whether a live target is installed. Immutable after installation, so
     /// reading it needs no gate.
     pub(super) live_target_configured: bool,
@@ -389,11 +386,6 @@ pub struct NodeInventory {
     archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
     /// Write geometry reported by the coordinator at the last archive open.
     write_geometry: Option<super::super::nvmeof::LiveQueueGeometry>,
-    /// Test-only `(epoch, start)` victims whose retirement revoke step reports
-    /// nothing revoked, as if their binding were already gone. The revoke
-    /// itself runs: a live file without a binding breaks `OpenLiveExports`.
-    #[cfg(test)]
-    retirement_revoke_report_skips: Vec<(u64, u64)>,
     pub(super) live_pins: BTreeMap<[u8; 16], super::super::nvmeof::live_storage::LiveEpochPin>,
     lock: Arc<DbLock>,
 }
@@ -796,7 +788,6 @@ impl NodeInventory {
             after_serving_reserve: None,
             value_wal_unlinks: 0,
             file_maintenance: FileMaintenanceStats::default(),
-            r1_events: None,
             live_target_configured: live_target.is_some(),
             archive_budget:
                 crate::distributed::nvmeof::target_accounting::ArchiveBudget::of_export(
@@ -814,8 +805,6 @@ impl NodeInventory {
             fenced_archive_files: None,
             pending_archive_revoke: Vec::new(),
             write_geometry: None,
-            #[cfg(test)]
-            retirement_revoke_report_skips: Vec::new(),
             live_pins: BTreeMap::new(),
             lock,
         })
@@ -1518,33 +1507,17 @@ impl NodeInventory {
             .filter(|(_, pin)| pin.session == session)
             .map(|(token, _)| *token)
             .collect();
-        self.release_pins(tokens, "session_closed");
+        for token in tokens {
+            // Dropping the pin releases its file counters.
+            self.live_pins.remove(&token);
+        }
     }
 
     /// Drop every remaining pin at owner shutdown. The target is going away,
     /// so no later retirement depends on these counters.
-    pub(super) fn release_all_pins(&mut self, reason: &'static str) {
-        let tokens: Vec<[u8; 16]> = self.live_pins.keys().copied().collect();
-        self.release_pins(tokens, reason);
-    }
-
-    fn release_pins(&mut self, tokens: Vec<[u8; 16]>, reason: &'static str) {
-        for token in tokens {
-            let Some(pin) = self.live_pins.remove(&token) else {
-                continue;
-            };
-            if let Some(events) = self.r1_events.as_mut() {
-                events.pin(
-                    "pin_released",
-                    "record",
-                    token,
-                    r1_events::lease_files(&pin.files),
-                    reason,
-                );
-            }
-            // Dropping the pin releases its file counters.
-            drop(pin);
-        }
+    pub(super) fn release_all_pins(&mut self) {
+        // Dropping each pin releases its file counters.
+        self.live_pins.clear();
     }
 
     /// Test-only: whether `file_index`'s read-pin counter in `epoch` is closed.
@@ -1598,19 +1571,10 @@ impl NodeInventory {
         if pin.epoch != epoch {
             return Err(TcpError::new("live pin belongs to another authority epoch"));
         }
-        let Some(pin) = inventory.live_pins.remove(&token) else {
-            return Err(TcpError::new("live pin disappeared"));
-        };
-        // Only an enabled stream pays for the file list (read release path).
-        let files = inventory
-            .r1_events
-            .is_some()
-            .then(|| r1_events::lease_files(&pin.files));
         // Dropping the pin releases its file counters. The permanent export
         // stays for the life of its file.
-        drop(pin);
-        if let (Some(events), Some(files)) = (inventory.r1_events.as_mut(), files) {
-            events.pin("pin_released", "record", token, files, "release");
+        if inventory.live_pins.remove(&token).is_none() {
+            return Err(TcpError::new("live pin disappeared"));
         }
         Ok(())
     }
@@ -1694,7 +1658,7 @@ impl NodeInventory {
         }
         // Shutdown ends every read route: no later retirement depends on these
         // counters, so a zombie coordinator's pins must not block it.
-        inventory.release_all_pins("shutdown");
+        inventory.release_all_pins();
         Self::finish_target_shutdown(inventory, target)
     }
 
@@ -1705,7 +1669,7 @@ impl NodeInventory {
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
         // Final teardown releases every pin; a zombie session cannot block it.
-        inventory.release_all_pins("shutdown");
+        inventory.release_all_pins();
         if let Some(epoch) = inventory
             .manifest
             .epochs

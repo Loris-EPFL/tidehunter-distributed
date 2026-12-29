@@ -1602,47 +1602,9 @@ impl StorageNode {
         self.inventory.lock().file_maintenance
     }
 
-    /// Start this owner incarnation's ordered R1 evidence stream at
-    /// `<case_output>/capacity/r1-events/owner_O<partition>/<incarnation>.jsonl`.
-    /// Events cover live grants that roll files, durable seals, retirement
-    /// steps and record/connection pins taken from now on. Not wire-visible.
-    pub fn enable_r1_events(
-        &self,
-        config: &crate::distributed::r1_events::R1EventConfig,
-    ) -> Result<(), TcpError> {
-        NodeInventory::enable_r1_events(&self.inventory, config)
-    }
-
     #[cfg(test)]
     pub(crate) fn config_for_test(&self) -> NodeConfig {
         self.inventory.lock().config.clone()
-    }
-
-    /// Write the terminal line and close this owner's stream. A process that
-    /// never calls this leaves an incomplete (`.partial`) stream.
-    pub fn finish_r1_events(&self) -> Result<(), TcpError> {
-        let events = self
-            .inventory
-            .lock()
-            .r1_events
-            .take()
-            .ok_or_else(|| TcpError::new("r1 event stream is not enabled"))?;
-        events.log().finish().map_err(TcpError::component)
-    }
-
-    /// Test-only: make the retirement revoke step report one victim file as
-    /// not revoked, so its R1 file carries no `target_io_drained` /
-    /// `target_removed` (the victim without a binding case). The revoke itself
-    /// still runs. Returns whether the file had a live binding.
-    #[cfg(test)]
-    pub(crate) fn skip_retirement_revoke_report_for_test(
-        &self,
-        generation: u64,
-        file: u64,
-    ) -> bool {
-        self.inventory
-            .lock()
-            .skip_retirement_revoke_report_for_test(generation, file)
     }
 
     /// Test-only: stop the file preparers after their current step (see

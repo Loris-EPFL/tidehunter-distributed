@@ -38,7 +38,6 @@ pub mod native_publication;
 pub mod nvmeof;
 pub mod owner_events;
 pub mod pm_qos;
-pub mod r1_events;
 pub mod remote_db;
 pub(crate) mod shape_compat;
 pub mod shard_lock;

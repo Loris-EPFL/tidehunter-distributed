@@ -903,7 +903,7 @@ impl ControlOwner {
         let mut lifecycle = context.lifecycle.lock();
         // Final process teardown releases every pin: no retirement follows it,
         // so a zombie coordinator's pins must not block shutdown.
-        context.inventory.lock().release_all_pins("shutdown");
+        context.inventory.lock().release_all_pins();
         let (done, completed) = mpsc::sync_channel(0);
         {
             let mut queue = self.shared.queue.lock();
@@ -2450,19 +2450,9 @@ impl ControlContext {
             self.poison_readers();
             return;
         }
-        // Read the durable seals before the inventory lock (state lock only);
-        // the events follow the root installs they name. A kick that ends in
-        // an I/O error keeps the seals it installed before it, so they are
-        // reported too.
-        let seals = log.file_retirement_state().0;
-        let generation = log.config().inventory.epoch;
-        let mut inventory = self.inventory.lock();
         if let Ok(sealed) = result {
-            let stats = &mut inventory.file_maintenance;
+            let stats = &mut self.inventory.lock().file_maintenance;
             stats.sealed_files = stats.sealed_files.saturating_add(sealed as u64);
-        }
-        if let Some(events) = inventory.r1_events.as_mut() {
-            events.seals(generation, &seals);
         }
     }
     /// The preparer never waits for the lifecycle gate: fence, seal and final
@@ -2560,12 +2550,11 @@ impl ControlContext {
         let lookup_inventory_wait_ns =
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         // A prelease or plain lease whose reply was lost is answered with the
-        // reservation it already made: the same grant, no second allocation and
-        // no second grant event. The repeat check and the grant share the
-        // owner's state lock, so two sessions cannot both pass the check before
-        // one grants.
+        // reservation it already made: the same grant and no second allocation.
+        // The repeat check and the grant share the owner's state lock, so two
+        // sessions cannot both pass the check before one grants.
         let authority = RequestAuthority { epoch };
-        let (extent, mut profile, granted) = match grant {
+        let (extent, mut profile) = match grant {
             LiveGrant::Lease { request } => log.lease_live_extent_or_repeated(authority, request),
             LiveGrant::Prelease { after } => log.prelease_live_extent_or_repeated(authority, after),
         }
@@ -2576,11 +2565,6 @@ impl ControlContext {
         // seal, retirement revoke or tombstone removal never delays it.
         let published = {
             let mut inventory = self.inventory.lock();
-            // A repeated prelease answers a reservation that already exists, so
-            // it is not a new grant and records no grant event.
-            if granted && let Some(events) = inventory.r1_events.as_mut() {
-                events.grant(&extent.segment);
-            }
             let ready = (|| {
                 // Acquire observes terminal authority published during unlocked I/O.
                 if self.poison_pending.load(Ordering::Acquire)

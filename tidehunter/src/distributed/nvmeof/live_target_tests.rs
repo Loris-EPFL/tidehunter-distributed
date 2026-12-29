@@ -1550,11 +1550,9 @@ fn retirement_cleanup_ignores_a_newer_export_on_the_retired_inode() {
     manager.export_permanent(&f.name(1), newer, false).unwrap();
     manager.retire_deleted_file(&f.file).unwrap();
     assert!(manager.sealed_file(&f.file.path).unwrap().is_none());
-    assert!(
-        !manager
-            .finish_retired_file(&f.file.path, f.file.device, f.file.inode)
-            .unwrap()
-    );
+    manager
+        .finish_retired_file(&f.file.path, f.file.device, f.file.inode)
+        .unwrap();
     manager.shutdown().unwrap();
 }
 

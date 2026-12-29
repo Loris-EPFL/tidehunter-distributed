@@ -78,12 +78,9 @@ mod retired_files;
 pub use retired_files::{FileSeal, PendingRetirement};
 use retired_files::{RetiredFiles, validate_root_sets};
 mod file_retirement;
-pub(crate) use file_retirement::Cleared;
 #[cfg(test)]
 pub(crate) use file_retirement::CrashCut;
-pub use file_retirement::{
-    RetireProof, RetirementOutcome, RetirementWitness, UnlinkOutcome, WalInode,
-};
+pub use file_retirement::{RetireProof, RetirementOutcome, RetirementWitness, WalInode};
 mod relocation_scan;
 pub use relocation_scan::{RelocationBatch, RelocationCursor, RelocationPage, RelocationPut};
 mod file_seal;
@@ -669,9 +666,6 @@ pub struct PartitionLog {
     // Test-only crash cut of seal/retirement (`file_retirement::CrashCut` code).
     #[cfg(test)]
     r1_crash: AtomicU8,
-    // Pending cleanup entries whose unlink this process's recovery repeated,
-    // with what it found; taken once by the R1 event stream (else unused).
-    recovered_cleanup: Mutex<Vec<(PendingRetirement, UnlinkOutcome)>>,
     // Test-only pause after the retirement detach, before the unlinks (no
     // lock held): writes must proceed while a retirement is mid-flight.
     #[cfg(test)]
@@ -857,7 +851,6 @@ impl PartitionLog {
             fail_wal_retire: AtomicBool::new(false),
             #[cfg(test)]
             r1_crash: AtomicU8::new(0),
-            recovered_cleanup: Mutex::new(Vec::new()),
             #[cfg(test)]
             before_unlink: Mutex::new(None),
             #[cfg(test)]
@@ -1077,8 +1070,7 @@ impl PartitionLog {
 
     /// Grant exactly one native fragment remainder to the single live writer, or
     /// answer a repeat of `request` with the extent it already granted while
-    /// nothing of it is adopted. The returned flag is true only when this call
-    /// created the grant.
+    /// nothing of it is adopted.
     pub(crate) fn lease_live_extent_or_repeated(
         &self,
         authority: RequestAuthority,
@@ -1087,7 +1079,6 @@ impl PartitionLog {
         (
             super::nvmeof::live_storage::LiveWriteExtent,
             super::tcp::LeaseProfile,
-            bool,
         ),
         StorageError,
     > {
@@ -1095,8 +1086,7 @@ impl PartitionLog {
     }
 
     /// Grant the successor after `after`, or return the reservation an earlier
-    /// request already made for the same open extent. The returned flag is
-    /// true only when this call created the grant.
+    /// request already made for the same open extent.
     pub(crate) fn prelease_live_extent_or_repeated(
         &self,
         authority: RequestAuthority,
@@ -1105,7 +1095,6 @@ impl PartitionLog {
         (
             super::nvmeof::live_storage::LiveWriteExtent,
             super::tcp::LeaseProfile,
-            bool,
         ),
         StorageError,
     > {
@@ -1129,7 +1118,6 @@ impl PartitionLog {
             (
                 super::nvmeof::live_storage::LiveWriteExtent,
                 super::tcp::LeaseProfile,
-                bool,
             ),
             StorageError,
         >,
@@ -1140,7 +1128,7 @@ impl PartitionLog {
             }
             return self
                 .repeated_prelease_locked(state, authority, after)
-                .map(|(extent, profile)| Ok((extent, profile, false)));
+                .map(Ok);
         }
         let (granted, token) = state.plain_lease?;
         if request != Some(granted) {
@@ -1163,7 +1151,7 @@ impl PartitionLog {
                 && open.adoption.adopted_end == open.extent.start
         });
         Some(match answer {
-            Some(open) => Ok((open.extent.clone(), open.lease, false)),
+            Some(open) => Ok((open.extent.clone(), open.lease)),
             None => Err(StorageError::Invalid(
                 "live lease request was already granted",
             )),
@@ -1323,7 +1311,6 @@ impl PartitionLog {
         (
             super::nvmeof::live_storage::LiveWriteExtent,
             super::tcp::LeaseProfile,
-            bool,
         ),
         StorageError,
     > {
@@ -1359,7 +1346,7 @@ impl PartitionLog {
             let (extent, profile) =
                 self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)?;
             lease_grant_span.end_at(extent.start);
-            return Ok((extent, profile, true));
+            return Ok((extent, profile));
         }
         drop(state);
         #[cfg(test)]
@@ -1425,7 +1412,7 @@ impl PartitionLog {
         let (extent, profile) =
             self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)?;
         lease_grant_span.end_at(extent.start);
-        Ok((extent, profile, true))
+        Ok((extent, profile))
     }
 
     /// Refuses current-generation file `file` when the files below it that are

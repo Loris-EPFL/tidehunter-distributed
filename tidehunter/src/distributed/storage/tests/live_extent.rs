@@ -871,15 +871,15 @@ fn a_repeated_plain_lease_never_grants_a_second_extent() {
     let (_temp, config, log) = fixture();
     let position = || log.state.lock().writer.as_ref().unwrap().position();
     let request = [7; 16];
-    let (first, _, granted) = log
+    let idle_position = position();
+    let (first, _) = log
         .lease_live_extent_or_repeated(authority(&config), request)
         .unwrap();
-    assert!(granted);
     let granted_position = position();
-    let (repeat, _, granted) = log
+    assert!(granted_position > idle_position);
+    let (repeat, _) = log
         .lease_live_extent_or_repeated(authority(&config), request)
         .unwrap();
-    assert!(!granted);
     assert_eq!(repeat, first);
     assert_eq!(position(), granted_position);
     assert!(matches!(
