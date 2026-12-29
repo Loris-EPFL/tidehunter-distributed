@@ -1,7 +1,7 @@
 //! Owner-side append frontier and group-commit syncer.
 //!
-//! One [`Frontier`] tracks one owner WAL. It mirrors the native Tidehunter tracker
-//! (paper §3.1/§5): writers finish in any order, and the *appended frontier* is the
+//! One [`Frontier`] tracks one owner WAL. It mirrors the native Tidehunter WAL
+//! tracker: writers finish in any order, and the *appended frontier* is the
 //! highest WAL offset below which every position is complete. One [`Syncer`] thread
 //! per owner WAL fsyncs up to the current appended frontier in a single call and then
 //! publishes the *synced frontier*. A write confirmation does not wait here: it
@@ -53,8 +53,8 @@ use std::time::{Duration, Instant};
 
 /// Construction parameters of one [`Frontier`].
 ///
-/// Without a waiter the syncer runs as native Tidehunter: when the appended frontier
-/// crosses a fragment boundary, a finalized WAL map (paper §3.1). This is a sync trigger,
+/// Without a waiter the syncer runs as native Tidehunter: it syncs when the appended
+/// frontier crosses a fragment boundary (a finalized WAL map). This is a sync trigger,
 /// not a lag bound: a stalled or slow fsync cannot be interrupted, and writes accumulate
 /// meanwhile without backpressure. Waiters (explicit flush, checkpoint capture) and a
 /// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger an

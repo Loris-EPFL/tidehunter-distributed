@@ -1,18 +1,17 @@
-//! Complete authority record using native `WalEntry` record/tombstone encoding.
-//!
-//! Tidehunter's atomic-batch write flow requires all-or-none replay; unlike native BatchStart's
-//! following frames, this experimental path wraps the whole batch in one native
-//! CRC frame. The October 6 design §7.1 requires semantic validation *before*
-//! that frame can exist. CORFU's multi-object entry motivates the authority
-//! boundary, but does not supply Tidehunter's index or relocation semantics.
+//! The complete batch: the unit of atomicity of the value WAL.
 //!
 //! A batch is encoded as the log frame carries it (`super::frame`): its
-//! 12-byte header, then each native member as the native WAL record, its length
-//! and the CRC-32 of its entry, which is the CRC the index keeps. The frame
-//! around the batches establishes completeness at append and replay; point
-//! reads use trusted membership metadata and verify only the selected member.
-//! This keeps the paper's direct index-to-Value-WAL read path (§3) without
-//! reading sibling values or creating another permanent value representation.
+//! 12-byte header, then each member as the native WAL record, its length and
+//! the CRC-32 of its entry, which is the CRC the index keeps. The frame around
+//! the batches establishes completeness at append and replay. A point read uses
+//! trusted membership metadata and verifies only its own member, so the index
+//! points into the value WAL as in single-node Tidehunter: no sibling value is
+//! read and no second copy of a value exists.
+//!
+//! The native WAL writes an atomic batch as several frames after `BatchStart`.
+//! Here the whole batch sits inside one CRC frame, and every member is checked
+//! against the key shape before that frame can exist, so the log never holds a
+//! mutation that publication would refuse.
 //!
 //! A `DropCells` batch is a singleton with one native `DropCells` entry (tag 6,
 //! see `drop_cells`). It has no value and no record descriptor.
@@ -46,8 +45,7 @@ pub(crate) const MEMBER_HEADER_LEN: usize = frame::RECORD_HEADER_LEN;
 const MIN_MEMBER_LEN: usize = MEMBER_HEADER_LEN + 2;
 const NATIVE_FRAME_MAX_EXCLUSIVE: usize = 1 << 30;
 const NATIVE_BATCH_MAX_EXCLUSIVE: u32 = 1_000_000;
-/// Explicit admission bounds for the experimental record API only.
-/// Native `Db` and its accepted batch sizes are unaffected.
+/// Admission bounds of a batch. The single-node `Db` has its own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BatchLimits {
     pub max_operations: u32,

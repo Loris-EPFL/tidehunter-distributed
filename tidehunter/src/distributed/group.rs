@@ -1,17 +1,13 @@
 //! The whole application batches of one log frame (`super::frame`).
 //!
 //! Only an accepted frame whose batches all decode makes any of them
-//! authority-eligible. A record read alone NEVER authorizes recovery. The
-//! caller must authenticate and fence all members before emitting a frame.
+//! authority-eligible. A record read alone never authorizes recovery. The
+//! caller authenticates and fences all members before it emits a frame.
 //!
-//! Storage must fail closed on uncertain I/O and discover recovery frames only
-//! at registered fragment boundaries. A frame occupies one fragment; splitting a
-//! native-sized batch across frames is deliberately unsupported, not silently
-//! substituted for atomicity. Native `Db`'s accepted batch API remains unchanged.
-//!
-//! Tidehunter §§3.1/3.3 and `wal_replay.rs` supply the complete atomic replay rule.
-//! TiKV Raft Engine's caller grouping motivates barrier amortization only:
-//! https://github.com/tikv/raft-engine/blob/master/src/write_barrier.rs
+//! As native replay treats an atomic batch, replay applies a frame completely
+//! or not at all, so a batch is never split across frames. Storage fails closed
+//! on uncertain I/O and looks for recovery frames only at registered fragment
+//! boundaries.
 //!
 //! Frames lie back to back at their exact 8-aligned length; the 4 KiB page is
 //! only the unit a writer writes ([`packed`]).

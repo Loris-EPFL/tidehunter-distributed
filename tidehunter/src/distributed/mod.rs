@@ -1,8 +1,9 @@
-//! Experimental building blocks for a physically sharded, authoritative Value WAL.
+//! The distributed engine: a value WAL sharded over storage nodes, which keeps
+//! the guarantees of the single-node [`crate::db::Db`].
 //!
-//! This module is opt-in and does not replace [`crate::db::Db`]. Physical addresses
-//! are deliberately separate from logical mutation versions. No wire format or
-//! disk-format stability is promised yet.
+//! It is opt-in (feature `experimental-distributed`) and does not replace
+//! [`crate::db::Db`]. Physical addresses are separate from logical mutation
+//! versions. No wire or disk format stability is promised yet.
 
 #![deny(
     clippy::unwrap_used,

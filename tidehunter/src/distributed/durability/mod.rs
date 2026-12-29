@@ -1,6 +1,5 @@
 //! Durability of the distributed engine: one contract, the contract of native
-//! Tidehunter (paper §3.1/§5). [`frontier`] holds the only frontier tracker and
-//! the only syncer.
+//! Tidehunter. [`frontier`] holds the only frontier tracker and the only syncer.
 //!
 //! A write is confirmed when its own write to the owner completed: its bytes are
 //! then in the owner's page cache, so they survive an owner process crash.
@@ -11,7 +10,7 @@
 //!
 //! No wire or disk format depends on this module.
 
-pub mod frontier;
+pub(crate) mod frontier;
 
 #[cfg(test)]
 mod tests;
@@ -77,7 +76,7 @@ impl DurabilityConfig {
     /// Frontier parameters for one owner WAL whose durable end is `start` and whose
     /// fragment size is `fragment_bytes` (the owner storage configuration).
     #[must_use]
-    pub fn frontier_config(&self, start: u64, fragment_bytes: u64) -> FrontierConfig {
+    pub(crate) fn frontier_config(&self, start: u64, fragment_bytes: u64) -> FrontierConfig {
         FrontierConfig {
             start,
             max_pending: self.max_pending_completions,

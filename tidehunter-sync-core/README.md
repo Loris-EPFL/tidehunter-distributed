@@ -1,126 +1,70 @@
 # tidehunter-sync-core
 
-The lock-free synchronisation cores of TideHunter's distributed read path, with
-`shuttle` models. The crate is internal (`publish = false`) and its only
-consumer is `tidehunter`.
+The synchronisation cores of TideHunter's distributed engine: the small
+lock-free or lock-guarded state machines on its write and read paths, kept apart
+from I/O and metrics so that model checkers can explore them. The crate is
+internal (`publish = false`); `tidehunter` is its only consumer.
 
 ## Why a separate crate
 
-Cargo cannot make a dev-dependency optional, and a feature that swaps
-synchronisation types inside `tidehunter` would change every other unit test in
-the same build. A tiny crate owns the swap instead:
+Cargo cannot make a dev-dependency optional, and a feature that swaps the
+synchronisation types inside `tidehunter` would change every other test of the
+same build. This crate owns the swap instead:
 
-- built normally (what `tidehunter` links), it selects `std::sync` atomics;
-- built with `--features shuttle`, it selects shuttle's instrumented atomics and
-  compiles the models.
+- built normally, as `tidehunter` links it, it uses the `std::sync` types;
+- with `--features shuttle` it uses [Shuttle](https://docs.rs/shuttle)'s types
+  and compiles the Shuttle models;
+- with `--features loom` it uses [Loom](https://docs.rs/loom)'s types and
+  compiles the Loom models.
 
-`tidehunter` depends on it without the feature, so neither shuttle nor its 31
-dev-only crates reach a release binary. `shuttle` is pinned to 0.9.10, is
-Apache-2.0 and is enabled only by model tests.
+The two features exclude each other, and `loom` is refused in a release build.
+Neither reaches a release binary of `tidehunter`. The `observation` feature
+compiles the publication floor's counters for `tidehunter`'s tests; without it
+nothing writes them.
 
-`--features loom` selects [Loom](https://docs.rs/loom/0.7.3/loom/) types
-instead. Loom 0.7.3 (MIT, `tokio-rs/loom`) is pinned, off by default, enabled
-only by model tests, and excluded together with `shuttle` by a
-`compile_error!`; a release build with it fails to compile.
+## Modules
 
-## Layout
+| Module | What it decides |
+|---|---|
+| `admission` | How many block bytes and ring slots the reads in flight hold, with a reserve per storage node. |
+| `ledger` | What the writes in flight hold, in total and per storage node, and when a caller must serve the queue of waiters. |
+| `floor` | The watermark below which every batch is published, and the parking of callers that wait for it. |
+| `pending` | When a batch staged in the pending table becomes visible to readers. |
+| `range_flag` | Whether a publication must wait for an unresolved range drop. |
+| `read` | When a retiring file may be released under readers, the checkout of private I/O rings and the count of calls in progress. |
+| `wake` | How a producer wakes a parked worker without a lost wake-up. |
+| `cache_line` | Padding that keeps two writers off one cache line. |
 
-- `src/slots.rs`: `SlotCredit` (atomic free-slot bitmap, bounded wait-free
-  claim, `fetch_or` release) and `FingerprintTable` (Release key publish,
-  Acquire probe, exact-position verifier). Moved verbatim from
-  `tidehunter/src/distributed/remote_db/pending_read/slots.rs`; the logic and
-  orderings are unchanged, the items became `pub` for the consumer and gained
-  documentation and lint attributes.
-- `src/slots/tests.rs`: the original unit and stress coverage, run without the
-  feature.
-- `src/slots/model_tests.rs`: the shuttle models, run with `--features shuttle`.
-- `src/floor.rs`: `PublishedFloor`, the exclusive contiguous publication
-  watermark with the 16-shard eventcount. Moved from
-  `tidehunter/src/distributed/remote_db/write_core/floor.rs`; the engine module
-  is now a re-export, so the protocol and its orderings are unchanged.
-- `src/floor/tests.rs` and `src/floor/model_tests.rs`: the original protocol
-  coverage (without the feature) and the shuttle models.
-- `src/range_flag.rs`: `RangeFlag`, which lets a publication skip the
-  fresh-range barrier mutex while no range drop is pending. The engine's
-  `write_core/range.rs` raises it before a range draws its sequence.
-- `src/range_flag/model_tests.rs`: the shuttle models.
+Each module's documentation states its protocol and why each ordering is what it
+is.
 
-## Models
+## Running the checks
 
-`cargo test -p tidehunter-sync-core --features shuttle` (seconds):
+```sh
+cargo test -p tidehunter-sync-core                     # unit tests with real threads
+cargo test -p tidehunter-sync-core --features shuttle  # Shuttle models
+cargo test -p tidehunter-sync-core --features loom     # Loom models
+cargo +nightly miri test -p tidehunter-sync-core       # undefined behaviour, data races, weak memory
+```
 
-- `SlotCredit`: two claimers never hold one slot at once, the claim count never
-  exceeds capacity, every slot returns after the storm, and a recycled slot is
-  seen with the previous owner's payload cleared.
-- `FingerprintTable`: a key is never visible before its slot's flight position,
-  a lookup survives an equal-hash entry in the same window, and a retired
-  position is not found through a surviving key.
-- `PublishedFloor`: a crossing wakes the waiter that parked first, a returned
-  cover was published before the waiter returned, the watermark never
-  decreases, and a failure notification reaches every parked waiter (including
-  one that registers in the failure window).
-- Injected bug: `Publication::KeyThenFlight` inverts the production
-  publication order (key before flight).
-  `fingerprint_publish_order_bug_is_detected` fails under `check_dfs` as
-  designed. `fingerprint_relaxed_publish_is_invisible_to_the_model` keeps the
-  production order but weakens the key store to `Relaxed`; it passes, showing
-  that the model cannot see the weakened ordering.
-- Injected bug: `UnguardedNotify` reads the floor's waiter count outside the
-  gate, the registration race the production protocol excludes;
-  `floor_unguarded_waiter_count_is_detected` deadlocks under `check_dfs` as
-  designed.
-- `RangeFlag`: no sequence above an unresolved range applies before it.
-  Injected bug: `Raise::AfterDraw` raises the flag after the range drew its
-  sequence; `a_flag_raised_after_the_draw_is_detected` fails under `check_dfs`
-  as designed.
+Most models come with a negative control: a variant with one deliberate bug
+(a reordered step, a skipped re-check, one ordering weakened to `Relaxed`) that
+the model must detect, or the test fails.
 
-`slot_core_long_random_sweep` is `#[ignore]`d; run it before changing a claim,
-release or publish ordering. The floor models are exhaustive only over their
-small two-thread shapes; the multi-waiter failure and queue models use seeded
-random schedules.
+## What each tool can and cannot show
 
-### Ordering limit of the model
+- **Shuttle** explores thread schedules but runs every atomic operation as
+  `SeqCst`. It checks the order of the steps and the protocol's invariants, not
+  whether an ordering is strong enough.
+- **Loom** explores the C11 orderings, so a model fails when an ordering that
+  carries the argument is weakened. It treats `SeqCst` accesses as `AcqRel`
+  (only `fence(SeqCst)` is modelled), so it cannot check the handshakes that
+  rest on a single total order. Loom models cover `floor`, `pending` and
+  `range_flag`.
+- **Miri** runs the unit tests and reports data races and weak-memory outcomes
+  that it happens to sample.
 
-Shuttle executes every atomic operation as `SeqCst` (`shuttle-std 0.1.5`,
-`sync/atomic/mod.rs`: "Shuttle models *all* atomic operations as if they were
-using SeqCst"). A weakened publish (`FingerprintTable::publish_relaxed`, kept
-behind the feature only to record this) is therefore indistinguishable from the
-production `Release` store and no schedule exposes the difference. The models
-check the publication *order* and the protocol invariants, not the
-`Release`/`Acquire` pairing itself.
-
-## Loom models
-
-`cargo test -p tidehunter-sync-core --features loom`. Loom explores the C11
-orderings, so these models fail when an ordering that carries the proof is
-weakened. Each model has two threads and at most three preemptions, and a
-negative control that weakens one ordering to `Relaxed`:
-
-- `FingerprintTable`: the key's `Release` store and `Acquire` load publish the
-  slot's flight (`slots/loom_tests.rs`).
-- `PublishedFloor`: a waiter is woken by the crossing that covers it, and the
-  cover's `Release` store publishes what lies below it (`floor/loom_tests.rs`).
-  Loom's `Condvar::wait_timeout` never times out, so a lost wake-up is a
-  deadlock.
-- `RangeFlag`: a publication above a range applies only after the range's clear
-  (`range_flag/loom_tests.rs`).
-- `DirtyFlag`: a `take` that sees a mark sees what the producer staged before
-  it (`pending/loom_tests.rs`).
-
-`RetireGate` and `RingPool` have no Loom model. Their proofs rest on `SeqCst`
-accesses, and Loom treats those as `AcqRel` (only `fence(SeqCst)` is modelled:
-Loom README, "Unsupported features"). For `RetireGate`, whose accesses are all
-`SeqCst`, Loom's failure is a false alarm. `RingPool` has a real gap in the
-C++20 model: the rescan in `checkout_until` uses a compare-exchange with an
-`Acquire` failure ordering, so a waiter may miss a slot that `release` freed
-and park until its deadline. x86-64 and `AArch64` code does not allow it. No
-model here sees it: shuttle runs every atomic as `SeqCst`.
-
-`CommitFlag` and `SlotCredit` have no Loom model yet.
-
-## Next models
-
-No new model is planned here. The read registry (slots) and the publication
-floor are the lock-free coordination points of the write and read paths; the
-remaining engine state is behind an owning actor or a cold-path lock and is
-covered by the engine's seeded process-level model checks.
+One known gap: the rescan in `read::RingPool::checkout_until` claims a slot with
+compare-exchange operations, which the C++20 model lets miss a concurrent
+release unless both orderings are `SeqCst`; they are, and no model here would
+notice a weakening.

@@ -130,9 +130,9 @@ pub(crate) fn parse_batch_header(bytes: &[u8]) -> Option<(u64, Kind, u32)> {
 pub(crate) struct BatchSource<'a> {
     pub sequence: u64,
     pub kind: Kind,
-    /// The records [`push_record`] wrote, back to back.
+    /// The records [`push_record_with`] wrote, back to back.
     pub records: &'a [u8],
-    /// The headers [`push_record`] returned for them. The frame CRC is built
+    /// The headers [`push_record_with`] returned for them. The frame CRC is built
     /// from these and never from `records`, so a damaged copy of a header
     /// cannot get a valid CRC.
     pub headers: &'a [RecordHeader],
@@ -159,7 +159,7 @@ fn records_offsets<'a>(batches: &'a [BatchSource<'_>]) -> impl Iterator<Item = u
 /// included: `out` may hold an older frame. Nothing is written on an error.
 ///
 /// The caller keeps sequences strictly increasing across the frames of a log;
-/// [`accept`] with [`Frame::follows`] rejects a frame that breaks the order.
+/// [`accept`] checks the order within one frame, the log's reader across them.
 pub(crate) fn encode(
     stream: &Stream,
     offset: u64,
@@ -415,7 +415,8 @@ pub(crate) fn declared_len(header: &[u8; FRAME_HEADER_LEN]) -> Result<usize, Fra
 /// are all valid. Every length is checked against the bytes that exist before
 /// it is used, and nothing is allocated.
 ///
-/// The caller also applies [`Frame::follows`] to the previous frame.
+/// The caller also checks that the frame's first sequence is above the previous
+/// frame's last one.
 pub(crate) fn accept<'a>(
     bytes: &'a [u8],
     stream: &Stream,

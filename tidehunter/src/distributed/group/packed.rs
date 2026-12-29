@@ -1,22 +1,19 @@
 //! Packed live frames: exact frame lengths and whole-page write granularity.
 //!
-//! The leased WAL layout rounds every frame up to `LIVE_BLOCK_SIZE` bytes, so a
-//! small frame permanently wastes the remainder of its last block. Packed mode
-//! lays frames out back to back with their exact 8-byte-aligned length and uses
-//! the block page only as the write unit. The page write reproduces every byte
-//! below its fill point identically, so a torn rewrite at logical-block
-//! granularity cannot lose an acknowledged byte (design `local://ParLeased.md`
-//! §15 and §16).
+//! Frames lie back to back with their exact 8-byte-aligned length, so a small
+//! frame does not waste the rest of a block; the block page is only the write
+//! unit. A page write reproduces every byte below its fill point identically,
+//! so a torn rewrite at logical-block granularity cannot lose an acknowledged
+//! byte.
 //!
 //! Adoption and recovery parse frames by exact length and stop at the first
 //! shape-invalid frame ([`frame_len_is_valid`]). The caller applies frame
 //! acceptance and batch decode, which stop the same walk at the first integrity
-//! failure. Zero bytes are not a frame (`len == 0` fails the `>= 24` bound), so
-//! the unwritten tail of a page terminates the walk exactly as the block
-//! layout's zero padding did.
+//! failure. Zero bytes are not a frame (`len == 0` is below the minimum), so
+//! the unwritten tail of a page ends the walk.
 //!
-//! This module holds no state: it is the shape rule and the page geometry the
-//! lease path shares ([`page_floor`]/[`page_ceil`]).
+//! This module holds no state: it is the shape rule and the page geometry of
+//! the lease path ([`page_floor`]/[`page_ceil`]).
 
 #[cfg(test)]
 mod test_access;
@@ -64,9 +61,8 @@ pub(crate) fn frame_len_is_valid(
 }
 
 /// If `cursor` sits in the zero padding of a live packed extent's last page,
-/// the block at the next page boundary carries the skip marker (design §15.4).
-/// Returns that boundary; `None` at a page boundary or when the header is not
-/// zero.
+/// the block at the next page boundary carries the skip marker. Returns that
+/// boundary; `None` at a page boundary or when the header is not zero.
 ///
 /// Only a live stream places its extent-tail marker at the page boundary: a
 /// block-layout live frame ends page-aligned (so this never triggers), and an
