@@ -47,9 +47,13 @@ mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
 
+/// The result of the adapter's calls, with native's error type.
 pub type Result<T, E = DbError> = std::result::Result<T, E>;
-fn error(e: impl std::fmt::Display) -> DbError {
-    DbError::Io(std::io::Error::other(e.to_string()))
+/// A failure of the adapter itself, or of a component it calls. An error
+/// `cause` is kept as it is inside the returned `io::Error` (`get_ref`), not as
+/// its text.
+fn error(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> DbError {
+    DbError::Io(std::io::Error::other(cause))
 }
 fn remote_error_kind(e: &super::storage::LocalDbError) -> std::io::ErrorKind {
     // A manifest of the archived Exact-index engine is caller input that this
@@ -78,6 +82,8 @@ mod read_tests;
 #[cfg(test)]
 mod test_access;
 
+/// One database of either backend behind native's calls: a native
+/// [`NativeDb`], or a remote database that this process coordinates.
 pub struct Db {
     backend: Backend,
     shape: KeyShape,
@@ -89,6 +95,8 @@ pub struct Db {
     /// The native backend's durability gate; remote commits take no gate.
     writes: RwLock<()>,
     write_gate_wait: Stage,
+    /// Set at startup by [`Self::set_native_durable`]. Relaxed: nothing is
+    /// ordered by it.
     durable_native: AtomicBool,
     /// Remote commits; every writer adds, so it is split per thread.
     operations: ShardedCounter,
@@ -113,6 +121,10 @@ struct Remote {
     db: Arc<ConcurrentRemoteDatabase>,
     /// Failed commits; `Db::operations` counts every one.
     write_commit_errors: AtomicU64,
+    /// `RecoveryStats::cut_below_confirmed` of this open, reported as
+    /// `recovery_cut_below_confirmed`: non-zero means confirmed writes are
+    /// lost.
+    cut_below_confirmed: u64,
     /// Entries skipped by held-checkpoint iterators after a bounded re-resolve
     /// (see `iter`), reported as `iterator_latched_skips`: a rise means a latch
     /// may have failed to keep a row. Tombstones are not counted.
@@ -184,6 +196,7 @@ impl Db {
         }
     }
 
+    /// Registers the NVMe-oF read metrics of a remote database in `registry`.
     pub fn register_nvmeof_metrics(&self, registry: &prometheus::Registry) -> Result<()> {
         match &self.backend {
             Backend::Remote(remote) => remote
@@ -206,6 +219,7 @@ impl Db {
     fn write_gate(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
         self.write_gate_wait.measure(|| self.writes.write())
     }
+    /// The native database; `None` for a remote one.
     pub fn native(&self) -> Option<&Arc<NativeDb>> {
         match &self.backend {
             Backend::Native(db) => Some(db),
@@ -216,6 +230,7 @@ impl Db {
     pub fn shape(&self) -> &KeyShape {
         &self.shape
     }
+    /// [`Self::shape`] as a key shape document.
     pub fn shape_yaml(&self) -> Result<String> {
         self.shape.to_yaml().map_err(error)
     }
@@ -228,7 +243,7 @@ impl Db {
     pub fn set_native_durable(&self, enabled: bool) {
         assert!(
             !enabled || matches!(self.backend, Backend::Native(_)),
-            "TH_SYNC_WRITES=true: the distributed backend has only native durability. Unset TH_SYNC_WRITES or set it to false. Synchronous durability is on feat/nvmeof-extras."
+            "TH_SYNC_WRITES=true: the distributed backend has only native durability. Unset TH_SYNC_WRITES or set it to false."
         );
         self.durable_native.store(enabled, Ordering::Relaxed);
     }
@@ -238,6 +253,7 @@ impl Db {
     pub fn ks(&self, name: &str) -> KeySpace {
         self.try_ks(name).expect("declared keyspace")
     }
+    /// The keyspace named `name`, if the shape declares it.
     pub fn try_ks(&self, name: &str) -> Option<KeySpace> {
         match &self.backend {
             Backend::Native(db) => db.try_ks(name),
@@ -247,6 +263,8 @@ impl Db {
                 .and_then(|keyspaces| keyspaces.get(name).copied()),
         }
     }
+    /// Fails when a remote database stopped serving. A caller that answers from
+    /// its own cache asks first, so it does not answer after a fail-stop.
     pub fn validate_cached_read(&self) -> Result<()> {
         match &self.backend {
             Backend::Native(_) => Ok(()),
@@ -282,6 +300,11 @@ impl Db {
                 .map_err(remote_error),
         }
     }
+    /// Closes the database, as native's call of this name. A remote database
+    /// shuts down cleanly and reports its failure.
+    ///
+    /// # Errors
+    /// Fails when another `Arc` of this database is alive.
     pub fn wait_for_background_threads_to_finish(self: Arc<Self>) -> Result<()> {
         let db = Arc::try_unwrap(self)
             .map_err(|_| error("Sui database still has live owners during shutdown"))?;
@@ -293,6 +316,7 @@ impl Db {
             Backend::Remote(remote) => remote.into_database()?.shutdown().map_err(remote_error),
         }
     }
+    /// An iterator over the live entries of `ks`, as native's.
     pub fn iterator(self: &Arc<Self>, ks: KeySpace) -> DbIterator {
         match &self.backend {
             Backend::Native(db) => db.iterator(ks),
@@ -320,25 +344,8 @@ impl Db {
             )),
         }
     }
-    pub fn remote_counters(
-        &self,
-    ) -> Option<(
-        super::remote_db::ReadCacheStats,
-        super::storage::LocalDbStats,
-        u64,
-    )> {
-        match &self.backend {
-            Backend::Remote(remote) => {
-                let db = &remote.db;
-                Some((
-                    db.read_cache_stats(),
-                    db.stats(),
-                    db.live_read_submission_count(),
-                ))
-            }
-            _ => None,
-        }
-    }
+    /// The value cache and engine counters and the live reads submitted:
+    /// `Some(None)` for the native backend. Never the outer `None`.
     pub fn try_remote_counters(
         &self,
     ) -> Option<
@@ -350,13 +357,15 @@ impl Db {
     > {
         match &self.backend {
             Backend::Remote(remote) => Some(Some((
-                remote.db.try_read_cache_stats()?,
-                remote.db.try_stats()?,
+                remote.db.read_cache_stats(),
+                remote.db.stats(),
                 remote.db.live_read_submission_count(),
             ))),
             Backend::Native(_) => Some(None),
         }
     }
+    /// The value cache counters per keyspace: `Some(None)` for the native
+    /// backend. Never the outer `None`.
     pub fn try_remote_keyspace_cache_counters(
         &self,
     ) -> Option<
@@ -365,7 +374,7 @@ impl Db {
         >,
     > {
         match &self.backend {
-            Backend::Remote(remote) => Some(Some(remote.db.try_per_keyspace_read_cache_stats()?)),
+            Backend::Remote(remote) => Some(Some(remote.db.per_keyspace_read_cache_stats())),
             Backend::Native(_) => Some(None),
         }
     }
@@ -388,6 +397,8 @@ impl Db {
         })
     }
 
+    /// Removes every key of the cells from `from` to `to`, both included, as
+    /// native's call of this name.
     pub fn drop_cells_in_range(
         self: &Arc<Self>,
         ks: KeySpace,
@@ -408,11 +419,13 @@ impl Db {
     }
 }
 
+/// A held read view of one backend; see [`Db::checkpoint`].
 pub enum Checkpoint {
     Native(Arc<crate::checkpoint::DbCheckpoint>),
     Remote(iter::RemoteCheckpoint),
 }
 impl Checkpoint {
+    /// An iterator over the entries of `ks` in this view.
     pub fn iterator(self, ks: KeySpace) -> DbIterator {
         match self {
             Self::Native(checkpoint) => checkpoint.iterator(ks),

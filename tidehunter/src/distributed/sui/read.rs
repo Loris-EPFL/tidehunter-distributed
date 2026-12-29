@@ -45,6 +45,7 @@ fn remote_contains_many<K: AsRef<[u8]>>(
 }
 
 impl Db {
+    /// The value of `key`, as native's `get`.
     pub fn get(&self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys.fetch_add(1, Ordering::Relaxed);
@@ -59,24 +60,23 @@ impl Db {
             }
         }
     }
+    /// Whether `key` is present, as native's `exists`.
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.read_keys.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
-            Backend::Native(db) => {
-                self.read_calls.fetch_add(1, Ordering::Relaxed);
-                self.read_keys.fetch_add(1, Ordering::Relaxed);
-                db.exists(ks, key)
-            }
+            Backend::Native(db) => db.exists(ks, key),
             Backend::Remote(remote) => {
                 let _timer = self
                     .engine_ops
                     .as_ref()
                     .map(|metrics| metrics.exists_timer(ks));
-                self.read_calls.fetch_add(1, Ordering::Relaxed);
-                self.read_keys.fetch_add(1, Ordering::Relaxed);
                 remote.db.contains(ks, key).map_err(remote_error)
             }
         }
     }
+    /// [`Self::get`] of every key, answered in caller order. A remote database
+    /// reads the values of one owner together.
     pub fn multi_get<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -103,18 +103,19 @@ impl Db {
         }
         output
     }
+    /// [`Self::exists`] of every key, answered in caller order.
     pub fn multi_exists(&self, ks: KeySpace, keys: &[Vec<u8>]) -> Vec<Result<bool>> {
         // As `multi_get`: an empty page is not a call and has no keys to
         // count.
         if keys.is_empty() {
             return Vec::new();
         }
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.read_keys
+            .fetch_add(keys.len() as u64, Ordering::Relaxed);
         if self.shape.ks(ks).need_check_index_key()
             && let Backend::Remote(remote) = &self.backend
         {
-            self.read_calls.fetch_add(1, Ordering::Relaxed);
-            self.read_keys
-                .fetch_add(keys.len() as u64, Ordering::Relaxed);
             let began = Instant::now();
             let values = remote_contains_many(remote, ks, keys);
             if let Some(metrics) = &self.engine_ops {
@@ -122,9 +123,6 @@ impl Db {
             }
             return values;
         }
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.read_keys
-            .fetch_add(keys.len() as u64, Ordering::Relaxed);
         match &self.backend {
             Backend::Native(db) => keys.iter().map(|key| db.exists(ks, key)).collect(),
             Backend::Remote(remote) => keys

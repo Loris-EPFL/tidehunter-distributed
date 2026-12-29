@@ -50,7 +50,6 @@ pub struct LiveFinalShutdownEvidence {
 /// atomic publication of its own batch.
 pub struct ConcurrentRemoteDatabase {
     database: Arc<RemoteDatabase>,
-    admission: Arc<Admission>,
     pub(super) table: Arc<HybridTable>,
     pub(super) reader: Arc<ValueReader>,
     pub(super) reads: Arc<ReadService>,
@@ -92,7 +91,6 @@ impl ConcurrentRemoteDatabase {
         let database = Arc::new(db);
         let core = &database.core;
         let this = Self {
-            admission: Arc::clone(&core.admission),
             table: Arc::clone(&core.table),
             reader: Arc::clone(&database.reader),
             reads: Arc::clone(&core.reads),
@@ -113,7 +111,9 @@ impl ConcurrentRemoteDatabase {
                 Arc::downgrade(&database),
                 SnapshotConfig::native(this.table.config().snapshot_written_bytes),
             )
-            .map_err(|error| LocalDbError::new(format!("spawn snapshot thread: {error}")))?,
+            .map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("spawn snapshot thread: {error}"))
+            })?,
         );
         Ok(this)
     }
@@ -171,7 +171,7 @@ impl ConcurrentRemoteDatabase {
     /// Submit one complete batch and wait for synced, ordered publication.
     pub(crate) fn write_batch(
         &self,
-        mutations: Vec<Mutation>,
+        mutations: impl AsRef<[Mutation]>,
     ) -> Result<BatchVersion, LocalDbError> {
         self.database.core.write(mutations)
     }
@@ -359,50 +359,28 @@ impl ConcurrentRemoteDatabase {
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.cache.stats()
     }
+    pub fn per_keyspace_read_cache_stats(
+        &self,
+    ) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
+        self.cache.per_keyspace_stats()
+    }
     pub fn stats(&self) -> LocalDbStats {
         self.database.core.stats.database()
     }
-    pub fn pipeline_stats(&self) -> PipelineStats {
+    pub(super) fn pipeline_stats(&self) -> PipelineStats {
         self.database.core.pipeline_stats()
     }
 
-    /// Visit one local-only snapshot of write owner, checkpoint, and cache
-    /// metrics, without a diagnostic RPC. Lock contention makes the whole
-    /// snapshot unavailable.
-    pub fn try_visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) -> Option<()> {
-        // Copy each domain separately; metrics must not introduce a reverse
-        // stats/Admission→slot lock order.
-        let stored = self.database.core.stats.write();
-        let mut pipeline = self.database.core.stats.pipeline();
-        let (requests, bytes) = self.admission.pipeline_peaks();
-        pipeline.concurrent_pending_peak = requests;
-        pipeline.concurrent_queue_bytes_peak = bytes;
-        pipeline.concurrent_queued_peak = requests;
-        pipeline.append_requests = self
-            .database
-            .core
-            .clients
-            .iter()
-            .map(|worker| worker.accounting.formed.load(Ordering::Relaxed))
-            .sum();
-        let snapshot = WriteMetricsSnapshot {
-            authority: stored,
-            pipeline,
+    /// One snapshot of the write counters, the owner pipeline and the value
+    /// cache. It reads local counters only: no owner is asked.
+    pub fn write_metrics(&self) -> WriteMetricsSnapshot {
+        // Each domain is copied on its own: metrics must not introduce a
+        // reverse stats/admission → slot lock order.
+        WriteMetricsSnapshot {
+            authority: self.database.core.stats.write(),
+            pipeline: self.pipeline_stats(),
             read_cache: self.cache.stats(),
-        };
-        visit(snapshot);
-        Some(())
-    }
-    pub fn try_read_cache_stats(&self) -> Option<ReadCacheStats> {
-        Some(self.cache.stats())
-    }
-    pub fn try_stats(&self) -> Option<LocalDbStats> {
-        Some(self.database.core.stats.database())
-    }
-    pub fn try_per_keyspace_read_cache_stats(
-        &self,
-    ) -> Option<[PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT]> {
-        Some(self.cache.per_keyspace_stats())
+        }
     }
     /// Explicit flush: wait until every batch allocated before the call is
     /// published, synced on its owner and covered by the durable cut. It waits

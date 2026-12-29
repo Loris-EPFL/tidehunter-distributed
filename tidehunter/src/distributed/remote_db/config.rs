@@ -4,10 +4,14 @@ use super::*;
 
 mod validate;
 
+/// One storage owner of a database.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteEndpoint {
+    /// The WAL partition the owner holds.
     pub partition: u32,
+    /// `host:port` of the owner's control listener.
     pub address: String,
+    /// The name its TLS certificate must carry.
     pub server_name: String,
 }
 
@@ -30,7 +34,7 @@ pub(super) const PACKED_PAGE_WRITES_ROOM: usize = 2;
 #[serde(rename_all = "snake_case")]
 pub enum LeasedSealMode {
     /// Seal when the frame is full, nothing is in flight, in-flight is below
-    /// the adaptive `K_target` (see [`LeasedSealPolicy::k_target`]), or the
+    /// the adaptive `K_target` (see `LeasedSealPolicy::k_target`), or the
     /// wait deadline expires.
     Adaptive,
     /// Work-conserving, the default: seal every assembled frame on the turn
@@ -325,7 +329,9 @@ impl RemoteDatabaseConfig {
         self
     }
 
+    /// The largest [`Self::owner_append_occupancy`].
     pub const MAX_OWNER_APPEND_OCCUPANCY: usize = crate::distributed::tcp::APPEND_COMMAND_WINDOW;
+    /// [`Self::owner_append_occupancy`] of a document that does not name it.
     pub const DEFAULT_OWNER_APPEND_OCCUPANCY: usize = DEFAULT_OWNER_APPEND_OCCUPANCY;
     /// Two read connections per owner: the dedicated pin-control session and
     /// the owner control actor's session.
@@ -341,6 +347,7 @@ impl RemoteDatabaseConfig {
     /// The coordinator lease renewer owns one dedicated session per owner, so
     /// a renewal never waits behind a leased frame or a long poll.
     pub(super) const LEASE_RENEWAL_CONNECTIONS: usize = 1;
+    /// Sessions per owner besides the read connections.
     pub const NON_READ_CONNECTIONS: usize = Self::APPEND_CONTROL_CONNECTIONS
         + Self::DURABLE_PROGRESS_CONNECTIONS
         + Self::LEASE_RENEWAL_CONNECTIONS;
@@ -385,7 +392,7 @@ impl RemoteDatabaseConfig {
     /// timeout, and a session resume retimes an outstanding frame by one more
     /// window (`live_client::resume`), so the deadline covers two live frame
     /// timeouts plus one second. A frame that is slow but alive between
-    /// [`Self::timeout`] and that deadline now resolves for its caller instead
+    /// [`Self::timeout`] and that deadline resolves for its caller instead
     /// of returning a false unknown. A real hang still ends in the existing
     /// fail-stop, which sweeps every unresolved slot to an `Unknown` outcome.
     ///

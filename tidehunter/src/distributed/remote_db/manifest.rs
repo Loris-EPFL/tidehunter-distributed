@@ -157,5 +157,5 @@ pub(super) fn persist_manifest(
         &encode_metadata(manifest).map_err(LocalDbError::component)?,
         category,
     )
-    .map_err(LocalDbError::component)
+    .map_err(io_error)
 }

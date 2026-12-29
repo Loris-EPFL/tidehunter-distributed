@@ -85,7 +85,7 @@ mod concurrent;
 mod dead_wal_files;
 mod owner_sessions;
 mod relocation;
-pub use concurrent::ConcurrentRemoteDatabase;
+pub(crate) use concurrent::ConcurrentRemoteDatabase;
 pub use concurrent::LiveFinalShutdownEvidence;
 pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
@@ -114,7 +114,7 @@ use pending_read::{PositionHashBuilder, ReadService};
 pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use read_cache::{ReadCache, ReadCachePolicy};
 
-pub struct RemoteDatabase {
+pub(crate) struct RemoteDatabase {
     core: Arc<write_core::core::WriteCore>,
     /// Handles exposed by the declared shape after canonical reconciliation.
     keyspaces: HashMap<String, KeySpace>,
@@ -273,6 +273,11 @@ impl Drop for RemoteDatabase {
     }
 }
 
+/// An I/O failure of the coordinator, with its kind kept.
+fn io_error(error: std::io::Error) -> LocalDbError {
+    LocalDbError::with_kind(error.kind(), error.to_string())
+}
+
 fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
@@ -299,7 +304,7 @@ fn endpoint_map<T: Send, R: Send>(
                         results.push(None);
                     }
                     Err(error) => {
-                        results.push(Some(Err(LocalDbError::component(error))));
+                        results.push(Some(Err(io_error(error))));
                         break;
                     }
                 }

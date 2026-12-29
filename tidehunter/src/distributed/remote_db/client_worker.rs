@@ -22,7 +22,10 @@ impl StreamControls {
     /// the sum of all of them.
     pub(crate) fn drain_to(&self, target: BatchVersion) -> Result<(), LocalDbError> {
         let failed = |partition: u32, error: LocalDbError| {
-            LocalDbError::new(format!("drain owner {partition} to {target:?}: {error}"))
+            LocalDbError::with_kind(
+                error.kind(),
+                format!("drain owner {partition} to {target:?}: {error}"),
+            )
         };
         let mut pending = Vec::with_capacity(self.handles.len());
         for (partition, handle) in &self.handles {
@@ -89,7 +92,7 @@ impl ControlHandle {
     ) -> Result<Pending<T>, LocalDbError> {
         let (reply, pending) = mpsc::sync_channel(1);
         let command = Command::Control(Box::new(move |client| {
-            let _ = reply.send(operation(client).map_err(LocalDbError::component));
+            let _ = reply.send(operation(client).map_err(super::pending_read::transport_error));
         }));
         self.sender
             .upgrade()

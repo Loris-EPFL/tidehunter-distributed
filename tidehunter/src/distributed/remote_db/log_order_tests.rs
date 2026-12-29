@@ -22,7 +22,7 @@ fn padding(owner: u32, at: u64) -> u64 {
 
 /// Writes one group as one batch on `owner`.
 fn put_group(db: &Db, owner: u32, group: u64, value: u64) {
-    let mutations = (0..MEMBERS)
+    let mutations: Vec<_> = (0..MEMBERS)
         .map(|member| Mutation::Put {
             keyspace: db.ks("a"),
             key: key(grouped(group, member)).into(),

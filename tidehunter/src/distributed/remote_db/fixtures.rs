@@ -50,7 +50,8 @@ impl RemoteDatabase {
 
     /// Exercise a coordinator failure after a durable Preparing epoch and a
     /// strict subset of node fences. No serving handle can escape this path.
-    pub fn open_fail_after_fences(
+    #[cfg(test)]
+    pub(crate) fn open_fail_after_fences(
         path: &Path,
         shape: &KeyShape,
         config: RemoteDatabaseConfig,

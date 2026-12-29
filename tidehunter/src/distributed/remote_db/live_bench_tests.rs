@@ -894,13 +894,11 @@ fn small_put_multiowner_workstation() {
         let mut sorted = samples.clone();
         sorted.sort_unstable();
         let quantile = |p: usize, scale: usize| sorted[(p * sorted.len()).div_ceil(scale) - 1];
-        let mut counters = json!({});
-        db.visit_write_metrics(|metrics| {
-            counters = json!({
-                "authority_windows": metrics.authority.authority_windows,
-                "authority_batches": metrics.authority.authority_batches,
-                "concurrent_pending_peak": metrics.pipeline.concurrent_pending_peak,
-            });
+        let metrics = db.write_metrics();
+        let counters = json!({
+            "authority_windows": metrics.authority.authority_windows,
+            "authority_batches": metrics.authority.authority_batches,
+            "concurrent_pending_peak": metrics.pipeline.concurrent_pending_peak,
         });
         let row = json!({
             "owners": 4, "writers": writers, "calls": calls, "value_bytes": 1024,

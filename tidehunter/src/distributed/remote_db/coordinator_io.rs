@@ -111,6 +111,7 @@ pub struct CoordinatorIoSnapshot {
     pub durable_cut: FileIo,
 }
 
+/// The coordinator's file work since the process started.
 pub fn coordinator_io_snapshot() -> CoordinatorIoSnapshot {
     let load = |category: CoordinatorIoCategory| COORDINATOR_IO[category as usize].load();
     CoordinatorIoSnapshot {

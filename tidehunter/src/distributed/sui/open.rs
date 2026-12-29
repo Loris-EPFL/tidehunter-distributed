@@ -3,6 +3,7 @@
 use super::*;
 
 impl Db {
+    /// Opens a native database, as `Db::open`.
     pub fn open_native(
         path: &Path,
         shape: KeyShape,
@@ -33,9 +34,9 @@ impl Db {
 
     /// [`Self::open_remote`] with the caller's metrics, exactly as native
     /// `Db::open` takes them: the caller builds them from its registry, and the
-    /// coordinator's index, read and flusher counters land there. The remote
-    /// adapter gauges stay separate (`register_remote_metrics` /
-    /// `register_nvmeof_metrics`).
+    /// coordinator's index, read and flusher counters land there. The adapter's
+    /// own counters are separate: [`Self::try_visit_timing_metrics`] and
+    /// [`Self::register_nvmeof_metrics`].
     pub fn open_remote_with_metrics(
         path: &Path,
         shape: KeyShape,
@@ -80,10 +81,12 @@ impl Db {
                 error(format!("priority relocation request at open: {cause:?}"))
             })?;
         }
+        let cut_below_confirmed = db.recovery_stats().cut_below_confirmed;
         Ok(Self::new(
             Backend::Remote(Remote {
                 relocator,
                 db,
+                cut_below_confirmed,
                 write_commit_errors: AtomicU64::new(0),
                 latched_skips: Arc::new(AtomicU64::new(0)),
                 iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),
