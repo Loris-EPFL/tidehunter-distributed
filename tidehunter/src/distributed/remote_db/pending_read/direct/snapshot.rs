@@ -84,15 +84,14 @@ pub(super) fn publish_snapshot(
     cache: &LiveReadCache,
     client: &Client,
     authority: u64,
-    snapshot: &ArcSwap<GrantSnapshot>,
-    session: &AtomicU64,
+    control: &OwnerControl,
 ) {
-    let session_value = client.read_session();
-    session.store(session_value, Ordering::Release);
-    snapshot.store(Arc::new(GrantSnapshot {
+    let session = client.read_session();
+    control.session.store(session, Ordering::Release);
+    control.snapshot.store(Arc::new(GrantSnapshot {
         authority,
-        session: session_value,
+        session,
         lost_pins: cache.lost_pins(),
-        map: cache.direct_snapshot(authority, session_value).collect(),
+        map: cache.direct_snapshot(authority, session).collect(),
     }));
 }

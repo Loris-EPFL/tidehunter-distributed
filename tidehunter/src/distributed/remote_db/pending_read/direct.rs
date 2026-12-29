@@ -23,7 +23,8 @@ use super::{
     Frames, PositionHashBuilder, SPLIT, State, check_frame_bound, deadline_error, transport_error,
 };
 use crate::distributed::nvmeof::live_io::{
-    LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome, MAX_MERGE_MEMBERS, ReadPlan,
+    LiveCompletion, LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome,
+    MAX_MERGE_MEMBERS, ReadPlan,
 };
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveNvmeMetrics};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
@@ -35,6 +36,7 @@ use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::lock_metrics::{SHARDS, shard};
 use arc_swap::{ArcSwap, Guard};
+use minibytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -221,38 +223,26 @@ impl DirectReads {
                 retire_pending: Arc::clone(&retire_pending),
             };
             slab.hooks.owner_starting(&client);
-            actors.mailboxes.push(Arc::clone(&mailbox));
-            owners.push(owner_control);
+            actors.mailboxes.push(Arc::clone(&owner_control.mailbox));
+            owners.push(owner_control.clone());
             io_timeouts.push(io_timeout);
-            let authority = Arc::clone(&state.serving_generation);
-            let mailbox_for_thread = Arc::clone(&mailbox);
-            let wait_for_thread = Arc::clone(&wait);
-            let session_for_thread = Arc::clone(&session);
-            let state_for_thread = Arc::clone(&state);
+            let mut actor = OwnerActor {
+                cache,
+                client,
+                epoch,
+                connect_timeout: Duration::from_millis(connect_timeout_ms.max(1)),
+                control: owner_control,
+                state: Arc::clone(&state),
+            };
             let handle = thread::Builder::new()
                 .name(format!("wal-read-control-{node}"))
                 .spawn(move || {
-                    mailbox_for_thread.register_actor();
-                    let panic_state = Arc::clone(&state_for_thread);
-                    let panic_mailbox = Arc::clone(&mailbox_for_thread);
-                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        run_owner_control(
-                            cache,
-                            client,
-                            epoch,
-                            authority,
-                            snapshot,
-                            session_for_thread,
-                            retire_pending,
-                            mailbox_for_thread,
-                            wait_for_thread,
-                            connect_timeout_ms,
-                            &state_for_thread,
-                        );
-                    }));
-                    if result.is_err() {
-                        panic_state.poison();
-                        panic_mailbox.close();
+                    actor.control.mailbox.register_actor();
+                    let state = Arc::clone(&actor.state);
+                    let mailbox = Arc::clone(&actor.control.mailbox);
+                    if std::panic::catch_unwind(AssertUnwindSafe(move || actor.run())).is_err() {
+                        state.poison();
+                        mailbox.close();
                     }
                 })
                 .map_err(LocalDbError::component)?;
@@ -412,7 +402,8 @@ impl DirectReads {
         // their deferred retirements.
         self.reaper.stop.store(true, Ordering::SeqCst);
         let _ = crate::distributed::sys::signal_eventfd(self.reaper.wake.as_raw_fd());
-        if let Some(handle) = self.reaper_thread.lock().take() {
+        let reaper = self.reaper_thread.lock().take();
+        if let Some(handle) = reaper {
             let _ = handle.join();
         }
         // One quiesce pass, after the reaper released every file slot. An

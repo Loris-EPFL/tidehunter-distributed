@@ -26,228 +26,184 @@ impl Drop for StartingActors {
     }
 }
 
-/// Grant and retirement service of one owner control actor.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the actor owns one owner's cache, client, snapshot and wake handles"
-)]
-pub(super) fn run_owner_control(
-    mut cache: LiveReadCache,
-    client: Arc<Mutex<Client>>,
-    epoch: u64,
-    authority: Arc<AtomicU64>,
-    snapshot: Arc<ArcSwap<GrantSnapshot>>,
-    session: Arc<AtomicU64>,
-    retire_pending: Arc<AtomicBool>,
-    mailbox: Arc<Mailbox>,
-    wait: Arc<WaitNotify>,
-    connect_timeout_ms: u64,
-    state: &State,
-) {
-    // Resolves handled since the snapshot was last published.
-    let mut unpublished = 0;
-    loop {
-        service_retire(
-            &mut cache,
-            &client,
-            &snapshot,
-            &session,
-            &retire_pending,
-            authority.load(Ordering::Acquire),
-            &wait,
-        );
-        let command = {
-            let mut mailbox_state = mailbox.state.lock();
-            if let Some(command) = mailbox_state.queue.pop_front() {
-                Some(command)
-            } else {
-                if !mailbox_state.closed && !retire_pending.load(Ordering::SeqCst) {
-                    drop(mailbox_state);
-                    thread::park();
-                }
-                None
-            }
-        };
-        let Some(command) = command else {
-            if mailbox.state.lock().closed && !retire_pending.load(Ordering::SeqCst) {
-                break;
-            }
-            continue;
-        };
-        match command {
-            ControlCommand::Resolve {
-                position,
-                deadline,
-                reply,
-            } => {
-                if state.failed.load(Ordering::Acquire) || state.stopped.load(Ordering::Acquire) {
-                    let _ = reply.try_send(Err(TcpError::with_kind(
-                        io::ErrorKind::Other,
-                        "read authority is poisoned or closed",
-                    )));
-                    continue;
-                }
-                let mut client_guard = client.lock();
-                let mut response = Ok(None);
-                // Whether this command freed pins or slots for other readers.
-                let mut freed = false;
-                for round in 0..MAX_RESOLVE_ROUNDS {
-                    let result = cache.resolve_direct(
-                        &mut client_guard,
-                        epoch,
-                        position,
-                        deadline,
-                        Duration::from_millis(connect_timeout_ms.max(1)),
-                    );
-                    match result {
-                        Ok(Some(slot)) => {
-                            response = Ok(Some(slot));
-                            break;
-                        }
-                        Ok(None) => {
-                            let mut progressed = cache.finish_pending_retire();
-                            if progressed {
-                                let _ = cache.release_pins(&mut client_guard);
-                            }
-                            if cache.release_one_idle_slot(None) {
-                                let _ = cache.release_pins(&mut client_guard);
-                                progressed = true;
-                            }
-                            freed |= progressed;
-                            if !progressed || round + 1 == MAX_RESOLVE_ROUNDS {
-                                response = Ok(None);
-                                break;
-                            }
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            freed |= cache.finish_pending_retire();
-                            response = Ok(None);
-                            break;
-                        }
-                        Err(error) => {
-                            response = Err(error);
-                            break;
-                        }
-                    }
-                }
-                // A publication copies every attached file, so a run of queued
-                // resolves shares one. The caller takes its slot from the reply.
-                unpublished += 1;
-                if unpublished >= RESOLVE_PUBLISH_BATCH
-                    || client_guard.read_session() != session.load(Ordering::Acquire)
-                    || !mailbox.next_is_resolve()
+/// Grant and retirement service of one owner: the only writer of its grant
+/// cache and of its published snapshot.
+pub(super) struct OwnerActor {
+    pub(super) cache: LiveReadCache,
+    pub(super) client: Arc<Mutex<Client>>,
+    pub(super) epoch: u64,
+    pub(super) connect_timeout: Duration,
+    pub(super) control: OwnerControl,
+    pub(super) state: Arc<State>,
+}
+
+impl OwnerActor {
+    /// Serve commands until a shutdown or until the mailbox closes.
+    pub(super) fn run(&mut self) {
+        // Resolves handled since the snapshot was last published.
+        let mut unpublished = 0;
+        loop {
+            self.service_retire();
+            let Some(command) = self
+                .control
+                .mailbox
+                .next_or_park(&self.control.retire_pending)
+            else {
+                if self.control.mailbox.is_closed()
+                    && !self.control.retire_pending.load(Ordering::SeqCst)
                 {
-                    publish_snapshot(
-                        &cache,
-                        &client_guard,
-                        authority.load(Ordering::Acquire),
-                        &snapshot,
-                        &session,
-                    );
-                    unpublished = 0;
+                    break;
                 }
-                // A "full" answer that freed nothing wakes nobody: blocked
-                // readers would otherwise wake each other and ask without pause.
-                if freed || !matches!(response, Ok(None)) {
-                    wait.notify_all();
+                continue;
+            };
+            match command {
+                ControlCommand::Resolve {
+                    position,
+                    deadline,
+                    reply,
+                } => {
+                    let response = self.resolve(position, deadline, &mut unpublished);
+                    let _ = reply.try_send(response);
                 }
-                drop(client_guard);
-                let _ = reply.try_send(response.map(|slot| match slot {
-                    Some(slot) => Resolved::Slot(slot),
-                    None => Resolved::Full {
-                        seen: wait.generation(),
-                    },
-                }));
-            }
-            ControlCommand::EvictRetirement {
-                generation,
-                files,
-                reply,
-            } => {
-                let mut client_guard = client.lock();
-                let result = cache.evict_direct_retirement(&mut client_guard, generation, &files);
-                publish_snapshot(
-                    &cache,
-                    &client_guard,
-                    authority.load(Ordering::Acquire),
-                    &snapshot,
-                    &session,
-                );
-                wait.notify_all();
-                drop(client_guard);
-                let _ = reply.try_send(result);
-            }
-            ControlCommand::RetireFailed { files, lost, reply } => {
-                let mut client_guard = client.lock();
-                let result = cache.retire_failed_files(&mut client_guard, &files, lost);
-                publish_snapshot(
-                    &cache,
-                    &client_guard,
-                    authority.load(Ordering::Acquire),
-                    &snapshot,
-                    &session,
-                );
-                wait.notify_all();
-                drop(client_guard);
-                let _ = reply.try_send(result);
-            }
-            ControlCommand::Quiesce { reply } => {
-                let mut client_guard = client.lock();
-                let result = cache.shutdown_control(&mut client_guard);
-                publish_snapshot(
-                    &cache,
-                    &client_guard,
-                    authority.load(Ordering::Acquire),
-                    &snapshot,
-                    &session,
-                );
-                wait.notify_all();
-                drop(client_guard);
-                let _ = reply.try_send(result);
-            }
-            ControlCommand::Shutdown { reply } => {
-                let mut client_guard = client.lock();
-                let _ = cache.shutdown_control(&mut client_guard);
-                publish_snapshot(
-                    &cache,
-                    &client_guard,
-                    authority.load(Ordering::Acquire),
-                    &snapshot,
-                    &session,
-                );
-                wait.notify_all();
-                drop(client_guard);
-                let _ = reply.try_send(());
-                mailbox.close();
-                break;
-            }
-            ControlCommand::Hook(command) => {
-                command.run(&mut cache, &client, &wait, |cache, client| {
-                    let authority = authority.load(Ordering::Acquire);
-                    publish_snapshot(cache, client, authority, &snapshot, &session);
-                });
+                ControlCommand::EvictRetirement {
+                    generation,
+                    files,
+                    reply,
+                } => {
+                    let result = self.change(|cache, client| {
+                        cache.evict_direct_retirement(client, generation, &files)
+                    });
+                    let _ = reply.try_send(result);
+                }
+                ControlCommand::RetireFailed { files, lost, reply } => {
+                    let result = self
+                        .change(|cache, client| cache.retire_failed_files(client, &files, lost));
+                    let _ = reply.try_send(result);
+                }
+                ControlCommand::Quiesce { reply } => {
+                    let result = self.change(LiveReadCache::shutdown_control);
+                    let _ = reply.try_send(result);
+                }
+                ControlCommand::Shutdown { reply } => {
+                    let _ = self.change(LiveReadCache::shutdown_control);
+                    let _ = reply.try_send(());
+                    self.control.mailbox.close();
+                    break;
+                }
+                ControlCommand::Hook(command) => command.run(self),
             }
         }
     }
-}
 
-fn service_retire(
-    cache: &mut LiveReadCache,
-    client: &Arc<Mutex<Client>>,
-    snapshot: &ArcSwap<GrantSnapshot>,
-    session: &AtomicU64,
-    retire_pending: &AtomicBool,
-    authority: u64,
-    wait: &WaitNotify,
-) {
-    if !retire_pending.swap(false, Ordering::SeqCst) {
-        return;
+    /// Change the grant cache under the owner's client lock, publish the result
+    /// and wake the waiters.
+    pub(super) fn change<R>(
+        &mut self,
+        change: impl FnOnce(&mut LiveReadCache, &mut Client) -> R,
+    ) -> R {
+        let mut client = self.client.lock();
+        let result = change(&mut self.cache, &mut client);
+        publish_snapshot(&self.cache, &client, self.epoch_now(), &self.control);
+        self.control.wait.notify_all();
+        result
     }
-    if cache.has_pending_retire() && cache.finish_pending_retire() {
-        let mut client_guard = client.lock();
-        let _ = cache.release_pins(&mut client_guard);
-        publish_snapshot(cache, &client_guard, authority, snapshot, session);
-        wait.notify_all();
+
+    /// The authority generation this database serves now.
+    fn epoch_now(&self) -> u64 {
+        self.state.serving_generation.load(Ordering::Acquire)
+    }
+
+    /// The answer to a resolve. Makes room and tries again while the pins or
+    /// grants are full and something can be released.
+    fn resolve(
+        &mut self,
+        position: PhysicalValueAddress,
+        deadline: Instant,
+        unpublished: &mut u32,
+    ) -> ResolveReply {
+        if self.state.failed.load(Ordering::Acquire) || self.state.stopped.load(Ordering::Acquire) {
+            return Err(TcpError::with_kind(
+                io::ErrorKind::Other,
+                "read authority is poisoned or closed",
+            ));
+        }
+        let mut client = self.client.lock();
+        let cache = &mut self.cache;
+        let mut response = Ok(None);
+        // Whether this command freed pins or slots for other readers.
+        let mut freed = false;
+        for round in 0..MAX_RESOLVE_ROUNDS {
+            let result = cache.resolve_direct(
+                &mut client,
+                self.epoch,
+                position,
+                deadline,
+                self.connect_timeout,
+            );
+            match result {
+                Ok(Some(slot)) => {
+                    response = Ok(Some(slot));
+                    break;
+                }
+                Ok(None) => {
+                    let mut progressed = cache.finish_pending_retire();
+                    if progressed {
+                        cache.release_pins(&mut client);
+                    }
+                    if cache.release_one_idle_slot(None) {
+                        cache.release_pins(&mut client);
+                        progressed = true;
+                    }
+                    freed |= progressed;
+                    if !progressed || round + 1 == MAX_RESOLVE_ROUNDS {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    freed |= cache.finish_pending_retire();
+                    break;
+                }
+                Err(error) => {
+                    response = Err(error);
+                    break;
+                }
+            }
+        }
+        // A publication copies every attached file, so a run of queued resolves
+        // shares one. The caller takes its slot from the reply.
+        *unpublished += 1;
+        if *unpublished >= RESOLVE_PUBLISH_BATCH
+            || client.read_session() != self.control.session.load(Ordering::Acquire)
+            || !self.control.mailbox.next_is_resolve()
+        {
+            publish_snapshot(&self.cache, &client, self.epoch_now(), &self.control);
+            *unpublished = 0;
+        }
+        // A "full" answer that freed nothing wakes nobody: blocked readers
+        // would otherwise wake each other and ask without pause.
+        if freed || !matches!(response, Ok(None)) {
+            self.control.wait.notify_all();
+        }
+        drop(client);
+        response.map(|slot| match slot {
+            Some(slot) => Resolved::Slot(slot),
+            None => Resolved::Full {
+                seen: self.control.wait.generation(),
+            },
+        })
+    }
+
+    /// Release the pins of deferred retirements whose last reader has gone.
+    fn service_retire(&mut self) {
+        if !self.control.retire_pending.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if self.cache.has_pending_retire() && self.cache.finish_pending_retire() {
+            let mut client = self.client.lock();
+            self.cache.release_pins(&mut client);
+            publish_snapshot(&self.cache, &client, self.epoch_now(), &self.control);
+            self.control.wait.notify_all();
+        }
     }
 }
 
@@ -270,8 +226,8 @@ pub(super) fn prefetch_owner(
             .live_exports_prefetch_failures
             .fetch_add(1, Ordering::Relaxed);
     }
-    // The open shares the map its write session paged; only a lane without it
-    // asks the owner.
+    // The open shares the map its write session paged; only an owner without it
+    // is asked.
     if client_guard.has_archive_plan() && client_guard.live_archive(epoch).is_none() {
         client_guard
             .open_live_archive(epoch)

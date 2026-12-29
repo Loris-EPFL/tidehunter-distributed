@@ -59,9 +59,7 @@ impl DirectReads {
         if Instant::now() >= deadline {
             return Err(deadline_error("remote read deadline expired"));
         }
-        if self.state.failed.load(Ordering::Acquire) || self.state.stopped.load(Ordering::SeqCst) {
-            return Err(LocalDbError::new("read authority is poisoned or closed"));
-        }
+        self.check_open()?;
         if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
             return Err(LocalDbError::new("read authority changed"));
         }

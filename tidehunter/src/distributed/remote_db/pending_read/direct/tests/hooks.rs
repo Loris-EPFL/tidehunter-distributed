@@ -3,8 +3,7 @@
 
 use super::tests::fail_start;
 use super::{
-    ActiveCall, Client, LiveIo, LiveReadCache, LocalDbError, REQUEST_ID, ReadPlan, WaitNotify,
-    deadline_error,
+    ActiveCall, Client, LiveIo, LocalDbError, OwnerActor, REQUEST_ID, ReadPlan, deadline_error,
 };
 use parking_lot::Mutex;
 use std::io;
@@ -218,22 +217,12 @@ pub(in super::super) enum HookCommand {
 }
 
 impl HookCommand {
-    pub(in super::super) fn run(
-        self,
-        cache: &mut LiveReadCache,
-        client: &Mutex<Client>,
-        wait: &WaitNotify,
-        publish: impl FnOnce(&LiveReadCache, &Client),
-    ) {
+    pub(in super::super) fn run(self, actor: &mut OwnerActor) {
         match self {
-            Self::FailNextResolve { kind } => cache.fail_next_resolve_for_test(kind),
-            Self::Noop => drop(client.lock()),
+            Self::FailNextResolve { kind } => actor.cache.fail_next_resolve_for_test(kind),
+            Self::Noop => drop(actor.client.lock()),
             Self::ForceControllerLost { reply } => {
-                let client_guard = client.lock();
-                cache.force_controller_lost_for_test();
-                publish(cache, &client_guard);
-                wait.notify_all();
-                drop(client_guard);
+                actor.change(|cache, _| cache.force_controller_lost_for_test());
                 let _ = reply.try_send(());
             }
         }

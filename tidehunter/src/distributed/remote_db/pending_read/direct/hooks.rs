@@ -2,7 +2,7 @@
 //! Every hook is empty in this file and [`ReadHooks`] has no size; a test
 //! build takes `tests/hooks.rs`, which defines the same names with state.
 
-use super::{ActiveCall, Client, LiveReadCache, LocalDbError, ReadPlan, WaitNotify};
+use super::{ActiveCall, Client, LocalDbError, OwnerActor, ReadPlan};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -88,13 +88,7 @@ impl ReadHooks {
 pub(super) enum HookCommand {}
 
 impl HookCommand {
-    pub(super) fn run(
-        self,
-        _cache: &mut LiveReadCache,
-        _client: &Mutex<Client>,
-        _wait: &WaitNotify,
-        _publish: impl FnOnce(&LiveReadCache, &Client),
-    ) {
+    pub(super) fn run(self, _actor: &mut OwnerActor) {
         match self {}
     }
 }
