@@ -57,6 +57,7 @@ use super::range::RangeGate;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::sharded_counter::ShardedCounter;
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -300,10 +301,6 @@ impl PublisherShared {
     }
 }
 
-struct Running {
-    join: JoinHandle<()>,
-}
-
 /// What the actor thread takes at spawn. A harvester may publish before the
 /// thread starts: publication reads none of this.
 struct PendingActor {
@@ -323,9 +320,9 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
     /// the local path, which is correct because no publisher exists then.
     stopped: AtomicBool,
     /// The actor's join handle until [`Self::stop_and_join`] takes it.
-    running: std::sync::Mutex<Option<Running>>,
+    running: Mutex<Option<JoinHandle<()>>>,
     /// The actor's channels until [`Self::spawn`] hands them to the thread.
-    pending_actor: std::sync::Mutex<Option<PendingActor>>,
+    pending_actor: Mutex<Option<PendingActor>>,
 }
 
 #[cfg(test)]
