@@ -28,8 +28,6 @@ pub mod key_shape;
 #[doc(hidden)] // Used by tools/tideconsole for control region inspection
 pub mod large_table;
 mod lock;
-#[cfg(feature = "experimental-distributed")]
-pub(crate) mod lock_metrics;
 pub mod lookup;
 mod math;
 pub mod metrics;
@@ -93,6 +91,6 @@ pub mod test_utils {
     pub use crate::wal::layout::WalLayout;
     #[cfg(feature = "experimental-distributed")]
     pub use crate::wal::position::CadenceEntryExtra;
-    pub use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition, RowMutex};
+    pub use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
     pub use crate::wal::{Wal, WalError, WalIterator};
 }

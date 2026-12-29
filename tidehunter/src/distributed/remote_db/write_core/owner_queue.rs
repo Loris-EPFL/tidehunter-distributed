@@ -1,6 +1,5 @@
 use crate::distributed::codec::CompleteBatch;
-use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,8 +31,8 @@ struct OwnerEntry {
 #[repr(align(64))]
 pub(crate) struct OwnerQueue {
     /// The increasing version of this owner's stream, one acquisition per
-    /// owner per allocation window; charged to `LockClass::OwnerOrder`.
-    order: ProbedMutex<u64>,
+    /// owner per allocation window.
+    order: Mutex<u64>,
     /// `order`'s next sequence, stored (Release) under its lock, for the
     /// worker's poll without it.
     allocated_below: AtomicU64,
@@ -44,7 +43,7 @@ pub(crate) struct OwnerQueue {
 
 pub(super) struct LockedOwnerOrders<'a> {
     /// Inline for the one or two owners a put or small window locks.
-    owners: SmallVec<[(usize, &'a OwnerQueue, MutexProbe<'a, u64>); 2]>,
+    owners: SmallVec<[(usize, &'a OwnerQueue, MutexGuard<'a, u64>); 2]>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -66,7 +65,7 @@ impl OwnerQueue {
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity != 0, "validated nonzero pending capacity");
         Self {
-            order: ProbedMutex::new(1, LockClass::OwnerOrder),
+            order: Mutex::new(1),
             allocated_below: AtomicU64::new(1),
             entries: (0..capacity)
                 .map(|_| OwnerEntry {

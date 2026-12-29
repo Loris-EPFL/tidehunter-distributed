@@ -19,19 +19,19 @@ use crate::lookup::RandomRead;
 use crate::metrics::Metrics;
 use crate::primitives::arc_cow::ArcCow;
 use crate::primitives::range_from_excluding::next_key_in_tree;
+use crate::primitives::sharded_mutex::ShardedMutex;
 use crate::replay_buffer::{CellReplayBuffer, ReplayBuffer};
 use crate::runtime;
 use crate::wal::WalRandomRead;
 use crate::wal::layout::WalLayout;
 use crate::wal::position::{
-    EntryExtra, IndexCut, IndexPosition, LastProcessed, ReplayCoveredFilter, RowMutex, WalFileId,
-    WalPosition,
+    EntryExtra, IndexCut, IndexPosition, LastProcessed, ReplayCoveredFilter, WalFileId, WalPosition,
 };
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
 use fastbloom::BloomFilter;
 use lru::LruCache;
 use minibytes::Bytes;
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{MutexGuard, RwLock, RwLockReadGuard};
 use rand::rngs::ThreadRng;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -206,7 +206,7 @@ enum LargeTableEntryState {
 
 struct KsTable<P: IndexPosition = WalPosition> {
     context: KsContext,
-    rows: <P as IndexPosition>::Rows<Row<P>>,
+    rows: ShardedMutex<Row<P>>,
     /// For PrefixedUniform keyspaces, tracks all cells to enable O(log n) iteration.
     /// For other keyspace types, this is empty.
     /// This might contain cell that was already deleted from the large table.
@@ -225,7 +225,7 @@ struct Row<P: IndexPosition = WalPosition> {
     entries: Entries<P>,
 }
 
-type RowGuard<'a, P> = <<P as IndexPosition>::Rows<Row<P>> as RowMutex<Row<P>>>::Guard<'a>;
+type RowGuard<'a, P> = MutexGuard<'a, Row<P>>;
 
 /// The index positions of the on-disk level blobs that hold a key. A flush
 /// writes its blobs at new positions, so equal stamps mean that no flush
@@ -747,7 +747,7 @@ impl<P: IndexPosition> LargeTable<P> {
                         }
                     });
 
-                    let rows = <P::Rows<Row<P>> as RowMutex<Row<P>>>::from_parallel_iterator(rows);
+                    let rows = ShardedMutex::from_parallel_iterator(rows);
                     metrics
                         .large_table_init_mcs
                         .with_label_values(&[ks.name()])
@@ -2084,7 +2084,7 @@ impl<P: IndexPosition> LargeTable<P> {
         Ok(Some(result))
     }
 
-    fn ks_rows(&self, ks: &KeySpaceDesc) -> &<P as IndexPosition>::Rows<Row<P>> {
+    fn ks_rows(&self, ks: &KeySpaceDesc) -> &ShardedMutex<Row<P>> {
         &self
             .table
             .get(ks.id().as_usize())
