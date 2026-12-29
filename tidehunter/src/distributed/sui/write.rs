@@ -3,6 +3,9 @@
 use super::*;
 
 impl Db {
+    /// Writes `value` under `key`, as native's `insert`. A remote database
+    /// returns once every later read sees the write. Its durability is
+    /// native's, not a sync per write; see [`Self::flush`].
     pub fn insert(
         self: &Arc<Self>,
         ks: KeySpace,
@@ -19,6 +22,7 @@ impl Db {
         }
         self.commit_one(ks, key.into(), Some(value.into()))
     }
+    /// Deletes `key`, with the guarantees of [`Self::insert`].
     pub fn remove(self: &Arc<Self>, ks: KeySpace, key: impl Into<Bytes>) -> Result<()> {
         if let Backend::Native(db) = &self.backend {
             let _guard = self
@@ -99,6 +103,7 @@ impl Db {
         self.operations.fetch_add(1, Ordering::Relaxed);
         remote.committed(remote.db.write_batch(mutations))
     }
+    /// An empty batch of writes that commit together.
     pub fn write_batch(self: &Arc<Self>) -> WriteBatch {
         let native = self.native().map(|db| db.write_batch());
         WriteBatch {
@@ -110,6 +115,8 @@ impl Db {
     }
 }
 
+/// Writes and deletes that become visible together or not at all; nothing is
+/// written before [`Self::commit`].
 pub struct WriteBatch {
     db: Arc<Db>,
     native: Option<crate::batch::WriteBatch>,
@@ -117,6 +124,7 @@ pub struct WriteBatch {
     payload_bytes: usize,
 }
 impl WriteBatch {
+    /// Adds a put.
     pub fn write(&mut self, ks: KeySpace, key: impl Into<Bytes>, value: impl Into<Bytes>) {
         let key = key.into();
         let value = value.into();
@@ -134,6 +142,7 @@ impl WriteBatch {
             });
         }
     }
+    /// Adds a delete.
     pub fn delete(&mut self, ks: KeySpace, key: impl Into<Bytes>) {
         let key = key.into();
         self.payload_bytes = self.payload_bytes.saturating_add(key.len());
@@ -143,9 +152,11 @@ impl WriteBatch {
             self.mutations.push(Mutation::Delete { keyspace: ks, key });
         }
     }
+    /// Bytes of the keys and values added so far.
     pub fn size_in_bytes(&self) -> usize {
         self.payload_bytes
     }
+    /// Commits the batch as one atomic write.
     pub fn commit(self) -> Result<()> {
         if let Some(batch) = self.native {
             let _guard = self

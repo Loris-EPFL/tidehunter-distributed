@@ -45,6 +45,7 @@ fn remote_contains_many<K: AsRef<[u8]>>(
 }
 
 impl Db {
+    /// The value of `key`, as native's `get`.
     pub fn get(&self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys.fetch_add(1, Ordering::Relaxed);
@@ -59,6 +60,7 @@ impl Db {
             }
         }
     }
+    /// Whether `key` is present, as native's `exists`.
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
         match &self.backend {
             Backend::Native(db) => {
@@ -77,6 +79,8 @@ impl Db {
             }
         }
     }
+    /// [`Self::get`] of every key, answered in caller order. A remote database
+    /// reads the values of one owner together.
     pub fn multi_get<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -103,6 +107,7 @@ impl Db {
         }
         output
     }
+    /// [`Self::exists`] of every key, answered in caller order.
     pub fn multi_exists(&self, ks: KeySpace, keys: &[Vec<u8>]) -> Vec<Result<bool>> {
         // As `multi_get`: an empty page is not a call and has no keys to
         // count.

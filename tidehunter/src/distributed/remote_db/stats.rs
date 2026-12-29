@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// What the last open did and how long its stages took.
 #[derive(Clone, Debug, Default)]
 pub struct RecoveryStats {
     pub checkpoint_loaded: bool,
@@ -100,6 +101,7 @@ impl RecoveryStats {
     }
 }
 
+/// The owner append pipeline since the open.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
     pub append_requests: u64,
@@ -120,6 +122,7 @@ pub struct AuthorityWriteStats {
     pub authority_batches: u64,
 }
 
+/// The write and cache counters read at one call.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WriteMetricsSnapshot {
     pub authority: AuthorityWriteStats,
