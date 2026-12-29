@@ -16,6 +16,11 @@ rev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"
 sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_sha256"])' $P/package/manifest.json)
 (cd $T/experiments/kv-comparison && PYTHONDONTWRITEBYTECODE=1 python3 restart_gap_gen.py $MODE $E/in $SIZES) || exit 1
 python3 $T/experiments/kv-comparison/restart_gap_watch.py $E/controllers.jsonl & watcher=$!
+if [ $MODE = stall ]; then
+  # As root on the host, as lab-storage.sh does: read the processes' stacks.
+  docker run -d --rm --name rsgap-stall --privileged --pid=host --oom-score-adj 1000 tidehunter-rehearsal:latest \
+    nsenter -t 1 -m -u -i -n -p -- python3 $T/experiments/kv-comparison/restart_gap_stall.py $W/reh-$TAG $E/stall >/dev/null
+fi
 since=$(date '+%Y-%m-%d %H:%M:%S')
 echo "started $since package $R mode $MODE $SIZES"
 cd $T
@@ -29,6 +34,7 @@ for try in $(seq 60); do
   sleep 20
 done
 kill $watcher
+docker rm -f rsgap-stall >/dev/null 2>&1
 grep -q '"complete": true' $E/run.log && echo "PASS $(date +%T)" || { echo "FAILED $(date +%T)"; grep "rehearsal failed" $E/run.log | cut -c1-900; }
 cp $W/reh-$TAG/fixture/case-checkpoints/*.tar.gz $E/
 journalctl -k --since "$since" --no-pager -o short-precise > $E/kernel.log

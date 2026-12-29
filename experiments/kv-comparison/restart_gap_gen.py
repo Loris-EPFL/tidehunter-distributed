@@ -37,8 +37,15 @@ elif mode == "kills":
     CASES = [("akill", 600_000, 64 * 1024**2,
               {"application_kills": 10, "pre_seconds": 20, "since_before_kill_seconds": 15,
                "least_after_seconds": 10})]
+elif mode == "stall":
+    # The first kill of `kills`, three times on a fresh data set each, watched
+    # past the 200 s in which the first one stayed below the rate.
+    CASES = [(f"stall{number}", 600_000, 64 * 1024**2,
+              {"application_kills": 1, "pre_seconds": 20, "since_before_kill_seconds": 15,
+               "least_after_seconds": 220})
+             for number in range(3)]
 else:
-    raise SystemExit("mode: files or kills")
+    raise SystemExit("mode: files, kills or stall")
 base = store_matrix.custom_jobs(next_fleet_campaign.TRIAL, "owner-streams")[0]
 jobs = []
 for suffix, keys, file_bytes, test in CASES:
