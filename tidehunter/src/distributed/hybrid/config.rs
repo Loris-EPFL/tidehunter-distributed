@@ -8,7 +8,7 @@
 //! type and is passed to `LargeTable`, `IndexFlusher` and the control region
 //! unchanged; the only mechanism difference is that the byte-cadence
 //! thresholds are driven by the value-byte counter instead of a local WAL
-//! offset (plan §5, invariant I2b).
+//! offset.
 //!
 //! Per-keyspace [`crate::key_shape::KeySpaceConfig`] is honored unchanged:
 //! Sui sets `value_cache_size` on its hot keyspaces (1000 by default), and the
@@ -161,13 +161,6 @@ impl Default for HybridIndexConfig {
 }
 
 impl HybridIndexConfig {
-    /// The exact native `Config::default()` index rows, not Sui's production
-    /// values ([`Default`]). Tests use it for the native single-node geometry.
-    #[cfg(test)]
-    pub(crate) fn native_default() -> Self {
-        Self::from_native(&Config::default())
-    }
-
     /// Validates the native field ranges before any index artifact is opened.
     ///
     /// Native `Db::open` asserts these; the hybrid reports them as a typed
@@ -269,7 +262,7 @@ impl HybridIndexConfig {
     /// random: with every live fragment mapped, read-around on a page fault
     /// would read up to the device's readahead for each lookup that misses the
     /// page cache.
-    pub(crate) fn index_wal_layout(&self) -> WalLayout {
+    pub(super) fn index_wal_layout(&self) -> WalLayout {
         WalLayout {
             random_maps: true,
             ..self.to_native_config().wal_layout(WalKind::Index)
@@ -360,7 +353,7 @@ impl HybridIndexConfig {
     }
 
     /// True when Sui asked for native value-batch compression.
-    pub(crate) fn batch_compression_requested(&self) -> bool {
+    fn batch_compression_requested(&self) -> bool {
         self.batch_codec.is_some() || self.compressed_batch_cache_bytes.is_some()
     }
 

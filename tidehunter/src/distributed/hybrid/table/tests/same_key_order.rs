@@ -18,6 +18,7 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::{
     HybridTable, PublishedMutation, RelocationApply, ResolvedValue,
 };
+
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::failpoints::FailPoint;
 use crate::index::index_format::IndexIterCaches;
@@ -31,8 +32,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod flushes;
 mod model;
 mod promotion;
+mod relocation;
 mod superseded;
 
 /// Offset of the batch a fixture member belongs to; unique per member.
@@ -370,9 +373,87 @@ fn publish(
 
 /// The answers of `older` and `newer` over the four keys they share.
 const OLDER_WRITES: [(usize, bool); 4] = [(0, false), (1, false), (2, true), (3, false)];
+
 const NEWER_WRITES: [(usize, bool); 4] = [(0, false), (1, true), (2, false), (3, true)];
+
 const OLDER_STATE: [Seen; 4] = [Some((2, 0)), Some((2, 1)), None, Some((2, 3))];
+
 const NEWER_STATE: [Seen; 4] = [Some((3, 0)), None, Some((3, 2)), None];
+
+/// Relocation reads and re-points only below a scan cut that is `<=` the applied
+/// prefix, so a held write is above every entry it moves or drops.
+struct Relocated {
+    fixture: Order,
+    /// Position of version 1, which relocation copies or drops.
+    original: VersionPosition,
+}
+
+/// Byte end of the relocation target span: above version 1, below versions 2 and 3.
+const TARGETS: [(u32, u64, u64); 1] = [(0, 1, 20_000)];
+
+impl Relocated {
+    fn new(flushed: bool) -> Self {
+        let fixture = Order::new(
+            "hybrid-same-key-relocation",
+            Layout {
+                keys: 4,
+                mutexes: 1,
+                value_cache: 0,
+                reduced: false,
+                unloaded_iterator: false,
+                disable_unload: false,
+            },
+            small_config(),
+        );
+        fixture.put(1, 0);
+        fixture.applied(2);
+        if flushed {
+            fixture.flush();
+        }
+        let original = fixture.position(0, version(2));
+        Self { fixture, original }
+    }
+
+    fn moved(&self) -> VersionPosition {
+        self.original
+            .moved_to(0, 15_000, self.original.len())
+            .expect("valid moved position")
+    }
+
+    fn apply(&self, drop_entries: bool) {
+        self.apply_after(drop_entries, |_| {});
+    }
+
+    /// [`Self::apply`] with `between` run after the relocation read the cell and
+    /// before it re-points or drops.
+    fn apply_after(&self, drop_entries: bool, between: impl FnOnce(&Order)) {
+        let fixture = &self.fixture;
+        let cell = fixture.cell(0);
+        let scan_cut = fixture.table.last_processed();
+        assert_eq!(scan_cut, version(2), "the held write bounds the scan cut");
+        fixture
+            .table
+            .relocation_view(fixture.ks, &cell, scan_cut)
+            .expect("relocation view");
+        between(fixture);
+        let updates = [(Bytes::from(fixture.reduced(0)), self.original, self.moved())];
+        let mode = if drop_entries {
+            RelocationApply::Drop
+        } else {
+            RelocationApply::Repoint(&updates)
+        };
+        fixture
+            .table
+            .relocation_apply(fixture.ks, &cell, mode, &TARGETS)
+            .expect("relocation apply");
+    }
+
+    fn live_address(&self) -> u64 {
+        self.fixture
+            .position(0, self.fixture.table.live_cut())
+            .offset()
+    }
+}
 
 /// Two batches share every key, in different shard groups. One is parked after
 /// staging a group and before its commit; the other stages and commits, so the
@@ -633,261 +714,6 @@ fn a_checkpoint_excludes_a_held_write_and_the_newer_one_above_it() {
     assert_eq!(seen(&fixture.keys[0], fixture.get(0, after)), Some((3, 0)));
 }
 
-/// A flush that captured its cut before the older and newer writes arrived
-/// completes over them: nothing that arrived is unmerged with what it wrote.
-#[test]
-fn writes_arriving_while_a_flush_runs_survive_it() {
-    let mut fixture = Order::new(
-        "hybrid-same-key-during-flush",
-        Layout {
-            keys: 4,
-            mutexes: 1,
-            value_cache: 0,
-            reduced: false,
-            unloaded_iterator: false,
-            disable_unload: false,
-        },
-        small_config(),
-    );
-    fixture.put(1, 0);
-    // Version 2 is held; the flush below captures the cut 2.
-    fixture.put(3, 0);
-    fixture.applied(2);
-    let (latch, release) = Latch::new();
-    let arrivals = Arc::new(AtomicUsize::new(0));
-    fixture
-        .table
-        .large_table()
-        .fp
-        .0
-        .write()
-        .fp_flush_before_completion = FailPoint::latch_counting(latch, Arc::clone(&arrivals));
-    std::thread::scope(|scope| {
-        // Owned here so a failed assertion releases the flush.
-        let release = release;
-        let flush = scope.spawn(|| fixture.flush());
-        wait_for_arrivals(&arrivals, 1);
-        fixture.put(2, 0);
-        fixture.delete(4, 1);
-        fixture.put(5, 2);
-        drop(release);
-        flush.join().expect("flush");
-    });
-    assert_eq!(fixture.live(0), Some((3, 0)));
-    assert_eq!(fixture.live(1), None);
-    assert_eq!(fixture.live(2), Some((5, 0)));
-    // The late write is still the value between itself and the newer one.
-    fixture.applied(3);
-    let (cut, latch) = fixture.table.pin_checkpoint();
-    assert_eq!(cut, version(3));
-    assert_eq!(fixture.position(0, cut).batch(), version(2));
-    drop(latch);
-    fixture.applied(6);
-    fixture.flush();
-    for reopened in [false, true] {
-        if reopened {
-            fixture.reopen();
-        }
-        assert_eq!(fixture.live(0), Some((3, 0)), "reopened {reopened}");
-        assert_eq!(fixture.live(1), None, "reopened {reopened}");
-        assert_eq!(fixture.live(2), Some((5, 0)), "reopened {reopened}");
-    }
-}
-
-/// Flat promotion compacts a snapshot outside the row lock. A late older write
-/// that lands meanwhile makes it discard the result, so the write is not lost.
-#[test]
-fn a_flat_promotion_racing_a_late_write_keeps_it() {
-    for older_is_delete in [false, true] {
-        let case = format!("older is delete {older_is_delete}");
-        let mut fixture = Order::new(
-            "hybrid-same-key-flat-race",
-            Layout {
-                keys: 4,
-                mutexes: 1,
-                value_cache: 0,
-                reduced: false,
-                unloaded_iterator: false,
-                disable_unload: false,
-            },
-            small_config(),
-        );
-        fixture.put(1, 0);
-        // Version 2 is held.
-        fixture.put(3, 0);
-        fixture.applied(2);
-        let (latch, release) = Latch::new();
-        let arrivals = Arc::new(AtomicUsize::new(0));
-        fixture
-            .table
-            .large_table()
-            .fp
-            .0
-            .write()
-            .fp_promote_flat_before_write_back =
-            FailPoint::latch_counting(latch, Arc::clone(&arrivals));
-        std::thread::scope(|scope| {
-            let release = release;
-            let promote = scope.spawn(|| {
-                fixture
-                    .table
-                    .large_table()
-                    .promote_flat_job(&*fixture.table)
-                    .expect("promotion job")
-            });
-            wait_for_arrivals(&arrivals, 1);
-            fixture.publish(2, &[(0, older_is_delete)]);
-            drop(release);
-            promote.join().expect("promotion");
-        });
-        assert_eq!(fixture.live(0), Some((3, 0)), "{case}");
-        fixture.applied(3);
-        let (cut, latch) = fixture.table.pin_checkpoint();
-        assert_eq!(
-            seen(&fixture.keys[0], fixture.get(0, cut)),
-            (!older_is_delete).then_some((2, 0)),
-            "{case}: between the two"
-        );
-        drop(latch);
-        assert_eq!(
-            fixture.table.metrics().promote_flat_arc_miss.get(),
-            1,
-            "{case}: the job did not race the write"
-        );
-        fixture.applied(4);
-        fixture
-            .table
-            .large_table()
-            .promote_flat_job(&*fixture.table)
-            .expect("promotion job");
-        assert_eq!(fixture.live(0), Some((3, 0)), "{case}: promoted");
-        fixture.flush();
-        fixture.reopen();
-        assert_eq!(fixture.live(0), Some((3, 0)), "{case}: reopened");
-    }
-}
-
-/// L0 promotes into L1, or into shards, around late writes: the older versions
-/// sink first, the newer ones over them.
-#[test]
-fn level_promotion_keeps_the_newer_version_of_late_writes() {
-    for shard_threshold in [None, Some(1600)] {
-        let case = format!("shard threshold {shard_threshold:?}");
-        let mut fixture = Order::new(
-            "hybrid-same-key-levels",
-            Layout {
-                keys: 64,
-                mutexes: 1,
-                value_cache: 0,
-                reduced: false,
-                unloaded_iterator: false,
-                disable_unload: false,
-            },
-            HybridIndexConfig {
-                l0_max_entries: Some(8),
-                index_auto_shard_threshold: shard_threshold,
-                ..small_config()
-            },
-        );
-        let baseline: Vec<_> = (0..64).map(|key| (key, false)).collect();
-        fixture.publish(1, &baseline);
-        fixture.applied(2);
-        fixture.flush();
-        // Version 2 (the lower half) is held; version 4 (every second key)
-        // applies first.
-        let older: Vec<_> = (0..32).map(|key| (key, key % 4 == 0)).collect();
-        let newer: Vec<_> = (0..64).step_by(2).map(|key| (key, key % 8 == 2)).collect();
-        fixture.publish(4, &newer);
-        fixture.flush();
-        fixture.publish(2, &older);
-        let expected = |key: usize| {
-            if key.is_multiple_of(2) {
-                (key % 8 != 2).then_some((4, key as u32 / 2))
-            } else if key < 32 {
-                Some((2, key as u32))
-            } else {
-                Some((1, key as u32))
-            }
-        };
-        let check = |fixture: &Order, stage: &str| {
-            for key in 0..64 {
-                assert_eq!(
-                    fixture.live(key),
-                    expected(key),
-                    "{case}, {stage}: key {key}"
-                );
-            }
-        };
-        check(&fixture, "applied late");
-        fixture.applied(3);
-        // The older versions go down first, the newer stay in memory.
-        fixture.flush();
-        check(&fixture, "cut between");
-        fixture.applied(5);
-        fixture.flush();
-        check(&fixture, "cut above");
-        let levels = fixture.levels(0);
-        if shard_threshold.is_some() {
-            assert!(levels.is_sharded(), "{case}: {levels:?}");
-        } else {
-            assert!(levels.l1().is_some(), "{case}: {levels:?}");
-        }
-        fixture.reopen();
-        check(&fixture, "reopened");
-    }
-}
-
-/// An older batch that is committed but still in the pending table when a flush
-/// captures its cut is applied before the cell is written, so it neither misses
-/// the blob nor returns over a newer write afterwards.
-#[test]
-fn a_flush_applies_a_committed_older_batch_that_is_still_pending() {
-    for first_cut in [3, 4] {
-        let case = format!("first cut {first_cut}");
-        let mut fixture = Order::new(
-            "hybrid-same-key-pending-flush",
-            Layout {
-                keys: 4,
-                mutexes: 1,
-                value_cache: 0,
-                reduced: false,
-                unloaded_iterator: false,
-                disable_unload: false,
-            },
-            small_config(),
-        );
-        let (latch, release) = Latch::new();
-        fixture
-            .table
-            .large_table()
-            .fp
-            .0
-            .write()
-            .fp_promote_dirty_pending = FailPoint::latch(latch);
-        fixture.put(3, 0);
-        // Two members, so staged in the pending table; the promotion thread is
-        // parked before it can apply them.
-        fixture.publish(2, &[(0, false), (1, false)]);
-        let pending = fixture
-            .table
-            .metrics()
-            .pending_table_len
-            .with_label_values(&["root"])
-            .get();
-        assert_eq!(pending, 2, "{case}: the batch is not pending");
-        fixture.applied(first_cut);
-        fixture.flush();
-        assert_eq!(fixture.live(0), Some((3, 0)), "{case}");
-        assert_eq!(fixture.live(1), Some((2, 1)), "{case}");
-        fixture.applied(4);
-        fixture.flush();
-        fixture.reopen();
-        assert_eq!(fixture.live(0), Some((3, 0)), "{case}: reopened");
-        assert_eq!(fixture.live(1), Some((2, 1)), "{case}: reopened");
-        drop(release);
-    }
-}
-
 /// Live and held-cut walks, over loaded and unloaded cells, never yield a late
 /// older version over a newer one, nor a key the newer one deleted.
 #[test]
@@ -995,81 +821,6 @@ fn a_cell_kept_loaded_keeps_a_newer_delete_until_the_older_put_arrived() {
     }
 }
 
-/// A flush parks before its completion, flat promotion moves what it is writing
-/// out of the overlay, and then the late older write lands: the completion
-/// removes only what it wrote, from both halves.
-#[test]
-fn a_late_write_survives_a_flush_completion_over_a_promoted_overlay() {
-    for older_is_delete in [false, true] {
-        let case = format!("older is delete {older_is_delete}");
-        let mut fixture = Order::new(
-            "hybrid-same-key-flush-promote",
-            Layout {
-                keys: 4,
-                mutexes: 1,
-                value_cache: 0,
-                reduced: false,
-                unloaded_iterator: false,
-                disable_unload: false,
-            },
-            small_config(),
-        );
-        fixture.publish(1, &[(0, false), (1, false)]);
-        // Version 2 is held; the flush below captures the cut 2.
-        fixture.put(3, 0);
-        fixture.applied(2);
-        let (latch, release) = Latch::new();
-        let arrivals = Arc::new(AtomicUsize::new(0));
-        fixture
-            .table
-            .large_table()
-            .fp
-            .0
-            .write()
-            .fp_flush_before_completion = FailPoint::latch_counting(latch, Arc::clone(&arrivals));
-        std::thread::scope(|scope| {
-            // Owned here so a failed assertion releases the flush.
-            let release = release;
-            let flush = scope.spawn(|| fixture.flush());
-            wait_for_arrivals(&arrivals, 1);
-            fixture
-                .table
-                .large_table()
-                .promote_flat_job(&*fixture.table)
-                .expect("promotion job");
-            fixture.publish(2, &[(0, older_is_delete), (1, older_is_delete)]);
-            drop(release);
-            flush.join().expect("flush");
-        });
-        let unmerged = fixture
-            .table
-            .metrics()
-            .flush_update
-            .with_label_values(&["unmerge"])
-            .get();
-        let older = (!older_is_delete).then_some((2, 1));
-        assert_eq!(fixture.live(0), Some((3, 0)), "{case}");
-        assert_eq!(fixture.live(1), older, "{case}");
-        assert_eq!(
-            unmerged, 1,
-            "{case}: the flush did not complete over a change"
-        );
-        fixture.applied(3);
-        let (cut, latch) = fixture.table.pin_checkpoint();
-        assert_eq!(
-            seen(&fixture.keys[0], fixture.get(0, cut)),
-            (!older_is_delete).then_some((2, 0)),
-            "{case}: between the two"
-        );
-        drop(latch);
-        fixture.applied(4);
-        fixture.flush();
-        fixture.reopen();
-        assert_eq!(fixture.live(0), Some((3, 0)), "{case}: reopened");
-        assert_eq!(fixture.live(1), older, "{case}: reopened");
-    }
-}
-
 /// Two full keys with one reduction are one index key: their writes share one
 /// version order, and a resident value always carries the key that wrote it.
 #[test]
@@ -1131,282 +882,5 @@ fn full_keys_sharing_a_reduction_share_one_version_order() {
             fixture.reopen();
             check(&fixture, "reopened");
         }
-    }
-}
-
-/// Relocation reads and re-points only below a scan cut that is `<=` the applied
-/// prefix, so a held write is above every entry it moves or drops.
-struct Relocated {
-    fixture: Order,
-    /// Position of version 1, which relocation copies or drops.
-    original: VersionPosition,
-}
-
-/// Byte end of the relocation target span: above version 1, below versions 2 and 3.
-const TARGETS: [(u32, u64, u64); 1] = [(0, 1, 20_000)];
-
-impl Relocated {
-    fn new(flushed: bool) -> Self {
-        let fixture = Order::new(
-            "hybrid-same-key-relocation",
-            Layout {
-                keys: 4,
-                mutexes: 1,
-                value_cache: 0,
-                reduced: false,
-                unloaded_iterator: false,
-                disable_unload: false,
-            },
-            small_config(),
-        );
-        fixture.put(1, 0);
-        fixture.applied(2);
-        if flushed {
-            fixture.flush();
-        }
-        let original = fixture.position(0, version(2));
-        Self { fixture, original }
-    }
-
-    fn moved(&self) -> VersionPosition {
-        self.original
-            .moved_to(0, 15_000, self.original.len())
-            .expect("valid moved position")
-    }
-
-    fn apply(&self, drop_entries: bool) {
-        self.apply_after(drop_entries, |_| {});
-    }
-
-    /// [`Self::apply`] with `between` run after the relocation read the cell and
-    /// before it re-points or drops.
-    fn apply_after(&self, drop_entries: bool, between: impl FnOnce(&Order)) {
-        let fixture = &self.fixture;
-        let cell = fixture.cell(0);
-        let scan_cut = fixture.table.last_processed();
-        assert_eq!(scan_cut, version(2), "the held write bounds the scan cut");
-        fixture
-            .table
-            .relocation_view(fixture.ks, &cell, scan_cut)
-            .expect("relocation view");
-        between(fixture);
-        let updates = [(Bytes::from(fixture.reduced(0)), self.original, self.moved())];
-        let mode = if drop_entries {
-            RelocationApply::Drop
-        } else {
-            RelocationApply::Repoint(&updates)
-        };
-        fixture
-            .table
-            .relocation_apply(fixture.ks, &cell, mode, &TARGETS)
-            .expect("relocation apply");
-    }
-
-    fn live_address(&self) -> u64 {
-        self.fixture
-            .position(0, self.fixture.table.live_cut())
-            .offset()
-    }
-}
-
-#[test]
-fn a_relocation_move_never_replaces_a_held_or_newer_write() {
-    for flushed in [false, true] {
-        // A newer write applied before the move: the compare-and-set misses.
-        let case = Relocated::new(flushed);
-        case.fixture.put(3, 0);
-        case.apply(false);
-        assert_eq!(case.live_address(), member_address(batch_offset(3, 0)));
-        case.fixture.put(2, 0);
-        assert_eq!(case.live_address(), member_address(batch_offset(3, 0)));
-
-        // A newer write applied after the move appends above the copy.
-        let case = Relocated::new(flushed);
-        case.apply(false);
-        assert_eq!(case.live_address(), case.moved().offset());
-        case.fixture.put(3, 0);
-        case.fixture.put(2, 0);
-        assert_eq!(case.live_address(), member_address(batch_offset(3, 0)));
-        case.fixture.applied(4);
-        case.fixture.flush();
-        assert_eq!(case.live_address(), member_address(batch_offset(3, 0)));
-
-        // Only the held write follows the move: it wins over the copy.
-        let case = Relocated::new(flushed);
-        case.apply(false);
-        case.fixture.put(2, 0);
-        assert_eq!(case.live_address(), member_address(batch_offset(2, 0)));
-        case.fixture.applied(3);
-        case.fixture.flush();
-        assert_eq!(case.live_address(), member_address(batch_offset(2, 0)));
-    }
-}
-
-#[test]
-fn writes_between_the_relocation_read_and_the_re_point_are_not_replaced() {
-    for flushed in [false, true] {
-        for drop_entries in [false, true] {
-            for newer_too in [false, true] {
-                let case = format!("flushed {flushed}, drop {drop_entries}, newer too {newer_too}");
-                let mut relocated = Relocated::new(flushed);
-                relocated.apply_after(drop_entries, |fixture| {
-                    if newer_too {
-                        fixture.put(3, 0);
-                    }
-                    fixture.put(2, 0);
-                });
-                let latest = if newer_too { 3 } else { 2 };
-                assert_eq!(relocated.fixture.live(0), Some((latest, 0)), "{case}");
-                relocated.fixture.applied(latest + 1);
-                relocated.fixture.flush();
-                relocated.fixture.reopen();
-                assert_eq!(
-                    relocated.fixture.live(0),
-                    Some((latest, 0)),
-                    "{case}: reopened"
-                );
-            }
-        }
-    }
-}
-
-/// What runs between the relocation's read of a cell and its re-point.
-#[derive(Clone, Copy, Debug)]
-enum Between {
-    Flush,
-    Overwrite,
-    CheckpointThenOverwrite,
-}
-
-/// Relocation holds no latch between its view and its re-point, so flushes run
-/// there and move the entries into L0, L1 or shards. The re-point still finds
-/// the copied entry and leaves a newer write alone; a checkpoint that reads the
-/// copied version reads it at its copy, as native's re-points it.
-#[test]
-fn flushes_between_the_relocation_view_and_the_re_point_keep_it_exact() {
-    for (l0_max_entries, shard_threshold) in [(None, None), (Some(8), None), (Some(8), Some(1600))]
-    {
-        for between in [
-            Between::Flush,
-            Between::Overwrite,
-            Between::CheckpointThenOverwrite,
-        ] {
-            let case =
-                format!("l0 max {l0_max_entries:?}, shards {shard_threshold:?}, {between:?}");
-            let mut fixture = Order::new(
-                "hybrid-same-key-unlatched-relocation",
-                Layout {
-                    keys: 64,
-                    mutexes: 1,
-                    value_cache: 0,
-                    reduced: false,
-                    unloaded_iterator: false,
-                    disable_unload: false,
-                },
-                HybridIndexConfig {
-                    l0_max_entries,
-                    index_auto_shard_threshold: shard_threshold,
-                    ..small_config()
-                },
-            );
-            let baseline: Vec<_> = (0..64).map(|key| (key, false)).collect();
-            fixture.publish(1, &baseline);
-            fixture.applied(2);
-            let cell = fixture.cell(0);
-            fixture
-                .table
-                .relocation_view(fixture.ks, &cell, version(2))
-                .expect("relocation view");
-            let original = fixture.position(0, version(2));
-            let moved = original
-                .moved_to(0, 15_000, original.len())
-                .expect("valid moved position");
-
-            let checkpoint = matches!(between, Between::CheckpointThenOverwrite)
-                .then(|| fixture.table.pin_checkpoint());
-            if !matches!(between, Between::Flush) {
-                fixture.put(3, 0);
-                fixture.applied(4);
-            }
-            fixture.flush();
-            let levels = fixture.levels(0);
-            match (l0_max_entries, shard_threshold) {
-                (_, Some(_)) => assert!(levels.is_sharded(), "{case}: {levels:?}"),
-                (Some(_), None) => assert!(levels.l1().is_some(), "{case}: {levels:?}"),
-                (None, None) => assert!(levels.l0().is_some(), "{case}: {levels:?}"),
-            }
-
-            let updates = [(Bytes::from(fixture.reduced(0)), original, moved)];
-            fixture
-                .table
-                .relocation_apply(
-                    fixture.ks,
-                    &cell,
-                    RelocationApply::Repoint(&updates),
-                    &TARGETS,
-                )
-                .expect("relocation apply");
-
-            let check = |fixture: &Order, stage: &str| match between {
-                Between::Flush => assert_eq!(
-                    fixture.position(0, fixture.table.live_cut()).offset(),
-                    moved.offset(),
-                    "{case}, {stage}: the copy is indexed"
-                ),
-                Between::Overwrite | Between::CheckpointThenOverwrite => assert_eq!(
-                    fixture.live(0),
-                    Some((3, 0)),
-                    "{case}, {stage}: the newer write stays"
-                ),
-            };
-            check(&fixture, "re-pointed");
-            if let Some((cut, latch)) = checkpoint {
-                assert_eq!(
-                    fixture.position(0, cut).offset(),
-                    moved.offset(),
-                    "{case}: the checkpoint reads the copy of its version"
-                );
-                drop(latch);
-            }
-            fixture.flush();
-            fixture.reopen();
-            check(&fixture, "reopened");
-        }
-    }
-}
-
-#[test]
-fn a_relocation_filter_drop_never_removes_a_held_or_newer_write() {
-    for flushed in [false, true] {
-        // The newer write is the latest, above the span: the key stays.
-        let case = Relocated::new(flushed);
-        case.fixture.put(3, 0);
-        case.apply(true);
-        assert_eq!(case.fixture.live(0), Some((3, 0)), "flushed {flushed}");
-        case.fixture.put(2, 0);
-        assert_eq!(case.fixture.live(0), Some((3, 0)), "flushed {flushed}");
-
-        // Only the held write follows the drop: it was not dropped with v1.
-        for flush_tombstone in [false, true] {
-            let case = Relocated::new(flushed);
-            case.apply(true);
-            assert_eq!(case.fixture.live(0), None, "flushed {flushed}");
-            if flush_tombstone {
-                case.fixture.flush();
-            }
-            case.fixture.put(2, 0);
-            assert_eq!(
-                case.fixture.live(0),
-                Some((2, 0)),
-                "flushed {flushed}, tombstone flushed {flush_tombstone}"
-            );
-        }
-
-        // A newer write and then the held one after the drop.
-        let case = Relocated::new(flushed);
-        case.apply(true);
-        case.fixture.put(3, 0);
-        case.fixture.put(2, 0);
-        assert_eq!(case.fixture.live(0), Some((3, 0)), "flushed {flushed}");
     }
 }

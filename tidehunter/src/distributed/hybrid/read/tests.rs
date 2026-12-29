@@ -5,8 +5,9 @@
 //! identity-keyed cache (a relocated position keeps its cache entry), the CRC
 //! check over the fetched member and the native key binding behind it. The crash-cut test
 //! for a held latch and the end-to-end count of re-resolves belong to the
-//! snapshot and golden suites (S12), which own a real engine and a crash hook.
+//! snapshot and golden suites, which own a real engine and a crash hook.
 
+use super::decode::member_error;
 use super::*;
 use crate::crc::CrcFrame;
 use crate::db::WalEntry;
@@ -15,6 +16,8 @@ use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::wal::position::IndexPosition;
 use std::io;
+
+mod access;
 
 /// A one-keyspace shape; `ordinary_application_data` is the uniform keyspace
 /// the Sui crosswalk uses for user data.
@@ -236,7 +239,7 @@ fn a_corruption_failure_is_never_retried() {
     let position = position(1, 1, 4096);
     let mut attempts = 0;
     let error = retry_once(
-        Err::<u32, _>(super::member_error(position, "member payload CRC mismatch")),
+        Err::<u32, _>(member_error(position, "member payload CRC mismatch")),
         BatchVersion {
             epoch: 1,
             sequence: 1,
@@ -260,7 +263,7 @@ fn the_invalid_position_sentinel_is_not_retried() {
     let sentinel = VersionPosition::INVALID;
     let mut attempts = 0;
     let error = retry_once(
-        Err::<u32, _>(super::member_error(sentinel, "invalid position sentinel")),
+        Err::<u32, _>(member_error(sentinel, "invalid position sentinel")),
         BatchVersion {
             epoch: 1,
             sequence: 1,
@@ -352,7 +355,7 @@ fn a_second_attempt_that_fails_a_member_check_is_not_an_eviction() {
         || Ok(()),
         || {
             attempts += 1;
-            Err(super::member_error(position, "member payload CRC mismatch"))
+            Err(member_error(position, "member payload CRC mismatch"))
         },
     )
     .unwrap_err();

@@ -1,15 +1,15 @@
 //! The snapshot pass and the thread that paces it.
 //!
-//! Convention (A13): cuts are exclusive (`below(cut)` is `version < cut`),
-//! starts are inclusive and ends are exclusive.
+//! Cuts are exclusive (`below(cut)` is `version < cut`); starts are inclusive
+//! and ends exclusive.
 //!
-//! This is native `Db::rebuild_control_region_from` (`db.rs:1627-1730`) and its
-//! periodic driver (`db.rs:505-555`) over the hybrid index. The pass is the same
+//! This is native `Db::rebuild_control_region_from` and its periodic driver
+//! over the remote index. The pass is the same
 //! sequence with two substitutions, and nothing else:
 //!
 //! * the **stale-cell threshold** and the **root trigger** are value-byte
 //!   distances (`snapshot_unload_threshold`, `snapshot_written_bytes`) exactly
-//!   as native, taken from the monotone published-byte counter (I2b);
+//!   as native, taken from the monotone published-byte counter;
 //! * the **value WAL fsync** becomes the durability gate: the store waits until
 //!   every version allocated before it is synced on its owner, so every
 //!   position the region and its blobs name is owner-synced.
@@ -52,6 +52,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg_attr(test, path = "snapshot/tests/hooks.rs")]
+pub(super) mod hooks;
+
 /// Cadence of the snapshot thread. Native hardcodes one death check per second,
 /// sixty per pass, and one timed root per hour; the defaults reproduce that.
 #[derive(Clone, Copy, Debug)]
@@ -80,12 +83,12 @@ impl SnapshotConfig {
 
 /// Whether one cadence check runs a snapshot pass.
 ///
-/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while a WAL-based
+/// As native's relocation and periodic snapshot: while a WAL-based
 /// relocation run is active, the byte trigger is off because the run's own
 /// copies advance the WAL position and would otherwise store a region every
 /// `snapshot_written_bytes`; only the timed hourly root runs meanwhile. The
 /// flag only selects the cadence.
-pub(crate) fn snapshot_pass_due(
+fn snapshot_pass_due(
     timed: bool,
     relocating: bool,
     current: u64,
@@ -138,7 +141,7 @@ pub(crate) fn spawn_snapshot_thread(
                 let timed = last_root.elapsed() >= config.interval;
                 // Native keeps the timed root on under relocation and turns
                 // off the byte trigger while the pass's own copies advance the
-                // tails (`relocation/mod.rs:78-93`, `db.rs:801-824`).
+                // tails.
                 if !snapshot_pass_due(
                     timed,
                     db.relocation_running(),
@@ -149,8 +152,8 @@ pub(crate) fn spawn_snapshot_thread(
                     continue;
                 }
                 // Native sets its position to the `replay_from` that
-                // `rebuild_control_region` returns after every pass
-                // (`db.rs:819-824`), which is where value-WAL replay resumes,
+                // `rebuild_control_region` returns after every pass, which is
+                // where value-WAL replay resumes,
                 // not the pass start: a lagging cell holds that baseline back
                 // so the replay tail stays within `snapshot_written_bytes`. A
                 // pass that stores nothing returns the stored region's
@@ -189,8 +192,7 @@ pub(crate) struct StoredSnapshot {
     /// The flush frontier the store actually used. Equal to `cut` on the cadence
     /// path (and on a no-op, where `cut` is the previous head); a forced store at
     /// an unchanged head reports the frontier captured for it, so a consumer can
-    /// assert its scan cut is covered instead of trusting the caller's bound
-    /// (Amendment 24).
+    /// assert its scan cut is covered instead of trusting the caller's bound.
     pub(crate) promotion_cut: BatchVersion,
     /// Summed `replay_from` of the serving owner rows in the stored region: the
     /// native value-WAL `replay_from` position the cadence baseline uses. A
@@ -236,7 +238,7 @@ pub(crate) fn rebuild_control_region(
 
 /// The forced store that covers a relocation stripe: [`rebuild_control_region`]
 /// with the pass's scan cut, which may be below the flush frontier.
-pub(crate) fn rebuild_control_region_for_scan(
+pub(super) fn rebuild_control_region_for_scan(
     table: &HybridTable,
     scan_cut: BatchVersion,
     promotion_cut: BatchVersion,
@@ -278,8 +280,7 @@ fn rebuild(
     // The head this pass stores at. It is `min(applied, lowest held latch)`
     // raised to the stored head, so it never moves back.
     let head = table.stored_target();
-    #[cfg(test)]
-    table.run_pass_pause();
+    table.hooks.after_head_chosen();
     // The frontier the flush actually covers: the relocation clamp on a forced
     // pass, the head otherwise.
     let flush_frontier = promotion_cut.unwrap_or(head);
@@ -318,7 +319,7 @@ fn rebuild(
     let pre_snapshot_index_position = index_writer.position();
     // Relocation writes blobs on its own thread during its copy. One in flight
     // may have written below that position a blob its cell does not name yet,
-    // which the index GC below must see (native `db.rs:2655`).
+    // which the index GC below must see (as native).
     large_table.wait_for_relocation_flushes();
     let layout = index_wal.layout().clone();
 
@@ -336,10 +337,7 @@ fn rebuild(
         None => large_table.flush_and_accumulate(loader, &layout, threshold),
     };
     large_table.flusher.barrier();
-    #[cfg(test)]
-    if let Some(error) = injected(SnapshotBoundary::AfterFlush) {
-        return Err(error);
-    }
+    hooks::after_flush()?;
     // A re-point is in no WAL: a forced store covers it only once a flush wrote
     // it. Read after pass 1 and before pass 2 captures the levels, which only
     // move forward.
@@ -429,10 +427,7 @@ fn rebuild(
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;
     }
-    #[cfg(test)]
-    if let Some(error) = injected(SnapshotBoundary::AfterIndexSync) {
-        return Err(error);
-    }
+    hooks::after_index_sync()?;
 
     // The cut the region names is native's: the minimum `last_processed` over the
     // snapshot's non-empty cells (`snapshot.replay_from`), capped at the head.
@@ -521,10 +516,7 @@ fn rebuild(
         });
     }
     let mut region = table.region().lock();
-    #[cfg(test)]
-    if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
-        return Err(error);
-    }
+    hooks::after_durable_target()?;
     // From the drain until the region is stored a failure stops the database
     // (see `TableInner::pass`): set first, so that a panic leaves it set too.
     *drained_unstored = true;
@@ -534,10 +526,7 @@ fn rebuild(
         // on, including one whose batch has not been published yet. A front
         // above a live extent would leave that extent out of recovery.
         table.drain_owner_streams(cut)?;
-        #[cfg(test)]
-        if let Some(error) = injected(SnapshotBoundary::AfterDrain) {
-            return Err(error);
-        }
+        hooks::after_drain()?;
         // The rows: the serving generation's allocation fronts, plus one row per
         // retained older generation taken from `older` (the manifest's retained
         // set), never from the previous region, so a trimmed generation drops
@@ -639,7 +628,7 @@ fn matched_serving_replay_from(stored: &[StreamFront], serving: &[StreamFront]) 
 
 /// The stored region's serving `replay_from` sum for a pass that did not
 /// store, shared with the relocation early return.
-pub(crate) fn stored_serving_replay_from(table: &HybridTable) -> u64 {
+pub(super) fn stored_serving_replay_from(table: &HybridTable) -> u64 {
     let serving = table.stream_fronts();
     let stored = table.region().lock();
     matched_serving_replay_from(stored.stream_fronts(), &serving)
@@ -680,46 +669,5 @@ fn region_rows(
     rows
 }
 
-/// A durable step of the pass. A pass that fails at one has performed every
-/// side effect up to it and none after, exactly what a process crash at that
-/// boundary leaves on disk.
 #[cfg(test)]
-#[allow(
-    clippy::enum_variant_names,
-    reason = "each variant names the durable step the pass has just completed"
-)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SnapshotBoundary {
-    /// Pass-1 flushes completed; nothing stored.
-    AfterFlush,
-    /// The owners synced every version the store names; nothing stored.
-    AfterDurableTarget,
-    /// Owner allocation views drained to the head; nothing stored.
-    AfterDrain,
-    /// Index WAL files synced; no region stored.
-    AfterIndexSync,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SNAPSHOT_FAULT: std::cell::Cell<Option<SnapshotBoundary>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test hook: fail the next pass at `boundary` on this thread.
-#[cfg(test)]
-pub(crate) fn inject_snapshot_fault(boundary: SnapshotBoundary) {
-    SNAPSHOT_FAULT.with(|slot| slot.set(Some(boundary)));
-}
-
-#[cfg(test)]
-fn injected(boundary: SnapshotBoundary) -> Option<LocalDbError> {
-    if SNAPSHOT_FAULT.with(std::cell::Cell::get) == Some(boundary) {
-        SNAPSHOT_FAULT.with(|slot| slot.set(None));
-        Some(LocalDbError::new(format!(
-            "injected snapshot crash at {boundary:?}"
-        )))
-    } else {
-        None
-    }
-}
+mod tests;

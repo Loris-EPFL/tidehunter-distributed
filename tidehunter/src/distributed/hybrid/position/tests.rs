@@ -10,6 +10,8 @@ use bytes::BytesMut;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+mod access;
+
 fn batch(epoch: u64, sequence: u64) -> BatchVersion {
     BatchVersion { epoch, sequence }
 }

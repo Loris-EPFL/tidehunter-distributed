@@ -1,4 +1,4 @@
-//! Native configuration mapping (plan S4 acceptance, plan §5).
+//! Native configuration mapping.
 
 use super::HybridIndexConfig;
 use crate::compressed_batch::BatchCodec;
@@ -9,6 +9,14 @@ use crate::wal::layout::WalKind;
 use crate::wal::position::{WalFileId, WalPosition};
 use crate::wal::{PreparedWalWrite, Wal, WalWriter};
 use std::time::Duration;
+
+impl HybridIndexConfig {
+    /// The exact native `Config::default()` index rows, not Sui's production
+    /// values ([`Default`]). Tests use it for the native single-node geometry.
+    pub(crate) fn native_default() -> Self {
+        Self::from_native(&Config::default())
+    }
+}
 
 #[test]
 fn defaults_are_suis_production_values_but_the_index_window() {

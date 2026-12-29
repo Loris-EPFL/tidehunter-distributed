@@ -1,4 +1,4 @@
-//! Control-region V4 and byte-cadence contract (plan S4 acceptance).
+//! Control-region and byte-cadence contract.
 
 use super::super::location::StreamLocation;
 use super::{
@@ -17,6 +17,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+mod access;
 
 fn v(epoch: u64, sequence: u64) -> BatchVersion {
     BatchVersion { epoch, sequence }
