@@ -328,9 +328,9 @@ fn endpoint_map<T: Send, R: Send>(
 }
 
 #[cfg(test)]
-mod sui_adapter_tests;
+mod db_adapter_tests;
 #[cfg(test)]
-mod sui_write_gate_tests;
+mod db_write_gate_tests;
 #[cfg(test)]
 mod test_access;
 #[cfg(test)]
@@ -359,9 +359,9 @@ mod relocation_copy_cas_tests;
 mod relocation_tests;
 
 #[cfg(test)]
-mod pipeline_tests;
+mod db_timing_metrics_tests;
 #[cfg(test)]
-mod sui_timing_metrics_tests;
+mod pipeline_tests;
 
 #[cfg(test)]
 mod drop_cells_tests;

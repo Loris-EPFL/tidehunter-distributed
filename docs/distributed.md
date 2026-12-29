@@ -175,7 +175,7 @@ For plain TCP on an isolated network, set `kind: tcp-trusted`, leave `ca`, `cert
 out, and give `host` a `trusted_coordinator_id` of 32 bytes, the identity under which the node
 admits its coordinator.
 
-The coordinator opens a database with `tidehunter::distributed::sui::Db::open_remote`, given a
+The coordinator opens a database with `tidehunter::distributed::db::Db::open_remote`, given a
 `RemoteDatabaseConfig`: the partitions and their WAL geometry, one endpoint per owner, the TLS
 files and the NVMe initiator identity (`live_nvme`). All processes must be built from the same
 version and use the same transport.

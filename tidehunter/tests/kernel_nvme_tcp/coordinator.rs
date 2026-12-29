@@ -7,8 +7,8 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
+use tidehunter::distributed::db::Db;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
-use tidehunter::distributed::sui::Db;
 use tidehunter::key_shape::{KeyShape, KeySpace, KeyType};
 
 pub const COORDINATOR_ENV: &str = "TIDEHUNTER_KERNEL_TEST_COORDINATOR";

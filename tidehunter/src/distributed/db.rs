@@ -186,7 +186,7 @@ impl Db {
         self: Arc<Self>,
     ) -> Result<super::remote_db::LiveFinalShutdownEvidence> {
         let database = Arc::try_unwrap(self)
-            .map_err(|_| error("Sui database still has live owners during final shutdown"))?;
+            .map_err(|_| error("database still has live owners during final shutdown"))?;
         match database.backend {
             Backend::Remote(remote) => remote
                 .into_database()?
@@ -307,7 +307,7 @@ impl Db {
     /// Fails when another `Arc` of this database is alive.
     pub fn wait_for_background_threads_to_finish(self: Arc<Self>) -> Result<()> {
         let db = Arc::try_unwrap(self)
-            .map_err(|_| error("Sui database still has live owners during shutdown"))?;
+            .map_err(|_| error("database still has live owners during shutdown"))?;
         match db.backend {
             Backend::Native(db) => {
                 db.wait_for_background_threads_to_finish();

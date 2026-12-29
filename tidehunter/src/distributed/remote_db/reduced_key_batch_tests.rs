@@ -3,12 +3,12 @@
 //! cannot bind a value. The batch keeps the scalar read's full-key check and
 //! still costs one owner read per owner per page.
 //!
-//! Every test writes and reads through the Sui adapter over the leased fixture,
+//! Every test writes and reads through the adapter over the leased fixture,
 //! so the batch under test is the one Sui calls (`get_many_live`).
 
 use super::pipeline_tests::Fixture;
 use super::*;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpaceConfig, KeyType};
 use std::collections::BTreeSet;
 use std::io;

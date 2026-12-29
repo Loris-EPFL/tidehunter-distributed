@@ -1,4 +1,4 @@
-//! Sui adapter tests over the five-owner leased fixture: paging, bounds,
+//! Adapter tests over the five-owner leased fixture: paging, bounds,
 //! snapshots, grouped scans, key reduction, cell pruning and reopen. Moved out
 //! of `tests.rs` to keep that file under the length cap; the test names are
 //! unchanged.
@@ -10,8 +10,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 #[test]
-fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
-    use crate::distributed::sui::Db;
+fn db_adapter_pages_reverse_bounds_snapshot_and_reopen() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
@@ -125,7 +125,7 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     expected = "TH_SYNC_WRITES=true: the distributed backend has only native durability"
 )]
 fn the_distributed_backend_refuses_the_sync_writes_setting_by_name() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
@@ -139,8 +139,8 @@ fn the_distributed_backend_refuses_the_sync_writes_setting_by_name() {
 }
 
 #[test]
-fn sui_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
-    use crate::distributed::sui::Db;
+fn db_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let db = Db::open_remote_local_fixture(
@@ -165,8 +165,8 @@ fn sui_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
 }
 
 #[test]
-fn sui_scan_filters_reduced_boundary_candidates_by_verified_full_key() {
-    use crate::distributed::sui::Db;
+fn db_scan_filters_reduced_boundary_candidates_by_verified_full_key() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(4, 0..2),
@@ -200,8 +200,8 @@ fn sui_scan_filters_reduced_boundary_candidates_by_verified_full_key() {
     assert!(reverse.next().is_none());
 }
 #[test]
-fn sui_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure() {
-    use crate::distributed::sui::Db;
+fn db_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.max_pending_reads = 1;
     fixture.config.read_cache_bytes = 0;
@@ -244,8 +244,8 @@ fn sui_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure() {
 }
 
 #[test]
-fn sui_adapter_hash_enumeration_and_reduced_key_collisions() {
-    use crate::distributed::sui::Db;
+fn db_adapter_hash_enumeration_and_reduced_key_collisions() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     for indexing in [KeyIndexing::Hash, KeyIndexing::key_reduction(4, 0..2)] {
         let shape = KeyShape::new_single_config_indexing(
@@ -290,8 +290,8 @@ fn sui_adapter_hash_enumeration_and_reduced_key_collisions() {
 }
 
 #[test]
-fn sui_adapter_variable_prefix_bounds_and_bulk_order() {
-    use crate::distributed::sui::Db;
+fn db_adapter_variable_prefix_bounds_and_bulk_order() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::VariableLength,
@@ -340,10 +340,10 @@ fn sui_adapter_variable_prefix_bounds_and_bulk_order() {
 }
 
 #[test]
-fn sui_cell_pruning_drops_more_keys_than_one_batch_admits() {
+fn db_cell_pruning_drops_more_keys_than_one_batch_admits() {
     // One DropCells batch replaces the bounded enumerate-and-delete batch, so
     // five keys drop although a batch admits four operations.
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
@@ -364,8 +364,8 @@ fn sui_cell_pruning_drops_more_keys_than_one_batch_admits() {
 }
 
 #[test]
-fn sui_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen() {
-    use crate::distributed::sui::Db;
+fn db_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(8, 0..4),
@@ -389,9 +389,9 @@ fn sui_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen() {
 }
 
 #[test]
-fn sui_native_cell_pruning_propagates_durability_barrier_failure() {
-    use crate::distributed::sui::Db;
-    let temp = tempdir::TempDir::new("sui-native-drop-barrier").unwrap();
+fn db_native_cell_pruning_propagates_durability_barrier_failure() {
+    use crate::distributed::db::Db;
+    let temp = tempdir::TempDir::new("db-native-drop-barrier").unwrap();
     let path = temp.path().join("db");
     std::fs::create_dir(&path).unwrap();
     let moved = temp.path().join("moved");
@@ -420,10 +420,10 @@ fn sui_native_cell_pruning_propagates_durability_barrier_failure() {
 }
 
 #[test]
-fn sui_native_cell_pruning_durable_deletion_survives_reopen() {
-    use crate::distributed::sui::Db;
+fn db_native_cell_pruning_durable_deletion_survives_reopen() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
-    let temp = tempdir::TempDir::new("sui-native-drop-reopen").unwrap();
+    let temp = tempdir::TempDir::new("db-native-drop-reopen").unwrap();
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(8, 0..4),
         1,
@@ -459,7 +459,7 @@ fn sui_native_cell_pruning_durable_deletion_survives_reopen() {
 #[test]
 fn a_checkpoint_drains_before_it_pins_the_floor() {
     use crate::distributed::codec::Mutation;
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     let fixture = Fixture::new();
     let path = fixture.temp.path().join("authority");
@@ -546,7 +546,7 @@ fn key_bytes(key: u32) -> Vec<u8> {
 }
 
 fn scan_with_prefetch(
-    db: &Arc<crate::distributed::sui::Db>,
+    db: &Arc<crate::distributed::db::Db>,
     ks: crate::key_shape::KeySpace,
     prefetch: usize,
     bounds: &ScanBounds,
@@ -590,7 +590,7 @@ fn model_rows(
 }
 
 fn iterator_timing(
-    db: &crate::distributed::sui::Db,
+    db: &crate::distributed::db::Db,
 ) -> std::collections::BTreeMap<&'static str, u64> {
     let mut counters = std::collections::BTreeMap::new();
     db.visit_timing_metrics(|name, value| {
@@ -601,7 +601,7 @@ fn iterator_timing(
 
 #[test]
 fn iterator_prefetch_matches_the_scalar_order_across_windows_bounds_tombstones_and_cuts() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use std::collections::BTreeMap;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
@@ -698,7 +698,7 @@ fn iterator_prefetch_matches_the_scalar_order_across_windows_bounds_tombstones_a
 
 #[test]
 fn iterator_prefetch_falls_back_for_any_page_error() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use std::io;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
@@ -761,7 +761,7 @@ fn iterator_prefetch_falls_back_for_any_page_error() {
 
 #[test]
 fn iterator_prefetch_refills_at_every_page_boundary() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
@@ -833,7 +833,7 @@ fn window_pages(rows: u64, prefetch: u64) -> u64 {
 /// every direction and view; an empty range costs no fetch.
 #[test]
 fn iterator_one_row_seek_fetches_one_value() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
@@ -915,7 +915,7 @@ fn iterator_one_row_seek_fetches_one_value() {
 /// refill, 1000 rows took 16 value pages; the growing window takes 21.
 #[test]
 fn iterator_full_scan_of_1000_rows_costs_five_pages_more() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
@@ -961,7 +961,7 @@ fn iterator_full_scan_of_1000_rows_costs_five_pages_more() {
 /// it show up; while writers run, the order holds and no untouched row is lost.
 #[test]
 fn iterator_window_keeps_the_live_contract_under_concurrent_writes() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
@@ -1038,7 +1038,7 @@ fn iterator_window_keeps_the_live_contract_under_concurrent_writes() {
 
 #[test]
 fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use std::io;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
@@ -1088,7 +1088,7 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
 
 #[test]
 fn multi_get_reports_one_corrupt_key_without_stopping_the_database() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use std::io;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
@@ -1158,8 +1158,8 @@ fn multi_get_reports_one_corrupt_key_without_stopping_the_database() {
 
 #[test]
 fn iterator_prefetch_mixes_resident_and_fetched_rows() {
+    use crate::distributed::db::Db;
     use crate::distributed::hybrid::table::ResolvedValue;
-    use crate::distributed::sui::Db;
     use crate::key_shape::{KeySpaceConfig, KeyType};
     let shape = KeyShape::new_single_config(
         4,
@@ -1241,7 +1241,7 @@ fn iterator_prefetch_mixes_resident_and_fetched_rows() {
 
 #[test]
 fn iterator_prefetch_latched_skips_count_only_re_resolved_entries() {
-    use crate::distributed::sui::{Db, ScalarTestFault};
+    use crate::distributed::db::{Db, ScalarTestFault};
     use std::io;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
@@ -1302,7 +1302,7 @@ fn iterator_prefetch_latched_skips_count_only_re_resolved_entries() {
 
 #[test]
 fn iterator_prefetch_prefix_reduction_keeps_equal_prefix_candidates() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(4, 0..2),
@@ -1367,9 +1367,9 @@ fn iterator_prefetch_prefix_reduction_keeps_equal_prefix_candidates() {
 }
 
 #[test]
-fn sui_presence_checks_do_not_refill_reduced_value_cache() {
+fn db_presence_checks_do_not_refill_reduced_value_cache() {
+    use crate::distributed::db::Db;
     use crate::distributed::hybrid::table::ResolvedValue;
-    use crate::distributed::sui::Db;
     use crate::key_shape::{KeyIndexing, KeySpaceConfig, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(8, 0..4),
@@ -1481,7 +1481,7 @@ fn remote_open_refuses_requested_batch_compression() {
     use crate::compressed_batch::BatchCodec;
     use crate::config::Config;
     use crate::db::DbError;
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use crate::key_shape::KeyType;
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let fixture = Fixture::new_with_config(128, shape.clone(), 2, |config| {
@@ -1511,7 +1511,7 @@ fn remote_open_refuses_requested_batch_compression() {
         "the error states that the database can stay on local disk: {message}"
     );
 
-    let native_dir = tempdir::TempDir::new("sui-native-compression").unwrap();
+    let native_dir = tempdir::TempDir::new("db-native-compression").unwrap();
     let mut native_config = Config::small();
     native_config.batch_codec = Some(BatchCodec::Lz4);
     native_config.compressed_batch_cache_bytes = Some(4096);
@@ -1533,7 +1533,7 @@ fn remote_open_refuses_requested_batch_compression() {
 
 #[test]
 fn iterator_counters_publish_once_per_refill_page() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
@@ -1656,14 +1656,14 @@ fn damage_wal_value(root: &std::path::Path, marker: &[u8]) -> usize {
 /// inside the buffered page or beyond it, is never served from that page.
 #[test]
 fn live_iterator_steps_match_native_under_writes_between_them() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
     let remote =
         Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
             .expect("open the fixture database");
-    let native_dir = tempdir::TempDir::new("sui-iter-native").expect("scratch directory");
+    let native_dir = tempdir::TempDir::new("db-iter-native").expect("scratch directory");
     let mut config = crate::config::Config::small();
     config.snapshot_written_bytes = u64::MAX;
     let native = Db::open_native(
@@ -1762,7 +1762,7 @@ fn live_iterator_steps_match_native_under_writes_between_them() {
 /// before it in between must not hide it.
 #[test]
 fn live_iterator_keeps_a_moved_row_when_a_key_appears_before_it() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
@@ -1807,7 +1807,7 @@ fn live_iterator_keeps_a_moved_row_when_a_key_appears_before_it() {
 /// iterator buffers no more than native needs, plus the byte bound.
 #[test]
 fn iterator_pages_of_large_records_are_bounded_by_bytes() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyShape, KeyType};
     const ROWS: u32 = 64;
     const LEN: usize = 1 << 20;
@@ -1868,7 +1868,7 @@ fn iterator_pages_of_large_records_are_bounded_by_bytes() {
 /// row and does not wait for the owner a second time.
 #[test]
 fn live_iterator_waits_once_for_a_dead_owner() {
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");

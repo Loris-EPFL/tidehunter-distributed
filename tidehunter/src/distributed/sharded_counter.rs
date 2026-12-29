@@ -29,7 +29,7 @@ pub(crate) fn shard() -> usize {
 /// A counter for events that every operation records: a write goes to the
 /// calling thread's own cache line, a read sums the lines. The orderings are
 /// the caller's, per shard, as on an `AtomicU64`; the sum is not a snapshot of
-/// one instant. Public, with `load`, because the Sui adapter exposes read
+/// one instant. Public, with `load`, because the adapter exposes read
 /// counters of this type.
 pub struct ShardedCounter([CacheLine<AtomicU64>; SHARDS]);
 

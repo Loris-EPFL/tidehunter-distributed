@@ -6,7 +6,7 @@ use super::copy_durable_pass_tests::{
     shape,
 };
 use super::*;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use std::sync::atomic::AtomicBool;
 
 /// The indexed physical position of `key`: `(generation, offset)`.

@@ -310,7 +310,7 @@ impl HybridIndexConfig {
     }
 
     /// Captures the index rows of the native configuration Sui resolved. This is
-    /// the one constructor the Sui adapter calls: it reads
+    /// the one constructor the adapter calls: it reads
     /// `tidehunter_util::thdb_config`'s result and hands it to
     /// `RemoteDatabaseConfig::index`, so no native value is re-derived. An
     /// unsupported row is refused by the open, which validates the result.

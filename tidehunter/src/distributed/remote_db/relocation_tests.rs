@@ -1,4 +1,4 @@
-//! Logical pruning through the Sui adapter on the leased ordinary-file
+//! Logical pruning through the adapter on the leased ordinary-file
 //! fixture.
 //!
 //! The filter decides from the value's `(sequence, member)`. The tests move
@@ -14,8 +14,8 @@ use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
 use super::*;
 use crate::distributed::codec::BatchLimits;
 
+use crate::distributed::db::Db;
 use crate::distributed::group::GroupLimits;
-use crate::distributed::sui::Db;
 use crate::distributed::tcp::{LiveClientConfig, ServeShutdown, TcpLimits, Transport};
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};

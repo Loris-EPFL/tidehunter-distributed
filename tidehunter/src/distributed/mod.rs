@@ -23,6 +23,7 @@
 pub(crate) const MAX_FRAME_BYTES: usize = (1 << 30) - 4096;
 
 pub mod codec;
+pub mod db;
 pub(crate) mod durability;
 pub(crate) mod frame;
 pub mod group;
@@ -35,7 +36,6 @@ pub(crate) mod shape_compat;
 pub mod shard_lock;
 pub(crate) mod sharded_counter;
 pub mod storage;
-pub mod sui;
 pub(crate) mod sys;
 pub mod tcp;
 pub mod types;

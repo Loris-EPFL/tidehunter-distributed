@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::codec::Mutation;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use crate::metrics::Metrics;
 use minibytes::Bytes;
@@ -89,9 +89,9 @@ fn round_trip(len: usize) {
 }
 
 /// One value of `len` bytes that native takes with its default settings, taken
-/// through the Sui adapter with the limits of a Sui deployment, and read back
+/// through the adapter with the limits of a Sui deployment, and read back
 /// after a reopen.
-fn sui_takes_what_native_takes(len: usize) {
+fn db_takes_what_native_takes(len: usize) {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let (ks, key, value) = (KeySpace(0), 1u32.to_be_bytes(), value(1, len));
     let native_dir = tempdir::TempDir::new("native-value").expect("scratch directory");
@@ -107,7 +107,7 @@ fn sui_takes_what_native_takes(len: usize) {
         .expect("native takes it");
 
     let fixture = Fixture::new_with_root(
-        tempdir::TempDir::new("sui-value").expect("scratch directory"),
+        tempdir::TempDir::new("db-value").expect("scratch directory"),
         1,
         1_000_000,
         shape.clone(),
@@ -147,17 +147,17 @@ fn sui_takes_what_native_takes(len: usize) {
 }
 
 #[test]
-fn the_sui_adapter_takes_a_16_mib_value() {
-    sui_takes_what_native_takes(16 * MIB);
+fn the_db_adapter_takes_a_16_mib_value() {
+    db_takes_what_native_takes(16 * MIB);
 }
 
 #[test]
 #[ignore = "large values; run in the crash sweep workflow"]
-fn the_sui_adapter_takes_the_largest_native_default_value() {
+fn the_db_adapter_takes_the_largest_native_default_value() {
     // The entry and its CRC header fill one default fragment exactly.
     let entry = WalEntry::record_len(&1u32.to_be_bytes(), &[]);
     let largest = Config::default().frag_size as usize - CrcFrame::CRC_HEADER_LENGTH - entry;
-    sui_takes_what_native_takes(largest);
+    db_takes_what_native_takes(largest);
 }
 
 #[test]

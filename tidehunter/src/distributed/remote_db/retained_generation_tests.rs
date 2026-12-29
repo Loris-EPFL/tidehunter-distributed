@@ -22,9 +22,9 @@ use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
+use crate::distributed::db::Db;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::hybrid::{RelocationApply, SnapshotBoundary, inject_snapshot_fault};
-use crate::distributed::sui::Db;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use std::ops::Range;
 
@@ -130,7 +130,7 @@ pub(super) fn open(fixture: &Fixture) -> Arc<Db> {
     )
     .expect("open");
     // `pass()` calls `relocation_pass` directly, so the relocator worker must be
-    // idle: open only starts it when stream pressure is soft (sui.rs:726-734),
+    // idle: open only starts it when stream pressure is soft (db.rs:726-734),
     // and no test in these modules calls `Db::start_relocation`. A fixture that
     // becomes soft at open must not use `pass()`; it needs the Busy-serialized
     // `run_for_test` route instead.

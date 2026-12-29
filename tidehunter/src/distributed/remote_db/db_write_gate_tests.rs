@@ -1,9 +1,9 @@
-//! The Sui adapter's commit gate: a flush stops no commit, the commit stage is
+//! The adapter's commit gate: a flush stops no commit, the commit stage is
 //! timed only while a write sample is armed, and a disarm never overlaps a
 //! commit in flight.
 
 use super::pipeline_tests::Fixture;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeyType};
 use std::collections::BTreeMap;
@@ -42,7 +42,7 @@ fn counters(db: &Db) -> BTreeMap<&'static str, u64> {
 
 #[test]
 fn commits_go_on_while_a_flush_waits_for_the_durable_cut() {
-    let fixture = one_owner("sui-flush-gate");
+    let fixture = one_owner("db-flush-gate");
     let db = open(&fixture);
     let ks = db.ks("root");
     db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![1])
@@ -90,7 +90,7 @@ fn commits_go_on_while_a_flush_waits_for_the_durable_cut() {
 
 #[test]
 fn every_remote_commit_is_counted() {
-    let fixture = one_owner("sui-commit-count");
+    let fixture = one_owner("db-commit-count");
     let db = open(&fixture);
     let ks = db.ks("root");
     for key in 0..3u32 {

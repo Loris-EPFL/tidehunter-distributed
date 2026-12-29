@@ -21,7 +21,7 @@ use super::native_parity_gates::{
     native_config, open_hybrid, open_native, read_one, scan, sequential_apply, value,
 };
 use crate::RelocationGate;
-use crate::distributed::sui::Db as SuiDb;
+use crate::distributed::db::Db as AdapterDb;
 use crate::key_shape::KeySpace;
 use parking_lot::Mutex;
 use rand::rngs::StdRng;
@@ -152,7 +152,7 @@ fn describe_read(value: &Option<Vec<u8>>) -> String {
     }
 }
 
-fn concurrent_writes(db: &Arc<SuiDb>, ks: KeySpace, plans: &[Vec<Edit>], arm: &str) {
+fn concurrent_writes(db: &Arc<AdapterDb>, ks: KeySpace, plans: &[Vec<Edit>], arm: &str) {
     let barrier = Barrier::new(plans.len() + 1);
     std::thread::scope(|scope| {
         for plan in plans {
@@ -176,7 +176,7 @@ fn concurrent_writes(db: &Arc<SuiDb>, ks: KeySpace, plans: &[Vec<Edit>], arm: &s
 }
 
 fn concurrent_reads(
-    db: &Arc<SuiDb>,
+    db: &Arc<AdapterDb>,
     ks: KeySpace,
     model: &Model,
     seed: u64,

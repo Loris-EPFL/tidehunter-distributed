@@ -51,8 +51,8 @@ jobs:
             test: distributed::remote_db::fencing_generations::tests::five_thousand_cycles_and_one_hundred_failed_opens_keep_retained_state_bounded
           - name: Values of 64 and 256 MiB
             test: distributed::remote_db::large_value_tests::values_of_64_and_256_mib_are_written_read_and_recovered
-          - name: The largest native default value through the Sui adapter
-            test: distributed::remote_db::large_value_tests::the_sui_adapter_takes_the_largest_native_default_value
+          - name: The largest native default value through the adapter
+            test: distributed::remote_db::large_value_tests::the_db_adapter_takes_the_largest_native_default_value
     steps:
       # The cleaner of temporary files locks directories while it walks them;
       # opening a database below a locked directory fails.
