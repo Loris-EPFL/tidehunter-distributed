@@ -1,4 +1,4 @@
-//! Owner side of unlimited fencing generations (roadmap Phase 5 L1).
+//! Owner side of unlimited fencing generations.
 //!
 //! The ledger keeps a monotone `highest_fenced_generation` that is never
 //! derived from the retained entries, so trimming old entries can never let a

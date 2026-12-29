@@ -126,7 +126,7 @@ impl From<TcpError> for io::Error {
     }
 }
 
-/// Whether `error` is a transport break that a write resume may heal (W1): a
+/// Whether `error` is a transport break that a write resume may heal: a
 /// lost session, or a data queue with no write outstanding.
 ///
 /// Only transport classes qualify. A protocol error, a permission error and a

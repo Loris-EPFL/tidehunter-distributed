@@ -19,8 +19,7 @@ pub struct Client {
     pub(super) connect_profile: ClientConnectProfile,
     pub(super) polling: PollingPolicy,
     /// The authenticated route of this session, kept so the read lane can
-    /// rebuild an aborted session on the same owner. It carries no pin state:
-    /// the lifetime-export model removed the export pins.
+    /// rebuild an aborted session on the same owner. It carries no pin state.
     pub(super) route: connect_shared::ReconnectRoute,
     pub(super) live_config: Option<LiveClientConfig>,
     pub(super) live_exports: Option<(u64, LiveExportInfo, u64)>,
@@ -56,7 +55,7 @@ pub struct Client {
     pub(super) live_leased: live_client::LeasedWriter,
     pub(super) live_write_failed: bool,
     /// Distinct packed page writes the pack layout may keep in flight per
-    /// extent (design §17.2, §19.2). The default admits two, so a rewrite of an
+    /// extent. The default admits two, so a rewrite of an
     /// open page overlaps a write of a fresh page above it; one reproduces the
     /// single-page-write sequence exactly.
     pub(super) packed_page_inflight: usize,
@@ -70,7 +69,7 @@ pub struct Client {
     /// worker's client. Leased writes check it before every submission.
     pub(super) lease_validity:
         Option<Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>>,
-    /// W1: resume a leased write after a transient transport break. The
+    /// Resume a leased write after a transient transport break. The
     /// database config decides; a client that is not a write worker leaves it
     /// false, so a read or control client never rebuilds itself in place.
     pub(super) resume_writes: bool,

@@ -2,100 +2,9 @@
 
 use super::*;
 
-/// Wire protocol version. 22 adds leased live WAL extents and adoption proofs.
-/// 23 adds OpenLiveExports for permanent live export.
-/// 24 adds lease profiles, PreleaseLiveExtent, CheckpointPosition, ReplayWal, ReplayLiveWal and RetireWalFiles.
-/// 25 gives production requests and replies feature-stable tags before NVMe-oF and test-only variants.
-/// 26 adds controller-lifetime pins for non-permanent live exports.
-/// 27 adds DurableProgress, the owner durability tier in NodeStatus, and PartitionStats
-/// (feature-stable tags after DurableProgress in both Request and Response).
-/// 28 replaces the kernel boot id in NodeStatus and DurableProgressReport with the owner
-/// incarnation, and makes `NodeStatus::recovery_clean` false after any persistence failure.
-/// 29 removes the owner-RPC payload, receipt-history, sealed-export, Reserved,
-/// RAM-probe and read-executor requests, compiles every variant in every
-/// feature set, documents each tag (frozen by `wire_tag_tests`), drops
-/// `NodeStatus::{history_persistence, max_read_bytes}` and the SPDK, sealed-export
-/// and export-mode placeholders, and adds owner transport counters to
-/// `PartitionStats`.
-/// 30 (L1) replaces the retained generation vector and `max_epochs` in
-/// `NodeStatus` with the owner high-water and inventory revision, and appends
-/// InventoryPage, CheckTrimGeneration and TrimGeneration.
-/// 31 (R0) appends FileInventoryPage (request tag 29, response tag 26).
-/// 32 (R1 owner) gives RetireWalFiles inode-bound proofs and an Exact witness, and `Retired`
-/// a Completed/Busy outcome (payloads change in place; tags are unchanged).
-/// 33 (R1 logical) appends RelocationPage (request tag 30, response tag 27).
-/// 34 (L2) scopes Status and types Error in place, and appends ProvisionDatabase
-/// and DropDatabase (request tags 31–32, response tags 28–29).
-/// 35 (hybrid index) keys ResolveLiveRecords/LiveRecords by `PhysicalValueAddress`
-/// (payloads change in place; tags are unchanged), and adds `durable_end`, the
-/// end of the highest durable frame of the generation's log, to every
-/// `InventoryGeneration` of the inventory sweep.
-/// 36 (lifetime exports) removes AcquireLiveExportPin/ReleaseLiveExportPin (tags 22-23) and
-/// `NvmeofEpochPinned` (tag 13); later tags shift. Exports live as long as their files,
-/// `export_pins` leaves `WalFileObservation`, and write-protect counters join `LiveTargetStats`.
-/// 37 (coordinator leases) appends RenewCoordinatorLease (request 31) and its
-/// granted-duration reply (response 29).
-/// 38 (committed-prefix witness) adds the optional `witness` of AdoptLiveExtent
-/// and the optional `through` replay cut of ReplayLiveWal (payloads change in
-/// place; tags are unchanged).
-/// 39 (stall diagnostics) appends SessionProbe (request tag 32) after
-/// RenewCoordinatorLease and adds the `control` counters of the
-/// `PartitionStats` reply (response tag 12; payload change in place). The
-/// version is bumped with the payload change, as 29 shipped the transport
-/// field, so a mixed fleet refuses at the preface instead of decoding a reply
-/// with one extra field.
-/// 42 (owner parity) retires CheckpointPosition: request tag 9 and response
-/// tag 0 stay reserved and are never reused. The protocol step has no live
-/// caller after the hybrid index; a peer that sends the retired tag gets an
-/// error and a new request kind never takes its place.
-/// 43 exports the owner's `deferred_retirements` in the `PartitionStats`
-/// partition payload (response tag 12; payload change in place).
-/// 44 removes the `witness` field of AdoptLiveExtent (payload change in
-/// place; tag unchanged). This is the committed-witness removal.
-/// 45 removes `durability_tier` from status, provision, ack and lease
-/// payloads and removes the ReplayLiveWal `through` cut; it adds no fields.
-/// 46 lets a write go to a second owner: an owner accepts any batch of its
-/// database and epoch. An older owner would refuse such a batch at adoption
-/// and drop it and every later frame at its restart, so the pair must not
-/// connect.
-/// 47 makes the live adoption proof a running CRC-32 (`u32`, was a 32 byte
-/// BLAKE2b digest) over each batch's version, address and member-frame CRC
-/// (payload change in place).
-/// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
-/// its reply (payloads change in place).
-/// 49 removes the old attached controllers from the Fence report and the
-/// read-only commissioning counter from the live target statistics (payloads
-/// change in place). An owner no longer write-protects its archive exports,
-/// which an older coordinator refuses.
-/// 50 adds to Fence the scan start of each retained generation and removes the
-/// live-frontier counters of the statistics replies (payloads change in place).
-/// 51 replaces persistence groups with log frames: batch bytes, receipts and
-/// the adoption proof, a running CRC-32 over frame CRCs (payloads change in
-/// place).
-/// 52 removes `payload_crc` from `OwnerPosition` in the relocation scan reply
-/// (payloads change in place).
-/// 53 removes the inventory witness counters of the statistics replies, the
-/// lease namespace sync time and the preparation and lease sync owner events
-/// (payloads change in place).
-/// 54 sends each replayed batch without its values, and no export grant or
-/// pin with the page.
-/// 55 adds the optional scan cut of RelocationPage (payload change in place).
-/// 56 adds the unsynced WAL bytes to the status and to Fence, whose deadline
-/// grows with them (payloads change in place).
-/// 57 makes the RelocationPage cursor name a batch and put inside a group
-/// frame, so a page splits over replies (payload change in place).
-/// 58 removes the fields of the removed append path from the write profile and
-/// the owner timeline records (payloads change in place).
-/// 59 removes the OFI transport: its mode ids, its counters in the statistics
-/// and profile replies and the owner transport counters of PartitionStats.
-/// 60 adds the request identity to LeaseLiveExtent, so a repeat of a plain
-/// lease whose reply was lost grants nothing (payload change in place).
-/// 61 removes the poll queue count from the live queue geometry (payloads
-/// change in place).
-/// 62 removes the benchmark requests ReadEvidence, ProcessResources, Stats and
-/// StatsDetailed and the retired CheckpointPosition tags; later tags shift.
-/// 63 removes OwnerTimelineArm and OwnerTimelineFetch; later tags shift.
-/// 64 removes ConnectionProfile; later tags shift.
+/// Version of the wire protocol, sent in the connection preface. Both sides of
+/// a connection must have the same version, so every change of a request, of a
+/// reply or of their meaning raises it.
 pub(super) const PROTOCOL: u32 = 64;
 
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
@@ -107,9 +16,9 @@ pub(in crate::distributed) const APPEND_SESSION_BYTES: usize = reactor::SESSION_
 
 pub(super) const MODE_MAGIC: [u8; 4] = *b"THDP";
 
-/// Mode ids 2-9 were the removed OFI backends. They stay retired and are never
-/// reassigned, so a preface from a binary that still had them can never match a
-/// current mode.
+/// The id of a transport in the connection preface. An id is never reassigned,
+/// so that the preface of an older binary cannot match a current mode; 2 to 9
+/// are retired.
 pub(super) fn transport_mode_id(transport: &Transport) -> u8 {
     match transport {
         Transport::Tcp => 1,
@@ -349,7 +258,7 @@ pub(super) enum Request {
         after: Option<u64>,
         limit: u16,
     },
-    /// R1 relocation scan: metadata of the complete batches of one
+    /// Relocation scan: metadata of the complete batches of one
     /// stream in `[from, end)`, active or older sealed
     /// (`storage::RelocationPage`).
     RelocationPage {

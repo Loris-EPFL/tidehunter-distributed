@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// The immutable authenticated route of one client session, kept so the read
 /// lane can rebuild an aborted session on the same owner. It carries no pin
-/// state: the lifetime-export model removed the export pins.
+/// state.
 #[derive(Clone)]
 pub(super) struct ReconnectRoute {
     pub(super) endpoint: String,

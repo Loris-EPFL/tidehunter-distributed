@@ -1,4 +1,4 @@
-//! Owner fencing-generation ledger, inventory pages and generation trim (L1).
+//! Owner fencing-generation ledger, inventory pages and generation trim.
 //! Crash points report an error at a durable boundary; the test then reopens
 //! the owner from disk, which is exactly the durable state at that boundary
 //! because every ledger install and directory deletion syncs before it returns.

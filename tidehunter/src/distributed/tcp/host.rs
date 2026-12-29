@@ -11,7 +11,7 @@
 //! `Status { database: None }` binds the host (provision, drop, status only);
 //! `Status { database: Some(id) }` binds that database for the session's life.
 //!
-//! Concurrency (kvstore-concurrency design order):
+//! Concurrency:
 //! - Catalogue, slots and tombstones have one owner, the cold lifecycle
 //!   actor (`host/actor.rs`), reached only through its bounded queue.
 //! - The routing map is a short `RwLock` held only to copy or replace one
@@ -124,7 +124,7 @@ pub struct OwnerHostConfig {
     /// trusted (no-TLS) transports, where no client CA defines the principal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_coordinator_id: Option<[u8; 32]>,
-    /// Retained owner read policy setting; it no longer changes owner behavior.
+    /// Accepted in configuration files; the owner does not use it.
     #[serde(default = "super::default_async_read_policy")]
     pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,
     #[serde(default = "super::default_wal_prewrite")]

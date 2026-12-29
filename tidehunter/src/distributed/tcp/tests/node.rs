@@ -42,7 +42,7 @@ impl StorageNode {
         Ok(self.inventory.lock().highest_fenced_generation())
     }
 
-    /// Owner-process R1 seal/retirement counters and the grant-path gate
+    /// Owner-process seal and retirement counters and the grant-path gate
     /// waits they must not cause. Not part of the wire protocol.
     pub(crate) fn file_maintenance_stats(&self) -> FileMaintenanceStats {
         self.inventory.lock().file_maintenance

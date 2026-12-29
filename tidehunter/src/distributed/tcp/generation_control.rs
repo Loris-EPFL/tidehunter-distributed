@@ -1,4 +1,4 @@
-//! Fencing-generation inventory pages and generation trim (roadmap Phase 5 L1).
+//! Fencing-generation inventory pages and generation trim.
 //!
 //! `NodeStatus` carries only the owner high-water and an incarnation-local
 //! inventory revision. The complete retained ledger is read in bounded pages

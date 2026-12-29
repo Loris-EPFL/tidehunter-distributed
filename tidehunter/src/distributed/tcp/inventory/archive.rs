@@ -451,7 +451,7 @@ impl NodeInventory {
     }
 
     /// Bounded page of the immutable archive snapshot. Tombstones are applied
-    /// by later retirement status overlays; this PR2 page is the open snapshot.
+    /// by later retirement status overlays; this page is the open snapshot.
     pub(in crate::distributed::tcp) fn live_archive_page(
         &self,
         epoch: u64,

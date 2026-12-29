@@ -11,7 +11,7 @@ pub struct NodeConfig {
     /// not by a configured count.
     pub partition: PartitionConfig,
     pub shape_yaml: String,
-    /// Retained owner read policy setting; it no longer changes owner behavior.
+    /// Accepted in configuration files; the owner does not use it.
     /// Live record resolution uses the negotiated `TcpLimits::max_reads`.
     #[serde(default = "default_async_read_policy")]
     pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,

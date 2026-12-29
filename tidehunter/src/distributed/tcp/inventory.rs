@@ -228,7 +228,7 @@ pub struct NodeInventory {
     unrecovered_unsynced_bytes: u64,
     pub(super) hooks: hooks::Hooks,
     /// Value WAL files passed to a successful retirement unlink step by this
-    /// process. Read by the R0 inventory page; R0 asserts it does not move.
+    /// process. The file inventory page reports it.
     value_wal_unlinks: u64,
     /// Changed only under this mutex; see `FileMaintenanceStats`.
     pub(super) file_maintenance: FileMaintenanceStats,
