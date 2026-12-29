@@ -45,12 +45,46 @@ pub struct LiveNamespace {
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn attribute(path: &Path) -> io::Result<String> {
+/// A sysfs attribute without its trailing newline.
+pub(super) fn attr(path: &Path) -> io::Result<String> {
     Ok(std::fs::read_to_string(path)?.trim().to_owned())
 }
-fn controller_name(name: &str) -> bool {
+
+/// Whether `name` is a controller: `nvme<instance>`.
+pub(super) fn controller_name(name: &str) -> bool {
     name.strip_prefix("nvme")
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The canonical text of a namespace UUID or host id, as sysfs prints it.
+pub(super) fn uuid_string(u: [u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0],
+        u[1],
+        u[2],
+        u[3],
+        u[4],
+        u[5],
+        u[6],
+        u[7],
+        u[8],
+        u[9],
+        u[10],
+        u[11],
+        u[12],
+        u[13],
+        u[14],
+        u[15]
+    )
+}
+
+/// The transport as the kernel names it.
+pub(super) fn transport_name(transport: NvmeofTransport) -> &'static str {
+    match transport {
+        NvmeofTransport::Tcp => "tcp",
+        NvmeofTransport::Rdma => "rdma",
+    }
 }
 
 /// Why a pinned namespace failed verification.
@@ -87,7 +121,10 @@ pub(crate) fn controller_lost_error() -> io::Error {
 pub(crate) fn identity_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, VerifyError::Identity(message))
 }
-fn vanished(error: &io::Error) -> bool {
+/// A sysfs attribute read during controller teardown can return ENODEV, which
+/// Rust does not map to NotFound. ENODEV proves no more absence than NotFound
+/// does, so callers treat both the same.
+pub(super) fn vanished(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV)
 }
 /// A sysfs read that failed because the entry vanished means the controller is
@@ -100,7 +137,7 @@ pub(crate) fn lost_if_vanished(error: io::Error) -> io::Error {
     }
 }
 fn read_attribute(path: &Path) -> io::Result<String> {
-    attribute(path).map_err(lost_if_vanished)
+    attr(path).map_err(lost_if_vanished)
 }
 
 /// Whether `error` reports a controller the write or read path may reconnect.
@@ -168,10 +205,7 @@ fn verify_transport_at(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| identity_error("invalid namespace parent"))?;
-    let expected = match transport {
-        NvmeofTransport::Tcp => "tcp",
-        NvmeofTransport::Rdma => "rdma",
-    };
+    let expected = transport_name(transport);
     let verify = |p: &Path| -> io::Result<()> {
         if read_attribute(&p.join("subsysnqn"))? != nqn
             || read_attribute(&p.join("transport"))? != expected
@@ -294,26 +328,7 @@ impl LiveNamespace {
             "/sys/dev/block/{}",
             sys::device_number(meta.rdev())
         ));
-        let u = binding.uuid;
-        let uuid = format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            u[0],
-            u[1],
-            u[2],
-            u[3],
-            u[4],
-            u[5],
-            u[6],
-            u[7],
-            u[8],
-            u[9],
-            u[10],
-            u[11],
-            u[12],
-            u[13],
-            u[14],
-            u[15]
-        );
+        let uuid = uuid_string(binding.uuid);
         if read_attribute(&sysfs.join("wwid"))? != format!("uuid.{uuid}")
             || read_attribute(&sysfs.join("uuid"))? != uuid
             || read_attribute(&sysfs.join("nsid"))? != binding.nsid.to_string()

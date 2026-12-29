@@ -295,10 +295,7 @@ impl LiveConnectionRegistry {
             let controller = controller?;
             let name = controller.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !name
-                .strip_prefix("nvme")
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            {
+            if !controller_name(name) {
                 continue;
             }
             let path = controller.path();

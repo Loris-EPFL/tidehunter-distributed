@@ -80,13 +80,6 @@ impl NamespaceRescan {
     }
 }
 
-/// A sysfs attribute read during controller teardown can return ENODEV, which
-/// Rust does not map to NotFound. Keep each call site's existing NotFound
-/// semantics for both errors; ENODEV proves no more absence than NotFound does.
-pub(super) fn vanished(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV)
-}
-
 /// Verifies the queue geometry and returns the observed `(queue_count, sqsize)`.
 /// The queue count is the one asked for; with a `floor` below it, any count
 /// from the floor up to it.
@@ -250,10 +243,6 @@ pub(super) fn retire_controller_with_before_delete(
     wait_for_original_removal(controller_path, identity.device, identity.inode, deadline)?;
     *state = DeletionState::Gone;
     Ok(())
-}
-
-pub(super) fn attr(p: &Path) -> io::Result<String> {
-    Ok(std::fs::read_to_string(p)?.trim().to_owned())
 }
 
 // Sysfs entries can disappear during enumeration. Permission and I/O errors

@@ -10,7 +10,7 @@ pub(super) fn connect_options(
     format!(
         "nqn={},transport={},traddr={},trsvcid={},hostnqn={},hostid={},ctrl_loss_tmo=0,keep_alive_tmo={},nr_io_queues={},queue_size={}",
         target.nqn,
-        transport(target.transport),
+        transport_name(target.transport),
         target.address,
         target.service,
         host_nqn,

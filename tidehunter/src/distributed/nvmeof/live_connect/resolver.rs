@@ -66,7 +66,7 @@ impl LiveNamespaceResolver {
             return Err(controller_lost_error());
         }
         if read(&p.join("subsysnqn"))? != self.target.nqn
-            || read(&p.join("transport"))? != transport(self.target.transport)
+            || read(&p.join("transport"))? != transport_name(self.target.transport)
         {
             return Err(identity_error("controller identity changed"));
         }
