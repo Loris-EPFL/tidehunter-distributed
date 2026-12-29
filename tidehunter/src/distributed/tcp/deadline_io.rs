@@ -8,8 +8,6 @@
 //! `io::ErrorKind::TimedOut`. No step can renew the budget, and the phase
 //! cannot outlive the deadline by more than one socket tick.
 
-use super::SocketProfile;
-use super::elapsed_ns;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -22,7 +20,6 @@ pub(super) struct DeadlineIo {
     pub(super) deadline: Instant,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
-    pub(super) profile: Option<SocketProfile>,
 }
 
 impl DeadlineIo {
@@ -39,7 +36,6 @@ impl DeadlineIo {
             deadline,
             read_timeout: None,
             write_timeout: None,
-            profile: None,
         })
     }
 
@@ -55,7 +51,6 @@ impl DeadlineIo {
     }
 
     fn prepare(&mut self, read: bool) -> io::Result<()> {
-        let began = self.profile.map(|_| Instant::now());
         let remaining = self.remaining()?;
         // A sub-microsecond timeout serializes as a zero `timeval`, which a
         // socket treats as no timeout at all. The deadline is spent for this
@@ -76,18 +71,13 @@ impl DeadlineIo {
         } else {
             &mut self.write_timeout
         };
-        let changed = *cached != Some(timeout);
-        if changed {
+        if *cached != Some(timeout) {
             if read {
                 self.socket.set_read_timeout(Some(timeout))?;
             } else {
                 self.socket.set_write_timeout(Some(timeout))?;
             }
             *cached = Some(timeout);
-        }
-        if let Some(p) = self.profile.as_mut() {
-            p.timeout_setup_ns += began.map_or(0, elapsed_ns);
-            p.timeout_sets += u64::from(changed);
         }
         Ok(())
     }
@@ -115,26 +105,12 @@ impl DeadlineIo {
 }
 impl Read for DeadlineIo {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let began = self.profile.map(|_| Instant::now());
-        let result = self.blocking(true, |socket| socket.read(&mut bytes[..]));
-        if let Some(p) = self.profile.as_mut() {
-            p.read_ns += began.map_or(0, elapsed_ns);
-            p.read_calls += 1;
-            p.read_bytes += result.as_ref().copied().unwrap_or(0) as u64;
-        }
-        result
+        self.blocking(true, |socket| socket.read(&mut bytes[..]))
     }
 }
 impl Write for DeadlineIo {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let began = self.profile.map(|_| Instant::now());
-        let result = self.blocking(false, |socket| socket.write(bytes));
-        if let Some(p) = self.profile.as_mut() {
-            p.write_ns += began.map_or(0, elapsed_ns);
-            p.write_calls += 1;
-            p.write_bytes += result.as_ref().copied().unwrap_or(0) as u64;
-        }
-        result
+        self.blocking(false, |socket| socket.write(bytes))
     }
     fn flush(&mut self) -> io::Result<()> {
         self.socket.flush()
@@ -142,14 +118,7 @@ impl Write for DeadlineIo {
     fn write_vectored(&mut self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
         // rustls offers multiple encrypted records together. The default Write
         // implementation only uses the first slice and defeats that batching.
-        let began = self.profile.map(|_| Instant::now());
-        let result = self.blocking(false, |socket| socket.write_vectored(buffers));
-        if let Some(p) = self.profile.as_mut() {
-            p.write_ns += began.map_or(0, elapsed_ns);
-            p.write_calls += 1;
-            p.write_bytes += result.as_ref().copied().unwrap_or(0) as u64;
-        }
-        result
+        self.blocking(false, |socket| socket.write_vectored(buffers))
     }
 }
 

@@ -353,56 +353,49 @@ impl ClientWorker {
                                 // is the window that re-drain exists for.
                                 action();
                             }
-                            if policy.leased_submit_redrain
-                                && !crate::distributed::storage::baseline_write_path()
-                            {
-                                // Last-moment merge: take groups that became READY
-                                // after this turn's drain. Re-poll first, as at the
-                                // top of the turn: the fresh allocation snapshot and
-                                // every control sent before it are captured
-                                // together, so a newer entry can never pass a
-                                // control. An empty or ALLOCATED head ends it at
-                                // once; a lone batch is never held back. Disabled,
-                                // the frame carries only the top-of-turn drain.
-                                let (fresh, closed) = receiver.poll(
+                            // Last-moment merge: take groups that became READY
+                            // after this turn's drain. Re-poll first, as at the
+                            // top of the turn: the fresh allocation snapshot and
+                            // every control sent before it are captured
+                            // together, so a newer entry can never pass a
+                            // control. An empty or ALLOCATED head ends it at
+                            // once; a lone batch is never held back.
+                            let (fresh, closed) = receiver.poll(
+                                &worker_queue,
+                                queue_capacity.saturating_sub(queued.len() + controls.len()),
+                                |ordered| {
+                                    if !matches!(ordered.command, Command::QueueReady) {
+                                        controls.push_back(ordered);
+                                    }
+                                },
+                            );
+                            disconnected |= closed;
+                            let control = controls.front().map(|control| control.before_owner_seq);
+                            for _ in 0..queue_capacity {
+                                match take_ready_group(
+                                    &client,
                                     &worker_queue,
-                                    queue_capacity.saturating_sub(queued.len() + controls.len()),
-                                    |ordered| {
-                                        if !matches!(ordered.command, Command::QueueReady) {
-                                            controls.push_back(ordered);
-                                        }
-                                    },
-                                );
-                                disconnected |= closed;
-                                let control =
-                                    controls.front().map(|control| control.before_owner_seq);
-                                for _ in 0..queue_capacity {
-                                    match take_ready_group(
-                                        &client,
-                                        &worker_queue,
-                                        control.unwrap_or(fresh),
-                                        control.is_some(),
-                                        &policy,
-                                        &worker_accounting,
-                                        &completion,
-                                    ) {
-                                        Ok(GroupDrain::Ready(group)) => {
-                                            queued.push_back(group);
-                                        }
-                                        Ok(GroupDrain::Empty | GroupDrain::CreditBlocked) => break,
-                                        Err(error) => {
-                                            record_first_failure(
-                                                &first_failure,
-                                                Some(partition),
-                                                None,
-                                                "owner_queue",
-                                                &error,
-                                            );
-                                            failure
-                                                .store(true, std::sync::atomic::Ordering::Release);
-                                            completion.failed(partition, &[], error);
-                                            break 'worker;
-                                        }
+                                    control.unwrap_or(fresh),
+                                    control.is_some(),
+                                    &policy,
+                                    &worker_accounting,
+                                    &completion,
+                                ) {
+                                    Ok(GroupDrain::Ready(group)) => {
+                                        queued.push_back(group);
+                                    }
+                                    Ok(GroupDrain::Empty | GroupDrain::CreditBlocked) => break,
+                                    Err(error) => {
+                                        record_first_failure(
+                                            &first_failure,
+                                            Some(partition),
+                                            None,
+                                            "owner_queue",
+                                            &error,
+                                        );
+                                        failure.store(true, std::sync::atomic::Ordering::Release);
+                                        completion.failed(partition, &[], error);
+                                        break 'worker;
                                     }
                                 }
                             }

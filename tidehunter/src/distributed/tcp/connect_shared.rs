@@ -144,7 +144,6 @@ fn connect_session(
         frame_limit: HARD_FRAME_LIMIT,
         max_reads: 256,
         page_limit: 1024,
-        diagnostics: None,
         reactor: reactor::ClientState::default(),
         connected_status: None,
         connect_profile: ClientConnectProfile {

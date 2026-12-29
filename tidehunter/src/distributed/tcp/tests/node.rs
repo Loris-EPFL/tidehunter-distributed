@@ -338,6 +338,6 @@ impl StorageNode {
         request: Request,
         limits: TcpLimits,
     ) -> Result<Response, TcpError> {
-        self.control_context.handle_profiled(request, limits)
+        self.control_context.handle(request, limits)
     }
 }

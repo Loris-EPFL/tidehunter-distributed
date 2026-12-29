@@ -90,9 +90,10 @@ pub(crate) use leased_member::RecordReadPlan;
 #[cfg(test)]
 pub(crate) use leased_member::member_address_of_reference;
 use lifecycle::Lifecycle;
-mod write_profile;
-pub use write_profile::{PersistenceCapture, StorageWriteProfile};
-use write_profile::{WriteStage, WriteTiming, duration_ns};
+
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    duration.as_nanos().min(u128::from(u64::MAX)) as u64
+}
 
 /// Full static inventory for one database epoch, copied durably to every node.
 /// The caller must hold the unique database authority; this is not a consensus
@@ -2796,7 +2797,7 @@ impl PartitionLog {
                     .store(true, Ordering::Release);
                 Self::run_live_pause(hook);
             }
-            self.persist_scope(None)
+            self.persist_scope()
         });
         if result.is_ok()
             && let Some(epoch) = barrier_epoch
@@ -2812,8 +2813,8 @@ impl PartitionLog {
     }
 
     /// Make everything appended when the barrier captures the frontier durable.
-    fn persist_scope(&self, profile: Option<&mut StorageWriteProfile>) -> Result<(), StorageError> {
-        let result = self.persist_scope_inner(profile);
+    fn persist_scope(&self) -> Result<(), StorageError> {
+        let result = self.persist_scope_inner();
         if let Err(error) = &result
             && matches!(error, StorageError::Unknown(_) | StorageError::Poisoned)
         {
@@ -2822,43 +2823,21 @@ impl PartitionLog {
         result
     }
 
-    fn persist_scope_inner(
-        &self,
-        profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<(), StorageError> {
-        let mut timing = WriteTiming::new(profile);
-        timing.record(|profile| profile.persistence_capture = None);
-
-        timing.stage(Some(WriteStage::StateLock));
-        let state = self.state.lock();
-        timing.stage(Some(WriteStage::Validation));
-        let pending = pending_appended(&state)?;
-        drop(state);
-        if pending.is_none() {
-            timing.record(|profile| {
-                profile.persist_noops = profile.persist_noops.saturating_add(1);
-            });
-            timing.success();
+    fn persist_scope_inner(&self) -> Result<(), StorageError> {
+        if pending_appended(&self.state.lock())?.is_none() {
             return Ok(());
         }
 
-        timing.stage(Some(WriteStage::SerializationLock));
         let _persistence = self.persistence.lock();
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::AppendedPersistenceLocked);
-        timing.stage(Some(WriteStage::StateLock));
         let (start, end, namespace_synced_file, captured, wal_root) = {
             #[cfg_attr(
                 not(test),
                 expect(unused_mut, reason = "only the test fault poisons here")
             )]
             let mut state = self.state.lock();
-            timing.stage(Some(WriteStage::Validation));
             if pending_appended(&state)?.is_none() {
-                timing.record(|profile| {
-                    profile.persist_noops = profile.persist_noops.saturating_add(1);
-                });
-                timing.success();
                 return Ok(());
             }
             #[cfg(test)]
@@ -2874,13 +2853,6 @@ impl PartitionLog {
                     "injected persistence failure after append",
                 ))));
             }
-            timing.record(|profile| {
-                profile.persistence_capture = Some(PersistenceCapture {
-                    durable_end: state.durable_end,
-                    captured_appended_end: state.appended_end,
-                    cumulative_appended_groups: state.stats.appended_groups,
-                });
-            });
             (
                 state.durable_end,
                 state.appended_end,
@@ -2892,7 +2864,6 @@ impl PartitionLog {
                 state.wal_root.clone(),
             )
         };
-        timing.stage(None);
         #[cfg(test)]
         if let Some(pause) = self.before_persist.take_covering(end) {
             pause.park();
@@ -2930,27 +2901,14 @@ impl PartitionLog {
                 {
                     continue;
                 }
-                timing.record(|profile| {
-                    profile.file_persist_calls = profile.file_persist_calls.saturating_add(1);
-                });
-                timing.stage(Some(WriteStage::File));
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("file_sync_before");
                 self.wal.persist_frame_file(WalPosition::new(offset, 1))?;
                 wal_file_syncs += 1;
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("file_sync_after");
-                timing.record(|profile| {
-                    profile.file_persist_successes =
-                        profile.file_persist_successes.saturating_add(1);
-                });
             }
             if namespace_sync {
-                timing.record(|profile| {
-                    profile.namespace_persist_calls =
-                        profile.namespace_persist_calls.saturating_add(1);
-                });
-                timing.stage(Some(WriteStage::Namespace));
                 #[cfg(test)]
                 if self.fail_namespace_persist.swap(false, Ordering::AcqRel) {
                     return Err(io::Error::other(
@@ -2962,17 +2920,11 @@ impl PartitionLog {
                 self.wal.persist_namespace()?;
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("namespace_sync_after");
-                timing.record(|profile| {
-                    profile.namespace_persist_successes =
-                        profile.namespace_persist_successes.saturating_add(1);
-                });
             }
             Ok(())
         })();
 
-        timing.stage(Some(WriteStage::StateLock));
         let mut state = self.state.lock();
-        timing.stage(Some(WriteStage::Publication));
         if result.is_ok() {
             state.stats.wal_file_syncs += wal_file_syncs;
         }
@@ -2994,11 +2946,6 @@ impl PartitionLog {
             state.namespace_synced_file =
                 Some(crate::wal::position::WalFileId::from_u64(last_file));
         }
-        timing.record(|profile| {
-            profile.durable_publications = profile.durable_publications.saturating_add(1);
-            profile.persist_barriers = profile.persist_barriers.saturating_add(1);
-        });
-        timing.success();
         Ok(())
     }
 
@@ -3568,7 +3515,7 @@ impl PartitionLog {
         for _ in 0..2 * (self.config().fragment_bytes / 4096 + 2) {
             self.self_adopt_live_extent()?;
             let adopted = self.state.lock().appended_end;
-            self.persist_scope(None)?;
+            self.persist_scope()?;
             // Invariant: a persist that returns Ok covers every frame that was
             // appended when it started. Persistence is monotone and covers the
             // whole appended prefix, so
@@ -3875,23 +3822,6 @@ pub(crate) fn receipt_for(
             len: pos.frame_len_u32(),
         },
     }
-}
-
-/// Test-only measurement arm: restore the pre-change write path (root on
-/// every syncer barrier, no last-moment merge) in this process.
-#[cfg(test)]
-pub(crate) static BASELINE_WRITE_PATH: AtomicBool = AtomicBool::new(false);
-
-/// True when the test-only baseline arm is selected; always false otherwise.
-#[cfg(test)]
-pub(crate) fn baseline_write_path() -> bool {
-    // Relaxed: a measurement arm selected before the fixture opens.
-    BASELINE_WRITE_PATH.load(Ordering::Relaxed)
-}
-
-#[cfg(not(test))]
-pub(crate) fn baseline_write_path() -> bool {
-    false
 }
 
 /// The end a barrier must make durable, or `None` when it already is. An

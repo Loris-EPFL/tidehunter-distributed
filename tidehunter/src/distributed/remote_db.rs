@@ -331,16 +331,6 @@ pub struct RemoteDatabaseConfig {
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
     pub owner_append_occupancy: usize,
-    /// Leased live writes only: before each frame submission, the owner
-    /// worker polls the owner queue again and merges groups that became
-    /// READY after the drain at the top of its turn. `false` keeps only that
-    /// first drain; it is an A/B measurement control, valid only with leased
-    /// live writes. Absent means `true`, so documents are unchanged.
-    #[serde(
-        default = "default_leased_submit_redrain",
-        skip_serializing_if = "is_true"
-    )]
-    pub leased_submit_redrain: bool,
     /// Adaptive leased seal policy: the owner keeps at most this many frames
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
     /// would allow. Absent means the transport flight window, the §5.5 clamp;
@@ -484,9 +474,6 @@ fn default_max_pending_read_bytes() -> usize {
     64 * 1024 * 1024
 }
 
-fn default_leased_submit_redrain() -> bool {
-    true
-}
 fn default_leased_min_batches_per_frame() -> f64 {
     LeasedSealPolicy::default().min_batches_per_frame
 }
@@ -501,9 +488,6 @@ fn default_tracker_linger_us() -> u64 {
 }
 fn is_default_tracker_linger_us(value: &u64) -> bool {
     *value == default_tracker_linger_us()
-}
-fn is_true(value: &bool) -> bool {
-    *value
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -2251,7 +2235,6 @@ impl RemoteDatabase {
                         config.partition_config(epoch, partition),
                         owner_window,
                         config.effective_owner_append_occupancy(),
-                        config.leased_submit_redrain,
                         config.leased_seal_policy(),
                         config.inbox_spin(),
                     )?,

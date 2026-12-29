@@ -20,9 +20,7 @@ fn command(
         request,
         charge,
         limits: TcpLimits::default(),
-        measured: true,
         queued: Some(Instant::now()),
-        submitted: Some(Instant::now()),
         completed: completed.clone(),
         progress: None,
     }) {
@@ -38,8 +36,6 @@ fn receive(
     // The completion follows owner control progress.
     let completion = completions.recv_timeout(PROGRESS_CAP).unwrap();
     assert_eq!(completion.id, id);
-    assert_eq!(completion.profile.control_queue_samples, 1);
-    assert_eq!(completion.profile.control_execution_samples, 1);
     completion
 }
 
@@ -107,9 +103,7 @@ fn queued_beside(request: Request, retirements: usize) -> Queue {
             session: 0,
             request,
             limits: TcpLimits::default(),
-            measured: false,
             queued: None,
-            submitted: None,
             charge: 1,
             completed,
             progress: None,
@@ -3534,7 +3528,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 63);
+    assert_eq!(PROTOCOL, 64);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
