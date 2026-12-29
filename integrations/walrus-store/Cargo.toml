@@ -1,0 +1,18 @@
+[package]
+name = "walrus-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tidehunter = { path = "../../tidehunter", features = ["experimental-distributed"] }
+serde_json = { version = "1.0.140", optional = true }
+
+[features]
+# `testing::LocalCluster` and the ordinary-file fixture: tests only.
+test-utils = ["tidehunter/test-utils", "dep:serde_json"]
+
+[dev-dependencies]
+serde_json = "1.0.140"
+tempdir = "0.3.7"
+tidehunter = { path = "../../tidehunter", features = ["experimental-distributed", "test-utils"] }
