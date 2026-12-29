@@ -1,9 +1,7 @@
 //! Cut-front, latch and allocation-watermark contract.
 
 use super::allocation::UNSET_OFFSET;
-use super::cut::{
-    AppliedFront, CutCell, CutLatches, PublishedFront, ValueBytes, compose_last_processed,
-};
+use super::cut::{CutCell, CutLatches, ValueBytes, compose_last_processed};
 use super::{AllocationView, CutFront, CutSources, allocation_capacity, next_stored_target};
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::types::BatchVersion;
@@ -19,7 +17,7 @@ fn v(epoch: u64, sequence: u64) -> BatchVersion {
 
 #[test]
 fn frontier_is_the_minimum_of_applied_and_latch() {
-    let applied = AppliedFront::new(v(2, 3));
+    let applied = CutFront::new(v(2, 3));
     let latches = CutLatches::new();
 
     assert_eq!(
@@ -104,8 +102,8 @@ fn cut_fronts_advance_monotonically_and_across_epochs() {
     assert!(front.advance(v(2, 0)), "a later epoch is always later");
     assert_eq!(front.get(), v(2, 0));
 
-    let published = PublishedFront::new(v(1, 2));
-    assert!(!published.advance(v(1, 1)));
+    let started = CutFront::new(v(1, 2));
+    assert!(!started.advance(v(1, 1)));
     // The latch mirror's non-monotone store.
     let mirror = CutCell::new(v(1, 2));
     mirror.store(v(1, 1));

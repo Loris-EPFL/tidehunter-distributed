@@ -120,42 +120,22 @@ impl CutCell {
     }
 }
 
-macro_rules! cut_front {
-    ($(#[$meta:meta])* $name:ident) => {
-        $(#[$meta])*
-        #[derive(Debug)]
-        pub(crate) struct $name(CutCell);
+/// A monotone cut, such as the `DropCells` floor.
+#[derive(Debug)]
+pub(crate) struct CutFront(CutCell);
 
-        impl $name {
-            pub(crate) const fn new(initial: BatchVersion) -> Self {
-                Self(CutCell::new(initial))
-            }
+impl CutFront {
+    pub(crate) const fn new(initial: BatchVersion) -> Self {
+        Self(CutCell::new(initial))
+    }
 
-            pub(crate) fn get(&self) -> BatchVersion {
-                self.0.get()
-            }
+    pub(crate) fn get(&self) -> BatchVersion {
+        self.0.get()
+    }
 
-            pub(crate) fn advance(&self, cut: BatchVersion) -> bool {
-                self.0.advance(cut)
-            }
-        }
-    };
-}
-
-cut_front! {
-    /// A monotone cut, such as the `DropCells` floor.
-    CutFront
-}
-
-cut_front! {
-    /// Contiguous index-applied cut: every published batch below it is fully
-    /// inserted into `LargeTable`; gaps from discarded groups are skipped.
-    AppliedFront
-}
-
-cut_front! {
-    /// Publication watermark: every batch below it is visible.
-    PublishedFront
+    pub(crate) fn advance(&self, cut: BatchVersion) -> bool {
+        self.0.advance(cut)
+    }
 }
 
 /// Held checkpoint cuts.
@@ -305,8 +285,11 @@ impl ValueBytes {
 /// the flusher and the snapshot pass.
 #[derive(Clone, Debug)]
 pub(crate) struct CutSources {
-    applied: Arc<AppliedFront>,
-    published: Arc<PublishedFront>,
+    /// Contiguous index-applied cut: every published batch below it is fully
+    /// inserted into `LargeTable`; gaps from discarded groups are skipped.
+    applied: Arc<CutFront>,
+    /// Publication watermark: every batch below it is visible.
+    published: Arc<CutFront>,
     latches: Arc<CutLatches>,
     bytes: Arc<ValueBytes>,
     epoch: u64,
@@ -319,8 +302,8 @@ impl CutSources {
         debug_assert!(epoch != 0, "epoch 0 is the reserved NONE cut");
         let start = BatchVersion { epoch, sequence: 0 };
         Self {
-            applied: Arc::new(AppliedFront::new(start)),
-            published: Arc::new(PublishedFront::new(start)),
+            applied: Arc::new(CutFront::new(start)),
+            published: Arc::new(CutFront::new(start)),
             latches: CutLatches::new(),
             bytes: Arc::new(ValueBytes::new(0)),
             epoch,
