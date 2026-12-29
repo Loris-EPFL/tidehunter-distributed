@@ -599,7 +599,6 @@ fn concurrent_prelease_sessions_share_one_reservation() {
             LiveGrant::Lease {
                 request: rand::random(),
             },
-            inventory::InlineExport::Lease,
         )
         .expect("the open extent is granted");
     let log = node.inventory.lock().active(1).expect("the active log");
@@ -608,22 +607,13 @@ fn concurrent_prelease_sessions_share_one_reservation() {
     let (first_reply, second_reply) = std::thread::scope(|scope| {
         let context = &node.control_context;
         let token = first.extent.token;
-        let worker = scope.spawn(move || {
-            context.lease_live_published(
-                1,
-                LiveGrant::Prelease { after: token },
-                inventory::InlineExport::Prelease,
-            )
-        });
+        let worker =
+            scope.spawn(move || context.lease_live_published(1, LiveGrant::Prelease { after: token }));
         entered
             .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease waits in the cold persistence path");
         let second = context
-            .lease_live_published(
-                1,
-                LiveGrant::Prelease { after: token },
-                inventory::InlineExport::Prelease,
-            )
+            .lease_live_published(1, LiveGrant::Prelease { after: token })
             .expect("the concurrent prelease answers the existing reservation");
         resume.send(()).expect("release the first prelease");
         let first_reply = worker

@@ -30,7 +30,7 @@ pub(crate) mod tombstone;
 mod tests;
 pub use catalog::{DatabaseLiveTarget, DatabaseProvisionSpec, LiveTargetPool};
 
-use super::{LiveInlineExportStats, NodeConfig, StorageNode, TcpError, TcpLimits, TlsFiles};
+use super::{NodeConfig, StorageNode, TcpError, TcpLimits, TlsFiles};
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -464,30 +464,6 @@ impl OwnerHost {
             Some(error) => Err(error),
             None => Ok(finished),
         }
-    }
-
-    /// Preparation totals summed over routed databases.
-    pub fn wal_prewrite_stats(&self) -> (u64, u64, u64) {
-        self.core
-            .routes
-            .read()
-            .values()
-            .map(|node| node.wal_prewrite_stats())
-            .fold((0, 0, 0), |sum, next| {
-                (sum.0 + next.0, sum.1 + next.1, sum.2 + next.2)
-            })
-    }
-
-    /// Inline live export counts summed over routed databases.
-    pub fn live_inline_export_stats(&self) -> LiveInlineExportStats {
-        let mut total = LiveInlineExportStats::default();
-        for node in self.core.routes.read().values() {
-            let next = node.live_inline_export_stats();
-            total.lease += next.lease;
-            total.prelease += next.prelease;
-            total.resolve += next.resolve;
-        }
-        total
     }
 }
 

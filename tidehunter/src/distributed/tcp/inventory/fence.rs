@@ -170,16 +170,6 @@ impl NodeInventory {
                             "old live stream still has outstanding handles; reopen required",
                         ));
                     }
-                    let preparation = previous.live_file_preparation_stats();
-                    inventory.retired_prewrite_bytes = inventory
-                        .retired_prewrite_bytes
-                        .saturating_add(preparation.live_file_prewrite_bytes);
-                    inventory.retired_prewrite_ns = inventory
-                        .retired_prewrite_ns
-                        .saturating_add(preparation.live_file_prewrite_ns);
-                    inventory.retired_prewrite_files = inventory
-                        .retired_prewrite_files
-                        .saturating_add(preparation.live_file_prewrite_files);
                 }
                 let start = starts
                     .iter()

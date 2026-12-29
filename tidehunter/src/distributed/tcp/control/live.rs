@@ -93,13 +93,10 @@ impl ControlContext {
             error => TcpError::component(error),
         }
     }
-    /// `kind` names the request (lease, prelease or rollover) that counts an
-    /// export created inline here.
     pub(in crate::distributed::tcp) fn lease_live_published(
         &self,
         epoch: u64,
         grant: LiveGrant,
-        kind: super::inventory::InlineExport,
     ) -> Result<LiveLeased, TcpError> {
         let mut timing = LeaseTiming::start();
         let log = self.active_log(epoch)?;
@@ -182,16 +179,12 @@ impl ControlContext {
             let target = lifecycle
                 .as_mut()
                 .ok_or_else(|| TcpError::new("live target not configured"))?;
-            let (binding, created) = NodeInventory::publish_permanent_segment(
+            let (binding, _) = NodeInventory::publish_permanent_segment(
                 &mut inventory,
                 target,
                 &extent.segment,
                 false,
             )?;
-            if created {
-                // Background preparation had not published this file yet.
-                inventory.record_inline_export(kind);
-            }
             Ok(binding)
         })();
         timing.published();
@@ -221,18 +214,10 @@ impl ControlContext {
         }
         match request {
             Request::LeaseLiveExtent { epoch, request } => self
-                .lease_live_published(
-                    epoch,
-                    LiveGrant::Lease { request },
-                    super::inventory::InlineExport::Lease,
-                )
+                .lease_live_published(epoch, LiveGrant::Lease { request })
                 .map(Response::LiveLeased),
             Request::PreleaseLiveExtent { epoch, after } => self
-                .lease_live_published(
-                    epoch,
-                    LiveGrant::Prelease { after },
-                    super::inventory::InlineExport::Prelease,
-                )
+                .lease_live_published(epoch, LiveGrant::Prelease { after })
                 .map(Response::LiveLeased),
             Request::AdoptLiveExtent {
                 epoch,

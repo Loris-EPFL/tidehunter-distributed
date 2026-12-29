@@ -84,7 +84,6 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// commissioning connection) is a lifecycle operation, so every request that
 /// may create one inline also uses it: a group reservation, a lease, live
 /// record resolution, prelease, and an adoption that leases the next extent.
-/// `StorageNode::live_inline_export_stats` counts how often each one did.
 /// Other data requests do not use it.
 ///
 /// A fence also drains the namespaces still in use of the epoch it seals,

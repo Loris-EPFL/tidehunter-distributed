@@ -71,14 +71,6 @@ pub(super) enum OpenMode {
     /// A Ready host entry requires the surviving ledger and target identity.
     Ready,
 }
-/// The owner request that created a live export inline, while its caller
-/// waited; selects the `LiveInlineExportStats` field it counts in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum InlineExport {
-    Lease,
-    Prelease,
-    Resolve,
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum EpochState {
     Preparing,
@@ -238,13 +230,6 @@ pub struct NodeInventory {
     /// take it before the inventory (see `LifecycleGate`).
     pub(super) lifecycle: LifecycleGate,
     live_shutdown: bool,
-    // Keep preparation costs when fencing replaces an active log with recovery.
-    retired_prewrite_bytes: u64,
-    retired_prewrite_ns: u64,
-    retired_prewrite_files: u64,
-    // Changed only under this inventory's lock, when an export's binding is
-    // installed.
-    pub(super) inline_exports: LiveInlineExportStats,
     pub(super) live_bindings: BTreeMap<(u64, u64), LiveBinding>,
     live_archive: Option<archive::LiveArchiveState>,
     /// The archive files the fence of an epoch listed for its report, until

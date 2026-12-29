@@ -6,7 +6,6 @@
 //! fixture: this is not evidence of kernel namespace I/O drain.
 use super::super::*;
 use super::live_fencing::{extent_exchange, open_live, shutdown, wait_prepared};
-use crate::distributed::tcp::inventory::InlineExport;
 use std::os::unix::fs::FileExt;
 
 /// Close `extent` empty: a skip marker at its start, then a closing adoption.
@@ -62,7 +61,6 @@ fn prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate() {
                     LiveGrant::Prelease {
                         after: first.extent.token,
                     },
-                    InlineExport::Prelease,
                 )
                 .unwrap();
             assert_eq!(second.extent.segment.file_index, 0);
@@ -75,7 +73,6 @@ fn prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate() {
                     LiveGrant::Lease {
                         request: rand::random(),
                     },
-                    InlineExport::Lease,
                 )
                 .unwrap();
             let _ = done.send(third.extent.segment.file_index);

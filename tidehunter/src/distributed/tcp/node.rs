@@ -140,19 +140,6 @@ impl StorageNode {
         self.control_context.closed.load(Ordering::Acquire)
     }
 
-    /// Owner-process preparation totals (bytes, nanoseconds, completed files),
-    /// including streams replaced by fencing. Not part of the wire protocol.
-    pub fn wal_prewrite_stats(&self) -> (u64, u64, u64) {
-        self.inventory.lock().wal_prewrite_stats()
-    }
-
-    /// Owner-process count of live exports that a request created inline, by
-    /// request kind, including epochs replaced by fencing. Not part of the
-    /// wire protocol.
-    pub fn live_inline_export_stats(&self) -> LiveInlineExportStats {
-        self.inventory.lock().inline_exports
-    }
-
     /// Release every live read pin the control session `session` owned. A
     /// session that ended can no longer send `ReleaseLiveEpochPin`, so its pins
     /// must not defer a retirement forever. Called when the session loop exits

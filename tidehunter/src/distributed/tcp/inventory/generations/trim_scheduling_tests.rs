@@ -299,7 +299,6 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
 #[test]
 fn grant_completes_between_two_file_steps_of_an_online_trim() {
     use crate::distributed::tcp::control::LiveGrant;
-    use crate::distributed::tcp::inventory::InlineExport;
     use crate::distributed::test_bounds::PROGRESS_CAP;
 
     let temporary = tempdir::TempDir::new("owner-online-trim-interleave").unwrap();
@@ -357,7 +356,6 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
                 LiveGrant::Lease {
                     request: rand::random(),
                 },
-                InlineExport::Lease,
             );
             let _ = done.send(leased.is_ok());
         })

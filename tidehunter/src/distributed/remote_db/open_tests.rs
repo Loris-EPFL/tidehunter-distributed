@@ -457,19 +457,15 @@ fn open_names_every_owner_that_could_not_write_protect() {
     fixture.open().shutdown().expect("reopen after the restart");
 }
 
-/// Per owner: the namespaces its permanent exports exposed, then the inline
-/// exports it created while a resolve request waited.
-fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64)> {
+/// Per owner: the namespaces its permanent exports exposed.
+fn owner_exports(fixture: &Fixture) -> Vec<u64> {
     fixture
         .nodes
         .iter()
         .map(|node| {
-            let exposed = node
-                .with_live_target(|target| target.stats())
+            node.with_live_target(|target| target.stats())
                 .expect("target statistics")
-                .namespaces_exposed;
-            let inline = node.live_inline_export_stats();
-            (exposed, inline.resolve)
+                .namespaces_exposed
         })
         .collect()
 }
@@ -496,7 +492,7 @@ fn clean_restart(fixture: Fixture, label: &str) {
 
     let sealed = owner_exports(&fixture);
     assert!(
-        sealed.iter().any(|(exposed, _)| *exposed > 0),
+        sealed.iter().any(|&exposed| exposed > 0),
         "{label}: the write path exposed permanent exports: {sealed:?}"
     );
 
@@ -553,13 +549,12 @@ fn clean_restart(fixture: Fixture, label: &str) {
     // read-only into the staged archive shard at seal time, so they are
     // counted in `before`; the reopen adds only the first current file. No
     // resolve or replay request created an export.
-    for (index, ((after, (before, _)), node)) in reopened
+    for (index, ((&exposed, before), node)) in reopened
         .iter()
         .zip(sealed.iter())
         .zip(&fixture.nodes)
         .enumerate()
     {
-        let (exposed, resolve) = *after;
         let bindings = node.live_binding_snapshot_for_test();
         let archived = bindings
             .iter()
@@ -582,7 +577,6 @@ fn clean_restart(fixture: Fixture, label: &str) {
             before + 1,
             "{label}: the reopen fence exported only owner {index}'s first file; the {archived} read-only archive namespace(s) were staged at seal time and already counted in before: {reopened:?} from {sealed:?}"
         );
-        assert_eq!(resolve, 0, "{label}: {reopened:?}");
     }
 
     for key in 0..KEYS {
