@@ -8,7 +8,6 @@ use super::{HeldWrite, LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_
 use crate::distributed::sys::poll_reported_readable;
 use crate::distributed::tcp::{Client, LeasedSubmit};
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::os::fd::IntoRawFd;
 use std::time::{Duration, Instant};
 
@@ -124,7 +123,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
     submit_until_ring_ready(&mut client, &fixture, 0);
     let mut released = Vec::new();
     client
-        .progress_leased_flights(&mut released, None)
+        .progress_leased_flights(&mut released)
         .expect("the posted completion is delivered");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     released.clear();
@@ -161,7 +160,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
         "the spin path drained the wake descriptor"
     );
     client
-        .progress_leased_flights(&mut released, None)
+        .progress_leased_flights(&mut released)
         .expect("the posted completion is delivered");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     assert_eq!(released[0].0, second, "the released frame differs");
@@ -178,11 +177,11 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     let mut client = fixture.writer();
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     client.set_worker_wake(wake.registration());
-    let timeline = WriteTimeline::default();
+
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.page_batch(0, 1)], &timeline, 2, true)
+                .submit_leased_group(1, vec![fixture.page_batch(0, 1)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -200,7 +199,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
             "the fixture ring posted no write CQE"
         );
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("a held completion is not an error");
         assert!(released.is_empty(), "a held completion released its frame");
     }
@@ -238,7 +237,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     // Progress consumes the wake CQE, drains the eventfd once and re-arms the
     // poll; the held frame still owns its slot.
     client
-        .progress_leased_flights(&mut released, None)
+        .progress_leased_flights(&mut released)
         .expect("the wake CQE is not a frame completion");
     assert!(released.is_empty(), "the held frame released early");
     assert_eq!(
@@ -260,7 +259,8 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     // complete either frame first, so observe the enter before releasing
     // frame 1 and compare the drained frames as a set.
     let second = submitted_id(
-        client.submit_leased_group(1, vec![fixture.page_batch(1, 1)], &timeline, 2, true)
+        client
+            .submit_leased_group(1, vec![fixture.page_batch(1, 1)], true)
             .expect("the fixture submits a second frame"),
     );
     let entered = submitted_writes(&client);
@@ -283,7 +283,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
             .wait_leased_flights()
             .expect("the pair's wait is not an error");
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("the pair drains");
     }
     let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
@@ -306,19 +306,13 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
         client.live_leased.worker_wake_registered,
         "the fixture queue did not register the wake descriptor"
     );
-    let timeline = WriteTimeline::default();
+
     let frames = 16u64;
     for sequence in 0..frames {
         assert!(
             matches!(
                 client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.batch(sequence)],
-                        &timeline,
-                        2,
-                        true,
-                    )
+                    .submit_leased_group(1, vec![fixture.batch(sequence)], true,)
                     .expect("the fixture submits one frame"),
                 LeasedSubmit::Submitted(_)
             ),
@@ -336,7 +330,7 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
                 .wait_leased_flights()
                 .expect("the wait is not an error");
             client
-                .progress_leased_flights(&mut released, None)
+                .progress_leased_flights(&mut released)
                 .expect("the entered write completes");
         }
         assert_eq!(
@@ -356,9 +350,7 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
         counts.leased_worker_wait_polls, 0,
         "{frames} flight waits polled the work wake; the ring enter must claim every CQE"
     );
-    client
-        .close_leased_extent(&mut Vec::new(), None)
-        .expect("close");
+    client.close_leased_extent(&mut Vec::new()).expect("close");
     client.clear_worker_wake();
 }
 
@@ -368,7 +360,8 @@ fn submit_frame(client: &mut Client, from: &Fixture, sequence: u64) -> u64 {
     // is queued at once even while an older one is unharvested.
     let batch = from.page_batch(sequence, 1);
     submitted_id(
-        client.submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, true)
+        client
+            .submit_leased_group(1, vec![batch], true)
             .expect("the fixture submits one frame"),
     )
 }
@@ -447,7 +440,7 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     );
     let mut released = Vec::new();
     client
-        .progress_leased_flights(&mut released, None)
+        .progress_leased_flights(&mut released)
         .expect("the posted completion is delivered");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     client.clear_worker_wake();
@@ -462,11 +455,11 @@ fn leased_wait_clamp_bounds_one_flight_call() {
     let mut client = fixture.writer();
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     client.set_worker_wake(wake.registration());
-    let timeline = WriteTimeline::default();
+
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true)
+                .submit_leased_group(1, vec![fixture.batch(0)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -480,7 +473,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
             "the fixture ring posted no write CQE"
         );
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("a held completion is not an error");
     }
     // The wake stays silent: the kernel no longer signals it for a frame CQE,
@@ -515,7 +508,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
     );
     client.leased_test_release_held();
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the released completion drains");
     assert_eq!(released.len(), 1, "the held write released no frame");
     client.clear_worker_wake();
@@ -538,11 +531,11 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
     // while the ring keeps the registered one: a flight wait must still end
     // without touching either descriptor.
     client.live_leased.worker_wake = Some(inert.registration());
-    let timeline = WriteTimeline::default();
+
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true)
+                .submit_leased_group(1, vec![fixture.batch(0)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -560,7 +553,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
             .wait_leased_flights()
             .expect("the authoritative wait is not an error");
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("the synced completion is delivered");
     }
     let counts = fixture.metrics.snapshot().counts;
@@ -587,11 +580,11 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     let mut client = fixture.writer();
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     client.set_worker_wake(wake.registration());
-    let timeline = WriteTimeline::default();
+
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true)
+                .submit_leased_group(1, vec![fixture.batch(0)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -605,7 +598,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
             "the fixture ring posted no write CQE"
         );
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("a held completion is not an error");
     }
     // The wake is silent, so the held frame's completion is the only CQE that
@@ -654,7 +647,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     );
     client.leased_test_release_held();
     assert!(
-        client.progress_leased_flights(&mut released, None).is_err(),
+        client.progress_leased_flights(&mut released).is_err(),
         "an expired flight must reach the deadline verdict"
     );
     client.clear_worker_wake();
@@ -711,7 +704,7 @@ fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
             .wait_leased_flights()
             .expect("the wait is not an error");
         client
-            .progress_leased_flights(&mut released, None)
+            .progress_leased_flights(&mut released)
             .expect("the entered frame completes");
     }
     let counts = fixture.metrics.snapshot().counts;
@@ -781,7 +774,7 @@ fn leased_wait_spins_when_the_oldest_flight_is_near_its_completion() {
     );
     let mut released = Vec::new();
     client
-        .progress_leased_flights(&mut released, None)
+        .progress_leased_flights(&mut released)
         .expect("the posted completion is delivered");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     client.clear_worker_wake();
@@ -822,7 +815,7 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
     );
     let mut released = Vec::new();
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("both frames drain");
     let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     ids.sort_unstable();
@@ -865,7 +858,7 @@ fn leased_wait_first_wait_without_history_does_not_spin() {
     );
     let mut released = Vec::new();
     client
-        .progress_leased_flights(&mut released, None)
+        .progress_leased_flights(&mut released)
         .expect("the posted completion is delivered");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     client.clear_worker_wake();

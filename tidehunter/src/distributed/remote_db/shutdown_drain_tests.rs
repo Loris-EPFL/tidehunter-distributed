@@ -16,7 +16,6 @@ use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::TcpError;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::{BatchId, BatchVersion};
-use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::{KeySpace, KeyType};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -241,12 +240,7 @@ fn shutdown_drains_an_accepted_adoption_reply_before_sealing() {
     {
         let mut locked = client.lock();
         locked
-            .submit_and_drain_leased_group(
-                1,
-                vec![partition_batch(&fixture, 1)],
-                &WriteTimeline::default(),
-                2,
-            )
+            .submit_and_drain_leased_group(1, vec![partition_batch(&fixture, 1)])
             .expect("the second frame writes");
         locked.submit_leased_adoption(true).unwrap();
         locked.progress_session().unwrap();

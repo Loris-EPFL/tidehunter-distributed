@@ -45,7 +45,6 @@ pub mod sui;
 pub(crate) mod sys;
 pub mod tcp;
 pub mod types;
-pub mod write_timeline;
 
 #[cfg(test)]
 #[path = "group_model_tests.rs"]
