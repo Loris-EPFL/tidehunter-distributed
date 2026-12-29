@@ -395,9 +395,7 @@ impl NodeInventory {
         if inventory.live_pins.values().any(|pin| pin.epoch == epoch) {
             return Err(TcpError::new("live NVMe-oF pins must drain before sealing"));
         }
-        if inventory.manifest.epochs.iter().any(|e| {
-            e.epoch == epoch && matches!(e.state, EpochState::Sealed | EpochState::Abandoned)
-        }) {
+        if inventory.epoch_is_sealed(epoch) {
             return Ok(());
         }
         let log = inventory.active(epoch)?;

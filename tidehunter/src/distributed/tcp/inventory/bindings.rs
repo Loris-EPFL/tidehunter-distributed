@@ -71,16 +71,8 @@ impl NodeInventory {
     /// only the coordinator's own I/O deadline and controller-loss probe bound
     /// that window.
     pub(in crate::distributed::tcp) fn release_session_pins(&mut self, session: u64) {
-        let tokens: Vec<[u8; 16]> = self
-            .live_pins
-            .iter()
-            .filter(|(_, pin)| pin.session == session)
-            .map(|(token, _)| *token)
-            .collect();
-        for token in tokens {
-            // Dropping the pin releases its file counters.
-            self.live_pins.remove(&token);
-        }
+        // Dropping a pin releases its file counters.
+        self.live_pins.retain(|_, pin| pin.session != session);
     }
 
     /// Drop every remaining pin at owner shutdown. The target is going away,
@@ -103,9 +95,7 @@ impl NodeInventory {
         }
         // Dropping the pin releases its file counters. The permanent export
         // stays for the life of its file.
-        if inventory.live_pins.remove(&token).is_none() {
-            return Err(TcpError::new("live pin disappeared"));
-        }
+        inventory.live_pins.remove(&token);
         Ok(())
     }
     /// The caller holds the lifecycle gate; `target` is its content.
