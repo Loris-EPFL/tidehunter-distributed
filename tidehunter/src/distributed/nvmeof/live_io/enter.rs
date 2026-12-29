@@ -22,21 +22,7 @@ impl LiveIo {
             }
         };
         self.enter_returned = Some(self.account_submissions(pending, started));
-        match result {
-            Ok(_) => Ok(self.completion_ready()),
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => {
-                self.mark_submission_error(&error);
-                Err(LiveIoError::Io(error))
-            }
-        }
+        self.settle_wait(result)
     }
 
     /// Submit queued SQEs and sleep until a CQE or the timeout.
@@ -54,6 +40,12 @@ impl LiveIo {
             None => self.ring.submit_and_wait_n_timeout(1, timeout),
         };
         self.account_submissions(pending, started);
+        self.settle_wait(result)
+    }
+
+    /// Whether a timed wait left a completion to harvest. A timeout or a
+    /// transient refusal left none; any other error fails the queue.
+    fn settle_wait(&mut self, result: io::Result<usize>) -> Result<bool, LiveIoError> {
         match result {
             Ok(_) => Ok(self.completion_ready()),
             Err(error)
