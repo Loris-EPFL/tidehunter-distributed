@@ -44,12 +44,6 @@ pub struct FrontierStats {
 }
 
 impl Frontier {
-    /// A frontier with the default capacity and the native sync cadence for owner WAL
-    /// fragments of `fragment_bytes`, starting at `start`.
-    pub fn new(start: u64, fragment_bytes: u64) -> Result<Arc<Self>, FrontierError> {
-        Self::with_config(FrontierConfig::new(start, fragment_bytes))
-    }
-
     /// Both frontiers with their batch counts, read under one lock acquisition.
     #[must_use]
     pub fn points(&self) -> (FrontierPoint, FrontierPoint) {

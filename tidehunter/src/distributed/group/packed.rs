@@ -19,9 +19,11 @@
 //! lease path shares ([`page_floor`]/[`page_ceil`]).
 
 #[cfg(test)]
+mod test_access;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{PlacedFrame, ScanStop, scan};
+pub(crate) use test_access::{PlacedFrame, ScanStop, scan};
 
 /// One logical block of the exported namespace; the smallest write the kernel
 /// NVMe-oF namespace accepts.

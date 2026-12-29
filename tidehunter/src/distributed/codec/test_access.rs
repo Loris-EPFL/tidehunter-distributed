@@ -1,6 +1,7 @@
-//! Decoders that only tests use: a batch from untrusted bytes, and single
-//! members by their references.
+//! Constructors and decoders that only tests use: a relocated batch, a batch
+//! from untrusted bytes, and single members by their references.
 
+use super::relocated::check_members;
 use super::*;
 
 impl CompleteBatch {
@@ -69,6 +70,25 @@ impl CompleteBatch {
             mutations.push(decode_record_mutation(shape, reference, bytes)?);
         }
         Ok(mutations)
+    }
+}
+
+impl CompleteBatch {
+    /// Encodes `mutations` (all `Put`) as a relocated-copy batch. Same
+    /// validation and limits as [`CompleteBatch::new`].
+    ///
+    /// # Errors
+    /// Any `new` error, or `InvalidMutation` for a non-`Put` member.
+    pub(crate) fn new_relocated(
+        shape: &KeyShape,
+        database: [u8; 16],
+        version: BatchVersion,
+        mutations: Vec<Mutation>,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_members(Kind::Relocated, &mutations)?;
+        let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
+        Self::encode_validated(database, version, &mutations, size, Kind::Relocated)
     }
 }
 
