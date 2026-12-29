@@ -75,7 +75,6 @@ impl LiveControllerPool {
         deadline: Instant,
     ) -> io::Result<(Arc<LiveControllerLease>, LivePoolAcquisition)> {
         self.acquire_shared(target, host_nqn, host_id, access, None, deadline)
-            .map(|(lease, acquisition, _)| (lease, acquisition))
     }
 
     pub(crate) fn entry_keys(&self) -> Vec<String> {

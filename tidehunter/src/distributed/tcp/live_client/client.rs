@@ -132,7 +132,8 @@ impl super::Client {
         self.live_config.is_some()
     }
 
-    /// This client's live counters, when a benchmark or service registered them.
+    /// This client's live counters.
+    #[cfg(test)]
     pub(crate) fn live_counters(
         &self,
     ) -> Option<&std::sync::Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>> {

@@ -407,18 +407,6 @@ fn configured_client_installs_its_partition_identity() {
     assert!(selected.owner_identities.is_empty());
 }
 
-pub(crate) fn leased_latencies(
-    counts: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounts,
-) -> [(u64, u64); 5] {
-    [
-        (counts.queue_samples, counts.queue_ns),
-        (counts.submit_samples, counts.submit_ns),
-        (counts.cq_samples, counts.cq_ns),
-        (counts.leased_write_samples, counts.leased_write_ns),
-        (counts.extent_switch_samples, counts.extent_switch_ns),
-    ]
-}
-
 fn write(client: &mut Client, batch: &tcp::CompleteBatch) -> tcp::DurableBatch {
     client
         .submit_and_drain_leased_group(1, vec![batch.clone()])
@@ -470,7 +458,6 @@ fn leased_acknowledge_cqe_and_match_owner_receipts() {
             (1, 3, 3)
         );
         assert_eq!(counts.lease_exchanges, 1);
-        assert_eq!(counts.leased_write_samples, 3);
         client.close_leased_extent(&mut Vec::new()).unwrap();
         assert!(client.live_leased.current.is_none());
     }
@@ -656,10 +643,7 @@ fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
         (2, 3, 1)
     );
     // The switch uses the pre-leased successor: no synchronous owner request.
-    assert_eq!(
-        (counts.adoption_sync_exchanges, counts.extent_switch_samples),
-        (0, 1)
-    );
+    assert_eq!(counts.adoption_sync_exchanges, 0);
     for (batch, receipt) in [&first, &second, &third].into_iter().zip(receipts) {
         let reference = batch
             .record_reference(receipt.appended().address(), 0)
@@ -670,7 +654,7 @@ fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
 }
 
 #[test]
-fn leased_refused_async_submission_records_no_timing() {
+fn leased_refused_async_submission_is_not_sent() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write_and_settle(&mut client, &fixture.batch(0));
@@ -684,7 +668,6 @@ fn leased_refused_async_submission_records_no_timing() {
     assert!(!client.leased_adoption_pending());
     let counts = fixture.metrics.counts();
     assert_eq!(counts.adoption_async_exchanges, 0);
-    assert_eq!(counts.adoption_async_samples, 0);
     loop {
         client.progress_session().unwrap();
         if let Some(reply) = client.take_control() {
@@ -812,25 +795,7 @@ fn leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail() {
 }
 
 #[test]
-fn leased_async_timing_counts_only_validated_completion() {
-    let fixture = Fixture::new(16384);
-    let mut client = fixture.writer();
-    write_and_settle(&mut client, &fixture.batch(0));
-    client.submit_leased_adoption(true).unwrap();
-    client.submit_leased_adoption(true).unwrap();
-    let submitted = fixture.metrics.counts();
-    assert_eq!(submitted.adoption_async_exchanges, 1);
-    assert_eq!(submitted.adoption_async_samples, 0);
-    client.wait_leased_control(&mut Vec::new()).unwrap();
-    let completed = fixture.metrics.counts();
-    assert_eq!(completed.adoption_async_samples, 1);
-    assert!(completed.adoption_async_ns > 0);
-    client.close_leased_extent(&mut Vec::new()).unwrap();
-    assert_eq!(fixture.metrics.counts().adoption_settle_samples, 0);
-}
-
-#[test]
-fn adoption_queued_behind_an_in_flight_round_records_its_wait() {
+fn adoption_queued_behind_an_in_flight_round_is_sent_after_it() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write_and_settle(&mut client, &fixture.batch(0));
@@ -844,25 +809,12 @@ fn adoption_queued_behind_an_in_flight_round_records_its_wait() {
         queued.adoption_async_exchanges, 1,
         "one adoption round is in flight"
     );
-    assert_eq!(
-        queued.adoption_queue_deferrals, 1,
-        "the queued request arms one intent"
-    );
-    assert_eq!(
-        queued.adoption_queue_wait_samples, 0,
-        "a queued request records its wait only when it submits"
-    );
     client.wait_leased_control(&mut Vec::new()).unwrap();
     client.submit_leased_adoption(true).unwrap();
     let submitted = fixture.metrics.counts();
     assert_eq!(
         submitted.adoption_async_exchanges, 2,
         "the queued request submits after the round completes"
-    );
-    assert_eq!(submitted.adoption_queue_wait_samples, 1);
-    assert!(
-        submitted.adoption_queue_wait_ns > 0,
-        "the queued request waited behind the round"
     );
 }
 
@@ -997,17 +949,8 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
                 .write_requests,
             submitted
         );
-        assert_eq!(fixture.metrics.counts().unknown_writes, 1);
         let counts = fixture.metrics.counts();
-        assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
-        assert_eq!(
-            counts.leased_failed_writes,
-            u64::from(!timeout && result.is_some_and(|n| n < 0))
-        );
-        assert_eq!(
-            counts.leased_short_writes,
-            u64::from(!timeout && result == Some(2048))
-        );
+        assert_eq!(counts.unknown_writes, 1);
         assert_eq!(counts.leased_timed_out_writes, u64::from(timeout));
         let mut failed = client.take_failed_live_writer().unwrap();
         failed.drain_failed().unwrap();
@@ -1016,16 +959,11 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
                 failed.drain_failed().unwrap();
             }
             let counts = fixture.metrics.counts();
-            assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
             assert_eq!(
                 counts.failed_write_ops,
                 u64::from(result.is_some_and(|n| n < 0))
             );
             assert_eq!(counts.short_write_ops, u64::from(result == Some(2048)));
-            assert_eq!(
-                counts.short_write_bytes,
-                if result == Some(2048) { 2048 } else { 0 }
-            );
             assert_eq!(counts.completed_write_ops, u64::from(result.is_none()));
             assert_eq!(
                 counts.completed_write_bytes,
@@ -1053,7 +991,6 @@ fn leased_error_completion_publishes_completed_counts_before_returning() {
         "a write observed past its deadline fails with an unknown outcome"
     );
     let counts = fixture.metrics.counts();
-    assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
     assert_eq!(
         counts.completed_write_ops, 1,
         "the kernel completed the write before its error completion returned"
@@ -1065,7 +1002,7 @@ fn leased_error_completion_publishes_completed_counts_before_returning() {
 }
 
 #[test]
-fn leased_client_drop_publishes_late_terminal_counts_without_latency() {
+fn leased_client_drop_publishes_late_terminal_counts() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_timeout_write();
@@ -1077,7 +1014,6 @@ fn leased_client_drop_publishes_late_terminal_counts_without_latency() {
     assert_eq!(client.live_writer.as_ref().unwrap().io.outstanding(), 1);
     drop(client);
     let counts = fixture.metrics.counts();
-    assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
     assert_eq!(counts.completed_write_ops, 1);
     assert_eq!(counts.completed_write_bytes, 4096);
     assert_eq!((counts.failed_write_ops, counts.short_write_ops), (0, 0));
@@ -1144,7 +1080,7 @@ fn leased_frame_bytes_equal_the_descriptor_path() {
 }
 
 #[test]
-fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
+fn leased_failed_rollover_skip_fails_the_writer() {
     for result in [Some(-libc::EIO), Some(2048), None] {
         let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
@@ -1153,7 +1089,6 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
         // switch reaches the skip. A late prelease defers instead of blocking
         // (see `lease_ahead_switch_waits_when_prelease_is_late`).
         client.wait_closing_extent(true).unwrap();
-        let before = leased_latencies(&fixture.metrics.counts());
         if let Some(result) = result {
             client.leased_test_fail_write(result);
         } else {
@@ -1172,19 +1107,13 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
                 .is_err()
         );
         assert!(client.live_write_failed);
-        assert_eq!(
-            leased_latencies(&fixture.metrics.counts()),
-            before,
-            "a failed rollover skip sampled a latency stage: result={result:?}"
-        );
         let mut failed = client.take_failed_live_writer().unwrap();
         failed.drain_failed().unwrap();
-        assert_eq!(leased_latencies(&fixture.metrics.counts()), before);
     }
 }
 
 #[test]
-fn leased_refused_successor_does_not_sample_extent_switch() {
+fn leased_refused_successor_writes_no_marker() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write_and_settle(&mut client, &fixture.page_batch(0, 1));
@@ -1213,14 +1142,9 @@ fn leased_refused_successor_does_not_sample_extent_switch() {
     );
     let counts = fixture.metrics.counts();
     assert!(client.live_write_failed);
-    assert_eq!(
-        (counts.extent_switch_samples, counts.extent_switch_ns),
-        (0, 0)
-    );
     // The switch writes its marker only after it has the successor: the first
     // frame is the only write.
     assert_eq!(counts.completed_write_ops, 1);
-    assert_eq!(counts.leased_write_samples, 1);
 }
 
 #[test]
@@ -1409,41 +1333,6 @@ fn lease_ahead_close_releases_unused_preleased_extent() {
     assert_eq!(next.extent.start, 32768);
     client.install_leased_extent(next).unwrap();
     client.close_leased_extent(&mut Vec::new()).unwrap();
-}
-
-#[test]
-fn leased_rotation_exports_owner_profiles() {
-    for fail in [false, true] {
-        let fixture = Fixture::new(16384);
-        let mut client = fixture.writer();
-        write_and_settle(&mut client, &fixture.page_batch(0, 1));
-        if fail {
-            client.leased_test_fail_write(-libc::EIO);
-        }
-        let batches: Vec<_> = (1..=3).map(|n| fixture.big_batch(n)).collect();
-        let result = client.submit_and_drain_leased_group(1, batches);
-        assert_eq!(result.is_err(), fail);
-        if !fail {
-            // The close of the old extent is asynchronous.
-            client.wait_closing_extent(false).unwrap();
-        }
-        let counts = fixture.metrics.counts();
-        assert_eq!(counts.lease_profile_samples, 2);
-        assert_eq!(counts.adopt_profile_samples, if fail { 0 } else { 1 });
-        assert_eq!(counts.extent_preleases, 1);
-        assert_eq!(counts.extent_switch_waits, 0);
-        if fail {
-            client
-                .take_failed_live_writer()
-                .unwrap()
-                .drain_failed()
-                .unwrap();
-        } else {
-            assert!(counts.adopt_owner_ns > 0);
-            assert_eq!(counts.adopt_close_scan_bytes, 12288);
-            client.close_leased_extent(&mut Vec::new()).unwrap();
-        }
-    }
 }
 
 #[test]
@@ -1886,17 +1775,11 @@ fn leased_control_close_flushes_the_prefix_without_waiting_for_a_coalesced_reque
     // The lifecycle path (checkpoint, seal, fence) settles the extent itself:
     // it adopts the written prefix synchronously and never waits for a
     // coalesced asynchronous request that was never submitted.
-    client
-        .close_leased_extent_for_control(&mut Vec::new())
-        .unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     let counts = fixture.metrics.counts();
     assert_eq!(
         counts.adoption_async_exchanges, 0,
         "no asynchronous request was needed"
-    );
-    assert_eq!(
-        counts.control_adoption_waits, 0,
-        "the control waited for no pending adoption"
     );
     assert_eq!(
         counts.adoption_sync_exchanges, 2,
@@ -1917,9 +1800,7 @@ fn leased_control_flushes_the_prefix_before_closing_the_extent() {
     let log = fixture.node.log_for_test(1);
     // A closing control settles the leased route first and closes the extent
     // afterwards. Pin the synchronous adoption before the control returns.
-    client
-        .close_leased_extent_for_control(&mut Vec::new())
-        .unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     assert_eq!(
         log.receipt_count(),
         1,
@@ -1927,7 +1808,6 @@ fn leased_control_flushes_the_prefix_before_closing_the_extent() {
     );
     let counts = fixture.metrics.counts();
     assert_eq!(counts.adoption_async_exchanges, 0);
-    assert_eq!(counts.control_adoption_waits, 0);
     assert_eq!(
         counts.adoption_sync_exchanges, 2,
         "the settle flushed synchronously and closed the unused successor"

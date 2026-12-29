@@ -188,22 +188,14 @@ impl LiveControllerPool {
         access: LiveNamespaceAccess,
         owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
+    ) -> io::Result<(Arc<LiveControllerLease>, LivePoolAcquisition)> {
         let resource_budget =
             self.resource_budget(target.transport, (&target.address, target.service))?;
         self.enforce_adopt_budget(resource_budget)?;
         let identity = Identity::of_subsystem(target, host_nqn, host_id);
-        let mut timings = LivePoolTimings::default();
-        if let Some(lease) =
-            self.reserve_entry(target, &identity, resource_budget, deadline, &mut timings)?
-        {
-            return Ok((lease, LivePoolAcquisition::Reused, timings));
+        if let Some(lease) = self.reserve_entry(target, &identity, resource_budget, deadline)? {
+            return Ok((lease, LivePoolAcquisition::Reused));
         }
-        let started = Instant::now();
         let result = self.connect(
             target,
             host_nqn,
@@ -212,10 +204,8 @@ impl LiveControllerPool {
             owner_incarnation,
             deadline,
         );
-        let connect_time = started.elapsed();
         let lease = self.settle_connect(target, identity, result)?;
-        timings.connect = Some(connect_time);
-        Ok((lease, LivePoolAcquisition::Connected, timings))
+        Ok((lease, LivePoolAcquisition::Connected))
     }
 
     /// Decide under the pool lock, waiting for and evicting other controllers
@@ -227,7 +217,6 @@ impl LiveControllerPool {
         identity: &Identity,
         resource_budget: Option<ControllerResourceBudget>,
         deadline: Instant,
-        timings: &mut LivePoolTimings,
     ) -> io::Result<Option<Arc<LiveControllerLease>>> {
         let key = &identity.target.nqn;
         let mut state = self
@@ -297,10 +286,8 @@ impl LiveControllerPool {
                             .insert(key.clone(), Entry::Pending(identity.clone()));
                         return Ok(None);
                     };
-                    let started = Instant::now();
                     let (next, result) = self.delete_entry(state, &victim, deadline)?;
                     state = next;
-                    timings.disconnect = Some(started.elapsed());
                     result?;
                     // The freed slot may have been taken, or the wanted key
                     // created, while the lock was released: decide again.

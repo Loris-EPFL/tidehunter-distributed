@@ -59,7 +59,7 @@ fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
     let busy_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:busy-idle");
     let idle_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:idle-only");
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (busy, _, _) = pool
+    let (busy, _) = pool
         .acquire_shared(
             &busy_target,
             "nqn.2026-01.test:host",
@@ -235,7 +235,7 @@ fn eviction_leaves_a_live_controller_cached() {
     pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
         .unwrap();
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (lease, how, _) = pool
+    let (lease, how) = pool
         .acquire_shared(
             &target,
             HOST,
@@ -302,7 +302,7 @@ fn acquire_types_a_first_connect_loss_as_lost() {
     std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
     pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
         .unwrap();
-    let (lease, how, _) = pool
+    let (lease, how) = pool
         .acquire_shared(
             &target,
             "nqn.2026-01.test:host",
@@ -369,7 +369,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
         pool.cached_lease(&target.nqn).is_none(),
         "a lost reconnect releases its entry"
     );
-    let (fresh, how, _) = pool
+    let (fresh, how) = pool
         .acquire_shared(
             &target,
             HOST,
@@ -429,7 +429,7 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
         "the failed lease is no longer cached"
     );
     // A Fresh retry reaches the connect path instead of reusing the lease.
-    let (fresh, how, _) = pool
+    let (fresh, how) = pool
         .acquire_shared(
             &target,
             HOST,

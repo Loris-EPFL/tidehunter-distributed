@@ -61,7 +61,7 @@ impl super::Client {
         let owner_incarnation = Some(self.connected_status().incarnation);
         self.live_leased.attacher.start(binding.uuid, move || {
             let deadline = std::time::Instant::now() + timeout;
-            let Ok((lease, ..)) = pool.acquire_shared(
+            let Ok((lease, _)) = pool.acquire_shared(
                 &target,
                 &host_nqn,
                 host_id,
@@ -314,7 +314,7 @@ impl super::Client {
                 )
             },
         );
-        let (lease, acquisition, _) = match acquired {
+        let (lease, _) = match acquired {
             Ok(found) => found,
             Err(error) => return Err(acquisition_error(pool, &target.nqn, error)),
         };
@@ -336,14 +336,6 @@ impl super::Client {
             // evicts the dead lease and reconnects. A live identity mismatch
             // keeps its fatal class.
             .map_err(super::namespace_open_error)?;
-        if let Some(counters) = &self.live_counters
-            && matches!(
-                acquisition,
-                crate::distributed::nvmeof::live_pool::LivePoolAcquisition::Connected
-            )
-        {
-            counters.record_namespace_connect();
-        }
         // A bind can take as long as its retries: an open that lost the
         // database during it writes nothing.
         self.ensure_held()?;

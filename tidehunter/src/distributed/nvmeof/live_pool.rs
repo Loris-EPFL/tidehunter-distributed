@@ -96,15 +96,6 @@ pub enum LivePoolAcquisition {
     Connected,
     Reused,
 }
-/// Blocking work one acquisition performed, for evidence. Both are `None` when
-/// the acquisition was a cache hit.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LivePoolTimings {
-    /// Kernel fabrics connect and namespace verification of a new controller.
-    pub connect: Option<Duration>,
-    /// Deletion of an idle controller evicted to make room.
-    pub disconnect: Option<Duration>,
-}
 /// One controller per subsystem NQN: a permanent export shares its subsystem
 /// NQN across up to 1024 files, and the kernel groups every controller of a
 /// subsystem under one `nvme-subsysN`. Namespaces resolve through that lease.

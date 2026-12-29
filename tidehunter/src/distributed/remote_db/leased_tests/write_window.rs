@@ -70,10 +70,6 @@ fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
             1,
             "only the first frame is sealed while its page write is in flight"
         );
-        assert!(
-            client.leased_test_packed_waits_len() == 0,
-            "a withheld frame records no overlap wait"
-        );
     }
     worker.client.lock().leased_test_release_held();
     for reply in [first, second, third] {
@@ -83,10 +79,6 @@ fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
     assert_eq!(
         counts.leased_frames, 2,
         "the two withheld batches release in one merged frame"
-    );
-    assert_eq!(
-        counts.leased_packed_page_overlap_waits, 0,
-        "no frame waited on an in-flight page"
     );
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
@@ -131,10 +123,6 @@ fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
     assert_eq!(
         counts.leased_pages, 3,
         "frame 1, frame 2's fresh page write, and the shared hole page"
-    );
-    assert_eq!(
-        counts.leased_packed_page_overlap_waits, 0,
-        "no large frame waited in a slot for the hole"
     );
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));

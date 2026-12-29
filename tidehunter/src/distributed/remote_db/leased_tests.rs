@@ -4,7 +4,7 @@ use super::*;
 
 use crate::distributed::hybrid::loader::{AllocationView, allocation_capacity};
 use crate::distributed::tcp::HeldWrite;
-use crate::distributed::tcp::leased_tests::{Fixture, leased_latencies};
+use crate::distributed::tcp::leased_tests::Fixture;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -628,7 +628,6 @@ fn leased_worker_timeout_detaches_dma_before_blocking_drain() {
         "worker must own the detached DMA queue"
     );
     guard.close_live_writer(&mut Vec::new()).unwrap();
-    assert_eq!(fixture.metrics.counts().leased_write_samples, 0);
     assert_eq!(fixture.metrics.counts().adoption_sync_exchanges, 0);
     drop(guard);
     release.send(()).unwrap();
@@ -646,7 +645,6 @@ fn leased_worker_timeout_detaches_dma_before_blocking_drain() {
         thread::sleep(Duration::from_millis(1));
     }
     let counts = fixture.metrics.counts();
-    assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
     assert_eq!(counts.completed_write_ops, 1);
     assert_eq!(counts.completed_write_bytes, 4096);
     assert_eq!((counts.failed_write_ops, counts.short_write_ops), (0, 0));
@@ -766,7 +764,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                     .is_err()
             );
             let after = metrics.counts();
-            assert_eq!(leased_latencies(&after), leased_latencies(&before));
             assert_eq!(after.completed_write_ops, before.completed_write_ops);
             assert_eq!(after.leased_skip_markers, 0);
             assert_eq!(after.adoption_sync_exchanges, 0);
@@ -803,10 +800,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 .expect("shutdown drain must release the client mutex");
             assert!(guard.take_failed_live_writer().is_none());
             guard.close_live_writer(&mut Vec::new()).unwrap();
-            assert_eq!(
-                leased_latencies(&metrics.counts()),
-                leased_latencies(&before)
-            );
             drop(guard);
             release.send(()).unwrap();
             let error = shutdown.join().unwrap().unwrap_err();
@@ -818,7 +811,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
         // Acquire observes shutdown's poison before any subsequent worker pass.
         assert!(database.core.concurrent_failure.load(Ordering::Acquire));
         let after = metrics.counts();
-        assert_eq!(leased_latencies(&after), leased_latencies(&before));
         assert_eq!(
             after.completed_write_ops,
             before.completed_write_ops + u64::from(result.is_none())
@@ -832,10 +824,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
             u64::from(result.is_some_and(|n| n < 0))
         );
         assert_eq!(after.short_write_ops, u64::from(result == Some(2048)));
-        assert_eq!(
-            after.short_write_bytes,
-            if result == Some(2048) { 2048 } else { 0 }
-        );
         // A retry may find that the failed queue has already been taken; it must
         // neither strand DMA nor double-publish the eventual terminal outcome.
         assert!(
@@ -845,12 +833,10 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 .is_err()
         );
         let retried = metrics.counts();
-        assert_eq!(leased_latencies(&retried), leased_latencies(&before));
         assert_eq!(retried.completed_write_ops, after.completed_write_ops);
         assert_eq!(retried.completed_write_bytes, after.completed_write_bytes);
         assert_eq!(retried.failed_write_ops, after.failed_write_ops);
         assert_eq!(retried.short_write_ops, after.short_write_ops);
-        assert_eq!(retried.short_write_bytes, after.short_write_bytes);
     }
 }
 
@@ -936,7 +922,7 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
         .unwrap();
     pool.register_local_target(&healthy_target, LiveNamespaceAccess::ReadOnly, healthy_path)
         .unwrap();
-    let (healthy_lease, _, _) = pool
+    let (healthy_lease, _) = pool
         .acquire_shared(
             &healthy_target,
             LIVE_HOST_NQN,
@@ -1081,10 +1067,6 @@ fn leased_rotation_profile_native_geometry() {
         )
     });
     let counts = fixture.metrics.counts();
-    println!(
-        "leased_rotation_profile extent_switch_samples={}",
-        counts.extent_switch_samples
-    );
     println!("leased_rotation_profile counters: {counts:#?}");
     let largest_close = worker.client.lock().leased_test_largest_close_profile();
     println!(
@@ -1099,9 +1081,7 @@ fn leased_rotation_profile_native_geometry() {
         );
     }
     assert_eq!(counts.leased_frames, 512);
-    assert!(counts.extent_switch_samples >= 3);
-    assert!(counts.lease_reserve_ns > 0);
-    assert!(counts.extent_preleases >= counts.extent_switch_samples);
+    assert!(counts.extent_preleases >= 3);
     // A debug owner can validate the old backlog more slowly than callers fill
     // the next extent. Report waits rather than changing the approved driver.
     assert_eq!(counts.adoption_sync_exchanges, 1);
@@ -1209,11 +1189,9 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
 }
 
 /// The slot ring keeps K = 2 frames in flight with one submitter and resumes
-/// submission as soon as the release walk frees a slot. This pins the counters
-/// `max_leased_in_flight` and
-/// `leased_slots_in_flight_mean = leased_slots_in_flight / samples`.
+/// submission as soon as the release walk frees a slot.
 #[test]
-fn leased_worker_reports_two_slot_window_and_seal_shape() {
+fn leased_worker_holds_a_two_slot_window() {
     {
         let fixture = Fixture::new(64 * 1024);
         let mut client = fixture.writer();
@@ -1227,15 +1205,11 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
             .collect();
         drop(guard);
         let deadline = Instant::now() + PROGRESS_CAP;
-        // Peak occupancy and its per-submission sample are two atomic updates,
-        // and both precede the page write of a packed frame: wait until the
-        // counters name the frames and the held writes are submitted.
-        while {
-            let counts = fixture.metrics.counts();
-            !(counts.max_leased_in_flight >= 2
-                && counts.leased_slots_in_flight_samples >= 2
-                && holds.iter().all(|hold| hold.matched()))
-        } {
+        // The peak precedes the page write of a packed frame: wait until the
+        // held writes are submitted too.
+        while !(fixture.metrics.counts().max_leased_in_flight >= 2
+            && holds.iter().all(|hold| hold.matched()))
+        {
             assert!(
                 Instant::now() < deadline,
                 "the two-slot window never filled: {:?}",
@@ -1248,20 +1222,7 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
             counts.max_leased_in_flight, 2,
             "the window admitted more frames than its bound"
         );
-        assert_eq!(
-            counts.leased_slots_in_flight_samples, 2,
-            "occupancy was not sampled once per submitted frame"
-        );
-        assert_eq!(
-            counts.leased_slots_in_flight, 3,
-            "inflight occupancy after each submit is 1, 2"
-        );
         assert_eq!(counts.leased_frames, 0, "a frame released before its front");
-        assert_eq!(
-            counts.leased_seal_members, 2,
-            "each single-group frame reports one member"
-        );
-        assert_eq!(counts.max_leased_seal_members, 1);
         worker.client.lock().leased_test_release_held();
         for (sequence, reply) in replies.into_iter().enumerate() {
             let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
@@ -1297,10 +1258,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         .collect();
     drop(guard);
     let deadline = Instant::now() + PROGRESS_CAP;
-    while {
-        let counts = fixture.metrics.counts();
-        !(counts.max_leased_in_flight >= 4 && counts.leased_slots_in_flight_samples >= 4)
-    } {
+    while fixture.metrics.counts().max_leased_in_flight < 4 {
         assert!(
             Instant::now() < deadline,
             "the window never filled behind the held front: {:?}",
@@ -1308,15 +1266,6 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         );
         thread::yield_now();
     }
-    let held = fixture.metrics.counts();
-    assert_eq!(
-        held.leased_slots_in_flight_samples, 4,
-        "every frame was submitted once"
-    );
-    assert_eq!(
-        held.leased_slots_in_flight, 10,
-        "inflight occupancy after each submit is 1, 2, 3, 4"
-    );
     assert!(
         matches!(replies[0].try_recv(), Err(mpsc::TryRecvError::Empty)),
         "the held front stays unreleased"

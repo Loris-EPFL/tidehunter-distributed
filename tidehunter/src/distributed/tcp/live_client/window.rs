@@ -63,12 +63,6 @@ impl super::Client {
         )
     }
 
-    /// Frames submitted and not yet released. The leased write window bounds
-    /// these; page writes have their own bound.
-    pub(super) fn leased_frames_in_flight(&self) -> usize {
-        self.live_leased.slots.len()
-    }
-
     pub(crate) fn leased_flights_in_flight(&self) -> usize {
         // A packed page write owes one CQE of its own, and it can outlive every
         // slot it covers, so it counts as a flight for the wait gate.

@@ -48,7 +48,7 @@ fn the_next_connect_clears_a_completed_quarantine() {
     std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
     pool.register_local_target(&target, LiveNamespaceAccess::ReadOnly, path)
         .unwrap();
-    let (lease, how, _) = pool
+    let (lease, how) = pool
         .acquire_shared(
             &target,
             HOST,
@@ -191,7 +191,7 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
     std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
     pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
         .unwrap();
-    let (lease, how, _) = pool
+    let (lease, how) = pool
         .acquire_shared(
             &target,
             HOST,

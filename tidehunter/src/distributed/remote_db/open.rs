@@ -171,7 +171,6 @@ impl RemoteDatabase {
             read_setup,
             share_archive,
             archives.nvme_tcp,
-            &live_metrics,
             first_failure.clone(),
             &mut recovery_stats,
         )?;

@@ -48,7 +48,6 @@ pub(crate) use errors::*;
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
 pub(crate) use retry::*;
-pub(crate) use sysfs::namespace_rescan_requests_total;
 pub(super) use teardown::*;
 pub(crate) use watch::{NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total};
 

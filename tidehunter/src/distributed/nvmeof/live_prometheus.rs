@@ -1,849 +1,133 @@
-//! Pull-only aggregate live NVMe metrics. Namespace identities are evidence,
-//! never metric labels. CQ time includes the kernel, fabric, target and storage.
+//! Pull-only aggregate live NVMe metrics. Namespace identities are never metric
+//! labels.
 use super::LiveTargetStats;
-use super::live_metrics::{
-    FRAME_BATCH_BUCKETS, FRAME_LAST_BLOCK_BUCKETS, FRAME_MEMBER_BUCKETS, LiveNvmeCounts,
-    LiveNvmeMetrics,
-};
+use super::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
 use prometheus::core::{Collector, Desc};
-use prometheus::proto::{Counter, Gauge, Metric, MetricFamily, MetricType};
+use prometheus::proto::{Counter, Metric, MetricFamily, MetricType};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
 
-/// Prometheus names of `LiveNvmeCounts::leased_frame_member_buckets`, in
-/// bucket order: 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, 65-128, 129-256,
-/// 257-512, >512 members per released frame.
-const FRAME_MEMBER_BUCKET_METRICS: [&str; FRAME_MEMBER_BUCKETS] = [
-    "leased_frame_members_1_total",
-    "leased_frame_members_2_total",
-    "leased_frame_members_3_4_total",
-    "leased_frame_members_5_8_total",
-    "leased_frame_members_9_16_total",
-    "leased_frame_members_17_32_total",
-    "leased_frame_members_33_64_total",
-    "leased_frame_members_65_128_total",
-    "leased_frame_members_129_256_total",
-    "leased_frame_members_257_512_total",
-    "leased_frame_members_gt_512_total",
-];
-/// Prometheus names of `LiveNvmeCounts::leased_frame_batch_buckets`, in bucket
-/// order: 1, 2, 3-4, 5-8, 9-16, >16 batches per released frame.
-const FRAME_BATCH_BUCKET_METRICS: [&str; FRAME_BATCH_BUCKETS] = [
-    "leased_frame_batches_1_total",
-    "leased_frame_batches_2_total",
-    "leased_frame_batches_3_4_total",
-    "leased_frame_batches_5_8_total",
-    "leased_frame_batches_9_16_total",
-    "leased_frame_batches_gt_16_total",
-];
-/// Prometheus names of `LiveNvmeCounts::leased_frame_last_block_buckets`, in
-/// bucket order: the exact multiple, then 1..=512, ..., 3585..=4095 bytes.
-const FRAME_LAST_BLOCK_BUCKET_METRICS: [&str; FRAME_LAST_BLOCK_BUCKETS] = [
-    "leased_frame_last_block_exact_total",
-    "leased_frame_last_block_1_512_total",
-    "leased_frame_last_block_513_1024_total",
-    "leased_frame_last_block_1025_1536_total",
-    "leased_frame_last_block_1537_2048_total",
-    "leased_frame_last_block_2049_2560_total",
-    "leased_frame_last_block_2561_3072_total",
-    "leased_frame_last_block_3073_3584_total",
-    "leased_frame_last_block_3585_4095_total",
-];
-
-/// Process totals of the in-capsule probe of writable RDMA controllers.
-fn inline_fields() -> [(&'static str, u64, bool, &'static str); 3] {
-    use super::live_connect::inline::{BELOW_16K, FALLBACKS, PROVEN_16K};
-    use std::sync::atomic::Ordering;
-    [
-        (
-            "inline_16k_proven_controllers_total",
-            PROVEN_16K.load(Ordering::Relaxed),
-            false,
-            "Writable RDMA controllers that proved in-capsule writes of 16 KiB",
-        ),
-        (
-            "inline_below_16k_controllers_total",
-            BELOW_16K.load(Ordering::Relaxed),
-            false,
-            "Writable RDMA controllers that proved less than 16 KiB in capsule",
-        ),
-        (
-            "inline_fallbacks_total",
-            FALLBACKS.load(Ordering::Relaxed),
-            false,
-            "Subsystems limited to 4 KiB per command after a controller died in its probe",
-        ),
-    ]
-}
-
+/// Name without the prefix, value and help text of every exported series. All
+/// of them are counters.
 fn fields(
     c: LiveNvmeCounts,
     targets: &BTreeMap<u32, LiveTargetStats>,
-) -> Vec<(&'static str, u64, bool, &'static str)> {
-    let mut values = vec![
-        (
-            "lease_exchanges_total",
-            c.lease_exchanges,
-            false,
-            "Initial extent lease control exchanges",
-        ),
-        (
-            "leased_frames_total",
-            c.leased_frames,
-            false,
-            "Completed leased frames",
-        ),
-        (
-            "leased_worker_waits_total",
-            c.leased_worker_waits,
-            false,
-            "Waits on the acknowledgement path: at least one leased frame in flight",
-        ),
-        (
-            "leased_worker_spin_hits_total",
-            c.leased_worker_spin_hits,
-            false,
-            "Acknowledgement waits that found a completion already posted and did not park",
-        ),
-        (
-            "leased_worker_spin_skips_total",
-            c.leased_worker_spin_skips,
-            false,
-            "Acknowledgement waits whose pre-park spin the expected-completion gate turned off",
-        ),
-        (
-            "leased_worker_wait_timeouts_total",
-            c.leased_worker_wait_timeouts,
-            false,
-            "Timed-out waits on the acknowledgement path: at least one leased frame in flight",
-        ),
-        (
-            "leased_bytes_total",
-            c.leased_bytes,
-            false,
-            "Completed leased frame bytes",
-        ),
-        (
-            "leased_frame_encoded_bytes_total",
-            c.leased_frame_encoded_bytes,
-            false,
-            "Exact encoded length of released leased frames before block rounding",
-        ),
-        (
-            "leased_payload_bytes_total",
-            c.leased_payload_bytes,
-            false,
-            "User key and value bytes carried by released leased frames",
-        ),
-        (
-            "leased_page_bytes_total",
-            c.leased_page_bytes,
-            false,
-            "Bytes submitted in packed page writes to the owner namespace (write amplification numerator)",
-        ),
-        (
-            "leased_pages_total",
-            c.leased_pages,
-            false,
-            "Whole-page writes issued by packed mode",
-        ),
-        (
-            "leased_packed_overlapped_writes_total",
-            c.leased_packed_overlapped_writes,
-            false,
-            "Packed page writes issued while another page write of the extent was in flight",
-        ),
-        (
-            "leased_packed_page_deferrals_total",
-            c.leased_packed_page_deferrals,
-            false,
-            "Packed frames whose page flush was deferred by the accumulation policy",
-        ),
-        (
-            "leased_packed_page_deferral_seconds_total",
-            c.leased_packed_page_deferral_ns,
-            false,
-            "Time from packed frames deferred by accumulation to the covering page write submission",
-        ),
-        (
-            "leased_packed_page_overlap_waits_total",
-            c.leased_packed_page_overlap_waits,
-            false,
-            "Packed frames whose flush was blocked by an in-flight page write of the extent",
-        ),
-        (
-            "leased_packed_page_overlap_wait_seconds_total",
-            c.leased_packed_page_overlap_wait_ns,
-            false,
-            "Time from packed frames blocked by an in-flight page write to the covering page write submission",
-        ),
-        (
-            "leased_skip_markers_total",
-            c.leased_skip_markers,
-            false,
-            "Completed leased skip marker blocks",
-        ),
-        (
-            "extents_leased_total",
-            c.extents_leased,
-            false,
-            "Leased WAL extents",
-        ),
-        (
-            "extent_preleases_total",
-            c.extent_preleases,
-            false,
-            "Preleased WAL extents",
-        ),
-        (
-            "extent_switch_waits_total",
-            c.extent_switch_waits,
-            false,
-            "Extent switches waiting for lease-ahead",
-        ),
-        (
-            "lease_profile_samples_total",
-            c.lease_profile_samples,
-            false,
-            "Validated owner lease profiles",
-        ),
-        (
-            "adopt_profile_samples_total",
-            c.adopt_profile_samples,
-            false,
-            "Validated owner adoption profiles",
-        ),
-        (
-            "adopt_close_scan_bytes_total",
-            c.adopt_close_scan_bytes,
-            false,
-            "Owner close suffix bytes scanned",
-        ),
-        (
-            "adoption_async_exchanges_total",
-            c.adoption_async_exchanges,
-            false,
-            "Submitted asynchronous adoptions",
-        ),
-        (
-            "adoption_sync_exchanges_total",
-            c.adoption_sync_exchanges,
-            false,
-            "Synchronous adoption exchanges",
-        ),
-        (
-            "adoption_history_full_settles_total",
-            c.adoption_history_full_settles,
-            false,
-            "Successful settles forced by full leased prefix history",
-        ),
-        (
-            "adoption_queue_wait_seconds_total",
-            c.adoption_queue_wait_ns,
-            false,
-            "Adoption request queue seconds: first refused submission to the submitted request",
-        ),
-        (
-            "adoption_queue_wait_samples_total",
-            c.adoption_queue_wait_samples,
-            false,
-            "Asynchronous adoption requests that waited for the control slot",
-        ),
-        (
-            "adoption_queue_deferrals_total",
-            c.adoption_queue_deferrals,
-            false,
-            "Adoption intents that found the control slot busy",
-        ),
-        (
-            "adoption_frontier_frames_total",
-            c.adoption_frontier_frames,
-            false,
-            "Frames covered by submitted asynchronous adoption frontiers",
-        ),
-        (
-            "adoption_frontier_samples_total",
-            c.adoption_frontier_samples,
-            false,
-            "Submitted asynchronous adoption requests carrying a frame count",
-        ),
-        (
-            "control_adoption_waits_total",
-            c.control_adoption_waits,
-            false,
-            "Checkpoint or lifecycle control requests that waited for a pending adoption",
-        ),
-        (
-            "control_adoption_wait_seconds_total",
-            c.control_adoption_wait_ns,
-            false,
-            "Control request seconds waiting for a pending adoption: closing-extent wait plus adoption round",
-        ),
-        (
-            "actor_parks_total",
-            c.actor_parks,
-            false,
-            "Blocking control receives of the publication actor after its linger window",
-        ),
-        (
-            "inline_installs_total",
-            c.inline_installs,
-            false,
-            "Frames published by the owner worker on its own thread",
-        ),
-        (
-            "leased_seal_members_total",
-            c.leased_seal_members,
-            false,
-            "Member values carried by sealed leased frames",
-        ),
-        (
-            "leased_seal_samples_total",
-            c.leased_seal_samples,
-            false,
-            "Sealed leased frames whose member count was recorded",
-        ),
-        (
-            "leased_seal_members_max",
-            c.max_leased_seal_members,
-            true,
-            "Widest sealed leased frame by member count",
-        ),
-        (
-            "leased_slots_in_flight_total",
-            c.leased_slots_in_flight,
-            false,
-            "Leased frames in flight summed over submissions",
-        ),
-        (
-            "leased_slots_in_flight_samples_total",
-            c.leased_slots_in_flight_samples,
-            false,
-            "Submissions whose in-flight count was recorded",
-        ),
-        (
-            "leased_slots_in_flight_max",
-            c.max_leased_slots_in_flight,
-            true,
-            "Deepest leased window occupancy after a submission",
-        ),
-        (
-            "resume_attempts_total",
-            c.resume_attempts,
-            false,
-            "Write-resume attempts that reached the reconnect",
-        ),
-        (
-            "resume_refused_total",
-            c.resume_refused,
-            false,
-            "Write resumes refused by a decision check or by the budget",
-        ),
-        (
-            "resume_failed_step_session_total",
-            c.resume_failed_step_session,
-            false,
-            "Write-resume attempts that failed in the session rebuild",
-        ),
-        (
-            "resume_failed_step_probe_total",
-            c.resume_failed_step_probe,
-            false,
-            "Write-resume attempts that failed in the extent probe",
-        ),
-        (
-            "resume_failed_step_data_total",
-            c.resume_failed_step_data,
-            false,
-            "Write-resume attempts that failed in the data step",
-        ),
-        (
-            "resume_failed_step_declare_total",
-            c.resume_failed_step_declare,
-            false,
-            "Write-resume attempts that failed in the adoption declaration",
-        ),
-        (
-            "resume_failed_step_reopen_total",
-            c.resume_failed_step_reopen,
-            false,
-            "Write-resume attempts that failed in the detached-queue reopen",
-        ),
-        (
-            "resume_failed_step_bound_total",
-            c.resume_failed_step_bound,
-            false,
-            "Write-resume attempts that failed the final budget or holder check",
-        ),
-        (
-            "leased_failed_writes_total",
-            c.leased_failed_writes,
-            false,
-            "Leased write failures excluding short, timeout and full outcomes",
-        ),
-        (
-            "leased_short_writes_total",
-            c.leased_short_writes,
-            false,
-            "Leased writes with a short terminal CQE",
-        ),
-        (
-            "leased_timed_out_writes_total",
-            c.leased_timed_out_writes,
-            false,
-            "Leased writes failing their I/O deadline",
-        ),
-        (
-            "leased_full_writes_total",
-            c.leased_full_writes,
-            false,
-            "Leased writes rejected by queue credit",
-        ),
-        (
-            "failed_write_ops_total",
-            c.failed_write_ops,
-            false,
-            "Negative terminal write CQEs including retirement after a timeout",
-        ),
-        (
-            "short_write_ops_total",
-            c.short_write_ops,
-            false,
-            "Short terminal write CQEs including retirement after a timeout",
-        ),
-        (
-            "short_write_bytes_total",
-            c.short_write_bytes,
-            false,
-            "Bytes reported by short write CQEs; not acknowledged bytes",
-        ),
+) -> [(&'static str, u64, &'static str); 22] {
+    let target_errors = targets
+        .values()
+        .filter(|target| !target.fixture_only)
+        .fold(0u64, |sum, target| sum.saturating_add(target.errors));
+    [
         (
             "completed_read_ops_total",
             c.completed_read_ops,
-            false,
             "Completed live read operations",
         ),
         (
             "completed_read_bytes_total",
             c.completed_read_bytes,
-            false,
             "Bytes completed by live read operations",
         ),
         (
             "completed_write_ops_total",
             c.completed_write_ops,
-            false,
             "Completed live write operations",
         ),
         (
             "completed_write_bytes_total",
             c.completed_write_bytes,
-            false,
             "Bytes completed by live write operations",
         ),
         (
             "recovery_read_ops_total",
             c.recovery_read_ops,
-            false,
             "Completed live recovery read operations",
         ),
         (
             "recovery_read_bytes_total",
             c.recovery_read_bytes,
-            false,
             "Bytes completed by live recovery reads",
         ),
-        (
-            "metadata_requests_total",
-            c.metadata_requests,
-            false,
-            "Live metadata control requests",
-        ),
-        (
-            "namespace_connects_total",
-            c.namespace_connects,
-            false,
-            "New verified live controller connections",
-        ),
+        ("errors_total", c.errors, "Live data plane errors"),
         (
             "unknown_writes_total",
             c.unknown_writes,
-            false,
             "Writes with unknown outcome",
         ),
-        ("errors_total", c.errors, false, "Live data plane errors"),
-    ];
-    macro_rules! stage {
-        ($name:literal, $ns:ident, $samples:ident, $help:literal $(,)?) => {
-            values.push((concat!($name, "_seconds_total"), c.$ns, false, $help));
-            values.push((
-                concat!($name, "_samples_total"),
-                c.$samples,
-                false,
-                "Timing samples; zero means unavailable",
-            ));
-        };
-    }
-    stage!(
-        "leased_write",
-        leased_write_ns,
-        leased_write_samples,
-        "Successful leased block writes including skips: submission return to local CQE harvest; includes worker wake delay; not device time; excludes failed writes and drain",
-    );
-    stage!(
-        "extent_switch",
-        extent_switch_ns,
-        extent_switch_samples,
-        "Leased extent switch seconds including skip and adoption"
-    );
-    values.extend([
         (
-            "lease_reserve_seconds_total",
-            c.lease_reserve_ns,
-            false,
-            "Owner extent allocation seconds",
+            "failed_write_ops_total",
+            c.failed_write_ops,
+            "Negative terminal write CQEs including retirement after a timeout",
         ),
         (
-            "lease_publish_seconds_total",
-            c.lease_publish_ns,
-            false,
-            "Owner lease export publication seconds",
+            "short_write_ops_total",
+            c.short_write_ops,
+            "Short terminal write CQEs including retirement after a timeout",
         ),
         (
-            "adopt_owner_seconds_total",
-            c.adopt_owner_ns,
-            false,
-            "Owner adoption seconds including close scan",
+            "leased_timed_out_writes_total",
+            c.leased_timed_out_writes,
+            "Leased writes failing their I/O deadline",
         ),
         (
-            "adopt_close_scan_seconds_total",
-            c.adopt_close_scan_ns,
-            false,
-            "Owner close suffix scan seconds",
-        ),
-    ]);
-    stage!(
-        "adoption_async",
-        adoption_async_ns,
-        adoption_async_samples,
-        "Successful asynchronous adoption post-submit to validated reply harvest seconds; includes harvest delay"
-    );
-    stage!(
-        "adoption_settle",
-        adoption_settle_ns,
-        adoption_settle_samples,
-        "Successful open-extent settle seconds including pending asynchronous adoption"
-    );
-    stage!(
-        "queue",
-        queue_ns,
-        queue_samples,
-        "Aggregate queue time in seconds"
-    );
-    stage!(
-        "submit",
-        submit_ns,
-        submit_samples,
-        "Aggregate submission time in seconds"
-    );
-    stage!(
-        "cq",
-        cq_ns,
-        cq_samples,
-        "Submission to observed CQ seconds; includes kernel, fabric, target and storage"
-    );
-    stage!(
-        "control",
-        control_ns,
-        control_samples,
-        "Aggregate metadata control time in seconds"
-    );
-    stage!(
-        "namespace_setup",
-        namespace_setup_ns,
-        namespace_setup_samples,
-        "Aggregate namespace setup time in seconds"
-    );
-    stage!(
-        "controller_connect",
-        controller_connect_ns,
-        controller_connect_samples,
-        "Blocking kernel controller connect and verification in seconds, excluding pool waits"
-    );
-    stage!(
-        "controller_disconnect",
-        controller_disconnect_ns,
-        controller_disconnect_samples,
-        "Blocking idle-controller eviction delete in seconds"
-    );
-    values.extend([
-        (
-            "grant_misses_total",
-            c.grant_misses,
-            false,
-            "Live reads that had to resolve and open a file grant",
-        ),
-        (
-            "grant_evictions_total",
-            c.grant_evictions,
-            false,
-            "Steady-state cached subsystem grants evicted by the per-lane grant capacity",
-        ),
-        (
-            "copy_bytes_avoided_total",
-            c.copy_bytes_avoided,
-            false,
-            "Member bytes delivered as slices of the I/O block instead of a copy",
+            "leased_full_writes_total",
+            c.leased_full_writes,
+            "Leased writes rejected by queue credit",
         ),
         (
             "read_eio_retries_total",
             c.read_eio_retries,
-            false,
             "Read CQEs that returned EIO and were resubmitted",
         ),
         (
             "read_eio_exhausted_total",
             c.read_eio_exhausted,
-            false,
             "Read operations that still returned EIO after every retry",
         ),
         (
             "write_eio_retries_total",
             c.write_eio_retries,
-            false,
             "Write CQEs that returned EIO and were rewritten",
         ),
         (
             "write_eio_exhausted_total",
             c.write_eio_exhausted,
-            false,
             "Write operations that still failed after every rewrite",
         ),
         (
-            "leased_frame_batches_total",
-            c.leased_frame_batches,
-            false,
-            "Complete batches in released leased frames",
+            "resume_attempts_total",
+            c.resume_attempts,
+            "Write-resume attempts that reached the reconnect",
         ),
         (
-            "write_submit_calls_total",
-            c.write_submit_calls,
-            false,
-            "Write-queue io_uring enter calls that consumed an SQE",
+            "resume_refused_total",
+            c.resume_refused,
+            "Write resumes refused by a decision check or by the budget",
         ),
         (
-            "read_enters_total",
-            c.read_enters,
-            false,
-            "Read-path io_uring enter calls: submit or wait",
+            "read_controller_resumes_total",
+            c.read_controller_resumes,
+            "Reads re-issued on a new controller after a verified controller loss",
         ),
         (
-            "owner_drains_total",
-            c.owner_drains,
-            false,
-            "Owner-worker drains of the READY owner queue",
-        ),
-        (
-            "owner_drain_batches_total",
-            c.owner_drain_batches,
-            false,
-            "Batches taken by owner-worker drains",
-        ),
-        (
-            "owner_drain_stop_empty_total",
-            c.owner_drain_stop_empty,
-            false,
-            "Drains stopped at an unallocated owner-queue entry",
-        ),
-        (
-            "owner_drain_stop_allocated_total",
-            c.owner_drain_stop_allocated,
-            false,
-            "Drains stopped at an ALLOCATED owner-queue head",
-        ),
-        (
-            "owner_drain_stop_fence_total",
-            c.owner_drain_stop_fence,
-            false,
-            "Drains stopped at an ordered control or snapshot bound",
-        ),
-        (
-            "owner_drain_stop_limit_total",
-            c.owner_drain_stop_limit,
-            false,
-            "Drains stopped by group, reference or frame geometry",
-        ),
-        (
-            "owner_drain_stop_credit_total",
-            c.owner_drain_stop_credit,
-            false,
-            "Drains stopped by transport byte credit or append occupancy",
-        ),
-        (
-            "leased_submit_ready_left_total",
-            c.leased_submit_ready_left,
-            false,
-            "Leased frame submissions that left READY batches unsubmitted",
-        ),
-        (
-            "leased_submit_ready_left_batches_total",
-            c.leased_submit_ready_left_batches,
-            false,
-            "READY batches left unsubmitted at leased frame submissions",
-        ),
-        (
-            "leased_submit_ready_left_full_total",
-            c.leased_submit_ready_left_full,
-            false,
-            "Full leased frames submitted while READY batches remained",
-        ),
-        (
-            "leased_submit_ready_left_full_batches_total",
-            c.leased_submit_ready_left_full_batches,
-            false,
-            "READY batches left behind full leased frames",
-        ),
-        (
-            "leased_deferred_submits_total",
-            c.leased_deferred_submits,
-            false,
-            "Submissions of a leased group deferred earlier for credit",
-        ),
-    ]);
-    for (name, bucket) in FRAME_MEMBER_BUCKET_METRICS
-        .iter()
-        .zip(c.leased_frame_member_buckets.iter())
-    {
-        values.push((
-            *name,
-            *bucket,
-            false,
-            "Released leased frames by member-count bucket",
-        ));
-    }
-    for (name, bucket) in FRAME_BATCH_BUCKET_METRICS
-        .iter()
-        .zip(c.leased_frame_batch_buckets.iter())
-    {
-        values.push((
-            *name,
-            *bucket,
-            false,
-            "Released leased frames by batch-count bucket",
-        ));
-    }
-    for (name, bucket) in FRAME_LAST_BLOCK_BUCKET_METRICS
-        .iter()
-        .zip(c.leased_frame_last_block_buckets.iter())
-    {
-        values.push((
-            *name,
-            *bucket,
-            false,
-            "Released block-layout leased frames by last-block fill bucket",
-        ));
-    }
-    let mut namespace = 0u64;
-    let mut drains = 0u64;
-    let mut fences = 0u64;
-    let mut seconds = 0u64;
-    let mut exposed = 0u64;
-    let mut write_protect = 0u64;
-    let mut write_protect_seconds = 0u64;
-    let mut errors = 0u64;
-    let mut fixtures = 0u64;
-    for target in targets.values() {
-        if target.fixture_only {
-            fixtures += 1;
-            continue;
-        }
-        namespace = namespace.saturating_add(target.owned_namespace_count);
-        drains = drains.saturating_add(target.disable_drain_successes);
-        fences = fences.saturating_add(target.fence_count);
-        seconds = seconds.saturating_add(target.disable_drain_time_ns);
-        write_protect = write_protect.saturating_add(target.write_protect_successes);
-        write_protect_seconds = write_protect_seconds.saturating_add(target.write_protect_time_ns);
-        exposed = exposed.saturating_add(target.namespaces_exposed);
-        errors = errors.saturating_add(target.errors);
-    }
-    values.extend([
-        (
-            "target_observed_partitions",
-            targets.len() as u64,
-            true,
-            "Partitions represented by recorded fence evidence",
-        ),
-        (
-            "target_fixture_partitions",
-            fixtures,
-            true,
-            "Fixture-only target evidence, excluded from kernel counters",
-        ),
-        (
-            "target_owned_namespaces",
-            namespace,
-            true,
-            "Namespaces at latest recorded target snapshot, not a live probe",
-        ),
-        (
-            "target_exposed_total",
-            exposed,
-            false,
-            "Namespaces exposed at latest recorded kernel target snapshots",
-        ),
-        (
-            "target_disable_drain_total",
-            drains,
-            false,
-            "Successful disable/drains at latest recorded kernel target snapshots",
-        ),
-        (
-            "target_disable_drain_seconds_total",
-            seconds,
-            false,
-            "Time spent in successful target disable/drains",
-        ),
-        (
-            "target_write_protect_total",
-            write_protect,
-            false,
-            "Successful namespace write protections at latest recorded kernel target snapshots",
-        ),
-        (
-            "target_write_protect_seconds_total",
-            write_protect_seconds,
-            false,
-            "Time spent in successful namespace write protections",
-        ),
-        (
-            "target_fence_total",
-            fences,
-            false,
-            "Target fence operations at latest recorded target snapshots",
+            "leased_eventfd_unavailable_total",
+            c.leased_eventfd_unavailable,
+            "Write queues that run without a wake eventfd",
         ),
         (
             "target_errors_total",
-            errors,
-            false,
+            target_errors,
             "Errors at latest recorded kernel target snapshots",
         ),
         (
             "namespace_watch_degraded_total",
             crate::distributed::nvmeof::live_connect::namespace_watch_degraded_total(),
-            false,
             "Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans",
         ),
-        (
-            "namespace_rescan_requests_total",
-            crate::distributed::nvmeof::live_connect::namespace_rescan_requests_total(),
-            false,
-            "Controller rescans asked for while an expected namespace had no disk",
-        ),
-    ]);
-    values
+    ]
 }
 
 struct LiveCollector {
@@ -857,32 +141,16 @@ impl Collector for LiveCollector {
     fn collect(&self) -> Vec<MetricFamily> {
         self.descs
             .iter()
-            .zip(
-                fields(self.metrics.counts(), &self.metrics.targets())
-                    .into_iter()
-                    .chain(inline_fields()),
-            )
-            .map(|(desc, (name, raw, gauge, _))| {
-                let value = if name.ends_with("_seconds_total") {
-                    raw as f64 / 1_000_000_000.0
-                } else {
-                    raw as f64
-                };
+            .zip(fields(self.metrics.counts(), &self.metrics.targets()))
+            .map(|(desc, (_, value, _))| {
+                let mut data = Counter::default();
+                data.set_value(value as f64);
                 let mut metric = Metric::default();
+                metric.set_counter(data);
                 let mut family = MetricFamily::default();
                 family.set_name(desc.fq_name.clone());
                 family.set_help(desc.help.clone());
-                if gauge {
-                    let mut data = Gauge::default();
-                    data.set_value(value);
-                    metric.set_gauge(data);
-                    family.set_field_type(MetricType::GAUGE);
-                } else {
-                    let mut data = Counter::default();
-                    data.set_value(value);
-                    metric.set_counter(data);
-                    family.set_field_type(MetricType::COUNTER);
-                }
+                family.set_field_type(MetricType::COUNTER);
                 family.set_metric(vec![metric]);
                 family
             })
@@ -896,8 +164,7 @@ pub(crate) fn register(
 ) -> Result<(), prometheus::Error> {
     let descs = fields(LiveNvmeCounts::default(), &BTreeMap::new())
         .into_iter()
-        .chain(inline_fields())
-        .map(|(name, _, _, help)| {
+        .map(|(name, _, help)| {
             Desc::new(
                 format!("tidehunter_nvmeof_live_{name}"),
                 help.to_owned(),

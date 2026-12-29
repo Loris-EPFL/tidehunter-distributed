@@ -132,7 +132,7 @@ fn acquire_local_sealed(
     std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
     pool.register_local_target(target, LiveNamespaceAccess::ReadOnly, path)
         .unwrap();
-    let (lease, how, _) = pool
+    let (lease, how) = pool
         .acquire_shared(
             target,
             "nqn.2026-01.test:host",

@@ -341,13 +341,6 @@ fn delta(after: LiveNvmeCounts, before: LiveNvmeCounts) -> Value {
                     .map(|(name, value)| (name.clone(), subtract(value, &before[name])))
                     .collect(),
             ),
-            Value::Array(buckets) => Value::Array(
-                buckets
-                    .iter()
-                    .zip(before.as_array().unwrap())
-                    .map(|(bucket, prior)| subtract(bucket, prior))
-                    .collect(),
-            ),
             value => json!(value.as_u64().unwrap() - before.as_u64().unwrap()),
         }
     }
@@ -373,15 +366,6 @@ fn write_counters(
         _ => Value::Null,
     };
     counts["owner_background_only_fsync_calls"] = Value::Null;
-    for stage in ["adoption_async", "adoption_settle"] {
-        let samples = counts[format!("{stage}_samples")].as_u64().unwrap();
-        counts[format!("{stage}_mean_ns")] = if samples == 0 {
-            Value::Null
-        } else {
-            json!(counts[format!("{stage}_ns")].as_u64().unwrap() as f64 / samples as f64)
-        };
-    }
-    counts["adoption_timing_semantics"] = json!("mean, no distribution");
     // Per-partition grant profiles of the live target: the leased route keeps
     // no other row-level view of grant state.
     counts["grant_profiles"] = f.node().bench_live_grant_profiles();
@@ -657,23 +641,19 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
         );
         text.push_str(&format!("| {} |\n", cells.join(" | ")));
     }
-    text.push_str("\n## C versus C-buf timings and adoptions\n\nMicroseconds. CQE timing is the existing transport submit-to-CQE aggregate mean, not device time. Leased-write timing is successful admission-to-CQE mean. Adoption async is successful submission to validated reply. Adoption settle keeps the extent open and includes the wait for pending adoption. Both report mean, no distribution. Aggregate timing cannot supply percentiles.\n\n| Case | Cache contract | p99 | p99.9 | Async adopt | Sync adopt | Mean submit-to-CQE | Mean leased write | Mean async adoption | Mean adoption settle | History-full settles |\n|---|---|---:|---:|---:|---:|---|---|---|---|---:|\n");
+    text.push_str("\n## C versus C-buf adoptions\n\nMicroseconds.\n\n| Case | Cache contract | p99 | p99.9 | Async adopt | Sync adopt | History-full settles |\n|---|---|---:|---:|---:|---:|---:|\n");
     for r in rows
         .iter()
         .filter(|r| matches!(r.arm.as_str(), "C" | "C-buf"))
     {
         text.push_str(&format!(
-            "| {} | {} | {:.3} | {:.3} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {:.3} | {:.3} | {} | {} | {} |\n",
             r.case,
             r.cache,
             r.p99_us,
             r.p999_us,
             counter(&r.counters, "adoption_async_exchanges"),
             counter(&r.counters, "adoption_sync_exchanges"),
-            counter_mean(&r.counters, "cq_ns", "cq_samples"),
-            counter_mean(&r.counters, "leased_write_ns", "leased_write_samples"),
-            counter_mean(&r.counters, "adoption_async_ns", "adoption_async_samples"),
-            counter_mean(&r.counters, "adoption_settle_ns", "adoption_settle_samples"),
             counter(&r.counters, "adoption_history_full_settles"),
         ));
     }
@@ -709,14 +689,6 @@ fn counter(c: &Value, name: &str) -> String {
         .as_u64()
         .map(|n| n.to_string())
         .unwrap_or_else(|| "n/a".into())
-}
-fn counter_mean(c: &Value, ns: &str, samples: &str) -> String {
-    match (c[ns].as_u64(), c[samples].as_u64()) {
-        (Some(ns), Some(samples)) if samples != 0 => {
-            format!("{:.3}", ns as f64 / samples as f64 / 1000.0)
-        }
-        _ => "n/a".into(),
-    }
 }
 fn selection(name: &str, default: &str, allowed: &[&str]) -> Vec<String> {
     let selected: Vec<_> = std::env::var(name)
@@ -1206,15 +1178,6 @@ fn overhead_case(
     let total_seconds = window_seconds + idle.as_secs_f64();
     let device_window = corrected(&window, window_seconds);
     let device_total = corrected(&total, total_seconds);
-    let frames = live_delta["leased_frames"].as_u64().unwrap();
-    let ratio = |numerator: &str, denominator: &str| {
-        let d = live_delta[denominator].as_u64().unwrap();
-        if d == 0 {
-            Value::Null
-        } else {
-            json!(live_delta[numerator].as_u64().unwrap() as f64 / d as f64)
-        }
-    };
     let row = json!({
         "arm": arm, "tier": "native", "writers": writers, "repetition": repetition,
         "loadavg": fs::read_to_string("/proc/loadavg").unwrap().trim(),
@@ -1234,8 +1197,6 @@ fn overhead_case(
         "residual_per_payload_with_tail": (device_total - wal) / payload,
         "process_write_per_payload": window["process_write_bytes"].as_u64().unwrap() as f64 / payload,
         "idle_device_bytes_per_second": idle_rate,
-        "batches_per_frame": ratio("leased_frame_batches", "leased_frames"),
-        "frames_per_submit_call": if frames == 0 { Value::Null } else { ratio("leased_frames", "write_submit_calls") },
         "disk_window": window, "disk_with_tail": total,
         "owner_window": owner_delta(&owners_end, &owners_before),
         "owner_with_tail": owner_delta(&owners_tail, &owners_before),
@@ -1353,8 +1314,6 @@ fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
     db.write_batch(vec![put(0, &value)]).unwrap();
     let counts = live.counts();
     assert_eq!(counts.leased_frames, 1);
-    assert_eq!(counts.leased_frame_batches, 1);
-    assert_eq!(counts.leased_deferred_submits, 0);
     // Immediate read of the newest batch. With no per-adoption sync, a
     // synchronous owner read of it persists on demand before serving.
     assert_eq!(db.get(KeySpace(0), &key(0)).unwrap(), Some(value.clone()));

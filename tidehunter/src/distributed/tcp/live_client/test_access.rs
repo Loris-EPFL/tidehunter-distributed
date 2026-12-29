@@ -4,29 +4,9 @@ use std::time::Instant;
 
 use super::{
     BreakKind, Extent, LeasedSubmit, LeasedWriter, PendingClose, PendingTarget, Receipts, Slot,
-    SlotRing, record_write_timing,
+    SlotRing,
 };
 use crate::distributed::tcp::{AdoptProfile, Client, DurableBatch, LiveLeased, TcpError};
-
-/// Publishes the counts and timings of the writes between two statistics
-/// snapshots of one queue.
-pub(super) fn record_write_io(
-    counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
-    before: &crate::distributed::nvmeof::live_io::LiveIoStats,
-    after: &crate::distributed::nvmeof::live_io::LiveIoStats,
-) {
-    use crate::distributed::nvmeof::live_io::WriteStats;
-    let (before, after) = (WriteStats::from(before), WriteStats::from(after));
-    counters.record_write(
-        after
-            .completed_write_ops
-            .saturating_sub(before.completed_write_ops),
-        after
-            .completed_write_bytes
-            .saturating_sub(before.completed_write_bytes),
-    );
-    record_write_timing(counters, &before, &after);
-}
 
 impl SlotRing {
     /// The frame `offset` places behind the release front.
@@ -220,9 +200,6 @@ impl Client {
     }
     pub(crate) fn leased_test_packed_inflight_len(&self) -> usize {
         self.live_leased.packed.inflight.len()
-    }
-    pub(crate) fn leased_test_packed_waits_len(&self) -> usize {
-        self.live_leased.packed_waits.len()
     }
     pub(crate) fn leased_test_set_window(&mut self, window: usize) {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);

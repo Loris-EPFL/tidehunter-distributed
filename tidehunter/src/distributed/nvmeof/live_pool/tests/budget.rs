@@ -153,7 +153,7 @@ fn shutdown_closes_healthy_idle_controllers_despite_a_busy_entry() {
     let busy_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:busy-shutdown");
     let idle_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:idle-shutdown");
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (busy, _, _) = pool
+    let (busy, _) = pool
         .acquire_shared(
             &busy_target,
             "nqn.2026-01.test:host",

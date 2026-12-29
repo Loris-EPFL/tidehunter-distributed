@@ -2,7 +2,6 @@
 //! service over the prepared read sessions.
 
 use super::*;
-use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::tcp::live_archive::ArchiveOpenPlan;
 
 /// The write workers and what the engine shares with them.
@@ -111,7 +110,6 @@ pub(super) fn start_reads(
     prepared: transports::ReadSetup,
     share_archive: impl Fn(usize, &mut Client),
     nvme_tcp: bool,
-    metrics: &LiveNvmeMetrics,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
     stats: &mut RecoveryStats,
 ) -> Result<ReadService, LocalDbError> {
@@ -119,7 +117,6 @@ pub(super) fn start_reads(
     let mut prepared = prepared.finish()?;
     stats.read_lane_wait_ns = elapsed(connection_started);
     stats.read_lane_setup_ns = prepared.elapsed_ns;
-    stats.controller_connect_ns = metrics.controller_connect_ns();
     // After the connects of this open: the first one loads `nvme_tcp`.
     if nvme_tcp
         && let Some(warning) = bound_nvme_tcp_warning(std::fs::read_to_string(NVME_TCP_WQ_UNBOUND))

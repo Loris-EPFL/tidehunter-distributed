@@ -55,15 +55,15 @@ const RESUME_IO_TIMEOUTS: u32 = 2;
 const CLOSE_REPROBE_FIRST: Duration = Duration::from_micros(200);
 const CLOSE_REPROBE_MAX: Duration = Duration::from_millis(10);
 
-/// The resume steps a failed attempt can name. The numbers match the order in
-/// [`Client::resume_once`] and the step counts the tests observe.
+/// The resume steps a failed attempt can name, in the order of
+/// [`Client::resume_once`].
 #[derive(Clone, Copy)]
 enum ResumeStep {
-    Session = 1,
-    Probe = 3,
-    Data = 4,
-    Declare = 5,
-    Bound = 7,
+    Session,
+    Probe,
+    Data,
+    Declare,
+    Bound,
 }
 
 impl ResumeStep {
@@ -75,10 +75,6 @@ impl ResumeStep {
             Self::Declare => "declare",
             Self::Bound => "bound",
         }
-    }
-
-    fn index(self) -> u8 {
-        self as u8
     }
 }
 

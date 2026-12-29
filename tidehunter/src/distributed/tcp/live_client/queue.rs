@@ -37,9 +37,6 @@ impl LiveWriteQueue {
                 .failed_write_ops
                 .saturating_sub(before.failed_write_ops),
             after.short_write_ops.saturating_sub(before.short_write_ops),
-            after
-                .short_write_bytes
-                .saturating_sub(before.short_write_bytes),
         );
     }
 }

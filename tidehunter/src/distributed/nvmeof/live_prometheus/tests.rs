@@ -1,6 +1,5 @@
 use super::*;
 use crate::distributed::nvmeof::LiveTargetStats;
-use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 
 /// Dashboards and alerts name these series: a name, type or help text changes
 /// only together with this list.
@@ -28,60 +27,21 @@ fn exported_names_types_and_help_texts_are_stable() {
         "the exported series differ from exported_metrics.txt; exported now:\n{exported}"
     );
 }
+
 #[test]
-fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
+fn scrape_sums_producers_and_takes_each_partitions_latest_target_report() {
     let metrics = LiveNvmeMetrics::new();
-    let producer = metrics.register().unwrap();
-    producer.record_timing(LiveTimingStage::Completion, 2_000_000_000, 2);
-    producer.record_leased_frame(4096, 2);
-    producer.record_leased_frame_evidence(1000, 800, 5, 2, Some(1000));
-    producer.record_leased_worker_wait(false);
-    producer.record_leased_worker_wait(true);
-    producer.record_leased_worker_spin_hit();
-    producer.record_leased_worker_spin_skip();
-    producer.record_leased_packed_page_deferrals(2, 3_000_000_000);
-    producer.record_leased_packed_page_overlap_waits(1, 1_000_000_000);
-    producer.record_leased_skip();
-    producer.record_extent_lease();
-    producer.record_adoption(false);
-    producer.record_adoption(true);
-    producer.record_terminal_write_outcomes(1, 2, 2048);
-    producer.record_timing(LiveTimingStage::LeasedWrite, 1_000_000_000, 1);
-    producer.record_timing(LiveTimingStage::ExtentSwitch, 3_000_000_000, 1);
-    producer.record_timing(LiveTimingStage::AdoptionAsync, 4_000_000_000, 2);
-    producer.record_timing(LiveTimingStage::AdoptionSettle, 6_000_000_000, 3);
-    producer.record_adoption_history_full_settle();
-    producer.record_resume_attempt();
-    producer.record_resume_attempt();
-    producer.record_resume_refused();
-    producer.record_resume_failed_step(1);
-    producer.record_resume_failed_step(3);
-    producer.record_lease_profile(crate::distributed::tcp::LeaseProfile {
-        reserve_ns: 1_000_000_000,
-        publish_ns: 3_000_000_000,
-    });
-    producer.record_adopt_profile(crate::distributed::tcp::AdoptProfile {
-        frames: 2,
-        adopt_ns: 5_000_000_000,
-        close_scan_ns: 4_000_000_000,
-        close_scan_bytes: 4096,
-    });
-    use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
-    for outcome in [
-        LiveWriteFailure::Failed,
-        LiveWriteFailure::Short,
-        LiveWriteFailure::TimedOut,
-        LiveWriteFailure::Full,
-    ] {
-        producer.record_leased_write_failure(outcome);
-    }
-    for (partition, drains, fixture) in [(2, 1, false), (2, 3, false), (3, 9, true)] {
+    let first = metrics.register().unwrap();
+    let second = metrics.register().unwrap();
+    first.record_read(1, 4096);
+    second.record_read(2, 8192);
+    first.record_terminal_write_outcomes(1, 2);
+    for (partition, errors, fixture_only) in [(2, 1, false), (2, 3, false), (3, 9, true)] {
         metrics.record_fence(
             partition,
             LiveTargetStats {
-                fixture_only: fixture,
-                disable_drain_successes: drains,
-                write_protect_successes: drains,
+                fixture_only,
+                errors,
                 ..Default::default()
             },
         );
@@ -89,131 +49,16 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     let registry = prometheus::Registry::new();
     register(&registry, metrics).unwrap();
     let families = registry.gather();
-    let counter = |name: &str| {
-        families.iter().find(|f| f.name() == name).unwrap().metric[0]
-            .counter
-            .as_ref()
-            .unwrap()
-            .value()
-    };
-    assert_eq!(counter("tidehunter_nvmeof_live_cq_seconds_total"), 2.0);
     for (name, expected) in [
-        ("leased_worker_waits_total", 2.0),
-        ("leased_worker_wait_timeouts_total", 1.0),
-        ("leased_worker_spin_hits_total", 1.0),
-        ("leased_worker_spin_skips_total", 1.0),
-        ("leased_packed_page_deferrals_total", 2.0),
-        ("leased_packed_page_deferral_seconds_total", 3.0),
-        ("leased_packed_page_overlap_waits_total", 1.0),
-        ("leased_packed_page_overlap_wait_seconds_total", 1.0),
-        ("adoption_async_seconds_total", 4.0),
-        ("adoption_async_samples_total", 2.0),
-        ("adoption_settle_seconds_total", 6.0),
-        ("adoption_settle_samples_total", 3.0),
-        ("adoption_history_full_settles_total", 1.0),
-        ("resume_attempts_total", 2.0),
-        ("resume_refused_total", 1.0),
-        ("resume_failed_step_session_total", 1.0),
-        ("resume_failed_step_probe_total", 1.0),
-        ("lease_reserve_seconds_total", 1.0),
-        ("lease_publish_seconds_total", 3.0),
-        ("lease_profile_samples_total", 1.0),
-        ("adopt_owner_seconds_total", 5.0),
-        ("adopt_close_scan_seconds_total", 4.0),
-        ("adopt_close_scan_bytes_total", 4096.0),
-        ("adopt_profile_samples_total", 1.0),
-        ("extent_preleases_total", 0.0),
-        ("extent_switch_waits_total", 0.0),
+        ("completed_read_ops_total", 3.0),
+        ("completed_read_bytes_total", 12288.0),
+        ("failed_write_ops_total", 1.0),
+        ("short_write_ops_total", 2.0),
+        ("target_errors_total", 3.0),
     ] {
-        assert_eq!(counter(&format!("tidehunter_nvmeof_live_{name}")), expected);
+        let name = format!("tidehunter_nvmeof_live_{name}");
+        let family = families.iter().find(|f| f.name() == name).unwrap();
+        let value = family.metric[0].counter.as_ref().unwrap().value();
+        assert_eq!(value, expected, "{name}");
     }
-    assert_eq!(counter("tidehunter_nvmeof_live_leased_frames_total"), 1.0);
-    assert_eq!(counter("tidehunter_nvmeof_live_leased_bytes_total"), 4096.0);
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_frame_batches_total"),
-        2.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_frame_encoded_bytes_total"),
-        1000.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_payload_bytes_total"),
-        800.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_frame_members_5_8_total"),
-        1.0,
-        "one frame carries 5 members"
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_frame_members_1_total"),
-        0.0,
-        "no frame carries one member"
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_frame_batches_2_total"),
-        1.0,
-        "one frame carries two batches"
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_frame_last_block_513_1024_total"),
-        1.0,
-        "a 1000-byte frame fills the 513-1024 bucket"
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_frame_last_block_exact_total"),
-        0.0,
-        "no frame fills a whole multiple of the block"
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_skip_markers_total"),
-        1.0
-    );
-    assert_eq!(counter("tidehunter_nvmeof_live_extents_leased_total"), 1.0);
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_adoption_async_exchanges_total"),
-        1.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_adoption_sync_exchanges_total"),
-        1.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_failed_write_ops_total"),
-        1.0
-    );
-    assert_eq!(counter("tidehunter_nvmeof_live_short_write_ops_total"), 2.0);
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_short_write_bytes_total"),
-        2048.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_write_seconds_total"),
-        1.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_leased_write_samples_total"),
-        1.0
-    );
-    for name in ["failed", "short", "timed_out", "full"] {
-        assert_eq!(
-            counter(&format!(
-                "tidehunter_nvmeof_live_leased_{name}_writes_total"
-            )),
-            1.0
-        );
-    }
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_extent_switch_seconds_total"),
-        3.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_target_disable_drain_total"),
-        3.0
-    );
-    assert_eq!(
-        counter("tidehunter_nvmeof_live_target_write_protect_total"),
-        3.0
-    );
 }

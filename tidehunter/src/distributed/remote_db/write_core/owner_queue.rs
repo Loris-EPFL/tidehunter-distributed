@@ -159,21 +159,6 @@ impl OwnerQueue {
         batch
     }
 
-    /// Consecutive READY entries at the head before `before_owner_seq`, at most
-    /// `limit`. Packing evidence only: callers may make more entries READY.
-    pub(crate) fn ready_run(&self, before_owner_seq: u64, limit: usize) -> usize {
-        // Only this owner worker changes head; Acquire matches take_ready_before.
-        let head = self.head.load(Ordering::Acquire);
-        let mut run = 0;
-        for sequence in head..before_owner_seq.min(head.saturating_add(limit as u64)) {
-            if self.entry(sequence).state.load(Ordering::Acquire) != (sequence << 2) | READY {
-                break;
-            }
-            run += 1;
-        }
-        run
-    }
-
     /// True means the worker may block at `at`: a READY entry published from
     /// now on wakes that place. A control send wakes both places, and the
     /// worker must check this queue before its next blocking wait.

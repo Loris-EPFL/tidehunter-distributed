@@ -34,9 +34,6 @@ pub struct RecoveryStats {
     /// asked. An explicit count is connected as planned or the open fails; a
     /// default count can be granted fewer queues (logged).
     pub archive_geometry: Option<crate::distributed::nvmeof::LiveQueueGeometry>,
-    /// Blocking NVMe-oF controller connect time during recovery, including
-    /// archive controller connects.
-    pub controller_connect_ns: u64,
     pub tail_batches: u64,
     pub tail_bytes: u64,
     /// Index entries the replay applied.

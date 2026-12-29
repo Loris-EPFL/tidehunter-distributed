@@ -12,7 +12,7 @@ fn two_members_of_a_subsystem_share_one_controller() {
     other.nsid = 2;
     other.uuid = [3; 16];
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (first, how, _) = pool
+    let (first, how) = pool
         .acquire_shared(
             &target,
             HOST,
@@ -29,7 +29,7 @@ fn two_members_of_a_subsystem_share_one_controller() {
     );
     // A permanent export shares one subsystem NQN across many namespaces, so
     // another member reuses that subsystem controller.
-    let (second, how, _) = pool
+    let (second, how) = pool
         .acquire_shared(
             &other,
             HOST,
@@ -106,7 +106,7 @@ fn acquire_two_sealed_namespaces(
         .unwrap();
     pool.cache_local_shared_namespace(second, host, [2; 16], second_path)
         .unwrap();
-    let (one, _, _) = pool
+    let (one, _) = pool
         .acquire_shared(
             first,
             host,
@@ -116,7 +116,7 @@ fn acquire_two_sealed_namespaces(
             deadline,
         )
         .unwrap();
-    let (two, _, _) = pool
+    let (two, _) = pool
         .acquire_shared(
             second,
             host,

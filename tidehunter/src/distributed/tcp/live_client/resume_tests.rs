@@ -1370,7 +1370,7 @@ fn resumed_control_close_closes_the_harvested_successor_and_admits() {
     );
     client.fail_connection_for_test();
     client
-        .close_leased_extent_for_control(&mut released)
+        .close_leased_extent(&mut released)
         .expect("the control close resumes and finishes");
     assert!(
         client.live_leased.current.is_none() && client.live_leased.next.is_none(),
