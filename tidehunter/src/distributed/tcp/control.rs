@@ -1503,17 +1503,6 @@ fn run(shared: &Shared) {
             profile.control_queue_samples = 1;
             profile.handler_ns = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         }
-        // The replay page is the one control whose start the owner must be able
-        // to name: a session admission is not a worker start, and the peer's
-        // control deadline is stamped before the owner's.
-        if matches!(&request, Request::ReplayLiveWal { .. }) {
-            super::super::owner_events::record(
-                super::super::owner_events::OwnerEventKind::ReplayPageStart,
-                shared.context.partition.partition,
-                id,
-                0,
-            );
-        }
         #[cfg(test)]
         if is_stream_request(&request) {
             // Drop the guard before the pause: the test resumes from another thread.
@@ -1560,8 +1549,8 @@ fn run(shared: &Shared) {
             | Request::AdoptLiveExtent { .. }) => {
                 #[cfg(test)]
                 {
-                    // The stable request-kind codes of owner_events.rs: 33
-                    // lease, 34 adoption, 36 prelease.
+                    // The request-kind codes of `request_kind_code`: 33 lease,
+                    // 34 adoption, 36 prelease.
                     let kind = match &request {
                         Request::LeaseLiveExtent { .. } => 33,
                         Request::AdoptLiveExtent { .. } => 34,

@@ -1261,15 +1261,7 @@ impl PartitionLog {
             self.check_file_cap(&state, target)?;
             (target, previous, writer.external_file_preparer())
         };
-        let prepare_ensure_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::PrepareEnsureStart,
-            super::owner_events::OwnerEventKind::PrepareEnsureEnd,
-            config.partition,
-            target,
-            0,
-        );
         let allocated = preparer.ensure(WalFileId::from_u64(target));
-        prepare_ensure_span.end_at(target);
         // Release the sender before seal drops the writer and joins the mapper.
         drop(preparer);
         if allocated.is_err() {
@@ -1288,12 +1280,6 @@ impl PartitionLog {
         }
         state.prepared_file = Some(WalFileId::from_u64(target));
         state.live_file_preparation.live_files_prepared += 1;
-        super::owner_events::record(
-            super::owner_events::OwnerEventKind::PreparePublished,
-            config.partition,
-            target,
-            0,
-        );
         Ok(Some(target))
     }
 
@@ -1336,17 +1322,7 @@ impl PartitionLog {
             }
             // Readiness proves reserve_external needs no mapper request.
             // The pinned allocator range cannot retire while this state owns it.
-            let lease_grant_span = super::owner_events::OwnerEventSpan::new(
-                super::owner_events::OwnerEventKind::LeaseGrantStart,
-                super::owner_events::OwnerEventKind::LeaseGrantEnd,
-                self.config().partition,
-                range.start,
-                0,
-            );
-            let (extent, profile) =
-                self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)?;
-            lease_grant_span.end_at(extent.start);
-            return Ok((extent, profile));
+            return self.reserve_live_extent_grant(&mut state, range, after.is_some(), request);
         }
         drop(state);
         #[cfg(test)]
@@ -1402,17 +1378,7 @@ impl PartitionLog {
             }
             range = self.validate_live_extent_grant(&state, authority, after)?.0;
         }
-        let lease_grant_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::LeaseGrantStart,
-            super::owner_events::OwnerEventKind::LeaseGrantEnd,
-            self.config().partition,
-            range.start,
-            0,
-        );
-        let (extent, profile) =
-            self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)?;
-        lease_grant_span.end_at(extent.start);
-        Ok((extent, profile))
+        self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)
     }
 
     /// Refuses current-generation file `file` when the files below it that are
@@ -1775,13 +1741,6 @@ impl PartitionLog {
                     let active = round.active.fetch_add(1, Ordering::Relaxed) + 1;
                     round.maximum_active.fetch_max(active, Ordering::Relaxed);
                 }
-                let mut adoption_round_span = super::owner_events::OwnerEventSpan::new(
-                    super::owner_events::OwnerEventKind::AdoptionRoundStart,
-                    super::owner_events::OwnerEventKind::AdoptionRoundEnd,
-                    self.config().partition,
-                    cursor,
-                    0,
-                );
                 #[cfg(test)]
                 self.pause_live_at(LivePausePoint::ValidateUnlocked);
                 // The buffer must not be refilled while decoded slices live, so
@@ -1832,7 +1791,6 @@ impl PartitionLog {
                 if let Some(summary) =
                     Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
                 {
-                    adoption_round_span.end_at(summary.adopted_end);
                     return Ok(summary);
                 }
                 let cursor_now = state
@@ -1846,7 +1804,6 @@ impl PartitionLog {
                     // validation. Discard the stale prefix; the next round
                     // replans from the real cursor.
                     drop(state);
-                    adoption_round_span.end_at(cursor_now);
                     drop(prepared);
                     round.buffer = retained(frames.into_vec());
                     continue 'rounds;
@@ -1865,7 +1822,6 @@ impl PartitionLog {
                     let result = validated.and_then(|group| {
                         self.publish_adoption_frame(&mut state, &mut open, start, len, group)
                     });
-                    adoption_round_span.set_end_a(open.adoption.adopted_end);
                     #[cfg(test)]
                     if matches!(result, Ok(LiveFrameStep::Adopted)) {
                         let diagnostics = &mut state.live_test_diagnostics.adoption;
@@ -1891,7 +1847,6 @@ impl PartitionLog {
                 // Publication consumed every prepared frame, so no decoded slice
                 // pins the read buffer and taking it back copies nothing.
                 round.buffer = retained(frames.into_vec());
-                let adopted_end = open.adoption.adopted_end;
                 state.open_live_extent = Some(open);
                 if let Some(error) = failure {
                     // The validated prefix above stays published; only the
@@ -1901,7 +1856,6 @@ impl PartitionLog {
                     } else {
                         WriterPoison::Fatal
                     });
-                    adoption_round_span.end_at(adopted_end);
                     return Err(error);
                 }
                 #[cfg(test)]
@@ -1909,7 +1863,6 @@ impl PartitionLog {
                     state.live_test_diagnostics.adoption.publish_state_ns +=
                         duration_ns(publish_started.elapsed());
                 }
-                adoption_round_span.end_at(adopted_end);
                 drop(round);
                 drop(state);
                 #[cfg(test)]

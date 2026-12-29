@@ -253,42 +253,14 @@ fn live_file(
     }
 }
 
-fn export_span(
-    segment: &super::super::nvmeof::live_storage::LiveWalSegment,
-) -> super::super::owner_events::OwnerEventSpan {
-    super::super::owner_events::OwnerEventSpan::new(
-        super::super::owner_events::OwnerEventKind::ExportStart,
-        super::super::owner_events::OwnerEventKind::ExportEnd,
-        segment.partition,
-        segment.file_index,
-        segment.inode,
-    )
-}
-
-fn revoke_span(
-    segment: &super::super::nvmeof::live_storage::LiveWalSegment,
-) -> super::super::owner_events::OwnerEventSpan {
-    super::super::owner_events::OwnerEventSpan::new(
-        super::super::owner_events::OwnerEventKind::RevokeStart,
-        super::super::owner_events::OwnerEventKind::RevokeEnd,
-        segment.partition,
-        segment.file_index,
-        segment.inode,
-    )
-}
-
 /// Revoke claimed bindings with one fence and one cleanup pass. Runs with the
 /// inventory released and the lifecycle gate held.
 fn revoke_bindings<'a>(
     target: &mut LiveTarget,
     claimed: impl Iterator<Item = &'a LiveBinding>,
 ) -> Result<(), TcpError> {
-    let (spans, bindings): (Vec<_>, Vec<_>) = claimed
-        .map(|(segment, binding, _)| (revoke_span(segment), binding))
-        .unzip();
-    target.revoke_all(&bindings).map_err(TcpError::component)?;
-    drop(spans);
-    Ok(())
+    let bindings: Vec<_> = claimed.map(|(_, binding, _)| binding).collect();
+    target.revoke_all(&bindings).map_err(TcpError::component)
 }
 
 /// Test-only: the owner's half of a serving-retirement park, between its
@@ -1378,11 +1350,9 @@ impl NodeInventory {
             segment.file_index,
         );
         let file = live_file(segment);
-        let export_span = export_span(segment);
         let binding = inventory
             .released(|| target.export_permanent(&name, file, readonly))
             .map_err(TcpError::component)?;
-        export_span.end_at(segment.file_index);
         let access = if readonly {
             BindingAccess::ReadOnly
         } else {

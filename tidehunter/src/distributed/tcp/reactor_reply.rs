@@ -80,10 +80,9 @@ pub(super) fn answer_session_probe(
 }
 
 // Stable diagnostic codes, independent of bincode enum discriminants and
-// features; codes of removed requests are never reused. The table is
-// documented in owner_events.rs. The macro defines the match, the code list
-// and the diagnostic names from one source, so a test can check every slot
-// of the owner's deadline-close array against it.
+// features; codes of removed requests are never reused. The macro defines the
+// match, the code list and the diagnostic names from one source, so a test can
+// check every slot of the owner's deadline-close array against it.
 macro_rules! request_kind_codes {
     ($($pattern:pat => ($code:expr, $name:literal)),+ $(,)?) => {
         pub(super) fn request_kind_code(request: &Request) -> u64 {
@@ -93,7 +92,7 @@ macro_rules! request_kind_codes {
         }
 
         /// Stable diagnostic name of a request kind, for the owner's control
-        /// request log. The names match the `owner_events.rs` code table.
+        /// request log.
         pub(in crate::distributed::tcp) fn request_kind_name(request: &Request) -> &'static str {
             match request {
                 $($pattern => $name,)+
@@ -184,12 +183,6 @@ pub(super) fn queue_response(
         return Err(TcpError::new("duplicate server completion"));
     }
     request.ready_response = Some(response);
-    crate::distributed::owner_events::record(
-        crate::distributed::owner_events::OwnerEventKind::ControlReplied,
-        request.partition,
-        id,
-        0,
-    );
     Ok(())
 }
 

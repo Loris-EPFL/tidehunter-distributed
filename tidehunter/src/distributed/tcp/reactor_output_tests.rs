@@ -427,7 +427,6 @@ fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
 /// session's `charge` accounting is the remaining reply credit.
 fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> ServerPending {
     ServerPending {
-        partition: 0,
         deadline,
         kind: 8,
         timeout: Duration::from_secs(2),
