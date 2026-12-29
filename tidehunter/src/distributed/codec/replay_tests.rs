@@ -66,6 +66,38 @@ fn replay_bytes_keep_the_descriptors_and_keys_but_no_value() {
     }
 }
 
+/// The value-free bytes an owner sends for replay: per member the record
+/// length, the entry length and the native entry without its value.
+#[test]
+fn golden_replay_bytes_keep_their_layout() {
+    let hex =
+        |bytes: Vec<u8>| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    let points = batch(vec![put(3), delete()]);
+    assert_eq!(
+        hex(points.replay_bytes()),
+        concat!(
+            "00000013", "00000008", "01000004", "6b657931", // put of `key1`
+            "0000000e", "00000006", "0300", "6b657932", // delete of `key2`
+        )
+    );
+    let cell = CellId::Integer(0);
+    let range = batch(vec![Mutation::DropCells {
+        keyspace: KeySpace(0),
+        first_cell: cell.clone(),
+        last_cell: cell,
+    }]);
+    assert_eq!(
+        hex(range.replay_bytes()),
+        concat!(
+            "0000001c",
+            "00000014",
+            "0600",
+            "000000000000000000",
+            "000000000000000000",
+        )
+    );
+}
+
 #[test]
 fn a_range_clear_replays_as_itself() {
     let cell = CellId::Integer(0);

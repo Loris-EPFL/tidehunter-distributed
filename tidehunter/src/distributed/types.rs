@@ -137,3 +137,6 @@ impl ValueRecordReference {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
