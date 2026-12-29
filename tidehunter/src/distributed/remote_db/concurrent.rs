@@ -173,7 +173,7 @@ impl ConcurrentRemoteDatabase {
     /// Submit one complete batch and wait for synced, ordered publication.
     pub(crate) fn write_batch(
         &self,
-        mutations: Vec<Mutation>,
+        mutations: impl AsRef<[Mutation]>,
     ) -> Result<BatchVersion, LocalDbError> {
         self.database.core.write(mutations)
     }

@@ -50,7 +50,7 @@ impl Db {
                 .engine_ops
                 .as_ref()
                 .map(|metrics| metrics.single_timer(keyspace, delete));
-            self.commit_window(vec![mutation])
+            self.commit_window([mutation])
         };
         if result.is_ok()
             && let Some(metrics) = &self.engine_ops
@@ -92,7 +92,7 @@ impl Db {
         }
         result
     }
-    fn commit_window(&self, mutations: Vec<Mutation>) -> Result<()> {
+    fn commit_window(&self, mutations: impl AsRef<[Mutation]>) -> Result<()> {
         let Backend::Remote(remote) = &self.backend else {
             return Err(error("not a remote database"));
         };

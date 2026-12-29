@@ -139,13 +139,13 @@ pub(super) enum WindowKind {
 impl WriteCore {
     pub(in crate::distributed::remote_db) fn write(
         self: &Arc<Self>,
-        mutations: Vec<Mutation>,
+        mutations: impl AsRef<[Mutation]>,
     ) -> Result<BatchVersion, LocalDbError> {
-        if mutations.is_empty() {
+        if mutations.as_ref().is_empty() {
             self.ensure_writable()?;
             return Ok(BatchVersion::NONE);
         }
-        let mut queued = self.enqueue_window(&mutations, true, true, WindowKind::Point)?;
+        let mut queued = self.enqueue_window(mutations.as_ref(), true, true, WindowKind::Point)?;
         // The outcome deadline starts when the frame is submitted (the READY
         // handoff inside enqueue_window), not at call start: admission time
         // cannot eat the outcome budget. It is the effective outcome timeout,
@@ -173,7 +173,7 @@ impl WriteCore {
         }
         let result = self
             .publisher
-            .wait_owning_caller(self, version, &mutations, deadline);
+            .wait_owning_caller(self, version, mutations.as_ref(), deadline);
         // An error may leave the claim behind, so drop still looks.
         queued.abandon &= result.is_err();
         #[cfg(test)]
