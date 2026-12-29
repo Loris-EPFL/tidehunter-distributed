@@ -47,6 +47,11 @@ use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use distributed::{TaggedIndexEntry, decode_record_frame};
+
 pub struct Db {
     /// Canonicalized database directory; used to rewrite the keyspace
     /// registry when a keyspace is destroyed.
@@ -474,17 +479,6 @@ impl Db {
         Ok(this)
     }
 
-    /// Returns the first native background failure, if any.
-    ///
-    /// A failure permanently rejects subsequent mutations and commits on this
-    /// instance. Close and reopen the database to recover from the WAL.
-    /// Operations already in flight when a worker fails can still complete.
-    #[cfg(feature = "experimental-distributed")]
-    #[inline]
-    pub fn check_background_health(&self) -> DbResult<()> {
-        self.background_health.check()
-    }
-
     /// Deletes the database directory at `path` if no other process holds the lock.
     /// Returns `ErrorKind::AlreadyExists` if the database is currently open.
     pub fn drop_db(path: &Path) -> io::Result<()> {
@@ -560,12 +554,12 @@ impl Db {
 
     /// Durably writes the canonical shape to `shape_v2.yaml`.
     fn write_shape_file(path: &Path, key_shape: &KeyShape) -> DbResult<()> {
+        let shape_file_path = Self::shape_v2_file_path(path);
         let yaml = key_shape.to_yaml().map_err(|e| {
             DbError::Io(io::Error::other(format!(
                 "Failed to serialize key shape: {e}"
             )))
         })?;
-        let shape_file_path = Self::shape_v2_file_path(path);
         let temp_file = shape_file_path.with_extension("yaml.tmp");
         {
             let mut file = File::create(&temp_file)?;
@@ -676,20 +670,6 @@ impl Db {
             }
         }
         Ok(config)
-    }
-
-    /// Cold snapshot of the logical index-memory gauges for this native Db,
-    /// refreshed only when its interval elapsed and the reporter is enabled.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
-        self.large_table.report_memory_stats_if_due()
-    }
-
-    /// Refresh the cold memory-gauge snapshot when its configured interval
-    /// elapsed. A cold reporter thread calls this; there is no data-path work.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn refresh_memory_stats_if_due(&self) -> bool {
-        self.large_table.report_memory_stats_if_due().is_some()
     }
 
     pub fn start_periodic_snapshot(self: &Arc<Self>) {
@@ -2373,20 +2353,6 @@ impl Db {
         context.inc_read_bytes(kind, read_type, entry.len() as u64);
     }
 
-    /// Conservative durability barrier for bounded comparisons with the
-    /// experimental distributed backend. Call after completed foreground writes;
-    /// this is not a concurrent-write snapshot or an index publication barrier.
-    ///
-    /// Synchronizes all currently registered Value WAL files and their directory.
-    /// Large benchmark cases can span multiple files; unlike the partition's
-    /// exact-frame-file barrier this can synchronize clean older files too.
-    /// Native asynchronous acknowledgement remains unchanged.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn persist_value_wal_for_benchmark(&self) -> DbResult<()> {
-        self.wal.persist_registered_files()?;
-        Ok(())
-    }
-
     pub fn rebuild_control_region(&self) -> DbResult<u64> {
         let current_wal_position = self.wal_writer.position();
         let threshold_position =
@@ -3502,64 +3468,6 @@ impl WalEntry {
     }
 }
 
-/// Decode one native WAL entry payload taken from a distributed member frame.
-///
-/// The distributed value path verifies the member frame itself (its length
-/// header and its CRC) and then needs the native
-/// entry decode. It is gated because only the distributed build has a caller, so
-/// native code generation is unchanged. A distributed member is a put
-/// (`Record`) or a delete (`Remove`); anything else — including a compressed
-/// batch, whose lookup can answer `None` for a key it does not hold and would
-/// read as a false tombstone — is an error, never the native `panic!`: these
-/// bytes came from another host, so the entry type and the fixed header of a put
-/// or delete are checked before [`WalEntry::from_bytes`], which panics on an
-/// unknown type or a short header.
-///
-/// Returns the key the entry carries, with the value of a put and `None` for a
-/// delete. The caller binds the key: a delete is a tombstone only for the key it
-/// carries.
-///
-/// `entry` is the fetched frame sliced past its member header: the decoded key
-/// and value are further slices of the same allocation, so a read copies no
-/// payload bytes.
-#[cfg(feature = "experimental-distributed")]
-pub(crate) fn decode_record_frame(entry: Bytes) -> DbResult<(Bytes, Option<Bytes>)> {
-    let invalid = |what: String| DbError::Io(io::Error::new(io::ErrorKind::InvalidData, what));
-    match entry.first().copied() {
-        Some(WalEntry::WAL_ENTRY_RECORD | WalEntry::WAL_ENTRY_RELOCATED_RECORD) => {
-            // `[type][keyspace][key length u16][key][value]`.
-            let key_len = entry
-                .get(2..4)
-                .map(|length| usize::from(u16::from_be_bytes([length[0], length[1]])));
-            if key_len.is_none_or(|key_len| entry.len() < 4 + key_len) {
-                return Err(invalid(
-                    "distributed member frame holds a truncated record entry".into(),
-                ));
-            }
-        }
-        Some(WalEntry::WAL_ENTRY_REMOVE) => {
-            if entry.len() < 2 {
-                return Err(invalid(
-                    "distributed member frame holds a truncated delete entry".into(),
-                ));
-            }
-        }
-        Some(other) => {
-            return Err(invalid(format!(
-                "distributed member frame holds a non-record entry (type {other})"
-            )));
-        }
-        None => return Err(invalid("distributed member frame holds no entry".into())),
-    }
-    match WalEntry::from_bytes(entry) {
-        WalEntry::Record(_, key, value, _) => Ok((key, Some(value))),
-        WalEntry::Remove(_, key) => Ok((key, None)),
-        other => Err(invalid(format!(
-            "distributed member frame holds a non-record entry: {other:?}"
-        ))),
-    }
-}
-
 impl IntoBytesFixed for WalEntry {
     fn len(&self) -> usize {
         match self {
@@ -3606,29 +3514,6 @@ impl IntoBytesFixed for WalEntry {
     }
 }
 
-/// A [`WalEntry::Index`] whose blob is `tag` followed by `index`, framed
-/// without first joining the two.
-#[cfg(feature = "experimental-distributed")]
-pub(crate) struct TaggedIndexEntry<'a> {
-    pub(crate) keyspace: KeySpace,
-    pub(crate) tag: &'a [u8],
-    pub(crate) index: &'a [u8],
-}
-
-#[cfg(feature = "experimental-distributed")]
-impl IntoBytesFixed for TaggedIndexEntry<'_> {
-    fn len(&self) -> usize {
-        1 + 1 + self.tag.len() + self.index.len()
-    }
-
-    fn write_into_bytes(&self, buf: &mut BytesMut) {
-        buf.put_u8(WalEntry::WAL_ENTRY_INDEX);
-        buf.put_u8(self.keyspace.0);
-        buf.put_slice(self.tag);
-        buf.put_slice(self.index);
-    }
-}
-
 impl From<io::Error> for DbError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)
@@ -3652,286 +3537,10 @@ impl From<bincode::Error> for DbError {
 mod tests;
 
 #[cfg(test)]
-mod generation_wal_tests {
-    use super::*;
-    use crate::key_shape::{KeyShapeBuilder, KeyType};
-    use tempdir::TempDir;
-
-    /// After a WAL sync fails during a control-region store, every later
-    /// store of the `Db` fails too and stores nothing, and a reopen replays
-    /// from the last control region stored before the failure.
-    #[test]
-    fn test_store_after_a_failed_wal_sync_fails() {
-        let dir = TempDir::new("test_store_after_failed_sync").unwrap();
-        let mut config = Config::small();
-        config.wal_generations = 2;
-        let mut builder = KeyShapeBuilder::new();
-        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
-        let key_shape = builder.build();
-        let config = Arc::new(config);
-        {
-            let db = Db::open(
-                dir.path(),
-                key_shape.clone(),
-                config.clone(),
-                Metrics::new(),
-            )
-            .unwrap();
-            let ks = db.ks("test");
-            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
-                .unwrap();
-            db.force_rebuild_control_region().unwrap();
-            let stored = db.control_region_store.lock().last_position();
-            db.insert(ks, 2u64.to_be_bytes().to_vec(), vec![2u8; 100])
-                .unwrap();
-            db.store_sync.lock().fail_next_sync = true;
-            for attempt in 0..3 {
-                assert!(
-                    db.force_rebuild_control_region().is_err(),
-                    "store attempt {attempt} after the failed sync"
-                );
-                assert_eq!(db.control_region_store.lock().last_position(), stored);
-            }
-            db.wait_for_background_threads_to_finish();
-        }
-        let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
-        let ks = db.ks("test");
-        for key in [1u64, 2] {
-            assert!(
-                db.get(ks, &key.to_be_bytes()).unwrap().is_some(),
-                "key {key} after the reopen"
-            );
-        }
-        db.force_rebuild_control_region().unwrap();
-    }
-
-    /// A state snapshot takes part in the stores' failure handling: it is
-    /// refused after a store's WAL sync failed, and once its own WAL sync
-    /// failed every later store and snapshot fails too.
-    #[test]
-    fn test_state_snapshot_after_a_failed_wal_sync_fails() {
-        let dir = TempDir::new("test_snapshot_after_failed_sync").unwrap();
-        let snapshot = TempDir::new("test_snapshot_after_failed_sync_saved").unwrap();
-        let mut builder = KeyShapeBuilder::new();
-        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
-        let key_shape = builder.build();
-        let config = Arc::new(Config::small());
-        for snapshot_fails in [false, true] {
-            let db = Db::open(
-                dir.path(),
-                key_shape.clone(),
-                config.clone(),
-                Metrics::new(),
-            )
-            .unwrap();
-            let ks = db.ks("test");
-            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
-                .unwrap();
-            db.force_rebuild_control_region().unwrap();
-            db.store_sync.lock().fail_next_sync = true;
-            if snapshot_fails {
-                assert!(
-                    db.create_state_snapshot(snapshot.path().to_path_buf())
-                        .is_err(),
-                    "the snapshot whose WAL sync fails"
-                );
-                assert!(
-                    db.force_rebuild_control_region().is_err(),
-                    "a store after the snapshot's failed WAL sync"
-                );
-            } else {
-                assert!(
-                    db.force_rebuild_control_region().is_err(),
-                    "the store whose WAL sync fails"
-                );
-            }
-            assert!(
-                db.create_state_snapshot(snapshot.path().to_path_buf())
-                    .is_err(),
-                "a snapshot after the failed WAL sync (snapshot_fails = {snapshot_fails})"
-            );
-            db.wait_for_background_threads_to_finish();
-        }
-    }
-
-    #[test]
-    fn test_write_read_and_restart_generation_wal() {
-        let dir = TempDir::new("test_generation_wal").unwrap();
-
-        let mut config = Config::small();
-        config.wal_generations = 2; // G0 + G1
-
-        let mut builder = KeyShapeBuilder::new();
-        builder.add_key_space("test", 4, 1, KeyType::uniform(1));
-        let key_shape = builder.build();
-
-        let key = b"k001".to_vec();
-        let value = b"hello-generation-1".to_vec();
-
-        let pos_g1 = {
-            let db = Db::open(
-                dir.path(),
-                key_shape.clone(),
-                Arc::new(config.clone()),
-                Metrics::new(),
-            )
-            .unwrap();
-
-            let pos = db
-                .write_to_generation(1, KeySpace(0), key.clone(), value.clone())
-                .unwrap();
-
-            // High generation flag bit must be set.
-            assert_ne!(pos.offset() >> 63, 0, "G1 position must have gen flag set");
-            let gen_bits = db.config.generation_bits();
-            assert_eq!(pos.generation(gen_bits), 1);
-
-            let (k, v) = db
-                .read_record(pos)
-                .unwrap()
-                .expect("just-written record must be readable");
-            assert_eq!(k.as_ref(), key.as_slice());
-            assert_eq!(v.as_ref(), value.as_slice());
-
-            db.wait_for_background_threads_to_finish();
-            pos
-        };
-
-        // Reopen with the same config and verify the record survives restart.
-        let db = Db::open(dir.path(), key_shape, Arc::new(config), Metrics::new()).unwrap();
-
-        let (k, v) = db
-            .read_record(pos_g1)
-            .unwrap()
-            .expect("record must still be readable after restart");
-        assert_eq!(k.as_ref(), key.as_slice());
-        assert_eq!(v.as_ref(), value.as_slice());
-    }
-
-    /// A position that carries the tombstone sentinel offset with a length
-    /// other than `INVALID`'s must not be routed: with a side WAL configured
-    /// the offset decodes as a G1 position, and the read of a file that is
-    /// not there would report the key as garbage-collected.
-    #[test]
-    #[should_panic(expected = "tombstone sentinel offset")]
-    fn test_value_wal_for_rejects_sentinel_offset() {
-        let dir = TempDir::new("test_value_wal_for_sentinel").unwrap();
-        let mut config = Config::small();
-        config.wal_generations = 2; // G0 + G1
-        let mut builder = KeyShapeBuilder::new();
-        builder.add_key_space("test", 4, 1, KeyType::uniform(1));
-        let db = Db::open(
-            dir.path(),
-            builder.build(),
-            Arc::new(config),
-            Metrics::new(),
-        )
-        .unwrap();
-        let sentinel_offset = WalPosition::new(WalPosition::INVALID.offset(), 0);
-        assert!(
-            sentinel_offset.is_valid(),
-            "not equal to INVALID as a whole"
-        );
-        let _: (&Wal, WalPosition) = db.value_wal_for(sentinel_offset);
-    }
-
-    /// A position at the tombstone sentinel offset, with a length other than
-    /// `INVALID`'s, reads as gone, with and without a side WAL: index blobs
-    /// written by some earlier builds store tombstones that way.
-    #[test]
-    fn test_read_of_sentinel_offset_is_none() {
-        for wal_generations in [1, 2] {
-            let dir = TempDir::new("test_read_of_sentinel_offset").unwrap();
-            let mut config = Config::small();
-            config.wal_generations = wal_generations;
-            let mut builder = KeyShapeBuilder::new();
-            builder.add_key_space("test", 4, 1, KeyType::uniform(1));
-            let db = Db::open(
-                dir.path(),
-                builder.build(),
-                Arc::new(config),
-                Metrics::new(),
-            )
-            .unwrap();
-            for len in [0, 0x3FFF_FFFF] {
-                let position = WalPosition::new(WalPosition::INVALID.offset(), len);
-                assert!(
-                    db.read_value_entry(position).unwrap().is_none(),
-                    "{position:?} with wal_generations = {wal_generations}"
-                );
-            }
-        }
-    }
-}
+mod generation_wal_tests;
 
 #[cfg(test)]
-mod multi_flusher_tests {
-    use super::*;
-    use crate::key_shape::{KeyShapeBuilder, KeyType};
-    use tempdir::TempDir;
-
-    #[test]
-    fn test_multi_flusher_threads() {
-        let dir = TempDir::new("test_multi_flusher").unwrap();
-
-        // Test with different numbers of flusher threads
-        for num_threads in [1, 2, 4, 8] {
-            let mut config = Config::small();
-            config.num_flusher_threads = num_threads;
-
-            let mut builder = KeyShapeBuilder::new();
-            builder.add_key_space("test", 8, 16, KeyType::uniform(16));
-            let key_shape = builder.build();
-
-            let db = Db::open(dir.path(), key_shape, Arc::new(config), Metrics::new()).unwrap();
-
-            // Perform some operations to ensure the DB works
-            for i in 0..100 {
-                let key = format!("key{:05}", i);
-                let value = format!("value{}", i);
-                db.insert(KeySpace(0), key, value).unwrap();
-            }
-
-            // Wait for all flusher threads to finish
-            db.large_table.flusher.barrier();
-
-            // Verify we can read back the data
-            for i in 0..100 {
-                let key = format!("key{:05}", i);
-                let value = db.get(KeySpace(0), key.as_bytes()).unwrap();
-                assert!(value.is_some());
-                assert_eq!(value.unwrap().as_ref(), format!("value{}", i).as_bytes());
-            }
-        }
-    }
-}
+mod multi_flusher_tests;
 
 #[cfg(test)]
-mod loader_cadence_tests {
-    use super::*;
-    use crate::key_shape::{KeyShapeBuilder, KeyType};
-    use tempdir::TempDir;
-
-    /// Natively the byte cadence of a cut is the cut's own byte position, for
-    /// both loaders (the live `Db` and the replay-time `Wal`): the cadence is
-    /// compared against byte thresholds (`snapshot_written_bytes`), so any
-    /// other mapping would shift every snapshot and unload decision.
-    #[test]
-    fn native_flushed_at_bytes_is_the_cuts_byte_position() {
-        let dir = TempDir::new("native_flushed_at_bytes").unwrap();
-        let mut builder = KeyShapeBuilder::new();
-        builder.add_key_space("test", 8, 16, KeyType::uniform(16));
-        let db = Db::open(
-            dir.path(),
-            builder.build(),
-            Arc::new(Config::small()),
-            Metrics::new(),
-        )
-        .unwrap();
-        for offset in [0, 1, 4096, u64::MAX >> 1] {
-            let cut = LastProcessed::new(offset);
-            assert_eq!(db.flushed_at_bytes(cut), offset);
-            assert_eq!(db.wal.flushed_at_bytes(cut), offset);
-        }
-    }
-}
+mod loader_cadence_tests;
