@@ -802,6 +802,16 @@ fn a_failed_deferred_teardown_is_retried_and_counted() {
     live_fencing::shutdown(&node, 2);
 }
 
+/// The epoch of a request comes from the wire, and a fence accepts any higher
+/// one: the last epoch has no successor to stage a shard for.
+#[test]
+fn sealing_the_last_epoch_stages_no_successor() {
+    let temp = tempdir::TempDir::new("archive-stage-last-epoch").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    live_fencing::fence(&node, u64::MAX).unwrap();
+    live_fencing::shutdown(&node, u64::MAX);
+}
+
 pub(super) fn archive_exchange_error(node: &StorageNode, request: Request) -> TcpError {
     let (completed, completions) = mpsc::sync_channel(1);
     assert!(command(node, 1, request, 4096, &completed).is_ok());

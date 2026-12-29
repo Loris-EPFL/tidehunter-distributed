@@ -132,8 +132,8 @@ impl ControlContext {
         // Stage the next epoch's archive shard after the reply so the
         // Seal latency is unchanged. An idempotent Seal retry must not
         // spawn a duplicate stager.
-        if !already_sealed {
-            self.spawn_archive_stage(epoch + 1);
+        if !already_sealed && let Some(next) = epoch.checked_add(1) {
+            self.spawn_archive_stage(next);
         }
         Ok(Response::Sealed)
     }
