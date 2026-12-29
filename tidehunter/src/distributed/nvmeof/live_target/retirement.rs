@@ -53,11 +53,7 @@ impl LiveTargetManager {
     /// Release a marker before unlink only for a lookahead file covered by a
     /// durable generation trim intent. The caller proves the sealed boundary
     /// and holds the lifecycle gate. A missing marker is a repeated release.
-    pub(crate) fn release_trim_lookahead(
-        &mut self,
-        path: &Path,
-        crash_before_sync: bool,
-    ) -> io::Result<()> {
+    pub(crate) fn release_trim_lookahead(&mut self, path: &Path) -> io::Result<()> {
         self.usable()?;
         // A staged archive shard may still export the file.
         self.revoke_unpublished_file(path)?;
@@ -73,11 +69,7 @@ impl LiveTargetManager {
             }
             drop(self.file(&identity)?);
             let result = fs::remove_file(self.marker_path(path)?).and_then(|()| {
-                if crash_before_sync {
-                    return Err(io::Error::other(
-                        "injected crash before marker directory sync",
-                    ));
-                }
+                self.hooks.before_trim_marker_sync()?;
                 self.sealed_directory.sync_all()
             });
             if let Err(error) = &result {

@@ -54,6 +54,12 @@ impl Hooks {
     #[inline]
     pub(super) fn drain(&mut self) {}
 
+    /// A lookahead marker is unlinked and its directory not yet synced.
+    #[inline]
+    pub(super) fn before_trim_marker_sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Whether write protection is the fixture's ordinary-file attribute
     /// instead of the commissioning controller's admin command.
     #[inline]
