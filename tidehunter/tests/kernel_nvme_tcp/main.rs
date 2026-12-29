@@ -73,11 +73,15 @@ fn a_lost_read_controller_is_reconnected_and_a_lost_write_controller_stops_write
     let directory = scratch_directory();
     let mut node = Node::start(directory.path(), "node", 0);
     let database = database_config(directory.path(), 1, &[&node]);
-    let mut database_process = Coordinator::open(&database);
-    database_process.run("put 0 300");
-    database_process.run("flush");
-    database_process.run("check 0 300");
+    let mut writer = Coordinator::open(&database);
+    writer.run("put 0 300");
+    writer.run("flush");
+    writer.close();
 
+    // Reads and writes of an owner share a controller once a write queue is
+    // open, so the read loss comes before the first write of this process.
+    let mut database_process = Coordinator::open(&database);
+    database_process.run("check 0 300");
     controllers::delete(&database_process.run("stats"), controllers::Role::Read);
     database_process.run("check 0 300");
     assert!(
@@ -85,20 +89,22 @@ fn a_lost_read_controller_is_reconnected_and_a_lost_write_controller_stops_write
         "the reads went on without a new controller"
     );
 
+    database_process.run("put 300 400");
+    database_process.run("flush");
     controllers::delete(&database_process.run("stats"), controllers::Role::Write);
     database_process
-        .command("put 300 400")
+        .command("put 400 500")
         .expect_err("a write after the loss of its controller");
     let cause = database_process
-        .command("put 400 401")
+        .command("put 500 501")
         .expect_err("the database stays stopped");
     assert!(cause.contains("reopen required"), "{cause}");
     database_process.kill();
 
     let mut reopened = Coordinator::open(&database);
-    reopened.run("check 0 300");
-    reopened.run("put 300 400");
-    reopened.run("check 300 400");
+    reopened.run("check 0 400");
+    reopened.run("put 400 500");
+    reopened.run("check 400 500");
     reopened.close();
     node.stop();
     assert_no_subsystem_is_published();
