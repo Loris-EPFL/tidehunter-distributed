@@ -45,7 +45,7 @@ mod config;
 pub(crate) use config::validate_config;
 use config::{check_configfs, check_path, owner_scope};
 mod configfs;
-use configfs::{attribute, optional_attribute, write_attribute};
+use configfs::{attribute, optional_attribute, subsystem_path, write_attribute};
 mod export;
 mod open;
 mod protect;
@@ -214,6 +214,28 @@ impl LiveTargetManager {
     }
     fn commissioning_host(&self) -> String {
         format!("{}commission", self.scope)
+    }
+
+    /// Refuse every change after the first failed one.
+    fn usable(&self) -> io::Result<()> {
+        match self.poisoned {
+            None => Ok(()),
+            Some(_) => Err(invalid("target manager is quarantined")),
+        }
+    }
+
+    /// Quarantine the manager and count the error when `result` is one.
+    fn quarantine_failed<T>(
+        &mut self,
+        operation: &str,
+        object: impl std::fmt::Display,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        if let Err(error) = &result {
+            self.quarantine(operation, object, error);
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
     }
 
     /// Stops all further changes. The first cause is logged, once: later calls

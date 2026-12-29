@@ -72,14 +72,7 @@ impl LiveTargetManager {
     pub fn unpublish_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
         self.check_owned(nqns)?;
         for nqn in nqns {
-            for port in [self.config.port_id, self.config.commissioning_port_id] {
-                self.remove_link_if_present(
-                    &PathBuf::from("ports")
-                        .join(port.to_string())
-                        .join("subsystems")
-                        .join(nqn),
-                )?;
-            }
+            self.remove_port_links(nqn)?;
             self.unpublished.insert(nqn.clone());
         }
         Ok(())
@@ -125,9 +118,7 @@ impl LiveTargetManager {
     }
 
     pub(super) fn check_owned(&self, nqns: &[String]) -> io::Result<()> {
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
         let prefix = format!("{}sub-", self.scope);
         if nqns.iter().any(|nqn| !nqn.starts_with(&prefix)) {
             return Err(invalid("subsystem belongs to another owner"));
@@ -146,21 +137,14 @@ impl LiveTargetManager {
         listed: &mut std::vec::IntoIter<OsString>,
         budget: &mut usize,
     ) -> io::Result<bool> {
-        let sub = PathBuf::from("subsystems").join(nqn);
+        let sub = subsystem_path(nqn);
         let ns_root = sub.join("namespaces");
         let mut sealed = false;
         // One at a time: nvmet holds a global lock over every enable and
         // disable, so threads would not overlap them.
         let emptied = loop {
             if listed.as_slice().is_empty() {
-                for port in [self.config.port_id, self.config.commissioning_port_id] {
-                    self.remove_link_if_present(
-                        &PathBuf::from("ports")
-                            .join(port.to_string())
-                            .join("subsystems")
-                            .join(nqn),
-                    )?;
-                }
+                self.remove_port_links(nqn)?;
                 let names: Vec<_> = configfs_entries(&self.full(&ns_root)?)?
                     .into_iter()
                     .map(|entry| entry.file_name())
@@ -204,10 +188,7 @@ impl LiveTargetManager {
         if !emptied {
             return Ok(false);
         }
-        let allowed = sub.join("allowed_hosts");
-        for entry in configfs_entries(&self.full(&allowed)?)? {
-            self.remove_link(&allowed.join(entry.file_name()))?;
-        }
+        self.remove_allowed_hosts(&sub)?;
         if fs::symlink_metadata(self.full(&sub)?).is_ok() {
             self.remove_dir(&sub)?;
         }
@@ -269,9 +250,7 @@ impl LiveTargetManager {
         &mut self,
         path: &Path,
     ) -> io::Result<()> {
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
         let waiting: Vec<(String, u32)> = self
             .exports
             .iter()
@@ -281,9 +260,7 @@ impl LiveTargetManager {
             .map(|export| (export.binding.nqn.clone(), export.binding.nsid))
             .collect();
         for (nqn, nsid) in waiting {
-            let ns = PathBuf::from("subsystems")
-                .join(&nqn)
-                .join(format!("namespaces/{nsid}"));
+            let ns = subsystem_path(&nqn).join(format!("namespaces/{nsid}"));
             if fs::symlink_metadata(self.full(&ns)?).is_ok() {
                 if self
                     .seal_enabled_namespace(&nqn, &ns, Some(nsid))?
@@ -304,16 +281,10 @@ impl LiveTargetManager {
         if bindings.is_empty() {
             return Ok(());
         }
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
         let selected = self.find_exports(bindings.iter().copied())?;
         let result = self.revoke_all_inner(&selected, true);
-        if let Err(error) = &result {
-            self.quarantine("revoke", &bindings[0].nqn, error);
-            self.stats.errors = self.stats.errors.saturating_add(1);
-        }
-        result
+        self.quarantine_failed("revoke", &bindings[0].nqn, result)
     }
 
     /// Revoke one export and its namespace, keeping the subsystem even when it
@@ -321,20 +292,14 @@ impl LiveTargetManager {
     /// disconnect the shard controller before `DeleteArchiveShard` removes the
     /// subsystem.
     pub fn revoke_namespace_only(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
-        if self.poisoned.is_some() {
-            return Err(invalid("target manager is quarantined"));
-        }
+        self.usable()?;
         let selected = self.find_exports(std::iter::once(binding))?;
         let result = self.revoke_all_inner(&selected, false);
-        if let Err(error) = &result {
-            self.quarantine(
-                "revoke namespace",
-                format_args!("{} nsid {}", binding.nqn, binding.nsid),
-                error,
-            );
-            self.stats.errors = self.stats.errors.saturating_add(1);
-        }
-        result
+        self.quarantine_failed(
+            "revoke namespace",
+            format_args!("{} nsid {}", binding.nqn, binding.nsid),
+            result,
+        )
     }
 
     pub(super) fn revoke_all_inner(
@@ -363,15 +328,9 @@ impl LiveTargetManager {
                     .map(|&at| self.exports[at].binding.nqn.as_str())
                     .filter(|nqn| seen.insert(nqn)),
             );
+            // Unreachable first, so no controller sees a partial subsystem.
             for nqn in &empty {
-                for port in [self.config.port_id, self.config.commissioning_port_id] {
-                    self.remove_link_if_present(
-                        &PathBuf::from("ports")
-                            .join(port.to_string())
-                            .join("subsystems")
-                            .join(nqn),
-                    )?;
-                }
+                self.remove_port_links(nqn)?;
             }
         }
         let mut sealed = false;
@@ -381,9 +340,7 @@ impl LiveTargetManager {
                 file,
                 readonly,
             } = &self.exports[at];
-            let ns = PathBuf::from("subsystems")
-                .join(&binding.nqn)
-                .join(format!("namespaces/{}", binding.nsid));
+            let ns = subsystem_path(&binding.nqn).join(format!("namespaces/{}", binding.nsid));
             let ns_full = self.full(&ns)?;
             if fs::symlink_metadata(&ns_full).is_ok() {
                 let enabled = optional_attribute(&ns_full.join("enable"))?.as_deref() == Some("1");
@@ -417,23 +374,7 @@ impl LiveTargetManager {
             self.sealed_directory.sync_all()?;
         }
         for nqn in &empty {
-            let sub = PathBuf::from("subsystems").join(nqn);
-            let allowed = sub.join("allowed_hosts");
-            if let Ok(entries) = fs::read_dir(self.full(&allowed)?) {
-                let names: Vec<_> = entries
-                    .filter_map(Result::ok)
-                    .map(|e| e.file_name())
-                    .collect();
-                for name in names {
-                    self.remove_link(&allowed.join(name))?;
-                }
-            }
-            // `namespaces` and `allowed_hosts` are configfs default groups: the
-            // kernel refuses to remove them (EPERM) and deletes them with the
-            // subsystem directory.
-            if fs::symlink_metadata(self.full(&sub)?).is_ok() {
-                self.remove_dir(&sub)?;
-            }
+            self.remove_subsystem(nqn)?;
         }
         drop(empty);
         let mut revoked = revoked.into_iter();
