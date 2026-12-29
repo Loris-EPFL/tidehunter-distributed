@@ -227,12 +227,6 @@ impl Frontier {
         }))
     }
 
-    /// Highest position below which every position is appended. Lock-free.
-    #[must_use]
-    pub fn appended(&self) -> u64 {
-        self.appended.load(Ordering::Acquire)
-    }
-
     /// Highest position below which every position is durable (fsynced). Lock-free.
     #[must_use]
     pub fn synced(&self) -> u64 {

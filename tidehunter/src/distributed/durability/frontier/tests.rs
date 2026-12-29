@@ -44,6 +44,12 @@ pub struct FrontierStats {
 }
 
 impl Frontier {
+    /// Highest position below which every position is appended. Lock-free.
+    #[must_use]
+    pub fn appended(&self) -> u64 {
+        self.appended.load(Ordering::Acquire)
+    }
+
     /// Both frontiers with their batch counts, read under one lock acquisition.
     #[must_use]
     pub fn points(&self) -> (FrontierPoint, FrontierPoint) {
