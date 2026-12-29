@@ -138,15 +138,6 @@ impl LiveControllerPool {
         transport: NvmeofTransport,
         peer: (&str, u16),
     ) -> io::Result<Option<ControllerResourceBudget>> {
-        self.resolve_resource_budget(transport, peer)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn resolve_resource_budget(
-        &self,
-        transport: NvmeofTransport,
-        peer: (&str, u16),
-    ) -> io::Result<Option<ControllerResourceBudget>> {
         if let Some(budget) = self.resource_budget {
             return Ok(Some(budget));
         }
@@ -205,7 +196,7 @@ impl LiveControllerPool {
         LivePoolTimings,
     )> {
         let resource_budget =
-            self.resolve_resource_budget(target.transport, (&target.address, target.service))?;
+            self.resource_budget(target.transport, (&target.address, target.service))?;
         self.enforce_adopt_budget(resource_budget)?;
         let identity = Identity::of_subsystem(target, host_nqn, host_id);
         let mut timings = LivePoolTimings::default();

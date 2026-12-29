@@ -205,14 +205,6 @@ impl Ring {
         self.ring.submission().len()
     }
 
-    /// Submit queued entries and wait up to `timeout` for one completion.
-    pub(crate) fn submit_and_wait_timeout(&mut self, timeout: Duration) -> io::Result<usize> {
-        let timespec = types::Timespec::from(timeout);
-        self.ring
-            .submitter()
-            .submit_with_args(1, &types::SubmitArgs::new().timespec(&timespec))
-    }
-
     /// Submit queued entries and wait for `wait_nr` completions with a
     /// timeout. Shared read rings use `wait_nr = 1`; a private ring submits
     /// every SQE of one read call and waits for all of them in one enter.

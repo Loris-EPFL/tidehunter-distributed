@@ -51,7 +51,7 @@ impl LiveIo {
         // is a submission error and not a wait timeout.
         let result = match self.hooks.wait_enter() {
             Some(result) => result,
-            None => self.ring.submit_and_wait_timeout(timeout),
+            None => self.ring.submit_and_wait_n_timeout(1, timeout),
         };
         self.account_submissions(pending, started);
         match result {

@@ -101,10 +101,6 @@ impl Ring {
         match *self {}
     }
 
-    pub(crate) fn submit_and_wait_timeout(&mut self, _timeout: Duration) -> io::Result<usize> {
-        match *self {}
-    }
-
     pub(crate) fn submit_and_wait_n_timeout(
         &mut self,
         _wait_nr: u32,
