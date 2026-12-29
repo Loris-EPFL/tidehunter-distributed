@@ -41,6 +41,7 @@ mod fixture;
 #[cfg_attr(test, path = "live_target/tests/hooks.rs")]
 mod hooks;
 use super::live_storage;
+use super::live_storage::uuid_text as uuid;
 mod config;
 pub(crate) use config::validate_config;
 use config::{check_configfs, check_path, owner_scope};
@@ -175,27 +176,6 @@ fn random_id() -> io::Result<[u8; 16]> {
     id[6] = (id[6] & 0x0f) | 0x40;
     id[8] = (id[8] & 0x3f) | 0x80;
     Ok(id)
-}
-fn uuid(id: [u8; 16]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        id[0],
-        id[1],
-        id[2],
-        id[3],
-        id[4],
-        id[5],
-        id[6],
-        id[7],
-        id[8],
-        id[9],
-        id[10],
-        id[11],
-        id[12],
-        id[13],
-        id[14],
-        id[15]
-    )
 }
 
 impl LiveTargetManager {

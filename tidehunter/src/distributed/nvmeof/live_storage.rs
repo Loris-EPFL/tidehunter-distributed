@@ -14,6 +14,7 @@
 //! Alignment is not a power-fail atomicity guarantee.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,6 +40,29 @@ pub struct WalExportName {
     pub nqn: String,
     pub nsid: u32,
     pub uuid: [u8; 16],
+}
+
+fn digest16(parts: &[&[u8]]) -> [u8; 16] {
+    let mut hash = blake2b_simd::Params::new().hash_length(16).to_state();
+    for part in parts {
+        hash.update(part);
+    }
+    let mut id = [0; 16];
+    id.copy_from_slice(hash.finalize().as_bytes());
+    id
+}
+
+/// The 8-4-4-4-12 text of a namespace or subsystem identity.
+pub(super) fn uuid_text(id: [u8; 16]) -> String {
+    let mut text = String::with_capacity(36);
+    for (at, byte) in id.iter().enumerate() {
+        if matches!(at, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }
 
 /// Deterministic archive subsystem identity. The archive read-only snapshot
@@ -67,35 +91,27 @@ pub fn archive_export_name(
     generation: u64,
     file_index: u64,
 ) -> WalExportName {
-    let digest = |domain: &[u8], epoch: u64, index: u64| {
-        let mut hash = blake2b_simd::Params::new().hash_length(16).to_state();
-        hash.update(domain);
-        hash.update(&database);
-        hash.update(&partition.to_be_bytes());
-        hash.update(&epoch.to_be_bytes());
-        hash.update(&index.to_be_bytes());
-        let mut id = [0; 16];
-        id.copy_from_slice(hash.finalize().as_bytes());
-        id
-    };
-    let subsystem_id = {
-        let mut hash = blake2b_simd::Params::new().hash_length(16).to_state();
-        hash.update(b"tidehunter-live-archive-sub-v1");
-        hash.update(&database);
-        hash.update(&partition.to_be_bytes());
-        hash.update(&archive_epoch.to_be_bytes());
-        hash.update(&shard.to_be_bytes());
-        let mut id = [0; 16];
-        id.copy_from_slice(hash.finalize().as_bytes());
-        id
-    };
+    let subsystem_id = digest16(&[
+        b"tidehunter-live-archive-sub-v1",
+        &database,
+        &partition.to_be_bytes(),
+        &archive_epoch.to_be_bytes(),
+        &shard.to_be_bytes(),
+    ]);
+    let uuid = digest16(&[
+        b"tidehunter-live-archive-v1",
+        &database,
+        &partition.to_be_bytes(),
+        &generation.to_be_bytes(),
+        &file_index.to_be_bytes(),
+    ]);
     debug_assert!(slot < FILES_PER_SUBSYSTEM);
     WalExportName {
         subsystem: u64::from(shard),
         subsystem_id,
         nqn: archive_shard_nqn(database, partition, archive_epoch, shard),
         nsid: u32::try_from(slot + 1).unwrap_or(u32::MAX),
-        uuid: digest(b"tidehunter-live-archive-v1", generation, file_index),
+        uuid,
     }
 }
 
@@ -108,37 +124,16 @@ pub fn wal_export_name(
 ) -> WalExportName {
     let subsystem = file_index / files_per_subsystem;
     let digest = |domain: &[u8], index: u64| {
-        let mut hash = blake2b_simd::Params::new().hash_length(16).to_state();
-        hash.update(domain);
-        hash.update(&database);
-        hash.update(&partition.to_be_bytes());
-        hash.update(&epoch.to_be_bytes());
-        hash.update(&index.to_be_bytes());
-        let mut id = [0; 16];
-        id.copy_from_slice(hash.finalize().as_bytes());
-        id
+        digest16(&[
+            domain,
+            &database,
+            &partition.to_be_bytes(),
+            &epoch.to_be_bytes(),
+            &index.to_be_bytes(),
+        ])
     };
     let subsystem_id = digest(b"tidehunter-live-sub-v1", subsystem);
-    let id = subsystem_id;
-    let text = format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        id[0],
-        id[1],
-        id[2],
-        id[3],
-        id[4],
-        id[5],
-        id[6],
-        id[7],
-        id[8],
-        id[9],
-        id[10],
-        id[11],
-        id[12],
-        id[13],
-        id[14],
-        id[15]
-    );
+    let text = uuid_text(subsystem_id);
     WalExportName {
         subsystem,
         subsystem_id,
