@@ -30,7 +30,6 @@ mod tests;
 pub use catalog::{DatabaseLiveTarget, DatabaseProvisionSpec, LiveTargetPool};
 
 use super::{LiveInlineExportStats, NodeConfig, StorageNode, TcpError, TcpLimits, TlsFiles};
-use crate::distributed::durability::DurabilityConfig;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -54,23 +53,6 @@ fn default_max_databases() -> usize {
     DEFAULT_MAX_DATABASES
 }
 
-/// Durability settings shared by every database of the host. One native
-/// contract applies to every database.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HostDurabilityDefaults {
-    pub max_pending_completions: usize,
-}
-
-impl Default for HostDurabilityDefaults {
-    fn default() -> Self {
-        let native = DurabilityConfig::default();
-        Self {
-            max_pending_completions: native.max_pending_completions,
-        }
-    }
-}
-
 /// Public owner process configuration. Databases are provisioned at runtime
 /// by their coordinators; no partition, shape or target appears here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,8 +71,6 @@ pub struct OwnerHostConfig {
     pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,
     #[serde(default = "super::default_wal_prewrite")]
     pub wal_prewrite: bool,
-    #[serde(default)]
-    pub durability: HostDurabilityDefaults,
 }
 
 impl OwnerHostConfig {
@@ -297,9 +277,6 @@ impl HostCore {
         };
         #[cfg(not(any(test, feature = "test-utils")))]
         let node = open()?;
-        node.set_durability(DurabilityConfig {
-            max_pending_completions: self.config.durability.max_pending_completions,
-        })?;
         Ok(node)
     }
 

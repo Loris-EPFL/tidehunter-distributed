@@ -6,7 +6,6 @@
 //! overlap; every other control is an exclusive barrier that first drains the
 //! ordered flush queue.
 
-use super::super::durability::DurabilityConfig;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::nvmeof::live_target::Teardown;
 use super::super::storage::LogDurableProgress;
@@ -38,6 +37,7 @@ use flush::{FlushCommand, fail_queued_flush, flush_run};
 mod forced_pause_tests;
 #[cfg(test)]
 mod retired_syncer_tests;
+#[cfg(test)]
 mod storage_node;
 #[cfg(test)]
 #[path = "control_tests.rs"]
@@ -301,15 +301,12 @@ struct Shared {
     // An abandoned barrier stays queued until the flusher serves it. Shutdown:
     // `Stop` after the workers joined; queued items are served first.
     flush: mpsc::SyncSender<FlushCommand>,
-    // Lock order: `durability` before `syncers`. Both are cold on the append
-    // path (first append of each log, configuration and live fencing). A live
-    // extent request (lease or adoption) reads the tier under `durability`
-    // once per request; no lock here is taken per put.
-    durability: Mutex<DurabilityState>,
     // One syncer thread per log that received appends. Live fencing retires the
     // old log's worker before recovery; shutdown joins any remaining workers.
+    // Cold: taken at the first lease of each log, live fencing and shutdown,
+    // never per put; it serializes the creation of a log's frontier.
     syncers: Mutex<Vec<SyncerSlot>>,
-    // Leaf lock: never hold with `durability` or `syncers`; join off-lock.
+    // Leaf lock: never hold with `syncers`; join off-lock.
     preparers: Mutex<Vec<PreparerSlot>>,
     // Parked durable-progress polls. Log syncers notify it after each sync.
     progress: HubSender,
@@ -359,12 +356,6 @@ struct Shared {
 
 /// Highest request kind code plus one, so every recorded close has a slot.
 pub(super) const DEADLINE_CLOSE_KINDS: usize = 64;
-
-struct DurabilityState {
-    config: DurabilityConfig,
-    // Remains fixed even after a live fence retires the last syncer slot.
-    started: bool,
-}
 
 struct SyncerSlot {
     log: Arc<super::super::storage::PartitionLog>,
@@ -533,14 +524,11 @@ impl Shared {
         if let Some(frontier) = log.frontier() {
             return Ok(frontier.clone());
         }
-        let mut durability = self.durability.lock();
         let mut slots = self.syncers.lock();
         if let Some(frontier) = log.frontier() {
             return Ok(frontier.clone());
         }
-        let frontier = log
-            .attach_frontier(&durability.config)
-            .map_err(TcpError::component)?;
+        let frontier = log.attach_frontier().map_err(TcpError::component)?;
         let worker = log.clone();
         let progress = self.progress.clone();
         let syncer = Syncer::spawn("value-wal-syncer", frontier.clone(), move |_end| {
@@ -555,9 +543,7 @@ impl Shared {
             log: log.clone(),
             syncer,
         });
-        durability.started = true;
         drop(slots);
-        drop(durability);
         Ok(frontier)
     }
 
@@ -678,10 +664,6 @@ impl ControlOwner {
             before_stream_request: Mutex::new(None),
             #[cfg(test)]
             barrier_enqueued: Mutex::new(None),
-            durability: Mutex::new(DurabilityState {
-                config: DurabilityConfig::default(),
-                started: false,
-            }),
             syncers: Mutex::new(Vec::new()),
             preparers: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -763,28 +745,6 @@ impl ControlOwner {
             _progress: progress,
             _archive_retirement_wait: archive_retirement_wait,
         })
-    }
-
-    /// Select policy before the first append or lease starts a stream frontier.
-    /// A frontier and syncer freeze the policy so queued writes cannot mix two
-    /// acknowledgement contracts.
-    pub(super) fn set_durability(&self, config: DurabilityConfig) -> Result<(), TcpError> {
-        let mut current = self.shared.durability.lock();
-        if current.started {
-            return if current.config == config {
-                Ok(())
-            } else {
-                Err(TcpError::new(
-                    "durability configuration cannot change after a stream frontier starts",
-                ))
-            };
-        }
-        current.config = config;
-        Ok(())
-    }
-
-    pub(super) fn durability(&self) -> DurabilityConfig {
-        self.shared.durability.lock().config
     }
 
     /// Test hook: cap of one flush barrier, so a test sees the named timeout.

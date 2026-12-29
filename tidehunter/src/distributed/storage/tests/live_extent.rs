@@ -1,6 +1,5 @@
 //! Real final-inode leased frames: prefix authority, close, and crash replay.
 use super::*;
-use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::live_storage::{LiveWriteExtent, extend_live_receipt_digest};
 use crate::distributed::storage::live_append::{LiveGroupDescriptor, tail_marker_offset};
 use crate::distributed::test_bounds::PROGRESS_CAP;
@@ -643,7 +642,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
     for cut in 0..3 {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        log.attach_frontier().unwrap();
         let first = log.lease_live_extent(authority(&config)).unwrap().0;
         let (group, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
@@ -870,7 +869,7 @@ fn a_repeated_plain_lease_never_grants_a_second_extent() {
 #[test]
 fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    log.attach_frontier().unwrap();
     let (extent, lease_profile) = log.lease_live_extent(authority(&config)).unwrap();
     assert!(lease_profile.reserve_ns > 0);
     assert_eq!(lease_profile.publish_ns, 0);
@@ -976,7 +975,7 @@ fn lease_prepares_file_without_holding_state_lock() {
 #[test]
 fn native_tier_grant_leaves_the_fragment_unwritten() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    log.attach_frontier().unwrap();
     let path = config
         .layout()
         .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));

@@ -140,7 +140,6 @@ pub(super) fn owner_host_config(root: PathBuf) -> OwnerHostConfig {
         trusted_coordinator_id: None,
         wal_member_read_policy: Default::default(),
         wal_prewrite: false,
-        durability: Default::default(),
     }
 }
 

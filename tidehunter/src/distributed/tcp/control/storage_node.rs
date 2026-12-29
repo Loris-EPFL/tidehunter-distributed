@@ -1,24 +1,12 @@
-//! `StorageNode` accessors that the control owner hosts: durability selection
-//! and the test hooks that read the owner's logs and the durable-progress cap.
-//! They live here so `control.rs` stays within its file-length budget; the
-//! fields they touch belong to `tcp.rs` and are visible to this module.
+//! Test hooks of `StorageNode` that the control owner hosts: they read the
+//! owner's logs and set the durable-progress cap. They live here so that
+//! `control.rs` stays within its file-length budget; the fields they touch
+//! belong to `tcp.rs` and are visible to this module.
 
 use super::super::StorageNode;
 use super::*;
-use crate::distributed::durability::DurabilityConfig;
 
 impl StorageNode {
-    /// Select the write durability tier. Call after `open` and before the first
-    /// client request; it fails once an append has fixed the policy.
-    pub fn set_durability(&self, config: DurabilityConfig) -> Result<(), TcpError> {
-        self.control.set_durability(config)
-    }
-
-    /// The durability configuration the append workers apply now.
-    pub fn durability(&self) -> DurabilityConfig {
-        self.control.durability()
-    }
-
     /// Test-only: whether the owner's control queue stopped (a failed
     /// persistence or shutdown), so later requests are answered as terminal.
     #[cfg(test)]

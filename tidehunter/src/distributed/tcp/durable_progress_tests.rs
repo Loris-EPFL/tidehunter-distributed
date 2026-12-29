@@ -1,7 +1,6 @@
 use super::super::progress_wait_tests::{fence_live, open_live_node};
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
-use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::durability::frontier::FrontierError;
 use crate::distributed::storage::LivePausePoint;
 use crate::distributed::storage::live_append::append_frame;
@@ -84,7 +83,6 @@ fn native_node(temp: &tempdir::TempDir) -> (NodeConfig, Arc<StorageNode>) {
     let mut config = config(&temp.path().join("node"));
     let node = open_live_node(&mut config, temp.path());
     node.set_durable_progress_cap_for_test(LONG_CAP);
-    assert_eq!(node.durability(), DurabilityConfig::default());
     fence_live(&node, 1);
     (config, node)
 }
@@ -172,7 +170,7 @@ fn failed_sync_never_advances_the_synced_tail() {
 }
 
 #[test]
-fn idle_owner_reports_at_once_without_fixing_its_tier() {
+fn idle_owner_reports_at_once_and_starts_no_frontier() {
     let temp = tempdir::TempDir::new("progress-idle").unwrap();
     let (_config, node) = native_node(&temp);
     let (completed, completions) = mpsc::sync_channel(4);
@@ -187,7 +185,8 @@ fn idle_owner_reports_at_once_without_fixing_its_tier() {
     // A nudge with nothing to sync answers at once and starts no frontier.
     submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
     assert!(report(receive(&completions, 2)).idle);
-    node.set_durability(DurabilityConfig::default()).unwrap();
+    let log = node.inventory.lock().active(1).unwrap();
+    assert!(log.frontier().is_none());
 }
 
 #[test]
@@ -303,7 +302,6 @@ fn status_and_fence_report_the_owner_state() {
     let temp = tempdir::TempDir::new("progress-tier").unwrap();
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config, metrics()).unwrap();
-    node.set_durability(DurabilityConfig::default()).unwrap();
     let (completed, completions) = mpsc::sync_channel(2);
     let status = Request::Status {
         protocol: PROTOCOL,
@@ -682,7 +680,7 @@ fn barrier_wake_waits_for_the_served_round_not_the_report() {
     let log = node.log_for_test(1);
     // No syncer is spawned: the demand can only be served by the test itself,
     // so the assertions below are deterministic.
-    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let (_, epoch) = frontier.request_barrier_sync().unwrap();
     let (completed, _completions) = mpsc::sync_channel(1);
     let waiter = Waiter {

@@ -18,10 +18,6 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
             ..TcpLimits::default()
         },
     );
-    server
-        .node
-        .set_durability(crate::distributed::durability::DurabilityConfig::default())
-        .unwrap();
     let mut client = server.client();
     client.timeout = Duration::from_secs(60);
     client.fence_to(1, Vec::new()).unwrap();

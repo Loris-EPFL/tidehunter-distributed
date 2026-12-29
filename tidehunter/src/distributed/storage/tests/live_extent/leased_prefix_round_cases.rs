@@ -77,7 +77,7 @@ fn leased_crc_failure_mid_round_keeps_only_the_validated_prefix() {
 #[test]
 fn leased_partial_round_stops_at_a_torn_frame_and_stays_retryable() {
     let (_temp, config, log) = fixture();
-    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let frontier = log.attach_frontier().unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     let first_end = first.len() as u64;

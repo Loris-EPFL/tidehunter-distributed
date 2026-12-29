@@ -747,7 +747,6 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
     let temp = tempdir::TempDir::new("control-native-tier").unwrap();
     let mut config = config(&temp.path().join("node"));
     let node = open_live_node(&mut config, temp.path());
-    assert_eq!(node.durability(), DurabilityConfig::default());
     fence_live(&node, 1);
     let log = node.inventory.lock().active(1).unwrap();
     let (entered, release) = log.pause_next_persist();
@@ -779,21 +778,6 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
     release.send(()).unwrap();
     receive(&completions, 2).response.unwrap();
     assert_eq!(log.synced_frontier(), log.appended_frontier());
-}
-
-#[test]
-fn durability_cannot_change_after_the_first_stream_frontier() {
-    let temp = tempdir::TempDir::new("control-durability-fixed").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config, metrics()).unwrap();
-    node.inventory.lock().fence_to(1).unwrap();
-    let log = node.inventory.lock().active(1).unwrap();
-    // The first lease (or append) attaches the stream frontier and syncer.
-    node.control.shared.frontier_for(&log).unwrap();
-    let mut changed = DurabilityConfig::default();
-    changed.max_pending_completions += 1;
-    assert!(node.set_durability(changed).is_err());
-    assert_eq!(node.durability(), DurabilityConfig::default());
 }
 
 pub(super) mod live_fencing {
@@ -850,7 +834,6 @@ pub(super) mod live_fencing {
         config.partition.fragment_bytes = 16 * 1024;
         config.partition.wal_file_bytes = 32 * 1024;
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
-        node.set_durability(DurabilityConfig::default()).unwrap();
         let state_dir = root.join("target");
         let configfs = root.join("configfs");
         fs::create_dir(&state_dir).unwrap();
@@ -3322,7 +3305,6 @@ pub(super) mod live_fencing {
                     .unwrap()
             };
             let node = open();
-            node.set_durability(DurabilityConfig::default()).unwrap();
             fence(&node, 1).unwrap();
             let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
                 panic!("expected the first extent")
@@ -6817,12 +6799,11 @@ fn archive_retirement_status_wait_refuses_past_bound() {
 /// Both must receive the one reservation, never a refusal that stops writes.
 #[test]
 fn concurrent_prelease_sessions_share_one_reservation() {
-    use crate::distributed::durability::DurabilityConfig;
     use crate::distributed::storage::LivePausePoint;
     let temp = tempdir::TempDir::new("concurrent-prelease").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
     let log = node.inventory.lock().active(1).expect("the active log");
-    log.attach_frontier(&DurabilityConfig::default())
+    log.attach_frontier()
         .expect("the native frontier activates");
     // Start the first extent in file 0 so its successor starts in file 1.
     log.set_live_position_for_test(16 * 1024, 0);

@@ -7,26 +7,20 @@
 //! publishes the *synced frontier*. A write confirmation does not wait here: it
 //! is the completion of the write itself, without fsync.
 //!
-//! Positions are WAL byte offsets. A range is `[start, end)`; frontiers are exclusive ends.
+//! Positions are WAL byte offsets and frontiers are exclusive ends. The owner
+//! serializes its appends, so every publish extends the appended frontier: no
+//! completion waits for an earlier one.
 //!
 //! # Concurrency
 //!
 //! * One `parking_lot::Mutex<State>` per frontier (one per owner WAL, so the lock is
-//!   sharded by owner). Critical sections hold no I/O, no callbacks, and no allocation
-//!   (the pending buffer is preallocated to its bound). Lock order: this is the only lock
-//!   in the module; the sync callback runs with it released.
+//!   sharded by owner). Critical sections hold no I/O, no callbacks and no allocation.
+//!   Lock order: this is the only lock in the module; the sync callback runs with it
+//!   released.
 //! * Readers of the frontiers use two atomics and never take the lock. Both are stored
 //!   with `Release` while the lock is held and read with `Acquire`: a reader that sees
 //!   `synced() >= x` also sees everything the syncer did before publishing, including the
 //!   fsync that made `x` durable.
-//! * Queue: the out-of-order completion buffer. Owner: the frontier. Capacity:
-//!   [`FrontierConfig::max_pending`] entries of 24 bytes. Full-queue policy: **wait**. A
-//!   completion that does not start at the frontier blocks until the buffer drains or
-//!   the frontier reaches its start. This cannot deadlock on a full buffer because the
-//!   completion that starts at the frontier never needs a slot, so the writer that owns
-//!   the lowest unfinished position always makes progress. The contract on callers:
-//!   that writer must not wait on a writer blocked in [`Frontier::complete`].
-//!   Shutdown or failure wakes every blocked writer with an error.
 //! * Waiters block on condition variables. No per-request queue exists. The number of
 //!   waiters is bounded by the number of caller threads.
 //!
@@ -46,35 +40,9 @@ pub use flush::{FlushTarget, flush_all};
 pub use syncer::Syncer;
 
 use parking_lot::{Condvar, Mutex};
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-
-/// Construction parameters of one [`Frontier`].
-///
-/// Without a waiter the syncer runs as native Tidehunter: it syncs when the appended
-/// frontier crosses a fragment boundary (a finalized WAL map). This is a sync trigger,
-/// not a lag bound: a stalled or slow fsync cannot be interrupted, and writes accumulate
-/// meanwhile without backpressure. Waiters (explicit flush, checkpoint capture) and a
-/// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger an
-/// immediate sync in addition.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FrontierConfig {
-    /// First position of the tracked WAL range: the recovered durable end of the owner WAL.
-    /// Both frontiers start here.
-    pub start: u64,
-    /// Capacity of the out-of-order completion buffer. Must be at least 1.
-    pub max_pending: usize,
-    /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
-    /// Must be at least 1. Read it from the owner storage configuration.
-    pub fragment_bytes: u64,
-}
-
-impl FrontierConfig {
-    /// Default capacity of the out-of-order completion buffer (about 96 KiB).
-    pub const DEFAULT_MAX_PENDING: usize = 4096;
-}
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontierError {
@@ -84,11 +52,9 @@ pub enum FrontierError {
     Timeout,
     /// The frontier or its syncer stopped; the condition can no longer become true.
     Stopped,
-    /// The completed range overlaps a completed range or lies below the appended frontier.
-    Overlap,
-    /// `start >= end`.
-    EmptyRange,
-    /// Zero `max_pending` or zero `fragment_bytes`.
+    /// A published end is not above the appended frontier.
+    Behind,
+    /// Zero `fragment_bytes`.
     InvalidConfig,
 }
 
@@ -98,8 +64,7 @@ impl std::fmt::Display for FrontierError {
             Self::Failed => "durability frontier failed",
             Self::Timeout => "durability wait timed out",
             Self::Stopped => "durability frontier stopped",
-            Self::Overlap => "completed range overlaps a completed range",
-            Self::EmptyRange => "completed range is empty",
+            Self::Behind => "published end is not above the appended frontier",
             Self::InvalidConfig => "invalid durability frontier configuration",
         })
     }
@@ -107,39 +72,9 @@ impl std::fmt::Display for FrontierError {
 
 impl std::error::Error for FrontierError {}
 
-#[derive(Clone, Copy, Debug)]
-struct Completion {
-    start: u64,
-    end: u64,
-    batches: u64,
-}
-
-#[derive(Default)]
-struct Counters {
-    peak_lag_bytes: u64,
-    peak_lag_batches: u64,
-    peak_lag_age: Duration,
-    peak_pending: usize,
-    completion_full_waits: u64,
-    fsync_calls: u64,
-    fsync_failures: u64,
-    fsync_bytes: u64,
-    fsync_batches: u64,
-    max_batches_per_fsync: u64,
-    flush_requests: u64,
-    flush_waits: u64,
-    flush_wait_ns: u64,
-    flush_wait_max_ns: u64,
-}
-
 struct State {
     appended_end: u64,
-    appended_batches: u64,
     synced_end: u64,
-    synced_batches: u64,
-    /// Completed ranges above the appended frontier, sorted by `start`, disjoint, and
-    /// never touching the frontier (a range touching it is absorbed immediately).
-    pending: VecDeque<Completion>,
     /// Highest position a waiter needs synced. The syncer syncs without waiting for the
     /// cadence while `demand_end > synced_end`.
     demand_end: u64,
@@ -156,27 +91,15 @@ struct State {
     /// High-water of barrier raise epochs a completed round has served. A parked
     /// nudge waits for this to reach the epoch its own raise read.
     barriers_served: u64,
-    /// When the oldest unsynced appended position was appended.
-    unsynced_since: Option<Instant>,
     stopping: bool,
     syncer_running: bool,
     syncer_exited: bool,
     failure: Option<String>,
-    counters: Counters,
     hooks: hooks::Counts,
-}
-
-/// The appended frontier at the instant the syncer picked its fsync target.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Capture {
-    pub(super) end: u64,
-    batches: u64,
-    taken: Instant,
 }
 
 /// See the module documentation.
 pub struct Frontier {
-    max_pending: usize,
     fragment_bytes: u64,
     /// Mirror of `State::appended_end`; `Release` store under the lock, `Acquire` load.
     appended: AtomicU64,
@@ -187,42 +110,43 @@ pub struct Frontier {
     synced_cv: Condvar,
     /// Wakes the single syncer: an append finished a fragment, demand rose, stop, or failure.
     syncer_cv: Condvar,
-    /// Notified when the pending buffer shrinks, on stop and on failure.
-    space_cv: Condvar,
     hooks: hooks::Signal,
 }
 
 impl Frontier {
-    pub fn with_config(config: FrontierConfig) -> Result<Arc<Self>, FrontierError> {
-        if config.max_pending == 0 || config.fragment_bytes == 0 {
+    /// The frontier of an owner WAL whose durable end is `start` and whose fragment
+    /// size is `fragment_bytes`. Both frontiers start at `start`.
+    ///
+    /// Without a waiter the syncer runs as native Tidehunter: it syncs when the
+    /// appended frontier crosses a fragment boundary (a finalized WAL map). This is a
+    /// sync trigger, not a lag bound: a stalled or slow fsync cannot be interrupted,
+    /// and writes accumulate meanwhile without backpressure. Waiters (explicit flush,
+    /// checkpoint capture) and a queued nudge barrier demand
+    /// ([`Frontier::request_barrier_sync`]) always trigger an immediate sync in
+    /// addition.
+    pub fn new(start: u64, fragment_bytes: u64) -> Result<Arc<Self>, FrontierError> {
+        if fragment_bytes == 0 {
             return Err(FrontierError::InvalidConfig);
         }
         Ok(Arc::new(Self {
-            max_pending: config.max_pending,
-            fragment_bytes: config.fragment_bytes,
-            appended: AtomicU64::new(config.start),
-            synced: AtomicU64::new(config.start),
+            fragment_bytes,
+            appended: AtomicU64::new(start),
+            synced: AtomicU64::new(start),
             state: Mutex::new(State {
-                appended_end: config.start,
-                appended_batches: 0,
-                synced_end: config.start,
-                synced_batches: 0,
-                pending: VecDeque::with_capacity(config.max_pending),
-                demand_end: config.start,
+                appended_end: start,
+                synced_end: start,
+                demand_end: start,
                 barrier_demand: false,
                 barrier_raises: 0,
                 barriers_served: 0,
-                unsynced_since: None,
                 stopping: false,
                 syncer_running: false,
                 syncer_exited: false,
                 failure: None,
-                counters: Counters::default(),
                 hooks: Default::default(),
             }),
             synced_cv: Condvar::new(),
             syncer_cv: Condvar::new(),
-            space_cv: Condvar::new(),
             hooks: Default::default(),
         }))
     }
@@ -239,111 +163,34 @@ impl Frontier {
         self.state.lock().failure.clone()
     }
 
-    /// Record that every position below `end` is complete, for callers that already
-    /// serialize their appends (the range is `[appended, end)`). Not idempotent in the
-    /// batch count: an `end` at or below the frontier is [`FrontierError::Overlap`].
+    /// Record that every position below `end` is complete: `batches` batches fill
+    /// `[appended, end)`. The caller serializes its appends. An `end` at or below the
+    /// appended frontier is [`FrontierError::Behind`].
     pub fn publish_appended(&self, end: u64, batches: u64) -> Result<(), FrontierError> {
         let mut st = self.state.lock();
-        self.complete_locked(&mut st, None, end, batches)
-    }
-
-    fn complete_locked(
-        &self,
-        st: &mut parking_lot::MutexGuard<'_, State>,
-        start: Option<u64>,
-        end: u64,
-        batches: u64,
-    ) -> Result<(), FrontierError> {
-        let mut counted_full_wait = false;
-        loop {
-            if st.failure.is_some() {
-                return Err(FrontierError::Failed);
-            }
-            if st.stopping {
-                return Err(FrontierError::Stopped);
-            }
-            let Some(start) = start else {
-                // `publish_appended`: the range is `[appended, end)`.
-                if end <= st.appended_end {
-                    return Err(FrontierError::Overlap);
-                }
-                let appended = st.appended_end;
-                return self.complete_locked(st, Some(appended), end, batches);
-            };
-            if start >= end {
-                return Err(FrontierError::EmptyRange);
-            }
-            if start < st.appended_end {
-                return Err(FrontierError::Overlap);
-            }
-            let completion = Completion {
-                start,
-                end,
-                batches,
-            };
-            if start == st.appended_end {
-                if st.pending.front().is_some_and(|next| next.start < end) {
-                    return Err(FrontierError::Overlap);
-                }
-                let before = st.appended_end;
-                self.advance(st, completion);
-                // A blocked writer proceeds when the buffer drains or when the
-                // frontier reaches its start, so every advance wakes them.
-                self.space_cv.notify_all();
-                // An append makes a sync due only when it finishes a fragment;
-                // demands and stop wake the syncer themselves. A busy syncer
-                // reads the frontier again before it waits.
-                if st.appended_end / self.fragment_bytes > before / self.fragment_bytes {
-                    st.hooks.completion_wake();
-                    self.syncer_cv.notify_one();
-                }
-                return Ok(());
-            }
-            let at = st.pending.partition_point(|queued| queued.start < start);
-            if at > 0 && st.pending[at - 1].end > start {
-                return Err(FrontierError::Overlap);
-            }
-            if st.pending.get(at).is_some_and(|next| next.start < end) {
-                return Err(FrontierError::Overlap);
-            }
-            if st.pending.len() == self.max_pending {
-                if !counted_full_wait {
-                    counted_full_wait = true;
-                    st.counters.completion_full_waits += 1;
-                    self.hooks.notify();
-                }
-                self.space_cv.wait(st);
-                continue;
-            }
-            st.pending.insert(at, completion);
-            let depth = st.pending.len();
-            st.counters.peak_pending = st.counters.peak_pending.max(depth);
-            return Ok(());
+        if st.failure.is_some() {
+            return Err(FrontierError::Failed);
         }
-    }
-
-    /// Apply a completion that starts at the frontier, then absorb every pending
-    /// completion made contiguous by it.
-    /// Loop bound: at most `pending.len()` pops.
-    fn advance(&self, st: &mut State, first: Completion) {
-        let was_synced = st.appended_end == st.synced_end;
-        st.appended_end = first.end;
-        st.appended_batches += first.batches;
-        while st
-            .pending
-            .front()
-            .is_some_and(|next| next.start == st.appended_end)
-        {
-            if let Some(next) = st.pending.pop_front() {
-                st.appended_end = next.end;
-                st.appended_batches += next.batches;
-            }
+        if st.stopping {
+            return Err(FrontierError::Stopped);
         }
-        if was_synced {
-            st.unsynced_since = Some(Instant::now());
+        let before = st.appended_end;
+        if end <= before {
+            return Err(FrontierError::Behind);
         }
+        let first_unsynced = before == st.synced_end;
+        st.appended_end = end;
+        st.hooks.appended(batches, first_unsynced);
         // Release: pairs with the Acquire in `appended()`.
-        self.appended.store(st.appended_end, Ordering::Release);
+        self.appended.store(end, Ordering::Release);
+        // An append makes a sync due only when it finishes a fragment; demands and
+        // stop wake the syncer themselves. A busy syncer reads the frontier again
+        // before it waits.
+        if end / self.fragment_bytes > before / self.fragment_bytes {
+            st.hooks.completion_wake();
+            self.syncer_cv.notify_one();
+        }
+        Ok(())
     }
 
     /// Ask the syncer to cover everything appended now, without waiting. Returns the
@@ -353,7 +200,7 @@ impl Frontier {
         if st.failure.is_some() {
             return Err(FrontierError::Failed);
         }
-        st.counters.flush_requests += 1;
+        st.hooks.flush_requested();
         let target = st.appended_end;
         if target > st.synced_end && st.demand_end < target {
             st.demand_end = target;
@@ -384,7 +231,7 @@ impl Frontier {
         if st.syncer_exited {
             return Err(FrontierError::Stopped);
         }
-        st.counters.flush_requests += 1;
+        st.hooks.flush_requested();
         let target = st.appended_end;
         if target > st.synced_end && st.demand_end < target {
             st.demand_end = target;
@@ -436,7 +283,7 @@ impl Frontier {
     }
 
     fn wait_synced(&self, target: u64, deadline: Option<Instant>) -> Result<(), FrontierError> {
-        let began = Instant::now();
+        let waiting = hooks::Stopwatch::start();
         let mut st = self.state.lock();
         if st.demand_end < target {
             st.demand_end = target;
@@ -477,14 +324,9 @@ impl Frontier {
                 }
             }
         };
-        if !parked {
-            return outcome;
+        if parked {
+            st.hooks.flush_waited(waiting);
         }
-        let blocked = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let counters = &mut st.counters;
-        counters.flush_waits += 1;
-        counters.flush_wait_ns = counters.flush_wait_ns.saturating_add(blocked);
-        counters.flush_wait_max_ns = counters.flush_wait_max_ns.max(blocked);
         outcome
     }
 
@@ -525,21 +367,19 @@ impl Frontier {
     fn wake_all(&self) {
         self.synced_cv.notify_all();
         self.syncer_cv.notify_all();
-        self.space_cv.notify_all();
     }
 
-    /// Block until an fsync is due and capture its target, the whole appended frontier.
+    /// Block until an fsync is due and return its target, the whole appended frontier.
     /// Returns `None` when the frontier failed, or stopped with nothing left to sync.
     /// One call to the sync callback therefore covers every position appended so far:
     /// group commit.
-    pub(super) fn next_capture(&self) -> Option<Capture> {
+    pub(super) fn next_capture(&self) -> Option<u64> {
         let mut st = self.state.lock();
         loop {
             if st.failure.is_some() {
                 return None;
             }
             if st.appended_end > st.synced_end || st.barrier_demand {
-                let lag_bytes = st.appended_end - st.synced_end;
                 // A fragment finalized since the last sync: the appended frontier is past
                 // a fragment boundary that lies above the synced frontier.
                 let finalized = st.appended_end - st.appended_end % self.fragment_bytes;
@@ -548,18 +388,9 @@ impl Frontier {
                     || st.demand_end > st.synced_end
                     || finalized > st.synced_end;
                 if due {
-                    let now = Instant::now();
-                    let age = now.saturating_duration_since(st.unsynced_since.unwrap_or(now));
-                    let lag_batches = st.appended_batches - st.synced_batches;
-                    let c = &mut st.counters;
-                    c.peak_lag_bytes = c.peak_lag_bytes.max(lag_bytes);
-                    c.peak_lag_batches = c.peak_lag_batches.max(lag_batches);
-                    c.peak_lag_age = c.peak_lag_age.max(age);
-                    return Some(Capture {
-                        end: st.appended_end,
-                        batches: st.appended_batches,
-                        taken: now,
-                    });
+                    let lag_bytes = st.appended_end - st.synced_end;
+                    st.hooks.captured(lag_bytes);
+                    return Some(st.appended_end);
                 }
                 st.hooks.undue_round();
                 self.hooks.notify();
@@ -573,25 +404,17 @@ impl Frontier {
         }
     }
 
-    /// Publish a completed fsync of `capture`, which actually covered
+    /// Publish a completed fsync of `captured`, which actually covered
     /// `synced_end`. A live barrier round adopts leased frames after selecting
-    /// `capture`, so the persisted end can be above the captured end; publish
+    /// `captured`, so the persisted end can be above the captured end; publish
     /// the actual durable end so the synced frontier does not lag adoption.
-    pub(super) fn finish_sync(&self, capture: &Capture, synced_end: u64) {
+    pub(super) fn finish_sync(&self, captured: u64, synced_end: u64) {
         let mut st = self.state.lock();
-        let end = synced_end.max(capture.end);
+        let end = synced_end.max(captured);
         let bytes = end.saturating_sub(st.synced_end);
-        let batches = capture.batches.saturating_sub(st.synced_batches);
         st.synced_end = end;
-        st.synced_batches = capture.batches;
-        let c = &mut st.counters;
-        c.fsync_calls += 1;
-        c.fsync_bytes += bytes;
-        c.fsync_batches += batches;
-        c.max_batches_per_fsync = c.max_batches_per_fsync.max(batches);
-        // Positions appended during the fsync are older than "now"; the capture instant
-        // is an upper bound of their age.
-        st.unsynced_since = (st.appended_end > end).then_some(capture.taken);
+        let more_unsynced = st.appended_end > end;
+        st.hooks.synced(bytes, more_unsynced);
         // Release: pairs with the Acquire in `synced()`. The fsync returned before this
         // store, so a reader that sees the new value sees durable data.
         self.synced.store(end, Ordering::Release);
@@ -604,7 +427,7 @@ impl Frontier {
 
     fn fail_sync(&self, reason: String) {
         let mut st = self.state.lock();
-        st.counters.fsync_failures += 1;
+        st.hooks.sync_failed();
         st.failure.get_or_insert(reason);
         self.wake_all();
     }

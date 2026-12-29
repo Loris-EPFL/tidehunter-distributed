@@ -40,7 +40,6 @@ fn host_config(root: &Path, max_databases: usize) -> OwnerHostConfig {
         trusted_coordinator_id: Some(COORDINATOR),
         wal_member_read_policy: Default::default(),
         wal_prewrite: false,
-        durability: HostDurabilityDefaults::default(),
     }
 }
 
@@ -284,10 +283,16 @@ fn a_catalogue_with_a_removed_durability_tier_refuses_to_open() {
 }
 
 #[test]
-fn a_removed_host_durability_tier_key_is_refused() {
-    let error = serde_yaml::from_str::<HostDurabilityDefaults>("tier: synchronous").unwrap_err();
+fn a_config_with_the_removed_durability_key_is_refused() {
+    let temp = tempdir::TempDir::new("host-durability-key").unwrap();
+    let mut yaml = serde_yaml::to_value(host_config(temp.path(), 1)).unwrap();
+    let section: serde_yaml::Value = serde_yaml::from_str("max_pending_completions: 16").unwrap();
+    yaml.as_mapping_mut()
+        .unwrap()
+        .insert("durability".into(), section);
+    let error = serde_yaml::from_value::<OwnerHostConfig>(yaml).unwrap_err();
     assert!(
-        error.to_string().contains("unknown field `tier`"),
+        error.to_string().contains("unknown field `durability`"),
         "{error}"
     );
 }

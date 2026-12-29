@@ -37,8 +37,8 @@ pub(crate) use progress_wait::WakeFd;
 mod progress_wait_tests;
 pub(crate) use host::identity as host_identity;
 pub use host::{
-    DatabaseLiveTarget, DatabaseProvisionSpec, HostDurabilityDefaults, HostStatus, LiveTargetPool,
-    OwnerHost, OwnerHostConfig,
+    DatabaseLiveTarget, DatabaseProvisionSpec, HostStatus, LiveTargetPool, OwnerHost,
+    OwnerHostConfig,
 };
 mod connect_shared;
 mod deadline_io;
