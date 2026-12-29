@@ -113,7 +113,9 @@ impl ConcurrentRemoteDatabase {
                 Arc::downgrade(&database),
                 SnapshotConfig::native(this.table.config().snapshot_written_bytes),
             )
-            .map_err(|error| LocalDbError::new(format!("spawn snapshot thread: {error}")))?,
+            .map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("spawn snapshot thread: {error}"))
+            })?,
         );
         Ok(this)
     }

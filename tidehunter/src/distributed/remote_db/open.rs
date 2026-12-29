@@ -153,7 +153,7 @@ impl RemoteDatabase {
         // One thread per database retires a queue a resume detached. It starts
         // before the workers so no resume can find the channel closed.
         let resume_reaper = crate::distributed::tcp::ResumeReaper::start(config.endpoints.len())
-            .map_err(LocalDbError::component)?;
+            .map_err(io_error)?;
         let share_archive = workers::archive_sharing(&clients, &archives.plans);
         let workers::Writers {
             workers,

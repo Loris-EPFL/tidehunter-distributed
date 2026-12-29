@@ -48,8 +48,10 @@ mod relocation;
 pub use relocation::RelocationReceipt;
 
 pub type Result<T, E = DbError> = std::result::Result<T, E>;
-fn error(e: impl std::fmt::Display) -> DbError {
-    DbError::Io(std::io::Error::other(e.to_string()))
+/// A failure of the adapter itself, or of a component it calls. An error
+/// `cause` stays the source of the returned error.
+fn error(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> DbError {
+    DbError::Io(std::io::Error::other(cause))
 }
 fn remote_error_kind(e: &super::storage::LocalDbError) -> std::io::ErrorKind {
     // A manifest of the archived Exact-index engine is caller input that this

@@ -65,7 +65,7 @@ pub(super) fn start_workers(
             epoch,
             allocation_queue_capacity,
         )
-        .map_err(LocalDbError::component)?;
+        .map_err(io_error)?;
         workers.push(worker);
     }
     table.attach_stream_controls(StreamControls::new(

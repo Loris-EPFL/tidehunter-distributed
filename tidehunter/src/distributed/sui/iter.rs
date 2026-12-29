@@ -273,7 +273,7 @@ struct HybridIterSource {
     /// Why the view could not be pinned, if the drain before the pin failed.
     /// The view then refuses every step instead of reading a cut that may
     /// exclude an acknowledged write.
-    failure: Option<String>,
+    failure: Option<(io::ErrorKind, String)>,
     /// Maximum index entries of one page.
     prefetch: usize,
     /// Cumulative iterator timing and batch counters, published per refill page
@@ -355,7 +355,10 @@ impl RemoteCheckpoint {
         // visibility an acknowledgement does not wait for the published floor,
         // so drain first, as `RemoteDatabase::checkpoint` does; the pinned cut
         // is then the prefix after every earlier submission published.
-        let failure = db.drain().err().map(|error| error.message().to_string());
+        let failure = db
+            .drain()
+            .err()
+            .map(|error| (error.kind(), error.message().to_string()));
         let (cut, latch) = db.hybrid_table().pin_checkpoint();
         Self {
             source: Box::new(HybridIterSource {
@@ -396,8 +399,8 @@ impl HybridIterSource {
         cache: &mut IndexIterCaches,
         timing: &mut CallTiming,
     ) -> Result<Option<IteratorResult<Bytes>>, LocalDbError> {
-        if let Some(failure) = &self.failure {
-            return Err(LocalDbError::new(failure.clone()));
+        if let Some((kind, message)) = &self.failure {
+            return Err(LocalDbError::with_kind(*kind, message.clone()));
         }
         // A failed authority must stop an open iterator, not keep serving its
         // view.

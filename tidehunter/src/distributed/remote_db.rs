@@ -273,6 +273,11 @@ impl Drop for RemoteDatabase {
     }
 }
 
+/// An I/O failure of the coordinator, with its kind kept.
+fn io_error(error: std::io::Error) -> LocalDbError {
+    LocalDbError::with_kind(error.kind(), error.to_string())
+}
+
 fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
@@ -299,7 +304,7 @@ fn endpoint_map<T: Send, R: Send>(
                         results.push(None);
                     }
                     Err(error) => {
-                        results.push(Some(Err(LocalDbError::component(error))));
+                        results.push(Some(Err(io_error(error))));
                         break;
                     }
                 }
