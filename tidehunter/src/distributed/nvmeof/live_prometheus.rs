@@ -4,7 +4,6 @@ use super::live_metrics::{
     FRAME_BATCH_BUCKETS, FRAME_LAST_BLOCK_BUCKETS, FRAME_MEMBER_BUCKETS, LiveNvmeMetrics,
     LiveNvmeStats,
 };
-use crate::lock_metrics;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Counter, Gauge, Metric, MetricFamily, MetricType};
 use std::collections::HashMap;
@@ -895,17 +894,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Controller rescans asked for while an expected namespace had no disk",
         ),
     ]);
-    // Lock evidence of the whole process: one row per class and part,
-    // named exactly as the JSON delta fields, so a scrape and an artifact rank
-    // the same locks.
-    lock_metrics::visit(&s.locks, &mut |name, value| {
-        values.push((
-            name,
-            value,
-            false,
-            "Lock acquisitions, contention, blocking wait and sampled hold (process-global)",
-        ));
-    });
     values
 }
 

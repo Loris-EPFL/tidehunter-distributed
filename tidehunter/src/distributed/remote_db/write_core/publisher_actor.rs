@@ -52,8 +52,8 @@ use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::native_publication;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
+use crate::distributed::sharded_counter::ShardedCounter;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -1250,7 +1250,7 @@ impl PublisherHandle {
         // A wake claims under the guard it returns with. Every pass of the loop
         // breaks, parks until the deadline or consumes the one handoff.
         let step = {
-            let mut data = slot.data.lock_parking();
+            let mut data = slot.data.lock();
             // Set by the wait that reached the deadline, so no pass reads the
             // clock.
             let mut expired = false;

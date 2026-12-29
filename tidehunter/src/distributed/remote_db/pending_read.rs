@@ -9,9 +9,9 @@
 //! ring pool holds neither a ring nor a file-slot reference.
 use super::*;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+use crate::distributed::sharded_counter::ShardedCounter;
 use crate::distributed::tcp::live_read::{OWNER_PIN_CAPACITY, OwnerPins};
 use crate::distributed::types::PhysicalValueAddress;
-use crate::lock_metrics::ShardedCounter;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tidehunter_sync_core::admission::{ByteGate, RingPools};
 

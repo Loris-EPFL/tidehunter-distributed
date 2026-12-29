@@ -33,6 +33,7 @@ pub mod pm_qos;
 pub mod remote_db;
 pub(crate) mod shape_compat;
 pub mod shard_lock;
+pub(crate) mod sharded_counter;
 pub mod storage;
 pub mod sui;
 pub(crate) mod sys;
