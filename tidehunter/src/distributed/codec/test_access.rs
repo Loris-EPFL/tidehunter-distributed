@@ -42,13 +42,7 @@ impl CompleteBatch {
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
         let owned = encoded.as_ref().to_vec().into_boxed_slice();
-        Self::decode_canonical(
-            Some(shape),
-            stream,
-            owned.into(),
-            limits,
-            RecordCrcs::Verify,
-        )
+        Self::decode_verified(shape, stream, owned.into(), limits)
     }
 
     /// Transfer an exclusively owned input buffer before parsing/hashing. Excess
@@ -62,7 +56,29 @@ impl CompleteBatch {
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
         let encoded = encoded.into_boxed_slice().into();
-        Self::decode_canonical(Some(shape), stream, encoded, limits, RecordCrcs::Verify)
+        Self::decode_verified(shape, stream, encoded, limits)
+    }
+
+    /// Parse, then check what a reader of an accepted frame has already had
+    /// checked: every record CRC, and the keys against `shape`.
+    fn decode_verified(
+        shape: &KeyShape,
+        stream: &Stream,
+        encoded: Bytes,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        let batch = Self::decode_canonical(stream, encoded, limits)?;
+        let mut at = HEADER_LEN;
+        for header in &batch.headers {
+            at += MEMBER_HEADER_LEN;
+            let end = at + header.len as usize;
+            if crc32fast::hash(&batch.encoded[at..end]) != header.crc {
+                return Err(CodecError::ChecksumMismatch);
+            }
+            at = end;
+        }
+        batch.validate_for(shape, limits)?;
+        Ok(batch)
     }
 
     /// Verify one member using trusted metadata established by append/replay.

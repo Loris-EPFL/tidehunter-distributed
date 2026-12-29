@@ -312,27 +312,18 @@ impl CompleteBatch {
     /// schema and no configured limit applies: a reader that uses the keys
     /// checks them with [`Self::validate_for`].
     pub(crate) fn from_accepted(stream: &Stream, encoded: Bytes) -> Result<Self, CodecError> {
-        let limits = BatchLimits::UNBOUNDED;
-        check_encoded_len(encoded.len(), limits)?;
-        Self::decode_canonical(None, stream, encoded, limits, RecordCrcs::Accepted)
+        Self::decode_canonical(stream, encoded, BatchLimits::UNBOUNDED)
     }
 
     // Only owned immutable payloads enter this parser. It does not call the
-    // native trusted-local parser, whose unchecked input can panic.
+    // native trusted-local parser, whose unchecked input can panic. It checks
+    // no record CRC and no key shape.
     fn decode_canonical(
-        shape: Option<&KeyShape>,
         stream: &Stream,
         encoded: Bytes,
         limits: BatchLimits,
-        crcs: RecordCrcs,
     ) -> Result<Self, CodecError> {
-        limits.validate()?;
-        if encoded.len() > limits.max_encoded_bytes {
-            return Err(CodecError::TooLarge);
-        }
-        if encoded.len() < HEADER_LEN {
-            return Err(CodecError::Truncated);
-        }
+        check_encoded_len(encoded.len(), limits)?;
         let (sequence, kind, count) =
             frame::parse_batch_header(&encoded).ok_or(CodecError::InvalidFormat)?;
         let version = BatchVersion {
@@ -358,9 +349,6 @@ impl CompleteBatch {
             let crc = cursor.u32()?;
             let start = cursor.position;
             let entry = cursor.take(len as usize)?;
-            if crcs == RecordCrcs::Verify && crc32fast::hash(entry) != crc {
-                return Err(CodecError::ChecksumMismatch);
-            }
             headers.push(RecordHeader { len, crc });
             // A range batch accepts only tag 6; a point batch only puts and
             // deletes.
@@ -369,9 +357,6 @@ impl CompleteBatch {
             } else {
                 parse_native(&encoded.slice(start..start + len as usize))?
             };
-            if let Some(shape) = shape {
-                validate_mutation(shape, &mutation)?;
-            }
             if kind == Kind::DropCells {
                 mutations.push(mutation);
                 continue;
@@ -435,15 +420,6 @@ impl CompleteBatch {
             operation_index: operation_index as u32,
         })
     }
-}
-
-/// Whether a decode checks the record CRCs itself.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RecordCrcs {
-    Verify,
-    /// The bytes are a window of an accepted frame, whose acceptance checked
-    /// every record CRC.
-    Accepted,
 }
 
 /// `None` for `DropCells`, which has no record descriptor.
