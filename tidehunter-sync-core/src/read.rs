@@ -345,6 +345,10 @@ impl RingPool {
             // this waiter is then before this load, which sees the free slot;
             // a weaker load may read the older value and park past it.
             if let Some(slot) = self.claim(hint, Ordering::SeqCst, Ordering::SeqCst) {
+                // Deregistration needs no order: a releaser that reads a count
+                // too high only notifies without need. `SeqCst` keeps one
+                // order on the counter; the `closed` loads below match the
+                // `SeqCst` store in `close`.
                 self.waiters.fetch_sub(1, Ordering::SeqCst);
                 if self.closed.load(Ordering::SeqCst) || stop() {
                     if let Some(state) = self.slots.get(slot) {

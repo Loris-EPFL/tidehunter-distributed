@@ -1,3 +1,4 @@
+use super::super::{BatchLimits, BatchVersion};
 use super::*;
 use crate::key_shape::KeyType;
 
