@@ -1,5 +1,0 @@
-{
-  "namespace": "live/checkpoints",
-  "path": "/var/lib/th-reh/ext4/sui-mainnet-restore/restore_root/live/checkpoints",
-  "backend": "sharded-wal"
-}
