@@ -93,8 +93,8 @@ struct StreamStart {
 /// member offset or a batch end) can lie inside one. A front that is not on the
 /// 8-byte frame grid cannot be a member start, so it falls back to the
 /// conservative fragment floor.
-/// Flooring every front to a fragment, as replay did before, re-read up to one
-/// fragment per stream of history the stored blobs already hold.
+/// Flooring every front to a fragment would re-read up to one fragment per
+/// stream of history the stored blobs already hold.
 pub(crate) fn replay_start(front: u64, fragment_bytes: u64) -> u64 {
     if front.is_multiple_of(8) {
         front

@@ -320,9 +320,8 @@ impl PartitionLog {
             physical_end = physical_end.max(decoded.frame_end);
             cursor = decoded
                 .frame_end
-                .checked_add(7)
-                .ok_or(StorageError::Capacity)?
-                & !7;
+                .checked_next_multiple_of(8)
+                .ok_or(StorageError::Capacity)?;
         }
         self.state.lock().last_sequence = last_sequence;
         // Where the first valid frame above the hole starts.

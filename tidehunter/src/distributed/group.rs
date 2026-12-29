@@ -24,6 +24,8 @@ pub(crate) mod packed;
 #[cfg(test)]
 mod test_access;
 #[cfg(test)]
+pub(crate) use test_access::IntoFrameBatches;
+#[cfg(test)]
 mod tests;
 
 pub(crate) const FRAME_HEADER_LEN: usize = frame::FRAME_HEADER_LEN;
@@ -61,23 +63,6 @@ pub struct CompleteGroup {
 
 /// The batches of one frame or owner group, inline for a lone put.
 pub(crate) type FrameBatches = SmallVec<[Arc<CompleteBatch>; 1]>;
-
-/// The inputs a frame takes. Production passes [`FrameBatches`] through.
-pub(crate) trait IntoFrameBatches {
-    fn into_frame_batches(self) -> FrameBatches;
-}
-
-impl IntoFrameBatches for FrameBatches {
-    fn into_frame_batches(self) -> FrameBatches {
-        self
-    }
-}
-
-impl IntoFrameBatches for Vec<Arc<CompleteBatch>> {
-    fn into_frame_batches(self) -> FrameBatches {
-        FrameBatches::from_vec(self)
-    }
-}
 
 /// The record bytes, headers and order key of each batch, as the frame writer
 /// takes them.
@@ -124,11 +109,7 @@ impl LiveFrame {
     /// The members are not validated again: every `CompleteBatch` constructor
     /// checks its mutations against a schema and limits, and the batches of a
     /// frame are built under its log's.
-    pub(crate) fn new(
-        batches: impl IntoFrameBatches,
-        limits: GroupLimits,
-    ) -> Result<Self, GroupError> {
-        let batches = batches.into_frame_batches();
+    pub(crate) fn new(batches: FrameBatches, limits: GroupLimits) -> Result<Self, GroupError> {
         let len = frame_len_of(&batches, limits)?;
         Ok(Self { batches, len })
     }

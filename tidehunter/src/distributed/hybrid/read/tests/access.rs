@@ -35,6 +35,18 @@ impl ValueReader {
         self.hooks.fetched_members.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn fetched_pages_for_test(&self) -> u64 {
+        self.hooks.fetched_pages.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cache_hits(&self) -> u64 {
+        self.hooks.cache_hits.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cache_misses(&self) -> u64 {
+        self.hooks.cache_misses.load(Ordering::Relaxed)
+    }
+
     /// Arm or clear a failure of every single fetch.
     #[cfg(feature = "test_methods")]
     pub(crate) fn set_read_fault_for_test(&self, kind: Option<io::ErrorKind>) {

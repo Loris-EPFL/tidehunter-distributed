@@ -100,7 +100,6 @@ impl Db {
         let Backend::Remote(remote) = &self.backend else {
             return Err(error("not a remote database"));
         };
-        self.operations.fetch_add(1, Ordering::Relaxed);
         remote.committed(remote.db.write_batch(mutations))
     }
     /// An empty batch of writes that commit together.

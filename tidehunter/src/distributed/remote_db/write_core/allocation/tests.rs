@@ -349,7 +349,7 @@ fn an_unpublished_reservation_after_a_store_stays_in_the_replay_window() {
     assert_eq!(replay_from(&view), 100);
     // v2 is allocated at [100, 200) and its publication has not run.
     queue.reserve(version(2), 100, 200);
-    let (tail, ..) = view.raw(STREAM);
+    let (tail, _) = view.raw(STREAM);
     assert_eq!(tail, 200, "the reservation must move the tail");
     assert_eq!(
         replay_from(&view),

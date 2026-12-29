@@ -183,7 +183,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.page_batch(0, 1)], true)
+                .submit_test_batches(1, vec![fixture.page_batch(0, 1)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -258,7 +258,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     // frame 1 and compare the drained frames as a set.
     let second = submitted_id(
         client
-            .submit_leased_group(1, vec![fixture.page_batch(1, 1)], true)
+            .submit_test_batches(1, vec![fixture.page_batch(1, 1)], true)
             .expect("the fixture submits a second frame"),
     );
     let entered = submitted_writes(&client);
@@ -310,7 +310,7 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
         assert!(
             matches!(
                 client
-                    .submit_leased_group(1, vec![fixture.batch(sequence)], true,)
+                    .submit_test_batches(1, vec![fixture.batch(sequence)], true,)
                     .expect("the fixture submits one frame"),
                 LeasedSubmit::Submitted(_)
             ),
@@ -354,7 +354,7 @@ fn submit_frame(client: &mut Client, from: &Fixture, sequence: u64) -> u64 {
     let batch = from.page_batch(sequence, 1);
     submitted_id(
         client
-            .submit_leased_group(1, vec![batch], true)
+            .submit_test_batches(1, vec![batch], true)
             .expect("the fixture submits one frame"),
     )
 }
@@ -447,7 +447,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], true)
+                .submit_test_batches(1, vec![fixture.batch(0)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -519,7 +519,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], true)
+                .submit_test_batches(1, vec![fixture.batch(0)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -564,7 +564,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], true)
+                .submit_test_batches(1, vec![fixture.batch(0)], true)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),

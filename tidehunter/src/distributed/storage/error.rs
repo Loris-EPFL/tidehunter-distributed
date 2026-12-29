@@ -13,6 +13,8 @@ pub enum StorageError {
     Fenced,
     Sealed,
     Capacity,
+    /// Only the test barriers answer this.
+    #[cfg(test)]
     NeedsPersistence,
     Poisoned,
     /// Unresolved external bytes failed frame/identity validation; no no-effect

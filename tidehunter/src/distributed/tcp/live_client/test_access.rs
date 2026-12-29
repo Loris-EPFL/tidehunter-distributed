@@ -103,12 +103,22 @@ impl Client {
         result
     }
 
+    /// `submit_leased_group` over any batch list.
+    pub(crate) fn submit_test_batches(
+        &mut self,
+        epoch: u64,
+        batches: impl crate::distributed::group::IntoFrameBatches,
+        queue_empty: bool,
+    ) -> Result<LeasedSubmit, TcpError> {
+        self.submit_leased_group(epoch, batches.into_frame_batches(), queue_empty)
+    }
+
     pub(crate) fn submit_and_drain_leased_group(
         &mut self,
         epoch: u64,
         batches: impl crate::distributed::group::IntoFrameBatches,
     ) -> Result<Vec<DurableBatch>, TcpError> {
-        let LeasedSubmit::Submitted(id) = self.submit_leased_group(epoch, batches, true)? else {
+        let LeasedSubmit::Submitted(id) = self.submit_test_batches(epoch, batches, true)? else {
             return Err(TcpError::new("test group unexpectedly deferred"));
         };
         let mut released = Vec::new();

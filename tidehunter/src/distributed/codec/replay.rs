@@ -6,7 +6,7 @@
 //! `DropCells` batch sends its whole entry, a relocation copy nothing.
 
 use super::{
-    BatchDescriptors, CodecError, CompleteBatch, Cursor, HEADER_LEN, MEMBER_HEADER_LEN, Mutation,
+    CodecError, CompleteBatch, Cursor, HEADER_LEN, Kind, MEMBER_HEADER_LEN, Mutation,
     RecordDescriptor, decode_native, describe_mutation, drop_cells,
 };
 use crate::cell::CellId;
@@ -39,21 +39,20 @@ impl CompleteBatch {
             bytes.put_u32(entry.len() as u32);
             bytes.put_slice(entry);
         };
-        match &self.descriptors {
-            BatchDescriptors::Points(descriptors) => {
-                for descriptor in descriptors {
-                    let start = descriptor.offset as usize;
-                    member(
-                        descriptor.len,
-                        &self.encoded
-                            [start + MEMBER_HEADER_LEN..start + descriptor.value_offset as usize],
-                    );
-                }
-            }
-            BatchDescriptors::DropCells(_) => member(
+        if self.kind == Kind::DropCells {
+            member(
                 (self.encoded.len() - HEADER_LEN) as u32,
                 &self.encoded[HEADER_LEN + MEMBER_HEADER_LEN..],
-            ),
+            );
+        } else {
+            for descriptor in &self.descriptors {
+                let start = descriptor.offset as usize;
+                member(
+                    descriptor.len,
+                    &self.encoded
+                        [start + MEMBER_HEADER_LEN..start + descriptor.value_offset as usize],
+                );
+            }
         }
         bytes
     }

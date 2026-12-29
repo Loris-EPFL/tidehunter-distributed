@@ -22,6 +22,10 @@ impl Hooks {
         Ok(())
     }
 
+    /// Runs with the outcome of each value cache lookup.
+    #[inline]
+    pub(super) fn looked_up(&self, _hit: bool) {}
+
     /// Runs with the number of members a scan or relocation page fetches.
     #[inline]
     pub(super) fn page_fetch(&self, _members: usize) {}

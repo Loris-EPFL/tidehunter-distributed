@@ -5,7 +5,7 @@ use super::*;
 /// Version of the wire protocol, sent in the connection preface. Both sides of
 /// a connection must have the same version, so every change of a request, of a
 /// reply or of their meaning raises it.
-pub(super) const PROTOCOL: u32 = 67;
+pub(super) const PROTOCOL: u32 = 68;
 
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 

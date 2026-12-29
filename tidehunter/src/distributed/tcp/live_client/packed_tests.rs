@@ -280,7 +280,7 @@ impl ScriptedPages {
     }
 
     fn frame(&self, sequence: u64) -> crate::distributed::group::LiveFrame {
-        crate::distributed::group::LiveFrame::new(
+        crate::distributed::group::LiveFrame::of(
             vec![self.fixture.batch(sequence)],
             self.fixture.config.partition.group_limits,
         )
@@ -308,7 +308,7 @@ impl ScriptedPages {
 
     /// Append one already-built batch as a frame.
     fn push_batch(&mut self, batch: CompleteBatch) -> (u64, u64) {
-        let frame = crate::distributed::group::LiveFrame::new(
+        let frame = crate::distributed::group::LiveFrame::of(
             vec![batch],
             self.fixture.config.partition.group_limits,
         )
@@ -358,7 +358,7 @@ fn held_frames_reach_the_pages_as_appended() {
     let mut id = 0;
     for (sequence, &value) in values.iter().cycle().take(60).enumerate() {
         let batch = scripted.fixture.value_batch(sequence as u64 + 1, value);
-        let frame = crate::distributed::group::LiveFrame::new(
+        let frame = crate::distributed::group::LiveFrame::of(
             vec![batch.clone()],
             scripted.fixture.config.partition.group_limits,
         )
@@ -447,7 +447,7 @@ fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
         .max_inflight_bytes = 64 * 1024;
     assert!(matches!(
         client
-            .submit_leased_group(1, vec![fixture.value_batch(2, 200_000)], true,)
+            .submit_test_batches(1, vec![fixture.value_batch(2, 200_000)], true,)
             .expect("submit"),
         LeasedSubmit::Submitted(_)
     ));
@@ -493,7 +493,7 @@ fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
         for (batch, queue_empty) in [(large.clone(), true), (small.clone(), false)] {
             assert!(matches!(
                 client
-                    .submit_leased_group(1, vec![batch], queue_empty)
+                    .submit_test_batches(1, vec![batch], queue_empty)
                     .expect("submit"),
                 LeasedSubmit::Submitted(_)
             ));
@@ -1333,7 +1333,7 @@ fn pack_mode_measures_file_and_submitted_write_amplification() {
         )
         .expect("exact frame length");
         match client
-            .submit_leased_group(1, vec![batch], true)
+            .submit_test_batches(1, vec![batch], true)
             .expect("packed submission")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -1419,7 +1419,7 @@ fn seal_shape_samples_each_frame_once() {
         expected_batches += u64::try_from(batch_count).expect("batch count fits");
         expected_buckets[LiveNvmeCounters::frame_member_bucket(members)] += 1;
         match client
-            .submit_leased_group(1, batches, true)
+            .submit_test_batches(1, batches, true)
             .expect("sealed frame")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -1521,7 +1521,7 @@ fn submit_packed(
     queue_empty: bool,
 ) -> LeasedSubmit {
     client
-        .submit_leased_group(1, vec![fixture.batch(sequence)], queue_empty)
+        .submit_test_batches(1, vec![fixture.batch(sequence)], queue_empty)
         .expect("packed submission")
 }
 
@@ -1895,7 +1895,7 @@ fn submit_packed_batch(
     queue_empty: bool,
 ) -> LeasedSubmit {
     client
-        .submit_leased_group(1, vec![batch], queue_empty)
+        .submit_test_batches(1, vec![batch], queue_empty)
         .expect("packed submission")
 }
 
@@ -2207,7 +2207,7 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
         let mut batch = fixture.big_batch(sequence);
         loop {
             match client
-                .submit_leased_group(1, vec![batch], true)
+                .submit_test_batches(1, vec![batch], true)
                 .expect("packed submission")
             {
                 LeasedSubmit::Submitted(_) => break,
@@ -2334,7 +2334,7 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     let mut deferred_once = false;
     for sequence in 0..8u64 {
         match client
-            .submit_leased_group(1, vec![fixture.big_batch(sequence)], true)
+            .submit_test_batches(1, vec![fixture.big_batch(sequence)], true)
             .expect("packed submission")
         {
             LeasedSubmit::Submitted(_) => {}
@@ -2357,7 +2357,7 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
                 );
                 // A frame of one 32-byte value is small and would still fit.
                 match client
-                    .submit_leased_group(1, vec![fixture.batch(1000 + sequence)], true)
+                    .submit_test_batches(1, vec![fixture.batch(1000 + sequence)], true)
                     .expect("small packed submission")
                 {
                     LeasedSubmit::Deferred(_) => {
@@ -2418,7 +2418,7 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
                 "the rollover did not settle within bounded turns"
             );
             match client
-                .submit_leased_group(1, vec![batch], false)
+                .submit_test_batches(1, vec![batch], false)
                 .expect("packed submission")
             {
                 LeasedSubmit::Submitted(_) => break,

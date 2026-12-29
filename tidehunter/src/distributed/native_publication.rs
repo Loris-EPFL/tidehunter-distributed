@@ -101,12 +101,9 @@ fn published_members<'a, E>(
                 address.partition, address.segment_generation
             )))
         })?;
+    check_address(batch, address)?;
     members.reserve(batch.mutations().len());
-    for (index, mutation) in batch.mutations().iter().enumerate() {
-        let reference = batch
-            .record_reference(address, index)
-            .map_err(NativePublicationError::Codec)?;
-        let descriptor = reference.descriptor;
+    for (&descriptor, mutation) in batch.record_descriptors().iter().zip(batch.mutations()) {
         let key = mutation
             .point_key()
             .ok_or(NativePublicationError::InvalidRouting)?;
@@ -131,6 +128,18 @@ fn published_members<'a, E>(
     Ok(())
 }
 
+/// The receipt's address must cover exactly the batch it is taken to name.
+fn check_address<E>(
+    batch: &CompleteBatch,
+    address: PhysicalValueAddress,
+) -> Result<(), NativePublicationError<E>> {
+    if address.len as usize == batch.encoded().len() {
+        Ok(())
+    } else {
+        Err(NativePublicationError::Codec(CodecError::InvalidReference))
+    }
+}
+
 /// The index positions the members of `batch` take when it is stored at
 /// `address`: the version-carrying member frames a reader fetches. A relocation
 /// pass uses them to re-point an entry at the copy it wrote.
@@ -141,12 +150,9 @@ pub(crate) fn member_positions(
     batch: &CompleteBatch,
     address: PhysicalValueAddress,
 ) -> Result<Vec<(PhysicalValueAddress, u32)>, NativePublicationError> {
+    check_address(batch, address)?;
     let mut positions = Vec::with_capacity(batch.mutations().len());
-    for index in 0..batch.mutations().len() {
-        let descriptor = batch
-            .record_reference(address, index)
-            .map_err(NativePublicationError::Codec)?
-            .descriptor;
+    for &descriptor in batch.record_descriptors() {
         let crc = batch
             .member_payload_crc(&descriptor)
             .ok_or(NativePublicationError::InvalidRouting)?;

@@ -1489,7 +1489,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     let frontier = log.frontier().unwrap().clone();
     let sync_frontier = frontier.clone();
     let sync = std::thread::spawn(move || {
-        crate::distributed::durability::frontier::flush_all(&[sync_frontier], None).into_synced()
+        crate::distributed::durability::frontier::flush_all(&[sync_frontier], None)
     });
     entered
         .recv_timeout(WAIT)

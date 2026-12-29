@@ -26,8 +26,7 @@ mod replay;
 pub use super::frame::Stream;
 use super::frame::{self, Kind, RecordHeader};
 pub(crate) use super::types::{
-    BatchId, BatchVersion, MutationVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
-    ValueRecordReference,
+    BatchId, BatchVersion, MutationVersion, RecordDescriptor, RecordKind,
 };
 use crate::cell::CellId;
 use crate::db::MAX_KEY_LEN;
@@ -73,30 +72,6 @@ impl BatchLimits {
     }
 }
 
-/// Framing of the one `DropCells` member: offset and length inside the
-/// payload. Not a value record reference.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RangeMemberDescriptor {
-    pub offset: u32,
-    pub len: u32,
-}
-
-/// Point batches carry one record descriptor per member; a `DropCells`
-/// batch carries one member and zero record descriptors.
-#[derive(Clone, Debug)]
-enum BatchDescriptors {
-    Points(Descriptors),
-    DropCells(
-        // The validated framing of the one member. Readers need only the
-        // decoded cells; the codec tests check the framing.
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "member framing is checked by codec tests only")
-        )]
-        RangeMemberDescriptor,
-    ),
-}
-
 /// The point members of an encoded batch, as slices of `encoded`: construction
 /// already checked the descriptors, so rebasing needs no parsing.
 fn canonical_mutations(encoded: &Bytes, descriptors: &[RecordDescriptor]) -> PointMutations {
@@ -128,7 +103,8 @@ pub struct CompleteBatch {
     kind: Kind,
     /// Point members slice `encoded`: no constructor retains caller buffers.
     mutations: PointMutations,
-    descriptors: BatchDescriptors,
+    /// One per member of a point batch; empty for a `DropCells` batch.
+    descriptors: Descriptors,
     /// The batch header and its records.
     encoded: Bytes,
     /// Length and CRC-32 of each member's entry, as its record header carries
@@ -297,18 +273,10 @@ impl CompleteBatch {
             }
         }
         let encoded: Bytes = encoded.freeze().into();
-        let (mutations, descriptors) = if range {
-            let len = encoded.len() - HEADER_LEN;
-            (
-                // A DropCells member owns its cell identities.
-                mutations.iter().cloned().collect(),
-                BatchDescriptors::DropCells(range_member(len)?),
-            )
+        let mutations = if range {
+            mutations.iter().cloned().collect()
         } else {
-            (
-                canonical_mutations(&encoded, &descriptors),
-                BatchDescriptors::Points(descriptors),
-            )
+            canonical_mutations(&encoded, &descriptors)
         };
         Ok(Self {
             id,
@@ -346,27 +314,18 @@ impl CompleteBatch {
     /// schema and no configured limit applies: a reader that uses the keys
     /// checks them with [`Self::validate_for`].
     pub(crate) fn from_accepted(stream: &Stream, encoded: Bytes) -> Result<Self, CodecError> {
-        let limits = BatchLimits::UNBOUNDED;
-        check_encoded_len(encoded.len(), limits)?;
-        Self::decode_canonical(None, stream, encoded, limits, RecordCrcs::Accepted)
+        Self::decode_canonical(stream, encoded, BatchLimits::UNBOUNDED)
     }
 
     // Only owned immutable payloads enter this parser. It does not call the
-    // native trusted-local parser, whose unchecked input can panic.
+    // native trusted-local parser, whose unchecked input can panic. It checks
+    // no record CRC and no key shape.
     fn decode_canonical(
-        shape: Option<&KeyShape>,
         stream: &Stream,
         encoded: Bytes,
         limits: BatchLimits,
-        crcs: RecordCrcs,
     ) -> Result<Self, CodecError> {
-        limits.validate()?;
-        if encoded.len() > limits.max_encoded_bytes {
-            return Err(CodecError::TooLarge);
-        }
-        if encoded.len() < HEADER_LEN {
-            return Err(CodecError::Truncated);
-        }
+        check_encoded_len(encoded.len(), limits)?;
         let (sequence, kind, count) =
             frame::parse_batch_header(&encoded).ok_or(CodecError::InvalidFormat)?;
         let version = BatchVersion {
@@ -392,9 +351,6 @@ impl CompleteBatch {
             let crc = cursor.u32()?;
             let start = cursor.position;
             let entry = cursor.take(len as usize)?;
-            if crcs == RecordCrcs::Verify && crc32fast::hash(entry) != crc {
-                return Err(CodecError::ChecksumMismatch);
-            }
             headers.push(RecordHeader { len, crc });
             // A range batch accepts only tag 6; a point batch only puts and
             // deletes.
@@ -403,9 +359,6 @@ impl CompleteBatch {
             } else {
                 parse_native(&encoded.slice(start..start + len as usize))?
             };
-            if let Some(shape) = shape {
-                validate_mutation(shape, &mutation)?;
-            }
             if kind == Kind::DropCells {
                 mutations.push(mutation);
                 continue;
@@ -419,11 +372,6 @@ impl CompleteBatch {
             return Err(CodecError::TrailingBytes);
         }
         relocated::check_members(kind, &mutations)?;
-        let descriptors = if kind == Kind::DropCells {
-            BatchDescriptors::DropCells(range_member(encoded.len() - HEADER_LEN)?)
-        } else {
-            BatchDescriptors::Points(descriptors)
-        };
         Ok(Self {
             id,
             version,
@@ -451,10 +399,7 @@ impl CompleteBatch {
     /// Point record descriptors; empty for a `DropCells` batch, which has one
     /// member but no value record.
     pub fn record_descriptors(&self) -> &[RecordDescriptor] {
-        match &self.descriptors {
-            BatchDescriptors::Points(descriptors) => descriptors,
-            BatchDescriptors::DropCells(_) => &[],
-        }
+        &self.descriptors
     }
 
     /// The validated cell range of a singleton `DropCells` batch.
@@ -471,55 +416,12 @@ impl CompleteBatch {
         }
     }
 
-    /// Create membership metadata only after the complete batch was validated.
-    /// The caller must establish storage ownership/durability separately.
-    pub fn record_reference(
-        &self,
-        address: PhysicalValueAddress,
-        operation_index: usize,
-    ) -> Result<ValueRecordReference, CodecError> {
-        let BatchDescriptors::Points(descriptors) = &self.descriptors else {
-            return Err(CodecError::DropCellsReference);
-        };
-        if address.len as usize != self.encoded.len() {
-            return Err(CodecError::InvalidReference);
-        }
-        let descriptor = *descriptors
-            .get(operation_index)
-            .ok_or(CodecError::InvalidReference)?;
-        let reference = ValueRecordReference {
-            batch_id: self.id,
-            batch_version: self.version,
-            batch_address: address,
-            descriptor,
-        };
-        validate_reference_bounds(&reference)?;
-        Ok(reference)
-    }
-
     pub fn mutation_version(&self, operation_index: usize) -> Option<MutationVersion> {
         (operation_index < self.mutations.len()).then_some(MutationVersion {
             batch: self.version,
             operation_index: operation_index as u32,
         })
     }
-}
-
-/// Whether a decode checks the record CRCs itself.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RecordCrcs {
-    Verify,
-    /// The bytes are a window of an accepted frame, whose acceptance checked
-    /// every record CRC.
-    Accepted,
-}
-
-/// Framing of the one `DropCells` member, which follows the batch header.
-fn range_member(len: usize) -> Result<RangeMemberDescriptor, CodecError> {
-    Ok(RangeMemberDescriptor {
-        offset: HEADER_LEN as u32,
-        len: u32::try_from(len).map_err(|_| CodecError::TooLarge)?,
-    })
 }
 
 /// `None` for `DropCells`, which has no record descriptor.
@@ -545,43 +447,6 @@ fn describe_mutation(
         value_offset: value_offset as u32,
         value_len: value_len as u32,
     })
-}
-
-/// Validate untrusted address arithmetic before any storage I/O or allocation.
-/// Membership, generation and lifetime still require the owning storage node.
-pub fn validate_reference_bounds(reference: &ValueRecordReference) -> Result<(), CodecError> {
-    let descriptor = &reference.descriptor;
-    let batch_len = reference.batch_address.len as usize;
-    if !(HEADER_LEN + MIN_MEMBER_LEN..NATIVE_FRAME_MAX_EXCLUSIVE).contains(&batch_len)
-        || descriptor.operation_index >= NATIVE_BATCH_MAX_EXCLUSIVE
-        || descriptor.offset < HEADER_LEN as u32
-        || descriptor.len < MIN_MEMBER_LEN as u32
-        || descriptor.key_len as usize > MAX_KEY_LEN
-        || (descriptor.offset as usize)
-            .checked_add(descriptor.len as usize)
-            .is_none_or(|end| end > batch_len)
-        || reference
-            .batch_address
-            .offset
-            .checked_add(batch_len as u64)
-            .is_none()
-    {
-        return Err(CodecError::InvalidReference);
-    }
-    let native_header_len = match descriptor.kind {
-        RecordKind::Put => 4,
-        RecordKind::Delete => 2,
-    };
-    let expected_value_offset = (MEMBER_HEADER_LEN as u32)
-        .checked_add(native_header_len)
-        .and_then(|len| len.checked_add(descriptor.key_len));
-    if expected_value_offset != Some(descriptor.value_offset)
-        || descriptor.value_offset.checked_add(descriptor.value_len) != Some(descriptor.len)
-        || (descriptor.kind == RecordKind::Delete && descriptor.value_len != 0)
-    {
-        return Err(CodecError::InvalidReference);
-    }
-    Ok(())
 }
 
 fn decode_native(shape: &KeyShape, encoded: &Bytes) -> Result<Mutation, CodecError> {
