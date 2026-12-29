@@ -1,7 +1,4 @@
-use super::super::{
-    AuthorityWriteStats, LocalDbError, PipelineStats,
-    failure_context, receive,
-};
+use super::super::{AuthorityWriteStats, LocalDbError, PipelineStats, failure_context, receive};
 use super::completion::DrainStop;
 use super::core::WriteCore;
 use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
@@ -293,7 +290,6 @@ impl WriteCore {
             .get()
             .map_or(0, |cut| cut.owner_nudges(owner))
     }
-
 
     pub(in crate::distributed::remote_db) fn authority_write_stats(&self) -> AuthorityWriteStats {
         self.stats.write()
@@ -621,7 +617,7 @@ impl WriteCore {
             if self.concurrent_failure.load(Ordering::Acquire) {
                 client.record_live_write_error();
             }
-            let closed = client.close_live_writer_until(&mut Vec::new(), None, deadline);
+            let closed = client.close_live_writer_until(&mut Vec::new(), deadline);
             let failed_writer = if closed.is_err() {
                 client.take_failed_live_writer()
             } else {

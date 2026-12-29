@@ -4,7 +4,6 @@ use crate::distributed::codec::Mutation;
 use crate::distributed::tcp::live_client::leased_tests::Fixture;
 use crate::distributed::tcp::live_wire::ReplayCursor;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::KeySpace;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,10 +25,7 @@ const SLOW_LOCAL_SPILL_WAIT: Duration = Duration::from_secs(6);
 /// loaded-machine bound, not the barrier property under test.
 const BARRIER_CLIENT_TIMEOUT_MS: u64 = 5_000;
 
-// Partitions of the replay-page fixtures. The owner event capture is
-// process-global and keyed by envelope id, and envelope ids restart per
-// session, so each page test owns a partition and the event watch filters by
-// it; a parallel run cannot pair another test's start and reply.
+// Partitions of the replay-page fixtures: each page test owns one.
 const PARTITION_WAIT: u32 = u32::MAX - 7;
 const PARTITION_BARRIER: u32 = u32::MAX - 8;
 const PARTITION_COMPLETES: u32 = u32::MAX - 9;
@@ -58,11 +54,11 @@ fn replay_live_wal_page_carries_every_batch_without_values() {
     .unwrap();
     let batches = [fixture.batch(0), point, relocated];
     let receipts = client
-        .submit_and_drain_leased_group(1, batches.to_vec(), &WriteTimeline::default(), 1)
+        .submit_and_drain_leased_group(1, batches.to_vec())
         .unwrap();
     let last = receipts.last().unwrap().appended().address();
     let through = last.offset + u64::from(last.len);
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     client.fence_to(2, Vec::new()).unwrap();
     let page = client.replay_live_wal_page(2, 1, 0, 1, through).unwrap();
     assert_eq!(page.batches.len(), 3);
@@ -105,16 +101,16 @@ fn replay_splits_a_page_that_exceeds_the_tcp_frame() {
     let huge = deletes(200, 2000);
     assert!(huge.replay_bytes().len() > 2 * FRAME);
     let mut receipts = client
-        .submit_and_drain_leased_group(1, small.clone(), &WriteTimeline::default(), 1)
+        .submit_and_drain_leased_group(1, small.clone())
         .unwrap();
     receipts.extend(
         client
-            .submit_and_drain_leased_group(1, vec![huge.clone()], &WriteTimeline::default(), 1)
+            .submit_and_drain_leased_group(1, vec![huge.clone()])
             .unwrap(),
     );
     let last = receipts.last().unwrap().appended().address();
     let through = last.offset + u64::from(last.len);
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     client.fence_to(2, Vec::new()).unwrap();
 
     let before = fixture.metrics.snapshot().counts.metadata_requests;
@@ -173,8 +169,7 @@ impl PageSource {
         batch_count: u64,
         separate_groups: bool,
     ) -> Self {
-        // The owner serves the fixture's first listed partition, so every
-        // owner event of this source carries it.
+        // The owner serves the fixture's first listed partition.
         let fixture = Fixture::new_with_partitions(16384, vec![partition]);
         let (through, live_config, writer) = {
             let mut writer = fixture.writer();
@@ -182,12 +177,7 @@ impl PageSource {
                 let mut through = 0;
                 for n in 0..batch_count {
                     let receipts = writer
-                        .submit_and_drain_leased_group(
-                            1,
-                            vec![fixture.batch(n)],
-                            &WriteTimeline::default(),
-                            1,
-                        )
+                        .submit_and_drain_leased_group(1, vec![fixture.batch(n)])
                         .unwrap();
                     let last = receipts.last().unwrap().appended().address();
                     through = last.offset + u64::from(last.len);
@@ -195,25 +185,18 @@ impl PageSource {
                 through
             } else {
                 let batches: Vec<_> = (0..batch_count).map(|n| fixture.batch(n)).collect();
-                let receipts = writer
-                    .submit_and_drain_leased_group(1, batches, &WriteTimeline::default(), 1)
-                    .unwrap();
+                let receipts = writer.submit_and_drain_leased_group(1, batches).unwrap();
                 let last = receipts.last().unwrap().appended().address();
                 last.offset + u64::from(last.len)
             };
-            writer.close_leased_extent(&mut Vec::new(), None).unwrap();
+            writer.close_leased_extent(&mut Vec::new()).unwrap();
             writer.fence_to(2, Vec::new()).unwrap();
             let live_config = writer
                 .live_config
                 .clone()
                 .expect("the writer is configured");
             writer
-                .submit_and_drain_leased_group(
-                    2,
-                    vec![super::batch(&fixture.config, 2, 3)],
-                    &WriteTimeline::default(),
-                    1,
-                )
+                .submit_and_drain_leased_group(2, vec![super::batch(&fixture.config, 2, 3)])
                 .unwrap();
             (through, live_config, writer)
         };
@@ -229,12 +212,7 @@ impl PageSource {
     fn append_serving_batch(&mut self, sequence: u64) -> u64 {
         let receipts = self
             .writer
-            .submit_and_drain_leased_group(
-                2,
-                vec![super::batch(&self.fixture.config, 2, sequence)],
-                &WriteTimeline::default(),
-                1,
-            )
+            .submit_and_drain_leased_group(2, vec![super::batch(&self.fixture.config, 2, sequence)])
             .unwrap();
         let last = receipts.last().unwrap().appended().address();
         last.offset + u64::from(last.len)
@@ -719,10 +697,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
     let mut source = PageSource::new_with_separate_groups(PARTITION_SPILL, 2);
     // Seal generation 2 as well, with its two batches.
     source.append_serving_batch(4);
-    source
-        .writer
-        .close_leased_extent(&mut Vec::new(), None)
-        .unwrap();
+    source.writer.close_leased_extent(&mut Vec::new()).unwrap();
     source.writer.fence_to(3, Vec::new()).unwrap();
     let client = source.client();
     let mut clients = [client];

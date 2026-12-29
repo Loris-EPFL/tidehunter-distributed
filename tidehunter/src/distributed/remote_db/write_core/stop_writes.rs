@@ -11,7 +11,6 @@
 use super::owner_queue::OwnerQueue;
 use crate::distributed::group::{FRAME_HEADER_LEN, FrameBatches};
 use crate::distributed::tcp::{Client, LeasedSubmit, LiveGroupBudget, Receipts};
-use crate::distributed::write_timeline::WriteTimeline;
 use parking_lot::Mutex;
 use smallvec::smallvec;
 use std::thread;
@@ -31,8 +30,6 @@ pub(super) fn write_held(
     client: &Mutex<Client>,
     held: impl IntoIterator<Item = FrameBatches>,
     queue: &OwnerQueue,
-    timeline: &WriteTimeline,
-    partition: u32,
 ) {
     // A draw holds this lock while it checks for the failure, so the
     // reservations of this queue end here.
@@ -68,14 +65,14 @@ pub(super) fn write_held(
             "the last writes of an owner left its log order"
         );
         let mut client = client.lock();
-        if !write_group(&mut client, batches, timeline, partition, &mut released) {
+        if !write_group(&mut client, batches, &mut released) {
             break;
         }
     }
     let mut client = client.lock();
     // A frame can still wait in its page for a flush. An error leaves the
     // failure as it is: there is no one to report it to.
-    let _ = client.drain_leased_flights(&mut released, Some(timeline));
+    let _ = client.drain_leased_flights(&mut released);
     client.end_stop_writes();
 }
 
@@ -84,8 +81,6 @@ pub(super) fn write_held(
 fn write_group(
     client: &mut Client,
     mut batches: FrameBatches,
-    timeline: &WriteTimeline,
-    partition: u32,
     released: &mut Vec<(u64, Receipts)>,
 ) -> bool {
     let frame_len = client
@@ -100,10 +95,7 @@ fn write_group(
         // Wait only where the writer's own gate would: a frame that ends in a
         // page still in flight, or a full window.
         if deferred || client.leased_packed_seal_withheld(frame_len) {
-            if client
-                .drain_leased_flights(released, Some(timeline))
-                .is_err()
-            {
+            if client.drain_leased_flights(released).is_err() {
                 return false;
             }
             // Nothing is published: the callers have their outcome.
@@ -111,7 +103,7 @@ fn write_group(
             drop(client.drain_released_members());
         }
         let epoch = batches[0].version().epoch;
-        match client.submit_leased_group(epoch, batches, timeline, partition, false) {
+        match client.submit_leased_group(epoch, batches, false) {
             Ok(LeasedSubmit::Submitted(_)) => return true,
             Ok(LeasedSubmit::Deferred(returned)) => batches = returned,
             Err(_) => return false,

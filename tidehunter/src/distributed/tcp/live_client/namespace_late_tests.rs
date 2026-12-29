@@ -19,7 +19,6 @@ use crate::distributed::nvmeof::live_connect::{
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -216,7 +215,8 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
         .map(|_| ())
     }));
     let batch = fixture.batch(0);
-    let id = match client.submit_leased_group(1, vec![batch.clone()], &WriteTimeline::default(), 2, true)
+    let id = match client
+        .submit_leased_group(1, vec![batch.clone()], true)
         .expect("the late namespace batch submits")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -224,7 +224,7 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
     };
     let mut released = Vec::new();
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the frame completes after the late namespace opens");
     helper.join().unwrap();
     assert_eq!(released.len(), 1, "one frame was released");

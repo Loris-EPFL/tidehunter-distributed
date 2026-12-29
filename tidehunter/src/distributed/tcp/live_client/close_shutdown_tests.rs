@@ -12,7 +12,6 @@ use crate::distributed::nvmeof::live_connect::{
 };
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -21,12 +20,7 @@ const HANG_GUARD: Duration = crate::distributed::test_bounds::PROGRESS_CAP;
 
 fn write(client: &mut Client, fixture: &Fixture, sequence: u64) {
     client
-        .submit_and_drain_leased_group(
-            1,
-            vec![fixture.batch(sequence)],
-            &WriteTimeline::default(),
-            2,
-        )
+        .submit_and_drain_leased_group(1, vec![fixture.batch(sequence)])
         .unwrap();
 }
 
@@ -41,7 +35,7 @@ fn never_bound_extent_closes_without_opening_a_queue() {
     // Any attempt to bind a queue fails; closing a never-bound extent must
     // settle it by control adoption with through=start and no skip frame.
     client.leased_test_fail_next_queue_open();
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     assert!(client.live_writer.is_none());
     let file = std::fs::File::open(path).unwrap();
     let mut marker = [0u8; 8];
@@ -57,12 +51,12 @@ fn never_bound_extent_closes_without_opening_a_queue() {
 fn reused_rollover_queue_marks_the_successor_bound_and_writes_its_marker() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
+
     let mut sequence = 0u64;
     loop {
         let batch = fixture.wide_batch(sequence);
         client
-            .submit_and_drain_leased_group(1, vec![batch], &timeline, 2)
+            .submit_and_drain_leased_group(1, vec![batch])
             .unwrap();
         sequence += 1;
         let current = client.live_leased.current.as_ref().unwrap();
@@ -82,7 +76,7 @@ fn reused_rollover_queue_marks_the_successor_bound_and_writes_its_marker() {
     assert!(marker_at < current.lease.extent.end);
     let path = current.lease.extent.segment.path.clone();
     let bytes = current.lease.extent.segment.bytes;
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     let file = std::fs::File::open(path).unwrap();
     let mut marker = [0u8; 8];
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, marker_at % bytes).unwrap();
@@ -158,7 +152,7 @@ fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
     pool.fail_next_connect_rejected_for_test();
     let deadline = Instant::now() + HANG_GUARD;
     client
-        .close_live_writer_until(&mut Vec::new(), None, deadline)
+        .close_live_writer_until(&mut Vec::new(), deadline)
         .expect("close retries the rejected connect and waits for the namespace");
     helper.join().unwrap();
     let (entered, released) = *state.0.lock().unwrap();
@@ -198,7 +192,7 @@ fn drain_pending_control_times_out_at_the_deadline_without_a_reply() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     write(&mut client, &fixture, 0);
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.wait_leased_control(&mut Vec::new()).unwrap();
     assert!(
         !client.checkpoint_control_pending(),
         "the initial prelease reply was harvested"

@@ -21,7 +21,7 @@ fn a_covered_caller_takes_no_lock_on_the_publish_path() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    let written = on_owner(0, || core.write(vec![put(1, 1)], None)).unwrap();
+    let written = on_owner(0, || core.write(vec![put(1, 1)])).unwrap();
     settle(&core);
     assert!(
         core.published_floor() > written.sequence,
@@ -52,7 +52,7 @@ fn a_publication_failure_is_serialised_on_the_actor() {
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().fail_publication = Some(0);
     let version = version(&core, 0);
-    let error = on_owner(0, || core.write(vec![put(1, 1)], None)).unwrap_err();
+    let error = on_owner(0, || core.write(vec![put(1, 1)])).unwrap_err();
     assert_eq!(
         error.uncertain_version,
         Some(version),
@@ -127,7 +127,7 @@ fn the_stop_drain_publishes_every_handed_over_batch() {
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     let versions: Vec<_> = (0..4)
-        .map(|seed| on_owner(seed % 2, || core.write(vec![put(2000 + seed, 1)], None)).unwrap())
+        .map(|seed| on_owner(seed % 2, || core.write(vec![put(2000 + seed, 1)])).unwrap())
         .collect();
     settle(&core);
     let captured = core.capture_publisher().unwrap();
@@ -162,7 +162,7 @@ fn a_capture_is_self_consistent_under_a_burst() {
             let completed = Arc::clone(&completed);
             std::thread::spawn(move || {
                 let result = on_owner((seed % 2) as u32, || {
-                    core.write(vec![put(3000 + seed as u32, 1)], None)
+                    core.write(vec![put(3000 + seed as u32, 1)])
                 });
                 completed.fetch_add(1, std::sync::atomic::Ordering::Release);
                 result
