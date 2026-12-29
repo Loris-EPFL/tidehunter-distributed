@@ -97,6 +97,7 @@
 
 use crate::distributed::shard_lock::StableHasher;
 use crate::distributed::types::MutationVersion;
+use hooks::LockCount;
 use minibytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -462,16 +463,6 @@ impl CacheTable {
         Self::slot_count(budget_bytes) * FIXED_SLOT_BYTES
     }
 
-    #[cfg(test)]
-    fn new(budget_bytes: usize) -> Self {
-        Self::new_with_policy(budget_bytes, ReadCachePolicy::default())
-    }
-
-    #[cfg(test)]
-    fn new_with_policy(budget_bytes: usize, policy: ReadCachePolicy) -> Self {
-        Self::with_counters(budget_bytes, policy, Arc::new(ShardCounters::new()))
-    }
-
     fn with_counters(
         budget_bytes: usize,
         policy: ReadCachePolicy,
@@ -502,19 +493,6 @@ impl CacheTable {
             regular_retained_bytes: 0,
             counters,
         }
-    }
-
-    #[cfg(test)]
-    fn stats(&self) -> ReadCacheStats {
-        self.counters
-            .snapshot(self.budget_bytes, self.metadata_bytes)
-    }
-
-    #[cfg(test)]
-    fn per_keyspace_stats(&self) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
-        let mut total = [PerKeyspaceReadCacheStats::default(); KEYSPACE_COUNTER_COUNT];
-        self.counters.add_per_keyspace(&mut total);
-        total
     }
 
     fn set_start(&self, fingerprint: u64) -> usize {
@@ -674,23 +652,6 @@ impl CacheTable {
             return false;
         };
         self.insert_entry(entry, fingerprint)
-    }
-
-    #[cfg(test)]
-    fn insert_verified(&mut self, key: CacheKey, value: &Bytes) -> bool {
-        let prepared = Self::prepare_with(self.budget_bytes, key, value);
-        self.insert_prepared(prepared)
-    }
-
-    #[cfg(test)]
-    fn insert_prepared(&mut self, prepared: InsertPreparation) -> bool {
-        match prepared {
-            InsertPreparation::Prepared(entry) => self.insert(entry),
-            rejected => {
-                self.counters.record_rejection(&rejected);
-                false
-            }
-        }
     }
 
     /// Admit one prepared entry, rechecking the current table state.
@@ -873,11 +834,6 @@ impl CacheTable {
         bump(&self.counters.keyspace(entry.key.keyspace).evictions);
         Some(entry)
     }
-
-    #[cfg(test)]
-    fn set_start_for_key(&self, key: &CacheKey) -> usize {
-        self.set_start(self.fingerprint(key))
-    }
 }
 
 fn detach(bytes: &Bytes) -> Bytes {
@@ -894,14 +850,12 @@ struct CacheShard {
     table: Mutex<CacheTable>,
     counters: Arc<ShardCounters>,
     /// Table locks taken through [`Self::lock`].
-    #[cfg(test)]
-    locks: std::sync::atomic::AtomicUsize,
+    locks: LockCount,
 }
 
 impl CacheShard {
     fn lock(&self) -> MutexGuard<'_, CacheTable> {
-        #[cfg(test)]
-        self.locks.fetch_add(1, Ordering::Relaxed);
+        self.locks.count();
         self.table.lock()
     }
 }
@@ -940,13 +894,6 @@ impl ReadCache {
         Self::build(budget_bytes, policy, Self::shard_count_for(budget_bytes))
     }
 
-    /// `shards` must be a nonzero power of two; callers pass constants.
-    #[cfg(test)]
-    fn new_with_shards(budget_bytes: usize, policy: ReadCachePolicy, shards: usize) -> Self {
-        assert!(shards.is_power_of_two(), "shard count is a power of two");
-        Self::build(budget_bytes, policy, shards)
-    }
-
     fn build(budget_bytes: usize, policy: ReadCachePolicy, shards: usize) -> Self {
         let shard_budget_bytes = budget_bytes / shards;
         let shard_metadata_bytes = CacheTable::metadata_bytes(shard_budget_bytes);
@@ -960,8 +907,7 @@ impl ReadCache {
                         Arc::clone(&counters),
                     )),
                     counters,
-                    #[cfg(test)]
-                    locks: std::sync::atomic::AtomicUsize::new(0),
+                    locks: Default::default(),
                 }
             })
             .collect();
@@ -973,12 +919,6 @@ impl ReadCache {
             budget_bytes,
             enabled: shard_metadata_bytes != 0,
         }
-    }
-
-    /// False when the budget holds no table slot. A disabled cache takes no lock.
-    #[cfg(test)]
-    pub(super) fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// Stable routing: logical identity. Independent of the per-table
@@ -1116,11 +1056,6 @@ impl ReadCache {
         }
     }
 
-    #[cfg(test)]
-    fn insert_verified(&self, key: CacheKey, value: &Bytes) -> bool {
-        self.insert_prepared(self.prepare(key.identity, key.keyspace, value))
-    }
-
     /// Sum of every shard's counters. Lock-free; a concurrent update may be
     /// counted by some shards and not yet by others.
     pub(super) fn stats(&self) -> ReadCacheStats {
@@ -1181,9 +1116,11 @@ impl ReadCache {
             }
         }
     }
-
 }
 
+#[cfg_attr(not(test), path = "read_cache/hooks.rs")]
+#[cfg_attr(test, path = "read_cache/test_hooks.rs")]
+mod hooks;
 #[cfg(test)]
 #[path = "read_cache/test_access.rs"]
 mod test_access;

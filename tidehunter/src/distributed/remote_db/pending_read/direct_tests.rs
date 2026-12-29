@@ -1505,7 +1505,7 @@ fn stop_wakes_a_read_waiting_for_bytes() {
 
 #[test]
 fn a_failed_construction_leaves_no_control_actor() {
-    direct::fail_start::arm(0);
+    direct::tests::fail_start::arm(0);
     let error = Case::try_build(1, 4, WAIT)
         .err()
         .expect("the injected failure fails the construction");
@@ -1513,7 +1513,7 @@ fn a_failed_construction_leaves_no_control_actor() {
         error.to_string().contains("injected construction failure"),
         "unexpected error: {error}"
     );
-    let clients = direct::fail_start::clients();
+    let clients = direct::tests::fail_start::clients();
     assert_eq!(clients.len(), 1, "one control actor had started");
     assert_eq!(
         clients[0].strong_count(),
