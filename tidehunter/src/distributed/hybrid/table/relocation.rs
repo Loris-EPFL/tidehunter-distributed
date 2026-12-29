@@ -163,7 +163,7 @@ fn drop_index_rows_and_cached_values(
 }
 
 impl TableInner {
-    /// The view of one cell at the relocation scan cut `q` (A22/A23).
+    /// The view of one cell at the relocation scan cut `q`.
     ///
     /// **Guarantee: the view shows every entry at or above `q`, not the prefix
     /// `q`.** An earlier flush may already have promoted entries newer than `q`
@@ -172,7 +172,7 @@ impl TableInner {
     /// same prefix for every version below `q`.
     ///
     /// Nothing is held after the read, as native holds nothing between its read
-    /// and its re-point (paper 4.4). `relocation_apply` re-points only by a
+    /// and its re-point. `relocation_apply` re-points only by a
     /// `same_physical` compare-and-set against the position read here, on that
     /// version of the key, in whatever level a flush moved it to; a newer write
     /// is left alone. A flush in between drops only superseded versions no held

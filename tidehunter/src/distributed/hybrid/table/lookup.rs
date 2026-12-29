@@ -14,7 +14,7 @@ use crate::wal::position::IndexCut;
 use minibytes::Bytes;
 
 impl TableInner {
-    /// The index lookup behind [`Self::get_value`], for a caller that has
+    /// The index lookup of one key, for a caller that has
     /// reduced the key, so that a read hashes a hashed key once.
     pub(crate) fn resolve_value(
         &self,
@@ -71,7 +71,7 @@ impl TableInner {
     /// cut, so the pin latches low first:
     ///
     /// 1. latch `NONE`: from here every frontier a flusher computes is `<= NONE`
-    ///    (it can only no-op, A11);
+    ///    (it can only no-op);
     /// 2. sample the publication watermark: it is `>=` every frontier computed
     ///    before step 1, because those are `<= applied <= published` at their
     ///    instant and `published` is monotone;

@@ -6,8 +6,8 @@
 //! carry the write's logical version and the physical location of the value
 //! member. [`VersionPosition`] is that entry; [`BatchVersion`] is its cut.
 //!
-//! Ordering is over the logical identity `(batch, operation_index)` only
-//! (plan invariant I1/I4b): the physical address is payload, so a relocation
+//! Ordering is over the logical identity `(batch, operation_index)` only: the
+//! physical address is payload, so a relocation
 //! that re-points an entry, or an owner compaction that repacks members into
 //! different frames, cannot change which write wins. Two positions that differ
 //! only in their address compare equal and hash equal; the compare-and-set
@@ -28,7 +28,7 @@
 //! the record length against the position and the key, as native. That relies
 //! on an address naming one record: location IDs and offsets are never reused.
 //!
-//! The location ID names an owner stream in the frozen V5 location table; the
+//! The location ID names an owner stream in the frozen location table; the
 //! offset is the member frame's byte offset in that stream. The three field
 //! caps (epoch u32, sequence u40, operation u20) are enforced fail-closed at
 //! every producer and rejected on decode. The in-memory position is 32 B
@@ -60,9 +60,8 @@ const MAX_OPERATION_INDEX: u32 = (1u32 << 20) - 1;
 
 /// A value position in the hybrid index: logical version plus member address.
 ///
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct VersionPosition {
+pub(crate) struct VersionPosition {
     /// `location_id:19 | offset:45`.
     packed: u64,
     /// Member frame length in bytes (30 bits in the encoded row).
@@ -94,7 +93,7 @@ impl VersionPosition {
 
     /// The owner stream location ID.
     #[inline]
-    pub fn location_id(&self) -> u32 {
+    pub(crate) fn location_id(&self) -> u32 {
         Self::location_of(self.packed)
     }
 
@@ -122,7 +121,7 @@ impl VersionPosition {
 
     /// The member frame's byte offset in its owner stream.
     #[inline]
-    pub fn offset(&self) -> u64 {
+    pub(crate) fn offset(&self) -> u64 {
         self.packed & MAX_OFFSET
     }
 
@@ -131,27 +130,15 @@ impl VersionPosition {
         self.len
     }
 
-    /// The logical batch epoch (fencing generation).
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn epoch(&self) -> u32 {
-        self.epoch
-    }
-
-    /// The logical batch sequence.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn sequence(&self) -> u64 {
-        self.sequence
-    }
-
     /// The member's logical index inside its batch.
     #[inline]
-    pub fn operation_index(&self) -> u32 {
+    pub(crate) fn operation_index(&self) -> u32 {
         self.operation_index
     }
 
     /// The logical batch version.
     #[inline]
-    pub const fn batch(&self) -> BatchVersion {
+    pub(crate) const fn batch(&self) -> BatchVersion {
         BatchVersion {
             epoch: self.epoch as u64,
             sequence: self.sequence,
@@ -161,7 +148,7 @@ impl VersionPosition {
     /// Resolves the location ID to its owner lane and full owner address with
     /// one array load of the frozen location table.
     #[inline]
-    pub fn resolve(
+    pub(crate) fn resolve(
         &self,
         locations: &LocationTable,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
@@ -183,17 +170,8 @@ impl VersionPosition {
         ))
     }
 
-    /// Resolves the location ID to the full owner address. One array load.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn resolve_address(
-        &self,
-        locations: &LocationTable,
-    ) -> Result<PhysicalValueAddress, LocalDbError> {
-        self.resolve(locations).map(|(_, address)| address)
-    }
-
     /// Builds a position from already-validated parts, enforcing every cap.
-    pub fn from_parts(
+    pub(crate) fn from_parts(
         batch: BatchVersion,
         location_id: u32,
         offset: u64,
@@ -268,7 +246,7 @@ impl VersionPosition {
     /// not validated publication input; an overflow is a bad frame, not a
     /// corruption to report later. The result is byte-identical to
     /// [`Self::member`] for every valid address.
-    pub(crate) fn member_checked(
+    pub(super) fn member_checked(
         batch: BatchVersion,
         location_id: u32,
         batch_address: PhysicalValueAddress,
@@ -311,7 +289,7 @@ impl VersionPosition {
     /// already resolved once for the stream, keeping its logical version,
     /// and operation index.
     #[inline]
-    pub fn repointed_to(
+    pub(crate) fn repointed_to(
         &self,
         location_id: u32,
         offset: u64,
@@ -340,7 +318,7 @@ impl VersionPosition {
     /// ([`Self::same_physical`] is false). It is a cutoff, never a buffered or
     /// stored member: the publication and replay paths debug-assert that it is
     /// not buffered. `DropCells` builds its own real [`Self::member`] position.
-    pub(crate) fn batch_start(
+    pub(super) fn batch_start(
         batch: BatchVersion,
         location_id: u32,
         batch_address: PhysicalValueAddress,
@@ -355,8 +333,8 @@ impl VersionPosition {
     }
 
     /// Physical identity: the same address. Every compare-and-set uses this,
-    /// never `==`, because logical equality deliberately ignores the address
-    /// (I4b). Location IDs and member offsets are never reused, so a newer
+    /// never `==`, because logical equality deliberately ignores the address.
+    /// Location IDs and member offsets are never reused, so a newer
     /// write always has a different address.
     #[inline]
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
@@ -447,9 +425,8 @@ impl Hash for VersionPosition {
 /// The address is payload; ordering and equality use
 /// `(batch, operation_index, kind)` so the tagged value agrees with
 /// [`VersionPosition`] and only distinguishes the entry state.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct TaggedVersionPosition {
+pub(crate) struct TaggedVersionPosition {
     position: VersionPosition,
     kind: IndexEntryKind,
 }
@@ -760,8 +737,8 @@ impl IndexCut for BatchVersion {
         sequence: 0,
     };
 
-    /// Hybrid control-region format V9: index blob rows without a value CRC;
-    /// V8 added `StreamFront::synced_end` (native `LastProcessed` keeps 3).
+    /// Format 9 of the remote index's control region (native `LastProcessed`
+    /// keeps 3). Rows carry no value CRC; `StreamFront` carries `synced_end`.
     const CONTROL_REGION_VERSION: u32 = 9;
 
     fn saturating_lag(self, _later: Self) -> u64 {
@@ -773,7 +750,7 @@ impl IndexCut for BatchVersion {
 
     fn byte_position(self) -> u64 {
         // Version cuts carry no byte position. The byte cadence is a separate
-        // scalar (`cell_bytes` in control-region V4 and the publication byte
+        // scalar (`cell_bytes` in the control region and the publication byte
         // counter), never a property of a cut.
         0
     }

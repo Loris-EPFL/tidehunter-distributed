@@ -1,10 +1,9 @@
-//! Control-region V9 and the byte-cadence arithmetic of the hybrid index.
+//! The control region of the remote index and its byte-cadence arithmetic.
 //!
 //! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
 //! native snapshot container with a [`BatchVersion`] cut, plus two things the
-//! multi-owner value WAL needs and native never did (plan invariants I3/I4 and
-//! I2b):
+//! multi-owner value WAL needs and native never did:
 //!
 //! * `streams` — the per-owner replay table
 //!   `[(partition, generation, replay_from, synced_end)]`. A single cut cannot
@@ -18,12 +17,11 @@
 //!   durable.
 //!
 //! The file uses the native layout — 8-byte sentinel `u64::MAX`, 4-byte
-//! little-endian version, then the bincode payload — with version 8 from
-//! [`IndexCut::CONTROL_REGION_VERSION`]. The native V3 reader refuses it and
-//! this reader refuses every other version (plan invariant I9): a hybrid
-//! directory is never silently reinterpreted as a native one, whose 12-byte
-//! positions would be read as 48-byte positions, and a V9 binary refuses older
-//! regions instead of migrating their semantics.
+//! little-endian version, then the bincode payload — with the version of
+//! [`IndexCut::CONTROL_REGION_VERSION`]. The native reader refuses it and this
+//! reader refuses every other version: such a directory is never silently
+//! reinterpreted as a native one, whose 12-byte positions would be misread, and
+//! older regions are refused instead of migrating their semantics.
 
 use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::cell::CellId;
@@ -74,7 +72,7 @@ pub(crate) const PRODUCTION_REGION_STREAMS: usize = 65_536;
 ///
 /// `replay_from` is inclusive: replay batches with version `>= replay_from`'s
 /// owner offset. It is the lowest offset of a published batch above the flush
-/// target, or the stream tail when there is none (I4).
+/// target, or the stream tail when there is none.
 ///
 /// `synced_end` is the end of the last frame the owner had reported synced
 /// when the region was stored (0 when it reported none). A recovery scan that
@@ -114,7 +112,7 @@ pub(crate) struct OlderStream {
 /// The row never moves back. An unknown end carries `previous` and reports
 /// itself, so a stream is never dropped from the region and never advanced
 /// without proof.
-pub(crate) fn older_replay_from(
+pub(super) fn older_replay_from(
     previous: u64,
     cut: BatchVersion,
     stream: &OlderStream,
@@ -146,7 +144,7 @@ pub(crate) struct HybridControlRegion {
     /// or reused, so an old index row can never resolve to another stream.
     pub(crate) locations: Vec<StreamLocation>,
     /// Live value-byte counter at this store. Reopen restarts the counter here.
-    pub(crate) byte_counter: u64,
+    pub(super) byte_counter: u64,
     /// Exclusive published floor read immediately before `byte_counter` at this
     /// store. Replay adds only bytes of batches at or above this version.
     pub(crate) published_floor: BatchVersion,
@@ -194,11 +192,11 @@ impl HybridControlRegion {
     /// Open preparation: the snapshot extension for newly declared keyspaces,
     /// then the native shape check.
     ///
-    /// Both steps are the native control-region methods (Amendment 20); a
+    /// Both steps are the native control-region methods; a
     /// removed keyspace still fails the shape check, and a newly declared one
     /// gets an empty cell map so the table's `SnapshotEntryData` list matches
     /// the shape. The cut and the stored snapshot content are unchanged.
-    pub(crate) fn prepare_for_open(&mut self, key_shape: &KeyShape) {
+    fn prepare_for_open(&mut self, key_shape: &KeyShape) {
         self.region.extend_snapshot_if_needed(key_shape);
         self.region.verify_shape(key_shape);
     }
@@ -209,7 +207,7 @@ impl HybridControlRegion {
     /// file cannot name more streams or cells than the bound allows. Partition
     /// membership is a separate check (`HybridTable::validate_partitions`),
     /// because partition ids are arbitrary owner ids, not indexes.
-    pub(crate) fn validate_bounds(
+    pub(super) fn validate_bounds(
         &self,
         max_streams: usize,
         max_cells: usize,
@@ -239,7 +237,7 @@ impl HybridControlRegion {
 /// The most cells `shape` can name in a control region: the exact count of
 /// every uniform keyspace. A prefix-addressed keyspace has a data-dependent
 /// cell set, so it adds no static bound.
-pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
+pub(super) fn max_region_cells(shape: &KeyShape) -> usize {
     shape
         .iter_ks()
         .fold(0usize, |total, ks| match ks.key_type() {
@@ -248,7 +246,7 @@ pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
         })
 }
 
-/// The V9 control-region file of one hybrid database.
+/// The control-region file of one database.
 pub(crate) struct HybridRegionStore {
     path: PathBuf,
     last_position: BatchVersion,
@@ -284,7 +282,7 @@ impl HybridRegionStore {
 
     /// Prepares the region the caller read from `path` for open: the native
     /// shape check plus the snapshot extension for newly declared keyspaces
-    /// (Amendment 20). A fresh directory has none and passes without a check.
+    /// A fresh directory has none and passes without a check.
     ///
     /// The caller **MUST** also call [`HybridControlRegion::validate_bounds`]
     /// with the configured stream count and the shape's cell count before
@@ -477,7 +475,7 @@ impl HybridRegionStore {
     /// The stored table is updated in memory so the next region store persists
     /// the new rows. A crash before that store leaves the previous region
     /// authoritative; its table names only the streams its own blobs reference.
-    pub(crate) fn allocate_locations(
+    pub(super) fn allocate_locations(
         &mut self,
         retained: &[(u32, u64)],
         serving_epoch: u64,
@@ -519,12 +517,12 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 
 /// Native root trigger: `written > snapshot_written_bytes` (strictly greater),
 /// expressed over the value-byte counter and the stored offsets.
-pub(crate) fn snapshot_due(current: u64, stored: u64, snapshot_written_bytes: u64) -> bool {
+pub(super) fn snapshot_due(current: u64, stored: u64, snapshot_written_bytes: u64) -> bool {
     current.saturating_sub(stored) > snapshot_written_bytes
 }
 
 /// Native staleness threshold: `current - snapshot_unload_threshold`.
-pub(crate) fn stale_threshold(current: u64, snapshot_unload_threshold: u64) -> u64 {
+pub(super) fn stale_threshold(current: u64, snapshot_unload_threshold: u64) -> u64 {
     current.saturating_sub(snapshot_unload_threshold)
 }
 

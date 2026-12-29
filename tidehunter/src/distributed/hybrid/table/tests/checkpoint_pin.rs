@@ -171,7 +171,7 @@ fn a_forced_pass_whose_cut_moved_is_an_ordinary_store() {
     fixture.table.advance_applied(version(4));
     // The cadence pass leaves the fresh cell dirty: the region names its
     // anchor, which is bounded by the loader's `last_processed` at the first
-    // insert (S4e `anchor_cut`: `min(first batch, bound)`), here the start of
+    // insert (`anchor_cut`: `min(first batch, bound)`), here the start of
     // the epoch `0`, below the put's batch `2`.
     let baseline = fixture.table.snapshot().expect("baseline");
     assert_eq!(baseline.cut, version(0));

@@ -120,7 +120,7 @@ fn without_the_recorded_truncation_the_old_tail_resurrects() {
 
 #[test]
 fn a_rejected_batch_never_becomes_the_applied_cut() {
-    // Amendment 16: `applied` is the highest *kept* batch. A rejected batch must
+    // `applied` is the highest *kept* batch. A rejected batch must
     // not be reported as applied, or the served cut would pass data the index
     // never received.
     let e1_tail = batch_of(1, 9, &[([9, 0, 0, 0], b"lost")]);
@@ -461,7 +461,7 @@ fn duplicate_version_across_owners_is_rejected() {
 
 #[test]
 fn batch_anchor_drops_the_whole_batch_at_the_cutoff() {
-    // Amendment 8: the anchor sorts at member 0's order key, so the native rule
+    // The anchor sorts at member 0's order key, so the native rule
     // "drop every buffered entry at or above the cutoff" discards member 0 and
     // every later member of a partial batch, while the previous complete batch
     // survives. A `u32::MAX` anchor would sort after its own members and keep

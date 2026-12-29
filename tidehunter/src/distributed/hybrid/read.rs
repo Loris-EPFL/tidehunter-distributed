@@ -11,7 +11,7 @@
 //! retained cut here. A read at an older cut is resolved by the native index
 //! (`LargeTable::get_at`) and by the native checkpoint latch; the value path is
 //! the same for every cut. Integrity is the owner-accepted weakening recorded in
-//! the hybrid design: the per-member CRC-32 replaces the reference digests.
+//! the design: the per-member CRC-32 replaces the reference digests.
 //!
 //! [`WalEntry`]: crate::db::WalEntry
 
@@ -107,7 +107,7 @@ fn retryable_read_error(error: &LocalDbError) -> bool {
 /// An already typed eviction (the re-resolve named the same unreachable
 /// member) is preserved, and every other second failure (a timeout, poison,
 /// corruption) keeps its own kind and is not mapped to absent.
-pub(crate) fn retry_once<T>(
+fn retry_once<T>(
     first: Result<T, LocalDbError>,
     version: BatchVersion,
     guard: impl FnOnce() -> Result<(), LocalDbError>,
@@ -151,7 +151,7 @@ pub(crate) struct ValueReader {
     lanes: Arc<ReadService>,
     cache: Arc<ReadCache>,
     shape: Arc<KeyShape>,
-    /// Frozen V5 location table: one array load resolves a position's owner
+    /// Frozen location table: one array load resolves a position's owner
     /// lane and full owner address.
     locations: Arc<LocationTable>,
     /// Bound on parking for admission in one read, the same value the base

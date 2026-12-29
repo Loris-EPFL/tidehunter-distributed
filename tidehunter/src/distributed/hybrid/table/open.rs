@@ -55,7 +55,7 @@ impl HybridTable {
     /// A reopen needs nothing seeded for the cut fronts: every open is a new
     /// fencing generation whose owner streams start empty, and
     /// `CutSources::new(epoch, ..)` starts all fronts at `{epoch, 0}`, which is
-    /// above every earlier-generation batch (A17). The first snapshot therefore
+    /// above every earlier-generation batch. The first snapshot therefore
     /// advances once to cover the replayed suffix, or is a no-op when nothing
     /// was replayed.
     // The open parameters are independent configuration and recovery bindings;
@@ -144,7 +144,7 @@ impl HybridTable {
                     if payload.len() < tag_end {
                         return Err(crate::wal::WalError::Io(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            "index blob is shorter than its V5 format tag",
+                            "index blob is shorter than its format tag",
                         )));
                     }
                     validate_blob_tag(
@@ -311,7 +311,7 @@ impl HybridTable {
 
 impl TableInner {
     /// Seeds the per-cell byte positions and the byte counter from the region
-    /// this open loaded (A26).
+    /// this open loaded.
     ///
     /// A reopened cell starts with `flushed_at = 0`, which the cadence reads as
     /// "as old as the counter": with the counter also starting at 0 every dirty

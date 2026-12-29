@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Sentinel for an unset offset: an empty stream's front.
-pub(crate) const UNSET_OFFSET: u64 = u64::MAX;
+pub(super) const UNSET_OFFSET: u64 = u64::MAX;
 
 /// Per-stream allocation queue capacity for one snapshot interval.
 ///
@@ -32,10 +32,10 @@ pub(crate) fn allocation_capacity(
 /// One stream's published allocation watermarks.
 ///
 /// Only the owner worker writes these atomics; the snapshot reads them. The
-/// extent queue and its `drain_to(target)` are worker-local in S7, not here. `front` is the minimum
-/// outstanding offset, or [`UNSET_OFFSET`] when nothing is outstanding; `tail`
-/// is the highest published end; `outstanding` is metrics/evidence only and is
-/// not part of the reader's gate.
+/// extent queue and its `drain_to(target)` are local to that worker. `front` is
+/// the minimum outstanding offset, or [`UNSET_OFFSET`] when nothing is
+/// outstanding; `tail` is the highest published end; `outstanding` is for
+/// metrics and is not part of the reader's gate.
 #[derive(Debug)]
 pub(super) struct StreamState {
     /// Published partition id; initialised to the dense slot index and
@@ -138,7 +138,7 @@ impl AllocationView {
             .store(partition, Ordering::Release);
     }
 
-    /// The per-stream replay table for a snapshot (plan invariant I3/I4).
+    /// The per-stream replay table for a snapshot.
     ///
     /// Caller contract: `front` is [`UNSET_OFFSET`] **iff** the worker's queue
     /// is empty. Under that contract `min(front, tail) <=` every unrepresented

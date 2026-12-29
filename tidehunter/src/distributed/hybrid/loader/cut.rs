@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A cut cell with lock-free reads.
 ///
-/// The cut fields are the plan's 16 B `(epoch, sequence)` pair; the marker and
-/// writer flag are control state. The marker is `u64`, so ABA needs 2^63
-/// updates. `get` has no backoff beyond `spin_loop`: the writer owns the cell
-/// for exactly two field stores, so yielding would only add put-path latency.
+/// The cut is the `(epoch, sequence)` pair; the marker and writer flag are
+/// control state. The marker is `u64`, so ABA needs 2^63 updates. `get` has no
+/// backoff beyond `spin_loop`: the writer owns the cell for exactly two field
+/// stores, so yielding would only add put-path latency.
 #[derive(Debug)]
 pub(super) struct CutCell {
     /// Even when stable, odd while a writer is publishing. Bumped by two on
@@ -153,14 +153,14 @@ cut_front! {
     PublishedFront
 }
 
-/// Held checkpoint cuts (plan invariant I6).
+/// Held checkpoint cuts.
 ///
 /// A read served from a cut must keep that cut answerable, so promotion may
 /// not pass it. `pin` is called when a checkpoint or iterator view is created
 /// (cold path); `Loader::last_processed` reads the mirror lock-free on every
 /// index insert.
 #[derive(Debug)]
-pub(crate) struct CutLatches {
+pub(super) struct CutLatches {
     state: Mutex<LatchState>,
     /// Mirror of `state.held.values().min()`, or `NO_LATCH` when nothing is
     /// held; read lock-free through the seqlock (`CutCell::get`).
@@ -207,7 +207,7 @@ impl CutLatches {
     }
 
     /// `None` when no latch is held; otherwise the lowest held cut.
-    pub(crate) fn min_held(&self) -> Option<BatchVersion> {
+    pub(super) fn min_held(&self) -> Option<BatchVersion> {
         // The reader half of the pair documented at `publish_min`: it runs after
         // the caller's loads of `applied` and `durable`.
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -217,7 +217,7 @@ impl CutLatches {
 
     /// The lowest held cut and the value-byte position captured when it was
     /// pinned. Cold: only a flush that stamps its cut's cadence reads it.
-    pub(crate) fn min_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
+    fn min_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
         // No latch: the usual case of a per-cell flush walk, without the mutex.
         // `min_held` fences as `publish_min` requires, so it misses a latch only
         // when the pin's sample is at or above the caller's frontier loads.
@@ -256,8 +256,7 @@ impl CutLatches {
         // sides at least one of them observes the other: either the flusher sees
         // the latch and clamps, or the pin's sample is at or above everything
         // the flusher read. Release/Acquire alone permits both to miss (store
-        // buffering), which is the race the NONE latch exists to close. Main's
-        // decision: not a documented architecture assumption.
+        // buffering), which is the race the NONE latch exists to close.
         std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
@@ -282,7 +281,7 @@ impl Drop for CutLatch {
 /// (root trigger and staleness); it never decides what is durable or what the
 /// index may flush.
 #[derive(Debug)]
-pub(crate) struct ValueBytes {
+pub(super) struct ValueBytes {
     current: AtomicU64,
 }
 
@@ -349,14 +348,14 @@ impl CutSources {
         self.bytes.add(bytes);
     }
 
-    /// Pins a cut for a read view (plan invariant I6), recording the published
-    /// value-byte position at the pin for cadence stamping.
+    /// Pins a cut for a read view, recording the published value-byte position
+    /// at the pin for cadence stamping.
     ///
-    /// Approximation (I2b): a version cut has no intrinsic byte position, so
+    /// Approximation: a version cut has no intrinsic byte position, so
     /// the recorded counter is the live published bytes at pin time. It can
     /// include bytes published above the pinned cut while durable/applied
     /// lags; that over-stamp is bounded by the publication/durable lag at pin
-    /// time (at Sui's settings about a fragment window plus the in-flight
+    /// time (at the default settings about a fragment window plus the in-flight
     /// pending window) and is accounted for in the resident-memory bound.
     pub(crate) fn pin_cut(&self, cut: BatchVersion) -> CutLatch {
         self.latches.pin(cut, self.bytes.get())
@@ -375,7 +374,7 @@ impl CutSources {
     }
 
     /// The lowest held cut and its pin-time value-byte position.
-    pub(crate) fn lowest_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
+    pub(super) fn lowest_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
         self.latches.min_held_with_bytes()
     }
 
@@ -385,7 +384,7 @@ impl CutSources {
     /// pinned. One consistent latch snapshot; hot `last_processed()` stays
     /// lock-free.
     ///
-    /// Approximation (I2b): a version cut has no intrinsic byte position. A
+    /// Approximation: a version cut has no intrinsic byte position. A
     /// latch's pin byte count is the published counter at pin time, so it can
     /// include published bytes above the cut while the applied cut lags; when
     /// no latch clamps the composed cut the live counter is used. The
@@ -408,15 +407,15 @@ impl CutSources {
     }
 }
 
-/// `min(applied, lowest held latch)` (plan invariant I2/I6).
-pub(crate) fn compose_last_processed(
+/// `min(applied, lowest held latch)`.
+pub(super) fn compose_last_processed(
     applied: BatchVersion,
     held: Option<BatchVersion>,
 ) -> BatchVersion {
     held.map_or(applied, |held| applied.min(held))
 }
 
-/// The monotone stored target (Amendment 9).
+/// The monotone stored target.
 ///
 /// The stored target is `max(previous, min(applied, lowest held
 /// latch))`, where `previous` is the cut the stored control region names

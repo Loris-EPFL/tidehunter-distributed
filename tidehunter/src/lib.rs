@@ -80,10 +80,6 @@ pub mod wal_allocator {
 pub mod test_utils {
     pub use crate::db::WalEntry;
     #[cfg(feature = "experimental-distributed")]
-    pub use crate::distributed::hybrid::location::{LocationEntry, LocationTable, StreamLocation};
-    #[cfg(feature = "experimental-distributed")]
-    pub use crate::distributed::hybrid::position::{TaggedVersionPosition, VersionPosition};
-    #[cfg(feature = "experimental-distributed")]
     pub use crate::distributed::remote_db::read_cache::{ReadCache, ShardedPreparation};
     pub use crate::index::index_format::IndexFormat;
     pub use crate::index::index_table::IndexTable;

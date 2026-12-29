@@ -282,7 +282,7 @@ impl TableInner {
     /// Advances the contiguous applied prefix, which is also the visible one.
     ///
     /// `next` is the exclusive cut below which every published batch is fully
-    /// inserted; `published_next` is the only value that satisfies it (I2), and
+    /// inserted; `published_next` is the only value that satisfies it, and
     /// the publisher is the only component that knows it. Publication inserts
     /// before it advances, so the applied cut and the publication watermark are
     /// the same prefix and are advanced together.

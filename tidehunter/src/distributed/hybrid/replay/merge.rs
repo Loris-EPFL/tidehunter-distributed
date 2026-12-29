@@ -18,7 +18,7 @@ use std::collections::{BinaryHeap, VecDeque};
 struct Stream {
     partition: u32,
     generation: u64,
-    /// Frozen V5 location ID of this stream, resolved once at setup.
+    /// Frozen location ID of this stream, resolved once at setup.
     location_id: u32,
     /// Next page cursor; `None` once the owner reported no further page.
     cursor: Option<usize>,
@@ -139,7 +139,7 @@ impl BatchCursor {
 /// B's per-generation acknowledgement rule and started at the region cut.
 pub(crate) struct HybridReplaySource<P: OwnerPages, K: FnMut(BatchVersion) -> bool> {
     pages: P,
-    /// Decides whether the index may see a batch. Version B's recovery plan
+    /// Decides whether the index may see a batch. The recovery plan
     /// supplies it (`RecoveryPlan::keep`), so a recorded truncation of an older
     /// generation and the open cut of the current one both apply.
     keep: K,
@@ -162,7 +162,7 @@ pub(crate) struct HybridReplaySource<P: OwnerPages, K: FnMut(BatchVersion) -> bo
 }
 
 impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
-    /// `fronts` are the stored per-stream starts (I3/I4); `live_streams` is the
+    /// `fronts` are the stored per-stream starts; `live_streams` is the
     /// coordinator manifest's retained authority as `(partition, generation)`;
     /// `region_cut` is the cut of the loaded control region, below which no
     /// batch reaches the index; `page_limit` bounds retained batches;
@@ -375,7 +375,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 // from offset 0. The stored blobs hold this batch (the region cut is
                 // the minimum frontier over its non-empty cells, and a blob holds
                 // every entry below its cell's frontier). It is after `keep` and
-                // the relocated check, so Version B accounting is unchanged, and
+                // the relocated check, so the recovery filter's counts are unchanged, and
                 // before the cursor, so the batch is not decoded.
                 self.outcome.below_cut_skipped += 1;
                 continue;

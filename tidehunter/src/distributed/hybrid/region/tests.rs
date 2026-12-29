@@ -1,4 +1,4 @@
-//! Control-region V4 and byte-cadence contract (plan S4 acceptance).
+//! Control-region and byte-cadence contract.
 
 use super::super::location::StreamLocation;
 use super::{

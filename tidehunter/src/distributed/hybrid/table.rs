@@ -1,7 +1,7 @@
-//! The hybrid table: the coordinator's native index over remote value positions.
+//! The coordinator's native index over remote value positions.
 //!
-//! Convention (A13): cuts are exclusive (`below(cut)` is `version < cut`),
-//! starts are inclusive and ends are exclusive.
+//! Cuts are exclusive (`below(cut)` is `version < cut`); starts are inclusive
+//! and ends exclusive.
 //!
 //! Native `Db` owns one `LargeTable`, its `IndexFlusher` threads and the local
 //! value WAL that gives every position a meaning. The hybrid keeps the first
@@ -18,7 +18,7 @@
 //!   `min(applied cut, lowest held latch)` ([`HybridLoader`]).
 //! * **The byte cadence.** `set_last_processed` writes `cut.byte_position()`
 //!   natively, which is 0 for a [`BatchVersion`]; the loader supplies the
-//!   value-byte counter instead (A26/A27).
+//!   value-byte counter instead.
 //! * **Recovery.** Native replays the value WAL below its control region; here
 //!   the suffix of every owner stream is replayed into this same table by
 //!   [`super::replay::replay_into`], before any index work is served.
@@ -100,7 +100,7 @@ pub(crate) struct PublishedMutation<'a> {
     /// `Put` inserts at `position`; `Delete` inserts a tombstone there, which is
     /// how the native index makes a later cut read as not-found.
     pub(crate) kind: RecordKind,
-    /// The member frame, including its own 8-byte CRC header (plan §3.1).
+    /// The member frame, including its own 8-byte CRC header.
     pub(crate) position: VersionPosition,
     /// The value this put wrote. It fills the native per-cell LRU exactly as
     /// native `Db::insert` does, so a later read of the key needs no owner round
@@ -146,7 +146,7 @@ pub(crate) struct TableInner {
     table: LargeTable<VersionPosition>,
     /// Cold: the snapshot pass is its only writer.
     region: Mutex<HybridRegionStore>,
-    /// Frozen location table: ID `i` names the owner stream of every V5 row.
+    /// Frozen location table: ID `i` names the owner stream of a row.
     locations: Arc<LocationTable>,
     /// The per-stream replay table the region loaded at open named.
     opened_fronts: Vec<StreamFront>,
@@ -187,7 +187,7 @@ pub(crate) struct TableInner {
     /// owner stream to drain.
     streams: OnceLock<StreamControls>,
     /// Snapshot passes that were a no-op only because a reader latch held the
-    /// flush frontier below the stored head (S5c2). Diagnostic; a relaxed
+    /// flush frontier below the stored head. Diagnostic; a relaxed
     /// counter is enough, nothing orders against it.
     latch_deferrals: AtomicU64,
     /// Monotone `DropCells` floor: one above the highest dropped version, a
@@ -242,7 +242,7 @@ impl HybridTable {
         snapshot::rebuild_control_region(self, false, None, older, durable_ends, durable)
     }
 
-    /// A snapshot that must cover the relocation pass's scan cut `q` (A22/A23).
+    /// A snapshot that must cover the relocation pass's scan cut `q`.
     ///
     /// Relocation re-points *old* versions, so the head does not move and the
     /// ordinary pass is a no-op on an idle database or under a held checkpoint,
@@ -295,13 +295,13 @@ impl TableInner {
 
     /// The single-flight lock of the snapshot pass; its value is set while the
     /// owner queues are drained to a cut no stored region names.
-    pub(crate) fn pass_lock(&self) -> &Mutex<bool> {
+    pub(super) fn pass_lock(&self) -> &Mutex<bool> {
         &self.pass
     }
 
     /// Stops the database after a store failed between its drain and its
     /// region, as native stops on a failed store.
-    pub(crate) fn fail_drained_store(&self, error: &LocalDbError) {
+    pub(super) fn fail_drained_store(&self, error: &LocalDbError) {
         let error = DbError::Io(std::io::Error::other(error.message().to_owned()));
         self.health.record_error(BackgroundThread::Snapshot, &error);
     }
@@ -312,7 +312,7 @@ impl TableInner {
     }
 
     /// The cut the next store may name: `max(previous, min(applied,
-    /// lowest held latch))` (A9), where `previous` is `self.stored_cut()`, the
+    /// lowest held latch))`, where `previous` is `self.stored_cut()`, the
     /// cut the stored control region names. Never moves back, so a checkpoint
     /// held below the region cut only makes the store a no-op.
     pub(crate) fn stored_target(&self) -> BatchVersion {
@@ -323,7 +323,7 @@ impl TableInner {
         )
     }
 
-    /// The native flush frontier: `min(applied, held latch)` (I2/I6).
+    /// The flush frontier: `min(applied, held latch)`.
     pub(crate) fn last_processed(&self) -> BatchVersion {
         self.loader.last_processed()
     }
@@ -342,7 +342,7 @@ impl TableInner {
     }
 
     /// The monotone value-byte counter, native's `wal_writer.position()` in the
-    /// byte cadence (A26/A27).
+    /// byte cadence.
     pub(crate) fn value_bytes(&self) -> u64 {
         self.cuts.bytes()
     }
@@ -416,7 +416,7 @@ impl TableInner {
     }
 
     /// The exclusive published floor stored with the opened region.
-    pub(crate) fn opened_published_floor(&self) -> BatchVersion {
+    pub(super) fn opened_published_floor(&self) -> BatchVersion {
         self.opened_published_floor
     }
 
@@ -445,7 +445,7 @@ impl TableInner {
     }
 
     /// The serving generation's rows of the replay table the next store writes
-    /// (I3/I4); the snapshot pass adds one row per retained older generation
+    /// with; the snapshot pass adds one row per retained older generation
     /// (`snapshot::region_rows`).
     ///
     /// Each stream's front is the minimum of its oldest unapplied offset and its
@@ -460,7 +460,7 @@ impl TableInner {
     /// One cold request per real store. A worker that already failed drops its
     /// acknowledgement, which surfaces as an error instead of covering a queue
     /// that never drained. An index-only table has no owner stream.
-    pub(crate) fn drain_owner_streams(&self, target: BatchVersion) -> Result<(), LocalDbError> {
+    pub(super) fn drain_owner_streams(&self, target: BatchVersion) -> Result<(), LocalDbError> {
         match self.streams.get() {
             Some(streams) => streams.drain_to(target),
             None => Ok(()),
@@ -484,7 +484,7 @@ impl TableInner {
 
     /// Counts a cadence pass that stored nothing because a reader latch held the
     /// flush frontier below the stored head (never for an unmoved cut).
-    pub(crate) fn record_snapshot_latch_deferral(&self) {
+    pub(super) fn record_snapshot_latch_deferral(&self) {
         // Relaxed: a diagnostic counter; no other memory is published by it.
         self.latch_deferrals.fetch_add(1, Ordering::Relaxed);
     }
@@ -495,7 +495,7 @@ impl TableInner {
     }
 
     /// Counts an older-generation row written without a known durable end.
-    pub(crate) fn record_older_row_without_end(&self) {
+    pub(super) fn record_older_row_without_end(&self) {
         // Relaxed: a diagnostic counter; no other memory is published by it.
         self.older_rows_without_end.fetch_add(1, Ordering::Relaxed);
     }

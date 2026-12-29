@@ -90,7 +90,7 @@ fn a_crash_after_the_region_rename_reopens_in_either_directory_state() {
     //
     // Both states reopen with the cuts at the pass's head and no owners, so the
     // put the new region does not cover is not recovered here: replay after a
-    // crash is the owners-level test (S12), not this fixture.
+    // crash is the owners-level test, not this fixture.
     // One-fragment index WAL files roll quickly. Two repeatedly overwritten
     // keys keep the cell blobs small; auto-sharding is not required here.
     let frag_size = 4096;

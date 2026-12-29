@@ -61,7 +61,7 @@ mod hooks;
 ///
 /// One pooled page costs two cross-thread wakeups, about 8-10 us on the
 /// coordinator. Inline decode costs about 100 ns per member plus about 35 ns
-/// per KiB of payload. Measured on the campaign coordinator (4 pool workers,
+/// per KiB of payload. Measured on a coordinator (4 pool workers,
 /// best of five, ns per page, inline / pooled):
 ///
 /// ```text

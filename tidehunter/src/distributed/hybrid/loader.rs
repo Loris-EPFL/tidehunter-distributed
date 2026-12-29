@@ -1,29 +1,16 @@
-//! Cut fronts, allocation tracking and the hybrid [`Loader`] implementation.
+//! The [`Loader`] of the remote index: the coordinator's index WAL, the cuts
+//! and the allocation watermarks.
 //!
-//! Convention (A13): cuts are exclusive (`below(cut)` is `version < cut`),
-//! starts are inclusive and ends are exclusive.
+//! Cuts are exclusive (`below(cut)` is `version < cut`); starts are inclusive
+//! and ends exclusive.
 //!
-//! Native Tidehunter derives its index frontier from local `WalGuard`s: every
-//! position below `WalTracker::last_processed` is in the index. A remote
-//! append never touches the coordinator's value WAL, so the hybrid tracks the
-//! same fact with independent cut fronts (plan invariant I2):
-//!
-//! * [`AppliedFront`] — the contiguous index-applied cut, advanced only after
-//!   every member of the batch below it has been inserted into `LargeTable`.
-//! * [`PublishedFront`] — the publication watermark (`current`).
-//!
-//! The flush target is `min(applied, lowest held latch)`, as native flushes
-//! whatever the index applied. Owner durability gates only the control-region
-//! store (see `snapshot::rebuild_control_region`).
-//!
-//! The fronts are lock-free for readers: each is a seqlock over the 16 B cut
-//! pair (two `AtomicU64`s plus a sequence marker and a writer flag). `Loader::last_processed` runs at
-//! least once per index insert, so a mutex there would serialize the put path;
-//! writers take a short spin lock and are per-batch, not per-put. The memory
-//! ordering is the classic seqlock contract: the writer publishes an odd
-//! sequence before touching the fields and an even one with `Release` after;
-//! readers load the sequence with `Acquire` before and after the fields and
-//! retry on a mismatch, so they never observe a torn `(epoch, sequence)`.
+//! Single-node derives its index frontier from local `WalGuard`s: every
+//! position below `WalTracker::last_processed` is in the index. A remote append
+//! never touches the coordinator's value WAL, so [`cut`] tracks the same fact:
+//! the contiguous index-applied cut, advanced only after every member below it
+//! was inserted, and the publication watermark. The flush target is
+//! `min(applied, lowest held latch)`. Owner durability gates only the
+//! control-region store (see `snapshot::rebuild_control_region`).
 
 use super::position::VersionPosition;
 use crate::context::{KsContext, ReadType, WalEntryKind};
@@ -55,7 +42,7 @@ use cut::compose_last_processed;
 /// prefix and before the index-format body. [`Loader::load`] refuses a missing
 /// or wrong tag. A lookup does not read it: the control region version refuses
 /// every database that can name a blob of an older format.
-pub(crate) const BLOB_TAG_LEN: usize = 12;
+pub(super) const BLOB_TAG_LEN: usize = 12;
 
 const BLOB_TAG_MAGIC: [u8; 4] = *b"THIX";
 
@@ -70,7 +57,7 @@ fn blob_tag(position_len: usize) -> [u8; BLOB_TAG_LEN] {
     tag
 }
 
-pub(crate) fn validate_blob_tag(tag: &[u8], position_len: usize) -> Result<(), LocalDbError> {
+pub(super) fn validate_blob_tag(tag: &[u8], position_len: usize) -> Result<(), LocalDbError> {
     if tag.len() != BLOB_TAG_LEN {
         return Err(LocalDbError::with_kind(
             io::ErrorKind::InvalidData,
@@ -210,7 +197,7 @@ impl HybridLoader {
         }
     }
 
-    pub(crate) fn index_wal(&self) -> &Arc<Wal> {
+    pub(super) fn index_wal(&self) -> &Arc<Wal> {
         &self.index_wal
     }
 
@@ -250,7 +237,7 @@ impl Loader for HybridLoader {
     type Position = VersionPosition;
     type Error = LocalDbError;
 
-    /// The value-byte position at a cut (I2b): the hybrid cadence compares byte
+    /// The value-byte position at a cut: the cadence compares byte
     /// distances, not version distances, so the native `cut.byte_position()`
     /// (always 0 for a version) must never be used here. A cut clamped by a
     /// held latch is stamped with the counter captured at the latch pin, not

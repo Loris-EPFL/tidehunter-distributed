@@ -1,4 +1,4 @@
-//! Native configuration mapping (plan S4 acceptance, plan §5).
+//! Native configuration mapping.
 
 use super::HybridIndexConfig;
 use crate::compressed_batch::BatchCodec;

@@ -5,7 +5,7 @@
 //! identity-keyed cache (a relocated position keeps its cache entry), the CRC
 //! check over the fetched member and the native key binding behind it. The crash-cut test
 //! for a held latch and the end-to-end count of re-resolves belong to the
-//! snapshot and golden suites (S12), which own a real engine and a crash hook.
+//! snapshot and golden suites, which own a real engine and a crash hook.
 
 use super::decode::member_error;
 use super::*;

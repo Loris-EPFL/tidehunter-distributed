@@ -4,7 +4,7 @@
 //! frames to the index in offset order. Independent owner WALs have no shared
 //! byte order, so this module supplies the other half of that driver: an
 //! [`OwnerPages`] reader per owner stream, a k-way merge of the streams in
-//! [`BatchVersion`] order (invariant I1), and the recovery prefix filter
+//! [`BatchVersion`] order, and the recovery prefix filter
 //! (`RecoveryPlan::keep`) that decides which merged batches the index may see.
 //!
 //! Three rules carry over from native unchanged:
@@ -14,8 +14,8 @@
 //!   batch: an owner page holds only fully validated batches, and this source
 //!   yields a batch's frames only once the whole batch is in hand.
 //! * **Start at the region cut.** Replay begins at the replay-from position the
-//!   control region recorded (paper 3.3 and 3.4). Each stream has a stored byte
-//!   front (I3/I4); replay starts at the group boundary at or below it, which is
+//!   control region recorded. Each stream has a stored byte
+//!   front; replay starts at the group boundary at or below it, which is
 //!   what native replay reads from its frame-aligned snapshot replay-from (a
 //!   group frame holds one or more batches, so a stored front, a member offset
 //!   or a batch end, can lie inside one). A front off the frame grid falls back to the fragment floor. Batches
@@ -82,7 +82,7 @@ pub(crate) trait OwnerPages {
 
 /// One retained owner stream of a replay plan.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StreamStart {
+struct StreamStart {
     pub(crate) partition: u32,
     pub(crate) generation: u64,
     pub(crate) from: u64,
@@ -115,7 +115,7 @@ pub(crate) fn replay_start(front: u64, fragment_bytes: u64) -> u64 {
 /// already-absent generation: dead by construction, so it is skipped and
 /// counted. A live generation with no stored front is refused, because
 /// replaying without it would silently drop that stream's suffix.
-pub(crate) fn stream_starts(
+fn stream_starts(
     fronts: &[StreamFront],
     live_streams: &[(u32, u64)],
     fragment_bytes: u64,
@@ -156,7 +156,7 @@ pub(crate) fn stream_starts(
 /// applied (`ReplayOutcome::below_cut_skipped`); every batch at or above it is
 /// applied in version order.
 ///
-/// `keep` is Version B's recovery filter (`RecoveryPlan::keep` in the
+/// `keep` is the recovery filter (`RecoveryPlan::keep` in the
 /// coordinator). It is per batch because a truncation is recorded per fencing
 /// generation: an older generation's unacknowledged tail is still in the
 /// retained owner WALs and must be dropped while the newer epoch replays.
@@ -211,7 +211,7 @@ pub(crate) fn replay_into(
 /// [`replay_into`] over any owner page reader, so a test can script the owners.
 /// The replay starts at `table.opened_cut()`, the cut of the region loaded at
 /// open, and never at a later store.
-pub(crate) fn replay_pages<P: OwnerPages>(
+fn replay_pages<P: OwnerPages>(
     table: &HybridTable,
     pages: P,
     keep: impl FnMut(BatchVersion) -> bool,

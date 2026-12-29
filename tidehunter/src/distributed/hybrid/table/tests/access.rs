@@ -129,7 +129,7 @@ impl TableInner {
         self.hooks.naive_pin.store(true, Ordering::Relaxed);
     }
 
-    /// Pins `cut`, clamping promotion for as long as the latch lives (I6).
+    /// Pins `cut`, clamping promotion for as long as the latch lives.
     pub(crate) fn pin_cut(&self, cut: BatchVersion) -> CutLatch {
         self.cuts.pin_cut(cut)
     }

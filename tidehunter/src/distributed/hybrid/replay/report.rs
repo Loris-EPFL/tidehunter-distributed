@@ -18,7 +18,7 @@ pub(crate) enum ReplaySourceError {
         partition: u32,
         generation: u64,
     },
-    /// A replay stream has no location ID in the frozen V5 table. Fail closed.
+    /// A replay stream has no location ID in the frozen table. Fail closed.
     MissingLocation {
         partition: u32,
         generation: u64,
@@ -51,7 +51,7 @@ impl std::fmt::Display for ReplaySourceError {
                 generation,
             } => write!(
                 f,
-                "stream ({partition}, {generation}) has no location ID in the V5 table"
+                "stream ({partition}, {generation}) has no location ID in the location table"
             ),
             Self::Position(error) => write!(f, "invalid replay position: {error}"),
             Self::InvalidPage(reason) => write!(f, "invalid owner replay page: {reason}"),
@@ -121,7 +121,7 @@ pub(crate) struct ReplayReport {
     pub(crate) tail_value_bytes: u64,
     /// Time spent inside the replay driver.
     pub(crate) tail_replay_ns: u64,
-    /// Batches Version B refused; still in their owner WALs.
+    /// Batches the recovery filter refused; still in their owner WALs.
     pub(crate) discarded: u64,
     /// Dead-generation fronts skipped.
     pub(crate) skipped_dead: u64,

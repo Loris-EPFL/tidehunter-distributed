@@ -319,7 +319,7 @@ fn a_forced_pass_that_moves_the_cut_is_an_ordinary_store() {
 fn a_dirty_unflushed_cell_below_the_head_holds_the_cut_back() {
     // This asserts the region CUT, not recovery: the fixture has no owners, so
     // the claim "recovery replays the put" is executed only by the owners-level
-    // test in S12. The production line under test is
+    // test. The production line under test is
     // `cut = head.min(snapshot.replay_from)`. A put at v3 is below the head v5
     // but newer than its cell's last flush, and the cell is not stale by byte
     // age, so the cadence pass does not flush it. Native stores the minimum

@@ -1,15 +1,15 @@
 //! The snapshot pass and the thread that paces it.
 //!
-//! Convention (A13): cuts are exclusive (`below(cut)` is `version < cut`),
-//! starts are inclusive and ends are exclusive.
+//! Cuts are exclusive (`below(cut)` is `version < cut`); starts are inclusive
+//! and ends exclusive.
 //!
-//! This is native `Db::rebuild_control_region_from` (`db.rs:1627-1730`) and its
-//! periodic driver (`db.rs:505-555`) over the hybrid index. The pass is the same
+//! This is native `Db::rebuild_control_region_from` and its periodic driver
+//! over the remote index. The pass is the same
 //! sequence with two substitutions, and nothing else:
 //!
 //! * the **stale-cell threshold** and the **root trigger** are value-byte
 //!   distances (`snapshot_unload_threshold`, `snapshot_written_bytes`) exactly
-//!   as native, taken from the monotone published-byte counter (I2b);
+//!   as native, taken from the monotone published-byte counter;
 //! * the **value WAL fsync** becomes the durability gate: the store waits until
 //!   every version allocated before it is synced on its owner, so every
 //!   position the region and its blobs name is owner-synced.
@@ -83,12 +83,12 @@ impl SnapshotConfig {
 
 /// Whether one cadence check runs a snapshot pass.
 ///
-/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while a WAL-based
+/// As native's relocation and periodic snapshot: while a WAL-based
 /// relocation run is active, the byte trigger is off because the run's own
 /// copies advance the WAL position and would otherwise store a region every
 /// `snapshot_written_bytes`; only the timed hourly root runs meanwhile. The
 /// flag only selects the cadence.
-pub(crate) fn snapshot_pass_due(
+fn snapshot_pass_due(
     timed: bool,
     relocating: bool,
     current: u64,
@@ -141,7 +141,7 @@ pub(crate) fn spawn_snapshot_thread(
                 let timed = last_root.elapsed() >= config.interval;
                 // Native keeps the timed root on under relocation and turns
                 // off the byte trigger while the pass's own copies advance the
-                // tails (`relocation/mod.rs:78-93`, `db.rs:801-824`).
+                // tails.
                 if !snapshot_pass_due(
                     timed,
                     db.relocation_running(),
@@ -152,8 +152,8 @@ pub(crate) fn spawn_snapshot_thread(
                     continue;
                 }
                 // Native sets its position to the `replay_from` that
-                // `rebuild_control_region` returns after every pass
-                // (`db.rs:819-824`), which is where value-WAL replay resumes,
+                // `rebuild_control_region` returns after every pass, which is
+                // where value-WAL replay resumes,
                 // not the pass start: a lagging cell holds that baseline back
                 // so the replay tail stays within `snapshot_written_bytes`. A
                 // pass that stores nothing returns the stored region's
@@ -192,8 +192,7 @@ pub(crate) struct StoredSnapshot {
     /// The flush frontier the store actually used. Equal to `cut` on the cadence
     /// path (and on a no-op, where `cut` is the previous head); a forced store at
     /// an unchanged head reports the frontier captured for it, so a consumer can
-    /// assert its scan cut is covered instead of trusting the caller's bound
-    /// (Amendment 24).
+    /// assert its scan cut is covered instead of trusting the caller's bound.
     pub(crate) promotion_cut: BatchVersion,
     /// Summed `replay_from` of the serving owner rows in the stored region: the
     /// native value-WAL `replay_from` position the cadence baseline uses. A
@@ -239,7 +238,7 @@ pub(crate) fn rebuild_control_region(
 
 /// The forced store that covers a relocation stripe: [`rebuild_control_region`]
 /// with the pass's scan cut, which may be below the flush frontier.
-pub(crate) fn rebuild_control_region_for_scan(
+pub(super) fn rebuild_control_region_for_scan(
     table: &HybridTable,
     scan_cut: BatchVersion,
     promotion_cut: BatchVersion,
@@ -320,7 +319,7 @@ fn rebuild(
     let pre_snapshot_index_position = index_writer.position();
     // Relocation writes blobs on its own thread during its copy. One in flight
     // may have written below that position a blob its cell does not name yet,
-    // which the index GC below must see (native `db.rs:2655`).
+    // which the index GC below must see (as native).
     large_table.wait_for_relocation_flushes();
     let layout = index_wal.layout().clone();
 
@@ -629,7 +628,7 @@ fn matched_serving_replay_from(stored: &[StreamFront], serving: &[StreamFront]) 
 
 /// The stored region's serving `replay_from` sum for a pass that did not
 /// store, shared with the relocation early return.
-pub(crate) fn stored_serving_replay_from(table: &HybridTable) -> u64 {
+pub(super) fn stored_serving_replay_from(table: &HybridTable) -> u64 {
     let serving = table.stream_fronts();
     let stored = table.region().lock();
     matched_serving_replay_from(stored.stream_fronts(), &serving)

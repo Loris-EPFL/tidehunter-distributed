@@ -1,4 +1,4 @@
-//! Cut-front, latch and allocation-watermark contract (plan S4 acceptance).
+//! Cut-front, latch and allocation-watermark contract.
 
 use super::allocation::UNSET_OFFSET;
 use super::cut::{

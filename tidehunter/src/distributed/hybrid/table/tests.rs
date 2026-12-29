@@ -365,7 +365,7 @@ fn a_snapshot_stores_once_and_is_a_no_op_when_nothing_moved() {
     // byte-fresh cell, so the region names the cell's anchor instead of the
     // head `3`, and recovery replays the put (native `replay_from`,
     // snapshot.rs rule 3). The anchor is `min(first batch, last_processed at
-    // the first insert)` (S4e `anchor_cut`): the put was inserted while nothing
+    // the first insert)` (`anchor_cut`): the put was inserted while nothing
     // was applied yet, so it is the epoch start `0`, below the put's batch `2`.
     // A forced pass names the head, see
     // `a_flushed_cell_lets_the_stored_cut_reach_the_head`.
@@ -408,7 +408,7 @@ fn a_reopen_reads_what_the_stored_region_names() {
     assert!(stored.stored);
     fixture.reopen();
     // A new open is a new generation whose fronts start at `{2, 0}`, above every
-    // earlier-generation batch (A17), so the stored put is below any cut taken
+    // earlier-generation batch, so the stored put is below any cut taken
     // in the new epoch.
     let above = BatchVersion {
         epoch: 2,
@@ -586,8 +586,8 @@ fn a_lower_version_inserted_after_the_first_keeps_the_cell_anchored_at_it() {
     );
 }
 
-/// The same scenario with a flush requested at a LOW cut through a latch (the
-/// S4d interaction): the cell frontier stays at the anchor bound, so after the
+/// The same scenario with a flush requested at a LOW cut through a latch: the
+/// cell frontier stays at the anchor bound, so after the
 /// latch drops the next snapshot still names a cut at or below v200.
 #[test]
 fn a_flush_at_a_low_cut_keeps_the_anchor_below_the_lower_version() {
