@@ -4,45 +4,33 @@ use super::LiveQueueGeometry;
 use crate::distributed::nvmeof::MAX_ARCHIVE_IO_QUEUES;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(test, feature = "test-utils"))]
+mod fixture;
+mod hooks;
 mod resume;
 mod resume_reaper;
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod test_holds;
 mod write_accounting;
 pub(crate) use resume::BreakKind;
 pub(crate) use resume_reaper::ResumeReaper;
 #[cfg(test)]
+use test_access::record_write_io;
+#[cfg(test)]
 pub(crate) use test_holds::{CompletionHold, HeldWrite};
 pub(crate) use write_accounting::LiveGroupBudget;
-#[cfg(test)]
-use write_accounting::record_write_io;
 use write_accounting::record_write_timing;
 
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+#[cfg(any(test, feature = "test-utils"))]
+use fixture::bench_open_local_file;
+use hooks::{QueueHooks, WriterHooks};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Instant;
-
-#[cfg(any(test, feature = "test-utils"))]
-static BENCH_LOCAL_BUFFERED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(any(test, feature = "test-utils"))]
-fn bench_open_local_file(
-    path: &std::path::Path,
-    bytes: u64,
-    block_size: u32,
-    access: crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess,
-) -> std::io::Result<crate::distributed::nvmeof::live_namespace::LiveNamespace> {
-    use crate::distributed::nvmeof::live_namespace::LiveNamespace;
-    // Relaxed: the serial ignored benchmark sets this before creating any queue.
-    if BENCH_LOCAL_BUFFERED.load(std::sync::atomic::Ordering::Relaxed) {
-        LiveNamespace::open_local_file_buffered(path, bytes, block_size, access)
-    } else {
-        LiveNamespace::open_local_file(path, bytes, block_size, access)
-    }
-}
 
 /// Stable identity for one storage owner when several owners share a target VM.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -402,12 +390,7 @@ pub(crate) struct LiveWriteQueue {
     /// rewrite spans harvest passes and may end in a drained queue, so the
     /// baseline outlives one pass and every increment is published once.
     write_eio_published: (u64, u64),
-    /// Test override for the controller-lost probe: a local-file fixture has no
-    /// kernel controller to inspect.
-    #[cfg(test)]
-    controller_lost: Option<bool>,
-    #[cfg(test)]
-    drain_pause: Option<WriteDrainPause>,
+    hooks: QueueHooks,
 }
 
 struct FailedWriteAccounting {
@@ -415,26 +398,10 @@ struct FailedWriteAccounting {
     counters: std::sync::Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
 }
 
-#[cfg(test)]
-struct WriteDrainPause {
-    entered: std::sync::mpsc::SyncSender<()>,
-    release: std::sync::mpsc::Receiver<()>,
-}
-
 impl LiveWriteQueue {
     /// The caller owns this detached queue, not the client mutex, while waiting.
     pub(crate) fn drain_failed(&mut self) -> Result<(), super::TcpError> {
-        #[cfg(test)]
-        if let Some(pause) = self.drain_pause.take() {
-            pause
-                .entered
-                .try_send(())
-                .map_err(super::TcpError::component)?;
-            pause
-                .release
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .map_err(super::TcpError::component)?;
-        }
+        self.hooks.pause_drain()?;
         let result = self.io.shutdown().map_err(super::TcpError::component);
         if self.io.outstanding() == 0 {
             self.publish_failed_counts();
@@ -646,48 +613,6 @@ impl SlotRing {
         }
         let index = usize::try_from(self.release_seq % self.slots.len() as u64).ok()?;
         self.slots[index].as_ref()
-    }
-
-    /// The frame `offset` places behind the release front, for tests.
-    #[cfg(test)]
-    fn at(&self, offset: usize) -> Option<&Slot> {
-        let seq = self.release_seq.checked_add(offset as u64)?;
-        if seq >= self.next_seq {
-            return None;
-        }
-        let index = usize::try_from(seq % self.slots.len() as u64).ok()?;
-        self.slots[index].as_ref()
-    }
-
-    /// Mutable form of [`SlotRing::at`], for tests.
-    #[cfg(test)]
-    fn at_mut(&mut self, offset: usize) -> Option<&mut Slot> {
-        let seq = self.release_seq.checked_add(offset as u64)?;
-        if seq >= self.next_seq {
-            return None;
-        }
-        let index = usize::try_from(seq % self.slots.len() as u64).ok()?;
-        self.slots[index].as_mut()
-    }
-
-    #[cfg(test)]
-    fn front_mut(&mut self) -> Option<&mut Slot> {
-        if self.is_empty() {
-            return None;
-        }
-        let index = usize::try_from(self.release_seq % self.slots.len() as u64).ok()?;
-        self.slots[index].as_mut()
-    }
-
-    #[cfg(test)]
-    fn back_mut(&mut self) -> Option<&mut Slot> {
-        let index = self
-            .next_seq
-            .checked_sub(1)
-            .filter(|seq| *seq >= self.release_seq)?;
-        self.slots
-            .get_mut(usize::try_from(index % self.slots.len() as u64).ok()?)
-            .and_then(Option::as_mut)
     }
 
     /// Drop the release-order front where it lies, so the frame's record is not
@@ -1459,16 +1384,6 @@ pub(super) struct LeasedWriter {
     /// Set for a fail-stop's last writes: no control reply is waited for past
     /// it.
     stop_by: Option<Instant>,
-    /// Test-only: the coordinator crashed, so its fail-stop writes nothing.
-    #[cfg(test)]
-    crashed: bool,
-    /// Test-only: the next extent lease fails before it is requested.
-    #[cfg(test)]
-    fail_next_lease: bool,
-    /// Test-only count of packed frames the seal gate withheld. Lets a worker
-    /// test observe the decision without waiting on elapsed time.
-    #[cfg(test)]
-    packed_seal_withhelds: u64,
     /// Set by the read-only resume probe when its entry lease check refused, so
     /// the step log can name the bound that applied. Cleared at the start of
     /// every probe step. Read by the step log; it changes no decision.
@@ -1478,120 +1393,7 @@ pub(super) struct LeasedWriter {
     /// the break it was healing. The worker's one thread owns this record; a
     /// successful resume clears it and the next break overwrites it.
     original_break: Option<resume::OriginalBreak>,
-    /// The window a session resume grants outstanding work instead of one I/O
-    /// deadline, so a test can observe the probe's escalation without waiting.
-    #[cfg(test)]
-    retime_window: Option<std::time::Duration>,
-    /// Resume steps completed by the resume now running, so a test can act at
-    /// a step boundary.
-    #[cfg(test)]
-    resume_steps: u32,
-    /// The lease stamp to lapse once `resume_steps` reaches the given count.
-    #[cfg(test)]
-    lapse_lease_after: Option<(
-        u32,
-        std::sync::Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>,
-    )>,
-    /// The resume attempt now running, counted from zero per resume. The
-    /// episode's internal retry advances it, so a test can tell the attempt
-    /// that met a condition from the one that retried it.
-    #[cfg(test)]
-    resume_attempt: u32,
-    /// Steps each finished attempt completed, in attempt order.
-    #[cfg(test)]
-    attempt_steps: Vec<u32>,
-    /// Rounds a resume re-probed a close the owner was still executing.
-    #[cfg(test)]
-    close_reprobes: u32,
-    /// Notified once per declaration close the owner reported as in progress.
-    #[cfg(test)]
-    close_in_progress: Option<std::sync::mpsc::SyncSender<()>>,
-    #[cfg(test)]
-    fail_declare_once: bool,
-    /// A test rendezvous before the declaration step: the resume announces that
-    /// it is about to declare, then waits for the test, so a test can put the
-    /// owner into a state that is otherwise a race to enter.
-    #[cfg(test)]
-    declaration_gate: Option<(
-        std::sync::mpsc::SyncSender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
-    /// A test rendezvous at the start of a resume probe, after the session was
-    /// rebuilt: the resume announces the probe, then waits for the test. A test
-    /// uses it to put the owner in a close that is already executing before the
-    /// resume re-issues that close. A mutex lets the read-only probe path take
-    /// it; test-only, never contended.
-    #[cfg(test)]
-    probe_gate: std::sync::Mutex<
-        Option<(
-            std::sync::mpsc::SyncSender<()>,
-            std::sync::mpsc::Receiver<()>,
-        )>,
-    >,
-    /// Test rendezvous after the probe's entry lease check and before its
-    /// request budget is chosen, so a test can set the lease window without a
-    /// setup race.
-    #[cfg(test)]
-    probe_entry_gate: std::sync::Mutex<
-        Option<(
-            std::sync::mpsc::SyncSender<()>,
-            std::sync::mpsc::Receiver<()>,
-        )>,
-    >,
-    /// Extents a resume probed, in probe order.
-    #[cfg(test)]
-    resume_targets: Vec<PendingTarget>,
-    /// Every completion id a write command used, in submission order.
-    #[cfg(test)]
-    submitted_ids: Vec<u64>,
-    /// Completion holds a test armed.
-    #[cfg(test)]
-    holds: test_holds::TestHolds,
-    #[cfg(test)]
-    next_write_result: Option<i32>,
-    /// Report this result on the next frame write's first CQE only, even when
-    /// it is negative. Test only: a transient CQE result whose rewrite runs.
-    #[cfg(test)]
-    next_write_result_once: Option<i32>,
-    /// Fail the next queue open with the typed lost-controller error, which is
-    /// what a verify of a deleting controller returns before any EIO exists.
-    #[cfg(test)]
-    fail_next_queue_open: bool,
-    #[cfg(test)]
-    next_submit_result: Option<i32>,
-    #[cfg(test)]
-    delay_write: bool,
-    #[cfg(test)]
-    corrupt_next_digest: bool,
-    #[cfg(test)]
-    invalidate_adoption_token: bool,
-    /// A test may pin the periodic coalescing trigger to one frame, so tests of
-    /// the harvest, failure and close machinery keep one request per frame.
-    #[cfg(test)]
-    adoption_coalesce_frames: Option<usize>,
-    #[cfg(test)]
-    drain_pause: Option<WriteDrainPause>,
-    #[cfg(test)]
-    flight_adoption_waits: u64,
-    /// Skip the pre-park spin, so a test reaches the ring enter with a
-    /// completion already posted.
-    #[cfg(test)]
-    skip_wait_spin: bool,
-    #[cfg(test)]
-    largest_close_profile: super::AdoptProfile,
-    /// Discard the next prelease reply, as a session break loses it, and record
-    /// it instead of applying it.
-    #[cfg(test)]
-    drop_prelease_reply: bool,
-    /// The prelease reply [`Self::drop_prelease_reply`] discarded.
-    #[cfg(test)]
-    lost_prelease: Option<super::LiveLeased>,
-    /// Discard the next plain lease reply, as a session break loses it.
-    #[cfg(test)]
-    drop_lease_reply: bool,
-    /// The reply [`Self::drop_lease_reply`] discarded.
-    #[cfg(test)]
-    lost_lease: Option<super::LiveLeased>,
+    hooks: WriterHooks,
     /// Value-WAL allocations of submitted batches, oldest first, when the hybrid
     /// index writer has enabled recording.
     ///
@@ -1639,8 +1441,7 @@ impl LiveWriteQueue {
             error,
             self.io.last_write_errno(),
             self.lease.as_ref(),
-            #[cfg(test)]
-            self.controller_lost,
+            self.hooks.controller_lost(),
         )
     }
 
@@ -1652,8 +1453,7 @@ impl LiveWriteQueue {
             &crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
             errno,
             self.lease.as_ref(),
-            #[cfg(test)]
-            self.controller_lost,
+            self.hooks.controller_lost(),
         )
     }
 }
@@ -1678,7 +1478,7 @@ fn lost_controller(
     error: &crate::distributed::nvmeof::live_io::LiveIoError,
     last_write_errno: Option<i32>,
     lease: Option<&std::sync::Arc<crate::distributed::nvmeof::live_pool::LiveControllerLease>>,
-    #[cfg(test)] override_lost: Option<bool>,
+    override_lost: Option<bool>,
 ) -> bool {
     let errno = match error {
         crate::distributed::nvmeof::live_io::LiveIoError::Io(error) => error.raw_os_error(),
@@ -1690,7 +1490,6 @@ fn lost_controller(
     let Some(errno) = errno.filter(|errno| super::is_lost_io_errno(*errno)) else {
         return false;
     };
-    #[cfg(test)]
     if let Some(lost) = override_lost {
         return lost;
     }
@@ -1779,25 +1578,9 @@ impl super::Client {
         if !self.live_write_failed {
             return None;
         }
-        let writer = self.live_writer.take()?;
-        #[cfg(test)]
-        let writer = {
-            let mut writer = writer;
-            writer.drain_pause = self.live_leased.drain_pause.take();
-            writer
-        };
+        let mut writer = self.live_writer.take()?;
+        self.live_leased.hooks.move_drain_pause(&mut writer.hooks);
         Some(writer)
-    }
-
-    /// Stop admission under the same client mutex used by the owner worker.
-    /// A queued append cannot recreate a queue after shutdown drains this one.
-    #[cfg(test)]
-    pub(crate) fn close_live_writer(
-        &mut self,
-        released: &mut Vec<(u64, Receipts)>,
-    ) -> Result<(), super::TcpError> {
-        let deadline = Instant::now() + self.timeout;
-        self.close_live_writer_until(released, deadline)
     }
 
     /// Close the writer with an explicit shutdown deadline for any unavoidable
@@ -1851,10 +1634,7 @@ impl super::Client {
                 self.drain_live_writer(&mut Vec::new())?;
             }
             self.live_config = Some(selected.into_owned());
-            #[cfg(test)]
-            {
-                self.live_write_local_fixture |= std::env::var_os("TH_MODEL_CHILD_ROOT").is_some();
-            }
+            self.select_model_fixture();
         }
         Ok(())
     }
@@ -1951,16 +1731,6 @@ impl LeasedWriter {
         {
             self.pending_close = None;
         }
-    }
-
-    /// The open grant `token` names, if it is still installed. At most two
-    /// extents are alive, so the search is two comparisons.
-    #[cfg(test)]
-    fn extent(&self, token: [u8; 16]) -> Option<&Extent> {
-        [self.current.as_ref(), self.closing.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|extent| extent.lease.extent.token == token)
     }
 }
 
@@ -2118,16 +1888,10 @@ impl super::Client {
                 counters.record_adopt_profile(reply.profile);
             }
         }
-        #[cfg(test)]
-        if result.is_ok()
-            && pending.close
-            && (reply.profile.frames, reply.profile.adopt_ns)
-                > (
-                    self.live_leased.largest_close_profile.frames,
-                    self.live_leased.largest_close_profile.adopt_ns,
-                )
-        {
-            self.live_leased.largest_close_profile = reply.profile;
+        if result.is_ok() {
+            self.live_leased
+                .hooks
+                .close_profile(pending.close, reply.profile);
         }
         result
     }
@@ -2218,13 +1982,9 @@ impl super::Client {
                     counters.record_lease_profile(leased.profile);
                     counters.record_extent_prelease();
                 }
-                #[cfg(test)]
-                if std::mem::take(&mut self.live_leased.drop_prelease_reply) {
-                    // The owner reserved the extent; this session never learned
-                    // it, as a break before the reply does.
-                    self.live_leased.lost_prelease = Some(leased);
+                let Some(leased) = self.live_leased.hooks.keep_prelease(leased) else {
                     return Ok(());
-                }
+                };
                 self.live_leased.note_grant(leased.extent.end);
                 self.live_leased.next = Some(leased);
                 Ok(())
@@ -2242,11 +2002,7 @@ impl super::Client {
             self.live_write_failed = true;
         }
         if result.is_ok() {
-            #[cfg(test)]
-            crate::failpoints::write_model::adoption(
-                pending.target != PendingTarget::Prelease,
-                false,
-            );
+            WriterHooks::adoption(pending.target != PendingTarget::Prelease, false);
             if pending.target != PendingTarget::Prelease
                 && let (Some(started), Some(counters)) = (started, &self.live_counters)
             {
@@ -2364,8 +2120,7 @@ impl super::Client {
         };
         match result {
             Ok(true) => {
-                #[cfg(test)]
-                crate::failpoints::write_model::adoption(target != PendingTarget::Prelease, true);
+                WriterHooks::adoption(target != PendingTarget::Prelease, true);
                 let intent = self.live_leased.pending_intent.take();
                 if let (Some(intent), Some(counters)) = (intent, &self.live_counters) {
                     counters.record_adoption_queue_wait(super::elapsed_ns(intent));
@@ -2441,11 +2196,10 @@ impl super::Client {
 
     /// Frames a periodic adoption request waits for. Test builds may pin it.
     fn adoption_coalesce_frames(&self) -> usize {
-        #[cfg(test)]
-        if let Some(frames) = self.live_leased.adoption_coalesce_frames {
-            return frames;
-        }
-        ADOPTION_COALESCE_FRAMES
+        self.live_leased
+            .hooks
+            .coalesce_frames()
+            .unwrap_or(ADOPTION_COALESCE_FRAMES)
     }
 
     /// Starts the queue wait of one adoption request at its first refusal,
@@ -2539,8 +2293,7 @@ impl super::Client {
         }
         let reply = self.adopt_live_extent(epoch, token, through, close)?;
         self.check_leased_adoption(pending, &reply)?;
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("leased_adoption_completed");
+        WriterHooks::boundary("leased_adoption_completed");
         if let Some(current) = self.live_leased.current.as_mut() {
             current.declared_through = current.written_end;
         }
@@ -2552,22 +2305,6 @@ impl super::Client {
                 .clear_pending_close(PendingTarget::Current, token);
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wait_leased_control(
-        &mut self,
-        released: &mut Vec<(u64, Receipts)>,
-    ) -> Result<(), super::TcpError> {
-        let result = self.leased_step(BreakKind::Session, "wait_control", |client| {
-            client
-                .drain_leased_flights(released)
-                .and_then(|()| client.wait_leased_adoption())
-        });
-        if result.is_err() {
-            self.live_write_failed = true;
-        }
-        result
     }
 
     pub(crate) fn settle_leased_extent(
@@ -2762,11 +2499,7 @@ impl super::Client {
                 .map_err(super::TcpError::component)?;
             queue.target = target;
             queue.lease = lease;
-            #[cfg(test)]
-            {
-                queue.controller_lost = None;
-                queue.drain_pause = None;
-            }
+            queue.hooks = Default::default();
             return Ok(queue);
         }
         let config = self
@@ -2787,10 +2520,7 @@ impl super::Client {
             lease,
             failed_accounting: None,
             write_eio_published: (0, 0),
-            #[cfg(test)]
-            controller_lost: None,
-            #[cfg(test)]
-            drain_pause: None,
+            hooks: Default::default(),
         })
     }
 
@@ -2866,14 +2596,7 @@ impl super::Client {
         use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
         use std::time::{Duration, Instant};
         let reused = previous.is_some();
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.fail_next_queue_open) {
-            // The kernel stopped the pinned controller while this queue was
-            // being bound: the verify reports the typed lost cause.
-            return Err(super::namespace_open_error(
-                crate::distributed::nvmeof::live_namespace::controller_lost_error(),
-            ));
-        }
+        self.live_leased.hooks.fail_queue_open()?;
         let binding = &leased.binding;
         let config = self
             .live_config
@@ -2974,6 +2697,8 @@ impl super::Client {
                 });
             }
         };
+        // The field is the client's, so the hook cannot take it while the pool
+        // and the configuration are borrowed.
         #[cfg(test)]
         if let Some(wait) = self.late_namespace_wait.take() {
             wait(deadline)?;
@@ -3042,23 +2767,6 @@ impl super::Client {
             self.register_leased_worker_wake();
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn submit_and_drain_leased_group(
-        &mut self,
-        epoch: u64,
-        batches: impl crate::distributed::group::IntoFrameBatches,
-    ) -> Result<Vec<super::DurableBatch>, super::TcpError> {
-        let LeasedSubmit::Submitted(id) = self.submit_leased_group(epoch, batches, true)? else {
-            return Err(super::TcpError::new("test group unexpectedly deferred"));
-        };
-        let mut released = Vec::new();
-        self.drain_leased_flights(&mut released)?;
-        if released.len() != 1 || released[0].0 != id {
-            return Err(super::TcpError::new("test group release differs"));
-        }
-        Ok(released.remove(0).1.into_vec())
     }
 
     /// The gauge this writer raises to the end of each granted extent.
@@ -3206,10 +2914,7 @@ impl super::Client {
                 .live_writer
                 .as_mut()
                 .ok_or_else(|| super::TcpError::new("live queue missing"))?;
-            #[cfg(test)]
-            if let Some(errno) = std::mem::take(&mut self.live_leased.next_submit_result) {
-                writer.io.override_submit_result(errno);
-            }
+            self.live_leased.hooks.before_write(&mut writer.io);
             writer.io.write_stats()
         };
         // The admission failure below classifies with the same probe as a
@@ -3222,8 +2927,7 @@ impl super::Client {
                 .as_mut()
                 .ok_or_else(|| super::TcpError::new("live queue missing"))?;
             let lease = writer.lease.as_ref();
-            #[cfg(test)]
-            let override_lost = writer.controller_lost;
+            let override_lost = writer.hooks.controller_lost();
             match writer.io.write_buffer(len) {
                 Ok(buffer) => buffer,
                 Err(error) => {
@@ -3238,13 +2942,7 @@ impl super::Client {
                     // gone: the test seam and a dead gendisk report `EIO`
                     // here. The probe still decides the ambiguous class; every
                     // other error is admission backpressure.
-                    let lost = lost_controller(
-                        &error,
-                        None,
-                        lease,
-                        #[cfg(test)]
-                        override_lost,
-                    );
+                    let lost = lost_controller(&error, None, lease, override_lost);
                     return Err(resume::classify_io_error(error, None, lost));
                 }
             }
@@ -3271,21 +2969,9 @@ impl super::Client {
             .live_writer
             .as_mut()
             .ok_or_else(|| super::TcpError::new("live queue missing"))?;
-        #[cfg(test)]
-        if let Some(result) = self.live_leased.next_write_result.take() {
-            if result < 0 {
-                // A negative errno is the device's verdict on this request, so
-                // it keeps failing the page commands of its rewrite too.
-                writer.io.fail_write_completions_forever(id, result);
-            } else {
-                writer.io.override_completion_result(id, result);
-            }
-        }
-        #[cfg(test)]
-        if let Some(result) = self.live_leased.next_write_result_once.take() {
-            // One CQE only: the device reports this once and the rewrite runs.
-            writer.io.override_completion_result(id, result);
-        }
+        self.live_leased
+            .hooks
+            .override_completion(&mut writer.io, id);
         let outcome = buffer.submit_write_buffer(&mut writer.io, id, offset, deadline);
         match outcome {
             Ok(LiveSubmitOutcome::Submitted) => {}
@@ -3309,8 +2995,7 @@ impl super::Client {
                 });
             }
         }
-        #[cfg(test)]
-        self.live_leased.holds.write_submitted(
+        self.live_leased.hooks.write_submitted(
             &mut writer.io,
             id,
             offset,
@@ -3325,16 +3010,9 @@ impl super::Client {
                 counters: counters.clone(),
             });
         }
-        #[cfg(test)]
-        self.live_leased.submitted_ids.push(id);
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.delay_write) {
-            let timeout_ms = self
-                .live_config
-                .as_ref()
-                .map_or(0, |config| config.io_timeout_ms);
-            std::thread::sleep(std::time::Duration::from_millis(timeout_ms + 1));
-        }
+        self.live_leased
+            .hooks
+            .delay_write(self.live_config.as_ref());
         Ok(())
     }
 
@@ -3390,11 +3068,7 @@ impl super::Client {
         } else {
             false
         };
-        #[cfg(test)]
-        if withheld {
-            self.live_leased.packed_seal_withhelds =
-                self.live_leased.packed_seal_withhelds.saturating_add(1);
-        }
+        self.live_leased.hooks.seal_withheld(withheld);
         withheld
     }
 
@@ -3775,8 +3449,7 @@ impl super::Client {
                     completed.start,
                     completed.end,
                 );
-                #[cfg(test)]
-                crate::failpoints::write_model::boundary("leased_frame_completed");
+                WriterHooks::boundary("leased_frame_completed");
                 continue;
             }
             let Some(slot) = self.live_leased.slots.find_mut(completion.id) else {
@@ -3828,8 +3501,7 @@ impl super::Client {
                 counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
             }
             slot.completed = true;
-            #[cfg(test)]
-            crate::failpoints::write_model::boundary("leased_frame_completed");
+            WriterHooks::boundary("leased_frame_completed");
         }
         // One post-harvest sample serves the trailing flight and flush probes.
         // Holding a flush past its deadline never releases a frame, because
@@ -3903,8 +3575,7 @@ impl super::Client {
             if !slot.members.is_empty() {
                 released_members.push((id, std::mem::take(&mut slot.members)));
             }
-            #[cfg(test)]
-            crate::failpoints::write_model::boundary("leased_receipt_released");
+            WriterHooks::boundary("leased_receipt_released");
         }
         loop {
             let Some(front) = self.live_leased.slots.front() else {
@@ -4144,27 +3815,11 @@ impl super::Client {
         }
     }
 
-    /// Whether the completion queue holds an entry to harvest. One acquire load
-    /// of the ring tail; the poll loop's ground truth between two slices.
-    #[cfg(test)]
-    fn leased_completion_ready(&mut self) -> bool {
-        self.live_writer
-            .as_mut()
-            .is_some_and(|writer| writer.io.completion_ready())
-    }
-
     /// Whether the pre-park spin may run at all. A test skips it to reach the
     /// poll loop with a completion already posted. Production leaves it on;
     /// [`Self::leased_spin_expected`] decides each wait.
     fn wait_spin_enabled(&self) -> bool {
-        #[cfg(test)]
-        {
-            !self.live_leased.skip_wait_spin
-        }
-        #[cfg(not(test))]
-        {
-            true
-        }
+        !self.live_leased.hooks.skip_wait_spin()
     }
 
     /// Write the 4 KiB tail marker of the extent that is about to stop taking
@@ -4392,8 +4047,7 @@ impl super::Client {
     /// data path is not known to be sound, so it writes nothing more. No
     /// control exchange of those writes outlives `by`.
     pub(crate) fn begin_stop_writes(&mut self, by: Instant) -> bool {
-        #[cfg(test)]
-        if self.live_leased.crashed {
+        if self.live_leased.hooks.crashed() {
             return false;
         }
         if self.live_leased.data_failed
@@ -4422,24 +4076,6 @@ impl super::Client {
 
     pub(crate) fn take_refused_group(&mut self) -> Option<crate::distributed::group::FrameBatches> {
         self.live_leased.refused.take()
-    }
-
-    /// Test-only: a fail-stop from now on stands for a crash of the coordinator.
-    #[cfg(test)]
-    pub(crate) fn leased_test_crash(&mut self) {
-        self.live_leased.crashed = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn leased_test_fail_next_lease(&mut self) {
-        self.live_leased.fail_next_lease = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn leased_test_lapse_lease(&self) {
-        if let Some(validity) = &self.lease_validity {
-            validity.lapse_for_test();
-        }
     }
 
     fn submit_leased_group_inner(
@@ -4529,23 +4165,9 @@ impl super::Client {
             let request: [u8; 16] = rand::random();
             let installed = self
                 .leased_step(BreakKind::Session, "lease_extent", |client| {
-                    #[cfg(test)]
-                    if std::mem::take(&mut client.live_leased.fail_next_lease) {
-                        return Err(super::TcpError::with_kind(
-                            std::io::ErrorKind::ConnectionAborted,
-                            "injected lease failure",
-                        ));
-                    }
+                    client.live_leased.hooks.fail_lease()?;
                     let leased = client.lease_live_extent_as(epoch, request)?;
-                    #[cfg(test)]
-                    if std::mem::take(&mut client.live_leased.drop_lease_reply) {
-                        client.live_leased.lost_lease = Some(leased);
-                        return Err(super::TcpError::with_kind(
-                            std::io::ErrorKind::ConnectionAborted,
-                            "injected lost lease reply",
-                        ));
-                    }
-                    Ok(leased)
+                    client.live_leased.hooks.lose_lease_reply(leased)
                 })
                 .and_then(|leased| {
                     self.leased_step(BreakKind::Session, "install_extent", |client| {
@@ -4659,8 +4281,7 @@ impl super::Client {
                     1,
                 );
             }
-            #[cfg(test)]
-            crate::failpoints::write_model::boundary("leased_extent_switched");
+            WriterHooks::boundary("leased_extent_switched");
             // The tail marker took the last free slot of the window. The new
             // grant is installed, so the retry only needs the next harvest;
             // submitting here would exceed the queue's bound write pool.
@@ -4688,10 +4309,9 @@ impl super::Client {
         if frame_len as u64 > current.lease.extent.end - cursor {
             return Err(super::TcpError::new("frame does not fit granted extent"));
         }
-        #[cfg(test)]
         self.live_leased
-            .holds
-            .frame_sealed(cursor % current.lease.extent.segment.bytes, frame_len);
+            .hooks
+            .frame_sealed(cursor, current.lease.extent.segment.bytes, frame_len);
         let end = cursor
             .checked_add(frame_len as u64)
             .ok_or_else(|| super::TcpError::new("leased write offset overflow"))?;
@@ -4749,10 +4369,7 @@ impl super::Client {
         self.live_leased.framed = last_framed;
         let frame_crc = self.live_leased.packed.append(cursor, &group, &stream)?;
         prefix.digest = extend_live_receipt_digest(prefix.digest, frame_crc);
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
-            prefix.digest ^= 1;
-        }
+        self.live_leased.hooks.corrupt_digest(&mut prefix.digest);
         // Record before submission: owner self-adoption may observe a complete
         // frame before the initiator has harvested its CQE.
         self.live_leased
@@ -4840,18 +4457,7 @@ impl super::Client {
             counters
                 .record_leased_frame_shape(frame_members, self.leased_frames_in_flight() as u64);
         }
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.invalidate_adoption_token)
-            && let Some(current) = &mut self.live_leased.current
-        {
-            current.lease.extent.token[0] ^= 1;
-            // The frame really was written to this grant, so its slot keeps
-            // naming it: the adoption request must be the exchange that
-            // disagrees with the owner, not the local release walk.
-            if let Some(slot) = self.live_leased.slots.back_mut() {
-                slot.token = current.lease.extent.token;
-            }
-        }
+        self.live_leased.corrupt_adoption_token();
         Ok(LeasedSubmit::Submitted(id))
     }
 }
@@ -4869,350 +4475,9 @@ mod seal_policy_tests;
 #[cfg(test)]
 mod write_marker_tests;
 
-#[cfg(any(test, feature = "test-utils"))]
-impl super::Client {
-    pub(crate) fn bench_local_live_fixture(&mut self, buffered: bool) {
-        self.live_write_local_fixture = true;
-        // Relaxed: fixture selection precedes queue creation in serial tests.
-        BENCH_LOCAL_BUFFERED.store(buffered, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-#[cfg(test)]
-impl super::Client {
-    pub(crate) fn leased_test_frontier(&self) -> (u64, bool, bool) {
-        (
-            self.live_leased
-                .current
-                .as_ref()
-                .map_or(0, |current| current.written_end),
-            self.live_leased.current.is_some(),
-            self.live_leased.pending.is_some(),
-        )
-    }
-    /// Passive byte frontiers: CQ-complete and released.
-    pub(crate) fn leased_test_completion_prefixes(&self) -> (u64, u64) {
-        // Base the walk on the grant that owns the release front: while a
-        // rollover's closing slots are still owed, the successor's
-        // `written_end` is already at its start and not comparable with them.
-        let released = match self.live_leased.slots.front() {
-            Some(slot) => self
-                .live_leased
-                .extent(slot.token)
-                .map_or(0, |extent| extent.written_end),
-            None => self
-                .live_leased
-                .current
-                .as_ref()
-                .or(self.live_leased.closing.as_ref())
-                .map_or(0, |extent| extent.written_end),
-        };
-        let mut completed = released;
-        for slot in self
-            .live_leased
-            .slots
-            .iter()
-            .take_while(|slot| slot.completed)
-        {
-            completed = slot.end;
-        }
-        (completed, released)
-    }
-    pub(crate) fn leased_test_ahead_state(&self) -> (bool, bool) {
-        (
-            self.live_leased.closing.is_some(),
-            self.live_leased.next.is_some(),
-        )
-    }
-    /// Lose the next prelease reply: the owner keeps the reservation and this
-    /// client never records it, as a session break before the reply does.
-    pub(crate) fn leased_test_drop_next_prelease_reply(&mut self) {
-        self.live_leased.drop_prelease_reply = true;
-    }
-    pub(crate) fn leased_test_drop_next_lease_reply(&mut self) {
-        self.live_leased.drop_lease_reply = true;
-    }
-    pub(crate) fn leased_test_lost_lease(&mut self) -> Option<super::LiveLeased> {
-        self.live_leased.lost_lease.take()
-    }
-    /// The prelease reply a test lost, if one was lost.
-    pub(crate) fn leased_test_lost_prelease(&self) -> Option<super::LiveLeased> {
-        self.live_leased.lost_prelease.clone()
-    }
-    pub(crate) fn leased_test_largest_close_profile(&self) -> super::AdoptProfile {
-        self.live_leased.largest_close_profile
-    }
-    pub(crate) fn leased_test_packed_seal_withhelds(&self) -> u64 {
-        self.live_leased.packed_seal_withhelds
-    }
-    pub(crate) fn leased_test_slots_len(&self) -> usize {
-        self.live_leased.slots.len()
-    }
-    pub(crate) fn leased_test_packed_inflight_len(&self) -> usize {
-        self.live_leased.packed.inflight.len()
-    }
-    pub(crate) fn leased_test_packed_waits_len(&self) -> usize {
-        self.live_leased.packed_waits.len()
-    }
-    pub(crate) fn leased_test_set_window(&mut self, window: usize) {
-        self.live_config.as_mut().unwrap().leased_write_window = Some(window);
-        self.live_leased.completions.reserve(window);
-    }
-    /// Pin the periodic adoption trigger to one frame. Tests of the worker's
-    /// harvest, failure and close machinery then see one request per frame, as
-    /// before coalescing; the policy itself has its own test.
-    pub(crate) fn leased_test_coalesce_every_frame(&mut self) {
-        self.live_leased.adoption_coalesce_frames = Some(1);
-    }
-    pub(crate) fn leased_test_no_window(&mut self, max_inflight_requests: usize) {
-        let mut config = self.live_config.clone().unwrap();
-        config.leased_write_window = None;
-        config.max_inflight_requests = max_inflight_requests;
-        self.configure_live_nvme(
-            &config,
-            crate::distributed::remote_db::RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY,
-        )
-        .unwrap();
-    }
-    pub(crate) fn leased_test_single_batch_groups(&mut self) {
-        self.expected.group_limits.max_batches = 1;
-    }
-    /// Write CQEs the queue has reaped, held ones included. Published
-    /// counters advance only when a completion is delivered.
-    pub(crate) fn leased_test_reaped_writes(&self) -> u64 {
-        self.live_writer
-            .as_ref()
-            .map_or(0, |writer| writer.io.stats().completed_write_ops)
-    }
-    /// A negative result is the device's verdict on flight `id`, so it keeps
-    /// failing the page commands of its `EIO` rewrite too; a short positive
-    /// result is reported once.
-    pub(crate) fn leased_test_fail_flight(&mut self, id: u64, result: i32) {
-        let io = &mut self.live_writer.as_mut().unwrap().io;
-        if result < 0 {
-            io.fail_write_completions_forever(id, result);
-        } else {
-            io.override_completion_result(id, result);
-        }
-    }
-    /// Report `result` on the next frame write's CQE. A negative result is the
-    /// device's verdict, so the frame's `EIO` rewrite fails too; a short
-    /// positive result is reported once.
-    pub(crate) fn leased_test_fail_write(&mut self, result: i32) {
-        self.live_leased.next_write_result = Some(result);
-    }
-    /// Report `result` on the next frame write's first CQE only, as a
-    /// transient device answer: a negative result starts the rewrite.
-    pub(crate) fn leased_test_fail_write_once(&mut self, result: i32) {
-        self.live_leased.next_write_result_once = Some(result);
-    }
-    /// Make the next queue open report a controller the kernel stopped, as the
-    /// namespace verify does when it reads a `deleting` state.
-    pub(crate) fn leased_test_fail_next_queue_open(&mut self) {
-        self.live_leased.fail_next_queue_open = true;
-    }
-    /// Test only: run `wait` at the write queue's namespace-open point before
-    /// opening the fixture namespace.
-    pub(crate) fn leased_test_late_namespace_wait(
-        &mut self,
-        wait: std::sync::Arc<dyn Fn(Instant) -> std::io::Result<()> + Send + Sync>,
-    ) {
-        self.late_namespace_wait = Some(wait);
-    }
-    /// Fail the next submission before any SQE, as a lost controller does.
-    pub(crate) fn leased_test_fail_submit(&mut self, errno: i32) {
-        self.live_leased.next_submit_result = Some(errno);
-    }
-    /// Override the controller-lost probe on the bound queue, so a local-file
-    /// fixture drives the `EIO` classes without a kernel target.
-    pub(crate) fn leased_test_controller_lost(&mut self, lost: bool) {
-        self.live_writer.as_mut().unwrap().controller_lost = Some(lost);
-    }
-    /// Enable the write resume with no reaper: a local-file queue owns no
-    /// kernel controller, so the fixture path drains it inline.
-    pub(crate) fn leased_test_resume(&mut self, enabled: bool) {
-        self.set_resume_writes(enabled, None);
-    }
-    /// Replace the window a session resume grants the outstanding work, so a
-    /// test reaches the next expiry without waiting on it. `None` keeps
-    /// `io_timeout_ms`.
-    pub(crate) fn leased_test_set_retime_window(&mut self, window: std::time::Duration) {
-        self.live_leased.retime_window = Some(window);
-    }
-    /// Extents the last resumes probed, in probe order, as `"closing"` or
-    /// `"current"`.
-    pub(crate) fn leased_test_resume_targets(&self) -> Vec<&'static str> {
-        self.live_leased
-            .resume_targets
-            .iter()
-            .map(|target| match target {
-                PendingTarget::Closing => "closing",
-                PendingTarget::Current | PendingTarget::Prelease => "current",
-            })
-            .collect()
-    }
-    /// Every completion id a write command used, in submission order.
-    pub(crate) fn leased_test_submitted_ids(&self) -> &[u64] {
-        &self.live_leased.submitted_ids
-    }
-    /// Steps each attempt of the last resume completed, in attempt order.
-    pub(crate) fn leased_test_attempt_steps(&self) -> &[u32] {
-        &self.live_leased.attempt_steps
-    }
-    /// Rounds a resume re-probed a close the owner was still executing.
-    pub(crate) fn leased_test_close_reprobes(&self) -> u32 {
-        self.live_leased.close_reprobes
-    }
-    /// Notify this channel once per declaration close the owner reports as in
-    /// progress, so a test can release a paused owner close at that moment.
-    pub(crate) fn leased_test_notify_close_in_progress(
-        &mut self,
-        notify: std::sync::mpsc::SyncSender<()>,
-    ) {
-        self.live_leased.close_in_progress = Some(notify);
-    }
-    /// Fail the next declaration step with a transient break, so a test can see
-    /// the episode's retry heal it.
-    pub(crate) fn leased_test_fail_declare_once(&mut self) {
-        self.live_leased.fail_declare_once = true;
-    }
-    /// Announce the declaration step on `entered`, then wait on `release`
-    /// before it runs, so a test can place the owner in a state that is
-    /// otherwise a race to enter.
-    pub(crate) fn leased_test_pause_before_declaration(
-        &mut self,
-        entered: std::sync::mpsc::SyncSender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) {
-        self.live_leased.declaration_gate = Some((entered, release));
-    }
-    /// Announce the first resume probe on `entered`, then wait on `release`
-    /// before it runs. The session is already rebuilt, so a test can start an
-    /// owner close that is still executing when the resume re-issues it.
-    pub(crate) fn leased_test_pause_before_resume_probe(
-        &mut self,
-        entered: std::sync::mpsc::SyncSender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) {
-        if let Ok(mut gate) = self.live_leased.probe_gate.lock() {
-            *gate = Some((entered, release));
-        }
-    }
-    /// Announce the first resume probe after its entry lease check, then wait
-    /// on `release` before the probe budget is chosen. A test sets the lease
-    /// window here without racing the setup.
-    pub(crate) fn leased_test_pause_after_probe_entry(
-        &mut self,
-        entered: std::sync::mpsc::SyncSender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) {
-        if let Ok(mut gate) = self.live_leased.probe_entry_gate.lock() {
-            *gate = Some((entered, release));
-        }
-    }
-    /// Lapse `validity` once `steps` resume steps of one resume have completed,
-    /// so the test decides the step that must observe the lapse.
-    pub(crate) fn leased_test_lapse_lease_after_step(
-        &mut self,
-        steps: u32,
-        validity: std::sync::Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>,
-    ) {
-        self.live_leased.lapse_lease_after = Some((steps, validity));
-    }
-    /// `(offset, len)` of every write this queue accepted, in order.
-    pub(crate) fn leased_test_write_submissions(&self) -> Vec<(u64, usize)> {
-        self.live_writer
-            .as_ref()
-            .map(|writer| writer.io.submitted_writes().to_vec())
-            .unwrap_or_default()
-    }
-    /// Number of recorded frame prefixes on the current extent.
-    pub(crate) fn leased_test_prefix_count(&self) -> usize {
-        self.live_leased
-            .current
-            .as_ref()
-            .map_or(0, |extent| extent.prefixes.len())
-    }
-    /// `(extent start, cursor, written end, adopted end)` of the current extent.
-    pub(crate) fn leased_test_extent_ends(&self) -> Option<(u64, u64, u64, u64)> {
-        self.live_leased.current.as_ref().map(|extent| {
-            (
-                extent.lease.extent.start,
-                extent.cursor(),
-                extent.written_end,
-                extent.adopted.end,
-            )
-        })
-    }
-    /// Record a final close whose reply this client never validated, as a lost
-    /// reply or a transient failure leaves it.
-    pub(crate) fn leased_test_mark_close_in_flight(
-        &mut self,
-        epoch: u64,
-        token: [u8; 16],
-        through: u64,
-    ) {
-        self.live_leased.pending_close = Some(PendingClose {
-            target: PendingTarget::Current,
-            epoch,
-            token,
-            through,
-        });
-    }
-    pub(crate) fn leased_test_mark_closing_close_in_flight(
-        &mut self,
-        epoch: u64,
-        token: [u8; 16],
-        through: u64,
-    ) {
-        self.live_leased.pending_close = Some(PendingClose {
-            target: PendingTarget::Closing,
-            epoch,
-            token,
-            through,
-        });
-    }
-    pub(crate) fn leased_test_timeout_write(&mut self) {
-        if let Some(config) = &mut self.live_config {
-            // Not 1 ms: the deadline must still admit the submission when a
-            // parallel debug test competes for the CPU. The delayed write then
-            // expires it after the SQE is in the ring, which is the premise.
-            config.io_timeout_ms = 50;
-        }
-        self.live_leased.delay_write = true;
-    }
-    pub(crate) fn leased_test_pause_drain(
-        &mut self,
-        entered: std::sync::mpsc::SyncSender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) {
-        self.live_leased.drain_pause = Some(WriteDrainPause { entered, release });
-    }
-    pub(crate) fn leased_test_note_flight_adoption_wait(&mut self) {
-        self.live_leased.flight_adoption_waits += 1;
-    }
-    pub(crate) fn leased_test_flight_adoption_waits(&self) -> u64 {
-        self.live_leased.flight_adoption_waits
-    }
-    pub(crate) fn leased_test_forget_extent_for_drain(&mut self) {
-        self.live_leased.current = None;
-        self.live_leased.closing = None;
-        self.live_leased.next = None;
-        self.live_leased.pending = None;
-    }
-    pub(crate) fn leased_test_corrupt_adoption(&mut self, bad_token: bool) {
-        if bad_token {
-            self.live_leased.invalidate_adoption_token = true;
-        } else {
-            self.live_leased.corrupt_next_digest = true;
-        }
-    }
-}
-
 #[cfg(test)]
 mod leased_rollover_tests;
 #[cfg(test)]
 mod leased_wait_bench_tests;
 #[cfg(test)]
 mod leased_wait_tests;
-#[cfg(test)]
-mod test_support;

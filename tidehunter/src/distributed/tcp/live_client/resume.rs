@@ -303,13 +303,7 @@ impl Client {
             )));
         }
         self.live_leased.resuming = true;
-        #[cfg(test)]
-        {
-            self.live_leased.resume_steps = 0;
-            self.live_leased.resume_attempt = 0;
-            self.live_leased.attempt_steps.clear();
-            self.live_leased.close_reprobes = 0;
-        }
+        self.live_leased.hooks.resume_started();
         let result = self.resume_episode(kind, ceiling);
         self.live_leased.resuming = false;
         match result {
@@ -452,18 +446,9 @@ impl Client {
             if let Some(counters) = &self.live_counters {
                 counters.record_resume_attempt();
             }
-            #[cfg(test)]
-            {
-                // Each attempt is measured on its own, so the episode's retry
-                // never advances the step count a test asserts on.
-                self.live_leased.resume_attempt = attempt - 1;
-                self.live_leased.resume_steps = 0;
-            }
+            self.live_leased.hooks.attempt_started(attempt);
             let result = self.resume_once(kind, ceiling, MAX_RESUME_ATTEMPTS + 1 - attempt);
-            #[cfg(test)]
-            self.live_leased
-                .attempt_steps
-                .push(self.live_leased.resume_steps);
+            self.live_leased.hooks.attempt_finished();
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) => match first_error.take() {
@@ -521,8 +506,7 @@ impl Client {
         let started = Instant::now();
         let rebuilt = self.rebuild_session(ceiling, attempts_left);
         self.resume_step(ResumeStep::Session, ceiling, started, rebuilt)?;
-        #[cfg(test)]
-        self.after_resume_step();
+        self.live_leased.hooks.resume_step_done();
         // Step 2: only the state the old session owned is reset. The flight
         // deque, the receipts and the leased replies belong to the worker.
         // Remember a dropped prelease before clearing it: a close needs the
@@ -536,8 +520,7 @@ impl Client {
         // The break is not adoption queue time: a request armed before it
         // submits after the resume without charging the resume to its wait.
         self.live_leased.pending_intent = None;
-        #[cfg(test)]
-        self.after_resume_step();
+        self.live_leased.hooks.resume_step_done();
         // Step 3: the owner is the oracle for each extent's real frontier. The
         // probe declares `through = adopted.end`, which is always at or below
         // the owner's frontier, so the owner answers from memory without a scan.
@@ -552,34 +535,26 @@ impl Client {
         let started = Instant::now();
         let probe = self.probe_leased_extents(ceiling);
         self.resume_step(ResumeStep::Probe, ceiling, started, probe)?;
-        #[cfg(test)]
-        self.after_resume_step();
+        self.live_leased.hooks.resume_step_done();
         // Step 4: rebuild the data path, or keep a live queue as it is.
         let started = Instant::now();
         let data = self.resume_data_step(kind, ceiling);
         self.resume_step(ResumeStep::Data, ceiling, started, data)?;
-        #[cfg(test)]
-        self.after_resume_step();
+        self.live_leased.hooks.resume_step_done();
         // Step 5: declare what the owner can now prove, and settle the flights
         // it covers. Nothing is popped and nothing is reordered.
-        #[cfg(test)]
-        if let Some((entered, release)) = self.live_leased.declaration_gate.take() {
-            let _ = entered.send(());
-            let _ = release.recv();
-        }
+        self.live_leased.hooks.before_declaration();
         let started = Instant::now();
         let declaration = self.declare_resumed_adoption(ceiling);
         self.resume_step(ResumeStep::Declare, ceiling, started, declaration)?;
-        #[cfg(test)]
-        self.after_resume_step();
+        self.live_leased.hooks.resume_step_done();
         // Step 7: the lease is the authority on the right to write, and the
         // budget is the bound the caller was promised: neither may have lapsed
         // while the last exchange ran.
         let started = Instant::now();
         let bounded = self.remaining_resume(ceiling).map(|_| ());
         self.resume_step(ResumeStep::Bound, ceiling, started, bounded)?;
-        #[cfg(test)]
-        self.after_resume_step();
+        self.live_leased.hooks.resume_step_done();
         Ok(())
     }
 
@@ -675,20 +650,6 @@ impl Client {
         }
     }
 
-    /// Count one completed resume step and let a test lapse the coordinator
-    /// lease at a chosen boundary. The lapse lands between two steps, so the
-    /// step that runs next is the one that must observe it.
-    #[cfg(test)]
-    fn after_resume_step(&mut self) {
-        self.live_leased.resume_steps += 1;
-        let Some((after, validity)) = self.live_leased.lapse_lease_after.as_ref() else {
-            return;
-        };
-        if *after == self.live_leased.resume_steps {
-            validity.lapse_for_test();
-        }
-    }
-
     /// The budget left for the next resume step, after rechecking the right to
     /// write. A lapsed lease and a spent budget both refuse the step, so no
     /// exchange or queue open starts past the episode's bound.
@@ -758,17 +719,7 @@ impl Client {
             return Err(error);
         }
         self.live_leased.probe_bound_lease = false;
-        #[cfg(test)]
-        if let Some((entered, release)) = self
-            .live_leased
-            .probe_entry_gate
-            .lock()
-            .ok()
-            .and_then(|mut gate| gate.take())
-        {
-            let _ = entered.send(());
-            let _ = release.recv();
-        }
+        self.live_leased.hooks.probe_entered();
         let remaining = ceiling.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TcpError::with_kind(
@@ -902,8 +853,7 @@ impl Client {
             let Some((epoch, token, through)) = self.extent_adoption(target) else {
                 continue;
             };
-            #[cfg(test)]
-            self.live_leased.resume_targets.push(target);
+            self.live_leased.hooks.resume_target(target);
             if self
                 .live_leased
                 .pending_close
@@ -949,17 +899,7 @@ impl Client {
     /// `(epoch, token, adopted end)` of the extent a probe names, or `None`
     /// when that extent is not open.
     fn extent_adoption(&self, target: PendingTarget) -> Option<(u64, [u8; 16], u64)> {
-        #[cfg(test)]
-        if let Some((entered, release)) = self
-            .live_leased
-            .probe_gate
-            .lock()
-            .ok()
-            .and_then(|mut gate| gate.take())
-        {
-            let _ = entered.send(());
-            let _ = release.recv();
-        }
+        self.live_leased.hooks.before_probe();
         let extent = match target {
             PendingTarget::Closing => self.live_leased.closing.as_ref(),
             PendingTarget::Current | PendingTarget::Prelease => self.live_leased.current.as_ref(),
@@ -1094,15 +1034,7 @@ impl Client {
         let Some(timeout_ms) = self.live_config.as_ref().map(|config| config.io_timeout_ms) else {
             return;
         };
-        // A test grants the probe an exhausted window so it observes the
-        // escalation on its next pass instead of waiting it out on the clock.
-        #[cfg(test)]
-        let window = self
-            .live_leased
-            .retime_window
-            .unwrap_or(Duration::from_millis(timeout_ms));
-        #[cfg(not(test))]
-        let window = Duration::from_millis(timeout_ms);
+        let window = self.live_leased.hooks.retime_window(timeout_ms);
         let now = Instant::now();
         if let Some(deadline) = now.checked_add(window) {
             for slot in self.live_leased.slots.iter_mut() {
@@ -1120,13 +1052,7 @@ impl Client {
     /// of every uncompleted flight, and a data break reaches here only with no
     /// flight left, so this settles no slot itself.
     fn declare_resumed_adoption(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.fail_declare_once) {
-            return Err(TcpError::with_kind(
-                io::ErrorKind::ConnectionAborted,
-                "injected declaration break",
-            ));
-        }
+        self.live_leased.hooks.fail_declaration()?;
         for target in [PendingTarget::Closing, PendingTarget::Current] {
             // A target with nothing to declare still needs the budget: a lapse
             // or a spent budget fails the step.
@@ -1195,10 +1121,7 @@ impl Client {
                     // flight: re-probe until the closed summary arrives, and
                     // fail when the episode budget is spent.
                     Err(error) if close && error.kind() == io::ErrorKind::WouldBlock => {
-                        #[cfg(test)]
-                        if let Some(notify) = &self.live_leased.close_in_progress {
-                            let _ = notify.try_send(());
-                        }
+                        self.live_leased.hooks.close_in_progress();
                         self.await_owner_close(target, epoch, token, deadline)?;
                     }
                     Err(error) => return Err(error),
@@ -1239,13 +1162,7 @@ impl Client {
                 if self.reissue_pending_close_once(target, deadline)? {
                     return Ok(());
                 }
-                #[cfg(test)]
-                {
-                    self.live_leased.close_reprobes += 1;
-                    if let Some(notify) = &self.live_leased.close_in_progress {
-                        let _ = notify.try_send(());
-                    }
-                }
+                self.live_leased.hooks.close_reprobed();
             } else {
                 // No declaration to replay: probe the frontier as the earlier
                 // resume did. A closed reply for an extent this coordinator
@@ -1276,13 +1193,7 @@ impl Client {
                     self.retire_closed(target)?;
                     return Ok(());
                 }
-                #[cfg(test)]
-                {
-                    self.live_leased.close_reprobes += 1;
-                    if let Some(notify) = &self.live_leased.close_in_progress {
-                        let _ = notify.try_send(());
-                    }
-                }
+                self.live_leased.hooks.close_reprobed();
             }
             // Nothing carries a completion: the coordinator waits for the
             // owner's progress for one short slice, then tries again. The
