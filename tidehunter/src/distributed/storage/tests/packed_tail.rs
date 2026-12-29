@@ -5,10 +5,9 @@
 
 use super::*;
 use crate::distributed::group::LiveFrame;
+use crate::distributed::storage::hooks::inject_read_fault;
 use crate::distributed::storage::live_append::tail_marker_offset;
-use crate::distributed::storage::wal_replay::{
-    ReplayPage, ReplayStart, StartProof, inject_read_fault,
-};
+use crate::distributed::storage::wal_replay::{ReplayPage, ReplayStart, StartProof};
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::path::Path;

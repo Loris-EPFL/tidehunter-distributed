@@ -1,4 +1,4 @@
-//! R1 relocation scan (CAPACITY-R0-R1.md §5): one bounded metadata page of
+//! Relocation scan: one bounded metadata page of
 //! original WAL batches of one stream, active or sealed, in file order.
 //!
 //! The page names every complete batch that starts in `[from, end)`,

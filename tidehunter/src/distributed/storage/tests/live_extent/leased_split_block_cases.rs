@@ -650,8 +650,8 @@ fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
         end += frame.len() as u64;
     }
     let gate = Arc::clone(&log.state.lock().open_live_extent.as_ref().unwrap().round);
-    let active = Arc::clone(&gate.lock().active);
-    let maximum = Arc::clone(&gate.lock().maximum_active);
+    let active = Arc::clone(&gate.lock().hooks.active);
+    let maximum = Arc::clone(&gate.lock().hooks.maximum_active);
     let (entered, resume) = log.pause_live(LivePausePoint::ValidateUnlocked);
     let auth = authority(&config);
     let token = extent.token;

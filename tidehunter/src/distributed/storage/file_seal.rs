@@ -36,93 +36,7 @@
 //! `state` -> one root install (seal + `synced_end`) with `state` released ->
 //! publish. Seals are installed in ascending file order.
 use super::file_retirement::CommitStep;
-#[cfg(test)]
-use super::file_retirement::CrashCut;
 use super::*;
-
-/// Test-only one-shot pause shared by the `PartitionLog` hooks: the paused path
-/// sends on the first half when it arrives and resumes when the test sends on
-/// the second.
-#[cfg(test)]
-pub(super) type TestPause = Mutex<
-    Option<(
-        std::sync::mpsc::SyncSender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
->;
-
-/// One armed persist pause. A persist can cover less than the appended end a
-/// test is waiting for (a root-only catch-up, a lease namespace sync that runs
-/// before any bytes are granted, or another writer's earlier persist), so a
-/// covering pause names the captured appended end at which it fires and stays
-/// armed below it.
-#[cfg(test)]
-pub(super) struct PersistPause {
-    entered: std::sync::mpsc::SyncSender<()>,
-    resume: std::sync::mpsc::Receiver<()>,
-    covering_appended: u64,
-}
-
-#[cfg(test)]
-impl PersistPause {
-    /// Signals entry and waits for the test, exactly like [`TestPause`].
-    pub(super) fn park(self) {
-        let _ = self.entered.send(());
-        let _ = self.resume.recv();
-    }
-}
-
-/// The persist-scope pause slot: one armed [`PersistPause`] at a time.
-#[cfg(test)]
-#[derive(Default)]
-pub(super) struct PersistPauseSlot(Mutex<Option<PersistPause>>);
-
-#[cfg(test)]
-impl PersistPauseSlot {
-    /// Arms a pause that fires only for a persist whose captured appended end
-    /// is at least `covering_appended`; `0` pauses the next persist.
-    pub(super) fn arm(
-        &self,
-        covering_appended: u64,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (entered, started) = std::sync::mpsc::sync_channel(1);
-        let (resume, released) = std::sync::mpsc::sync_channel(1);
-        *self.0.lock() = Some(PersistPause {
-            entered,
-            resume: released,
-            covering_appended,
-        });
-        (started, resume)
-    }
-
-    /// Arms a pause from a caller-owned pair, as a "next persist" pause.
-    /// Test callers that build the channels themselves use this instead of
-    /// reaching into the slot.
-    pub(super) fn arm_raw(
-        &self,
-        entered: std::sync::mpsc::SyncSender<()>,
-        resume: std::sync::mpsc::Receiver<()>,
-    ) {
-        *self.0.lock() = Some(PersistPause {
-            entered,
-            resume,
-            covering_appended: 0,
-        });
-    }
-
-    /// Takes the pause when this persist captured `appended_end`. A persist
-    /// below the armed bound leaves it armed for the covering one.
-    pub(super) fn take_covering(&self, appended_end: u64) -> Option<PersistPause> {
-        let mut slot = self.0.lock();
-        match slot.as_ref() {
-            Some(pause) if pause.covering_appended <= appended_end => slot.take(),
-            _ => None,
-        }
-    }
-}
 
 /// Files sealed per maintenance kick; bounds one kick's scan and root work.
 const SEALS_PER_KICK: usize = 4;
@@ -190,7 +104,7 @@ impl PartitionLog {
 
     /// The stream serves, is healthy, the allocator passed the file and no
     /// extent or reservation owns it. Coverage by the durable index is the
-    /// coordinator's control-region frontier (the retirement witness, I8), the
+    /// coordinator's control-region frontier (the retirement witness), the
     /// same term native `Wal::gc` uses. The seal itself needs no owner position
     /// proof beforehand: `seal_ready_files` syncs the immutable file and
     /// installs the seal together with `synced_end >= end`.
@@ -297,52 +211,21 @@ impl PartitionLog {
     /// `StorageError::Unknown(WalError::Io(..))` (module doc, failure rule);
     /// the seal is not installed and the root is unchanged.
     fn sync_sealed_file(&self, candidate: &SealCandidate) -> Result<(), StorageError> {
-        #[cfg(test)]
-        {
-            self.crash_at(CrashCut::SealBeforeSync)?;
-            let pause = self.before_seal_sync.lock().take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                // Bounded so a failing test cannot hang its scope join.
-                let _ = resume.recv_timeout(std::time::Duration::from_secs(120));
-            }
-        }
-        #[cfg(test)]
-        let injected = self.crash_at(CrashCut::SealSyncFails).is_err();
-        #[cfg(not(test))]
-        let injected = false;
-        let synced = if injected {
-            Err(io::Error::other("injected seal fdatasync failure"))
-        } else {
-            candidate
+        self.hooks.before_seal_sync()?;
+        let synced = match self.hooks.seal_sync_fault() {
+            Some(error) => Err(error),
+            None => candidate
                 .file
                 .sync_data()
-                .and_then(|()| self.wal.persist_namespace())
+                .and_then(|()| self.wal.persist_namespace()),
         };
         if let Err(error) = synced {
             // No retry may certify these bytes (module doc, failure rule).
             self.state.lock().poison = Some(WriterPoison::Fatal);
             return Err(StorageError::Unknown(WalError::Io(error)));
         }
-        #[cfg(test)]
-        self.crash_at(CrashCut::SealAfterSync)?;
+        self.hooks.after_seal_sync()?;
         Ok(())
-    }
-
-    /// Park the next seal before its file sync, with no lock held: a lease and
-    /// an append must proceed while a seal is mid-sync. Returns (entered,
-    /// resume).
-    #[cfg(test)]
-    pub(crate) fn pause_before_seal_sync(
-        &self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (entered, started) = std::sync::mpsc::sync_channel(1);
-        let (resume, released) = std::sync::mpsc::sync_channel(1);
-        *self.before_seal_sync.lock() = Some((entered, released));
-        (started, resume)
     }
 
     /// File that the next live grant allocates in (allocator position file).

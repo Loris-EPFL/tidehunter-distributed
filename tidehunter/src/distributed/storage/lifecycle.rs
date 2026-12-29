@@ -5,9 +5,8 @@
 //! ends. It is never inferred from a stopped frontier. Adoption proves appended
 //! bytes only; a transition can adopt a frame that an external writer left below
 //! the extent end after the frontier stopped, and its own persist is then the
-//! covering barrier (paper 3.1: the finalizing sync publishes the written
-//! bytes). Outside a transition a stopped frontier cannot cover a new frame, so
-//! it stays an error.
+//! covering barrier. Outside a transition a stopped frontier cannot cover a new
+//! frame, so it stays an error.
 use super::{PartitionLog, State, StorageError};
 use crate::distributed::durability::frontier::Syncer;
 use crate::wal::WalError;

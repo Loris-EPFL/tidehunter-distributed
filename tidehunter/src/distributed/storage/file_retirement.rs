@@ -36,6 +36,8 @@
 //! unlink. A sealed rollback clears only newly closed, not-yet-retired counters.
 use super::*;
 
+mod reservation;
+
 /// Local inode identity of one WAL file; bound to the logical `WalFileKey`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WalInode {
@@ -82,164 +84,7 @@ pub enum RetirementOutcome {
     Busy,
 }
 
-/// Serializes a sealed retirement while its target bindings are revoked.
-/// Drop reopens only newly reserved files unless root installation began.
-/// A serving-stream retirement reservation: the victims' per-file read-pin
-/// counters are closed under the read-admission write lock before the pin
-/// check and the revoke. A resolve that already incremented a counter makes
-/// this reservation `Busy` (its pin is not published yet, so `victims_pinned`
-/// cannot see it); a resolve that starts after the close fails in `live_lease`
-/// with `NotFound`. Dropping without [`Self::commit`] reopens the counters.
-///
-/// Lock order: the caller holds the log's `serving_retirement` mutex from the
-/// reservation through commit or rollback. `read_admission` is a leaf below the
-/// lifecycle and inventory locks. Its takers (`live_lease`,
-/// `pin_file_for_test`) never take either while holding it, so a rollback that
-/// runs while those guards are held cannot cycle.
-pub(crate) struct ServingRetirement<'a> {
-    log: &'a PartitionLog,
-    closed: Vec<Arc<std::sync::atomic::AtomicUsize>>,
-    committed: bool,
-}
-
-impl ServingRetirement<'_> {
-    /// Keep the counters closed: the victims are being revoked and unlinked.
-    pub(crate) fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for ServingRetirement<'_> {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let _admission = self.log.read_admission.write();
-        for counter in &self.closed {
-            counter.fetch_and(!Wal::READ_PIN_CLOSED, Ordering::Release);
-        }
-    }
-}
-
-pub(crate) struct SealedRetirement<'a> {
-    log: &'a PartitionLog,
-    _persistence: parking_lot::MutexGuard<'a, ()>,
-    current: Arc<WalRoot>,
-    entries: Vec<PendingRetirement>,
-    files: Vec<u64>,
-    rollback: Vec<Arc<std::sync::atomic::AtomicUsize>>,
-    root_started: bool,
-}
-
-impl SealedRetirement<'_> {
-    pub(crate) fn files(&self) -> &[u64] {
-        &self.files
-    }
-}
-
-impl Drop for SealedRetirement<'_> {
-    fn drop(&mut self) {
-        if !self.root_started {
-            let _admission = self.log.read_admission.write();
-            for pins in &self.rollback {
-                pins.fetch_and(!Wal::READ_PIN_CLOSED, Ordering::Release);
-            }
-        }
-    }
-}
-
-/// Test-only crash cuts between the persisted steps. Root install cuts reuse
-/// `fail_wal_root` phases 1-3 (before temp write, after temp sync, after
-/// rename before directory sync).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(crate) enum CrashCut {
-    /// Seal root durable, not yet published in memory.
-    SealAfterRoot = 1,
-    /// Retirement root durable, not yet published in memory.
-    RetireAfterRoot = 2,
-    /// Published, before the in-process detach.
-    BeforeDetach = 3,
-    /// Detached, before any unlink.
-    BeforeUnlink = 4,
-    /// First victim unlinked, the rest not, no directory sync.
-    AfterFirstUnlink = 5,
-    /// Directory synced, pending entries not yet cleared.
-    AfterDirectorySync = 6,
-    /// Seal scan done; nothing synced, no root written.
-    SealBeforeSync = 7,
-    /// Sealed file and directory synced; no root written.
-    SealAfterSync = 8,
-    /// The seal's file sync fails (an I/O error): the stream must poison.
-    SealSyncFails = 9,
-}
-
 impl PartitionLog {
-    #[cfg(test)]
-    pub(crate) fn arm_crash_cut(&self, cut: CrashCut) {
-        self.r1_crash.store(cut as u8, Ordering::Release);
-    }
-
-    /// The next WAL root install fails at `phase`: before the temporary file
-    /// (1), after its sync (2) or after the rename (3).
-    #[cfg(test)]
-    pub(crate) fn fail_next_wal_root(&self, phase: u8) {
-        self.fail_wal_root.store(phase, Ordering::Release);
-    }
-
-    /// Wait until the WAL maintenance threads have handled every allocation
-    /// made so far: a tracker round trip (every earlier allocation processed,
-    /// its `MapFinalized` sent) followed by a mapper round trip (an empty
-    /// detach request is refused with `InvalidInput`, but only after the
-    /// mapper dequeued it behind every earlier message). Afterwards a retire
-    /// pass sees the final map state, with no sleeps. Call with no unresolved
-    /// extent: the latch waits for every allocated position to be processed,
-    /// and the writer is borrowed under `state`.
-    #[cfg(test)]
-    pub(crate) fn quiesce_wal_maps(&self) {
-        let state = self.state.lock();
-        let Some(writer) = state.writer.as_ref() else {
-            return;
-        };
-        let latch = writer.latch();
-        writer.release_latch(latch);
-        let passed = crate::wal::position::WalFileId::from_u64(
-            writer.position() / self.config().wal_file_bytes,
-        );
-        let refused = writer
-            .external_file_preparer()
-            .detach_retired_files(Vec::new(), passed);
-        assert!(refused.is_err(), "an empty detach request is refused");
-    }
-
-    /// Park the next serving-stream retirement after its detach and before
-    /// its unlinks. Returns (entered, resume).
-    #[cfg(test)]
-    pub(crate) fn pause_before_unlink(
-        &self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (entered, started) = std::sync::mpsc::sync_channel(1);
-        let (resume, released) = std::sync::mpsc::sync_channel(1);
-        *self.before_unlink.lock() = Some((entered, released));
-        (started, resume)
-    }
-
-    #[cfg(test)]
-    pub(super) fn crash_at(&self, cut: CrashCut) -> Result<(), StorageError> {
-        if self
-            .r1_crash
-            .compare_exchange(cut as u8, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Err(StorageError::Invalid("injected seal or retirement crash"));
-        }
-        Ok(())
-    }
-
     /// Snapshot of the exact WAL inodes still awaiting target cleanup.
     pub(crate) fn pending_file_retirements(&self) -> Vec<PendingRetirement> {
         let root = self.state.lock().wal_root.clone();
@@ -256,14 +101,6 @@ impl PartitionLog {
                 .iter()
                 .any(|entry| entry.start == start)
         })
-    }
-
-    /// Encoded size of the installed root, for the constant-size tests.
-    #[cfg(test)]
-    pub(crate) fn wal_root_encoded_len(&self) -> usize {
-        let root = self.state.lock().wal_root.clone();
-        root.and_then(|root| root.encode().ok())
-            .map_or(0, |bytes| bytes.len())
     }
 
     /// Validate an active-stream retirement against the current root, the
@@ -283,13 +120,12 @@ impl PartitionLog {
         let observed = self.observe_proofs(proofs)?;
         let current = self.active_retirement_root()?;
         let entries = retirement_entries(&current, proofs, &observed, witness)?;
-        #[cfg(test)]
-        if pending_outcome(&current, &entries) == RetirementOutcome::Busy {
-            for entry in &entries {
-                self.record_busy(entry.start, BusyCause::PendingCapacity);
-            }
+        let outcome = pending_outcome(&current, &entries);
+        if outcome == RetirementOutcome::Busy {
+            self.hooks
+                .retirement_over_capacity(self.config().inventory.epoch, &entries);
         }
-        Ok(pending_outcome(&current, &entries))
+        Ok(outcome)
     }
 
     /// Durably authorize sealed files of this active stream. Validates each
@@ -306,19 +142,15 @@ impl PartitionLog {
         check_proof_order(proofs, size)?;
         // Path observations are I/O: take them before any lock.
         let observed = self.observe_proofs(proofs)?;
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::RetirementBeforePersistence);
+        self.hooks.retirement_before_persistence();
         let _persistence = self.persistence.lock();
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::RetirementPersistenceLocked);
+        self.hooks.retirement_persistence_locked();
         let current = self.active_retirement_root()?;
         let entries = retirement_entries(&current, proofs, &observed, witness)?;
         let outcome = pending_outcome(&current, &entries);
-        #[cfg(test)]
         if outcome == RetirementOutcome::Busy {
-            for entry in &entries {
-                self.record_busy(entry.start, BusyCause::PendingCapacity);
-            }
+            self.hooks
+                .retirement_over_capacity(self.config().inventory.epoch, &entries);
         }
         if entries.is_empty() || outcome == RetirementOutcome::Busy {
             return Ok(outcome);
@@ -395,8 +227,7 @@ impl PartitionLog {
                 pins.fetch_or(Wal::READ_PIN_CLOSED, Ordering::Release);
             }
         }
-        #[cfg(test)]
-        self.crash_at(CrashCut::BeforeDetach)?;
+        self.hooks.before_detach()?;
         if let Some((detacher, passed_file)) = writer {
             return self.finish_active_retirement(pending, &detacher, passed_file);
         }
@@ -409,14 +240,12 @@ impl PartitionLog {
                 ));
             }
         }
-        #[cfg(test)]
-        self.crash_at(CrashCut::BeforeUnlink)?;
+        self.hooks.before_unlink()?;
         self.wal.retire_files(&present)?;
         if present.is_empty() {
             File::open(&self.path)?.sync_all()?;
         }
-        #[cfg(test)]
-        self.crash_at(CrashCut::AfterDirectorySync)?;
+        self.hooks.after_directory_sync()?;
         Ok(pending)
     }
 
@@ -440,18 +269,9 @@ impl PartitionLog {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Vec::new()),
             Err(error) => return Err(StorageError::Io(error)),
         };
-        #[cfg(test)]
-        self.crash_at(CrashCut::BeforeUnlink)?;
-        #[cfg(test)]
-        {
-            // No lock is held here: foreground writes must keep going. The
-            // wait is bounded so a failing test cannot hang its scope join.
-            let pause = self.before_unlink.lock().take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                let _ = resume.recv_timeout(std::time::Duration::from_secs(120));
-            }
-        }
+        self.hooks.before_unlink()?;
+        // No lock is held here: foreground writes keep going.
+        self.hooks.detached_before_unlink();
         for (index, entry) in pending.iter().enumerate() {
             if self.check_unlink_target(entry)? {
                 match fs::remove_file(self.wal_file_path(entry.start)) {
@@ -460,16 +280,12 @@ impl PartitionLog {
                     Err(error) => return Err(error.into()),
                 }
             }
-            #[cfg(test)]
             if index == 0 {
-                self.crash_at(CrashCut::AfterFirstUnlink)?;
+                self.hooks.after_first_unlink()?;
             }
-            #[cfg(not(test))]
-            let _ = index;
         }
         File::open(&self.path)?.sync_all()?;
-        #[cfg(test)]
-        self.crash_at(CrashCut::AfterDirectorySync)?;
+        self.hooks.after_directory_sync()?;
         Ok(pending)
     }
 
@@ -501,268 +317,6 @@ impl PartitionLog {
         self.commit_root(root, CommitStep::Clear)
     }
 
-    /// Serialize a serving-stream retirement from its reservation through
-    /// commit or rollback. A second pass cannot observe a counter closed by an
-    /// uncommitted pass, because that pass still holds this mutex.
-    pub(crate) fn lock_serving_retirement(&self) -> parking_lot::MutexGuard<'_, ()> {
-        self.serving_retirement.lock()
-    }
-
-    /// Reserve the serving-stream victims: under the read-admission write
-    /// lock, verify and close their per-file read-pin counters. `None` means a
-    /// victim is pinned, already closed, or the counter identity changed; the
-    /// caller answers `Busy`. The caller holds
-    /// [`Self::lock_serving_retirement`], so a counter it finds closed belongs
-    /// to a committed pass.
-    pub(crate) fn reserve_serving_retirement(
-        &self,
-        files: &[u64],
-    ) -> Result<Option<ServingRetirement<'_>>, StorageError> {
-        let admission = self.read_admission.write();
-        if !*admission {
-            return Err(StorageError::Poisoned);
-        }
-        let counters = self.wal.file_read_pin_counters(files.iter().copied());
-        if !self.wal.file_read_pin_counters_current(&counters) {
-            return Ok(None);
-        }
-        let mut closed: Vec<Arc<std::sync::atomic::AtomicUsize>> =
-            Vec::with_capacity(counters.len());
-        for (_, pins) in &counters {
-            let Some(pins) = pins else {
-                // No counter: `live_lease` cannot pin this file either.
-                continue;
-            };
-            let value = pins.load(Ordering::Acquire);
-            if value & !Wal::READ_PIN_CLOSED != 0 {
-                for counter in &closed {
-                    counter.fetch_and(!Wal::READ_PIN_CLOSED, Ordering::Release);
-                }
-                return Ok(None);
-            }
-            if value & Wal::READ_PIN_CLOSED != 0 {
-                // The retirement mutex serializes passes, so this counter was
-                // closed by a pass that committed. A repeated proof of a
-                // retired file must not answer `Busy`.
-                continue;
-            }
-            let previous = pins.fetch_or(Wal::READ_PIN_CLOSED, Ordering::Release);
-            if previous & Wal::READ_PIN_CLOSED != 0 {
-                for counter in &closed {
-                    counter.fetch_and(!Wal::READ_PIN_CLOSED, Ordering::Release);
-                }
-                pins.fetch_and(!Wal::READ_PIN_CLOSED, Ordering::Release);
-                return Ok(None);
-            }
-            closed.push(Arc::clone(pins));
-        }
-        Ok(Some(ServingRetirement {
-            log: self,
-            closed,
-            committed: false,
-        }))
-    }
-
-    /// Reserve all sealed victims before any target binding is revoked.
-    /// The persistence guard serializes reservations and root updates; the
-    /// admission guard covers only the bounded counter walk.
-    pub(crate) fn reserve_sealed_retirement(
-        &self,
-        proofs: &[RetireProof],
-    ) -> Result<Option<SealedRetirement<'_>>, StorageError> {
-        let size = self.config().wal_file_bytes;
-        check_proof_order(proofs, size)?;
-        if proofs.iter().any(|proof| proof.seal_generation.is_some()) {
-            return Err(StorageError::Invalid(
-                "older sealed stream files carry no file seal",
-            ));
-        }
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::RetirementBeforePersistence);
-        let persistence = self.persistence.lock();
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::RetirementPersistenceLocked);
-        let current = {
-            let state = self.state.lock();
-            if state.poison.is_some() {
-                return Err(StorageError::Poisoned);
-            }
-            if !state.sealed || state.writer.is_some() {
-                return Err(StorageError::Invalid(
-                    "retirement requires healthy sealed storage",
-                ));
-            }
-            state
-                .wal_root
-                .clone()
-                .ok_or(StorageError::Invalid("request requires WAL replay history"))?
-        };
-        let inventory_end = highest_wal_end(&self.path, self.config())?.max(current.retired.end());
-        let mut entries = Vec::with_capacity(proofs.len());
-        for proof in proofs {
-            if proof.file_start >= inventory_end {
-                return Err(StorageError::Invalid(
-                    "retirement outside registered WAL inventory",
-                ));
-            }
-            let observed = self.observe_wal_inode(proof.file_start)?;
-            if current.retired.contains(proof.file_start) {
-                check_repeated_retirement(&current, proof, observed)?;
-                continue;
-            }
-            let observed = observed.ok_or(StorageError::Invalid("unexplained missing WAL file"))?;
-            if proof.inode.is_some_and(|inode| inode != observed) {
-                return Err(StorageError::Invalid(
-                    "retirement proof differs from the WAL inode",
-                ));
-            }
-            entries.push(PendingRetirement {
-                start: proof.file_start,
-                device: observed.device,
-                inode: observed.inode,
-                seal_generation: None,
-            });
-        }
-        if current.cleanup_pending.len() + entries.len() > retired_files::MAX_PENDING_RETIREMENTS {
-            #[cfg(test)]
-            for entry in &entries {
-                self.record_busy(entry.start, BusyCause::PendingCapacity);
-            }
-            return Ok(None);
-        }
-        let mut files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
-        files.extend(current.cleanup_pending.iter().map(|entry| entry.start));
-        files.sort_unstable();
-        files.dedup();
-        let counters = self.wal.file_read_pin_counters(files.iter().copied());
-        let mut reservation = SealedRetirement {
-            log: self,
-            _persistence: persistence,
-            current,
-            entries,
-            rollback: Vec::with_capacity(counters.len()),
-            files,
-            root_started: false,
-        };
-        {
-            let admission = self.read_admission.write();
-            if !*admission {
-                return Err(StorageError::Poisoned);
-            }
-            let current = self.wal.file_read_pin_counters_current(&counters);
-            #[cfg(test)]
-            if !current {
-                for &file in &reservation.files {
-                    self.record_busy(file, BusyCause::Other("pin counters changed"));
-                }
-            }
-            if !current
-                || counters
-                    .iter()
-                    .zip(&reservation.files)
-                    .any(|((_, pins), &start)| {
-                        pins.as_ref().is_some_and(|pins| {
-                            let value = pins.load(Ordering::Acquire);
-                            let pinned = value & !Wal::READ_PIN_CLOSED != 0;
-                            let closed = value & Wal::READ_PIN_CLOSED != 0
-                                && !reservation.current.retired.contains(start);
-                            #[cfg(test)]
-                            if pinned {
-                                self.record_busy(start, BusyCause::RecordPin);
-                            } else if closed {
-                                self.record_busy(start, BusyCause::Other("counter closed"));
-                            }
-                            pinned || closed
-                        })
-                    })
-            {
-                return Ok(None);
-            }
-            for ((_, pins), &start) in counters.iter().zip(&reservation.files) {
-                if let Some(pins) = pins {
-                    let previous = pins.fetch_or(Wal::READ_PIN_CLOSED, Ordering::Release);
-                    if previous & Wal::READ_PIN_CLOSED == 0
-                        && !reservation.current.retired.contains(start)
-                    {
-                        reservation.rollback.push(Arc::clone(pins));
-                    }
-                }
-            }
-        }
-        Ok(Some(reservation))
-    }
-
-    /// Install the durable retirement root for reserved sealed victims without
-    /// unlinking. The caller revokes archive namespaces, then calls
-    /// `unlink_pending_retirements`.
-    pub(crate) fn install_sealed_retirement_root(
-        &self,
-        mut reservation: SealedRetirement<'_>,
-    ) -> Result<Vec<PendingRetirement>, StorageError> {
-        let size = self.config().wal_file_bytes;
-        let pending = if reservation.entries.is_empty() {
-            reservation.root_started = true;
-            reservation.current.cleanup_pending.clone()
-        } else {
-            let root = retirement_root(&reservation.current, &reservation.entries, size)?;
-            // A failed install may have renamed the root. Keep files closed and
-            // fail the owner until recovery resolves that ambiguous boundary.
-            reservation.root_started = true;
-            if let Err(error) = self.install_wal_root(&root) {
-                self.state.lock().poison = Some(WriterPoison::Fatal);
-                *self.read_admission.write() = false;
-                return Err(error);
-            }
-            #[cfg(test)]
-            self.crash_at(CrashCut::RetireAfterRoot)?;
-            let pending = root.cleanup_pending.clone();
-            self.state.lock().wal_root = Some(Arc::new(root));
-            pending
-        };
-        Ok(pending)
-    }
-
-    /// Unlink the pending files of an installed sealed retirement root.
-    pub(crate) fn unlink_pending_retirements(
-        &self,
-        pending: &[PendingRetirement],
-    ) -> Result<(), StorageError> {
-        let size = self.config().wal_file_bytes;
-        #[cfg(test)]
-        if self.fail_wal_retire.swap(false, Ordering::AcqRel) {
-            return Err(StorageError::Invalid("injected crash before WAL unlink"));
-        }
-        #[cfg(test)]
-        self.crash_at(CrashCut::BeforeUnlink)?;
-        let mut present = Vec::with_capacity(pending.len());
-        for entry in pending {
-            if self.check_unlink_target(entry)? {
-                present.push(crate::wal::position::WalFileId::from_u64(
-                    entry.start / size,
-                ));
-            }
-        }
-        self.wal.retire_files(&present)?;
-        if present.is_empty() && !pending.is_empty() {
-            File::open(&self.path)?.sync_all()?;
-        }
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::RetirementAfterUnlink);
-        #[cfg(test)]
-        self.crash_at(CrashCut::AfterDirectorySync)?;
-        Ok(())
-    }
-
-    /// Commit a reserved sealed retirement, then unlink its pending files.
-    pub(crate) fn finish_sealed_retirement(
-        &self,
-        reservation: SealedRetirement<'_>,
-    ) -> Result<RetirementOutcome, StorageError> {
-        let pending = self.install_sealed_retirement_root(reservation)?;
-        self.unlink_pending_retirements(&pending)?;
-        Ok(RetirementOutcome::Completed)
-    }
-
     fn check_active_retirement_state(state: &State) -> Result<(), StorageError> {
         let live = state.live && !state.is_sealing();
         if state.sealed || state.writer.is_none() || !live {
@@ -784,21 +338,10 @@ impl PartitionLog {
             self.state.lock().poison = Some(WriterPoison::Fatal);
             return Err(error);
         }
-        #[cfg(test)]
-        {
-            let cut = match step {
-                CommitStep::Seal => Some(CrashCut::SealAfterRoot),
-                CommitStep::Retire => Some(CrashCut::RetireAfterRoot),
-                CommitStep::Clear => None,
-            };
-            if let Some(cut) = cut
-                && let Err(error) = self.crash_at(cut)
-            {
-                self.state.lock().poison = Some(WriterPoison::Fatal);
-                return Err(error);
-            }
+        if let Err(error) = self.hooks.root_installed(step) {
+            self.state.lock().poison = Some(WriterPoison::Fatal);
+            return Err(error);
         }
-        let _ = step;
         self.state.lock().wal_root = Some(Arc::new(root));
         Ok(())
     }
@@ -838,7 +381,7 @@ impl PartitionLog {
     }
 }
 
-/// Which root writer installed a root; selects the test crash cut.
+/// Which root writer installs a root.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CommitStep {
     /// Only the lease-logical seal (NVMe-oF live streams) installs a seal.

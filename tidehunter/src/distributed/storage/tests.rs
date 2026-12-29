@@ -1,7 +1,10 @@
+use super::close::all_zero;
 use super::live_append::{append_frame, live_fixture_extent, write_live_fixture};
+use super::test_access::pending_persistence;
 use super::*;
 use crate::distributed::codec::Mutation;
 use crate::distributed::test_bounds::PROGRESS_CAP;
+use crate::distributed::types::ValueRecordReference;
 use crate::key_shape::{KeySpace, KeyType};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
@@ -684,7 +687,9 @@ fn failed_new_file_namespace_sync_never_acknowledges_or_advances_proof() {
     };
     let before = log.stats();
     let durable_end = log.state.lock().durable_end;
-    log.fail_namespace_persist.store(true, Ordering::Release);
+    log.hooks
+        .fail_namespace_persist
+        .store(true, Ordering::Release);
     assert!(matches!(
         log.persist_many(&[all[0], pending]),
         Err(StorageError::Unknown(_))
@@ -739,7 +744,7 @@ fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
     let before = log.stats();
     let (entered, entered_rx) = mpsc::sync_channel(1);
     let (resume, resume_rx) = mpsc::sync_channel(1);
-    log.before_persist.arm_raw(entered, resume_rx);
+    log.hooks.before_persist.arm_raw(entered, resume_rx);
     let (done, result) = mpsc::sync_channel(1);
     let thread_log = log.clone();
     let writer = std::thread::spawn(move || done.send(thread_log.persist_many(&receipts)));
@@ -960,7 +965,7 @@ fn persistence_io_does_not_block_value_reads_or_already_durable_retries() {
     let current = append_live_fixture(&log, &config, 1);
     let (entered, entered_rx) = mpsc::sync_channel(1);
     let (resume, resume_rx) = mpsc::sync_channel(1);
-    log.before_persist.arm_raw(entered, resume_rx);
+    log.hooks.before_persist.arm_raw(entered, resume_rx);
     let writer_log = log.clone();
     let writer = std::thread::spawn(move || writer_log.persist_through(current));
     entered_rx.recv_timeout(PROGRESS_CAP).unwrap();

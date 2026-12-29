@@ -6,9 +6,43 @@ use super::wal_replay::{ReplayStart, StartProof};
 use super::*;
 use crate::distributed::nvmeof::live_storage::{LiveRecordLease, LiveWriteExtent};
 use crate::distributed::tcp::LeaseProfile;
-use crate::distributed::types::{RecordDescriptor, RequestAuthority};
+use crate::distributed::types::{RecordDescriptor, RequestAuthority, ValueRecordReference};
+
+pub(super) mod events;
 
 const MEMBER_MISMATCH: &str = "WAL member differs from the reference";
+
+/// The record address a validated reference descriptor names.
+///
+/// `reference.batch_address` is the batch: its header and records.
+/// `descriptor.offset`/`len` are relative to it and include the record's own
+/// 8-byte header. The result is therefore the exact bytes a hybrid position
+/// names, so both read paths transfer the same range.
+pub(crate) fn member_address_of_reference(
+    reference: &ValueRecordReference,
+) -> Result<PhysicalValueAddress, StorageError> {
+    let end = reference
+        .descriptor
+        .offset
+        .checked_add(reference.descriptor.len)
+        .ok_or(StorageError::Invalid("member bounds overflow"))?;
+    let offset = reference
+        .batch_address
+        .offset
+        .checked_add(u64::from(reference.descriptor.offset))
+        .ok_or(StorageError::Invalid("member address overflow"))?;
+    if reference.descriptor.len < crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32
+        || end > reference.batch_address.len
+    {
+        return Err(StorageError::Invalid("member lies outside its batch"));
+    }
+    Ok(PhysicalValueAddress {
+        partition: reference.batch_address.partition,
+        segment_generation: reference.batch_address.segment_generation,
+        offset,
+        len: reference.descriptor.len,
+    })
+}
 
 /// The batch of one member frame, decoded from the WAL.
 pub(super) struct MemberBatch {
@@ -43,6 +77,7 @@ impl MemberBatch {
 
 fn group_end(state: &State, receipt: AppendedBatch) -> Option<u64> {
     state
+        .hooks
         .published
         .iter()
         .rev()
@@ -183,7 +218,7 @@ impl PartitionLog {
 
     /// Batches this handle adopted or recovered.
     pub fn receipt_count(&self) -> usize {
-        self.state.lock().published.len()
+        self.state.lock().hooks.published.len()
     }
 
     pub fn receipt_page(
@@ -195,14 +230,14 @@ impl PartitionLog {
             return Err(StorageError::Invalid("receipt page limit must be 1..=256"));
         }
         let state = self.state.lock();
-        let total = state.published.len();
+        let total = state.hooks.published.len();
         if start > total {
             return Err(StorageError::Invalid(
                 "receipt page starts beyond authority",
             ));
         }
         Ok(
-            state.published[start..start.saturating_add(limit).min(total)]
+            state.hooks.published[start..start.saturating_add(limit).min(total)]
                 .iter()
                 .map(|&(receipt, _)| receipt)
                 .collect(),
@@ -213,6 +248,7 @@ impl PartitionLog {
     pub(crate) fn lookup(&self, id: BatchId) -> Result<Option<AppendedBatch>, StorageError> {
         let state = self.state.lock();
         Ok(state
+            .hooks
             .published
             .iter()
             .rev()
@@ -226,6 +262,7 @@ impl PartitionLog {
     ) -> Result<Option<AppendedBatch>, StorageError> {
         let state = self.state.lock();
         Ok(state
+            .hooks
             .published
             .iter()
             .rev()

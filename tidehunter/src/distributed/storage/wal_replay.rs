@@ -1,8 +1,10 @@
 //! Owner positions are durable only after the WAL barrier and atomic root install.
 use super::*;
 use crate::distributed::frame;
-use arc_swap::ArcSwap;
-use bincode::Options;
+
+mod recover;
+mod root;
+pub(super) use root::{ROOT, WalRoot};
 
 /// Recovery scans read beyond the durable frontier, where a frame can be absent or
 /// torn. Only these outcomes mean "no valid frame here": a missing file, a short
@@ -43,8 +45,8 @@ fn required_frame_error(error: StorageError, required: bool) -> StorageError {
     }
 }
 
-/// A recovery read beyond the durable frontier. Names the read for the test hook,
-/// which can replace its result with EIO; production code passes results through.
+/// A recovery read beyond the durable frontier. Names the read for the hook
+/// that can replace its result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecoveryRead {
     /// Later-fragment probe: open, header read, body read.
@@ -59,48 +61,20 @@ pub(crate) enum RecoveryRead {
     SkipSuffix,
 }
 
-#[cfg(test)]
-thread_local! {
-    // Recovery runs on the calling thread, so a thread-local hook is deterministic.
-    static READ_FAULT: std::cell::Cell<Option<(RecoveryRead, u64)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test hook: replace the result of the next `read` at WAL `offset` on this thread
-/// with EIO. The faulted reads are on live streams, which need the NVMe-oF feature.
-#[cfg(test)]
-pub(crate) fn inject_read_fault(read: RecoveryRead, offset: u64) {
-    READ_FAULT.with(|slot| slot.set(Some((read, offset))));
-}
-
-/// The read's own result, or EIO when the test hook selects it. Callers classify
-/// the returned error with the production classifier either way.
-#[cfg_attr(not(test), inline(always))]
+/// The read's own result, unless a hook replaces it. Callers classify the
+/// returned error with the same classifier either way.
+#[inline]
 fn read_result<T>(
     read: RecoveryRead,
     offset: u64,
     result: Result<T, StorageError>,
 ) -> Result<T, StorageError> {
-    #[cfg(test)]
-    if READ_FAULT.with(|slot| slot.get()) == Some((read, offset)) {
-        READ_FAULT.with(|slot| slot.set(None));
-        return Err(StorageError::Io(io::Error::from_raw_os_error(libc::EIO)));
+    match hooks::read_fault(read, offset) {
+        Some(error) => Err(error),
+        None => result,
     }
-    #[cfg(not(test))]
-    let _ = (read, offset);
-    result
 }
 
-/// Same path for every root format; `WalRoot.format` selects the grammar.
-pub(super) const ROOT: &str = "partition-wal-root-v1";
-/// Format 3 roots cover log frames; format 2 covered persistence groups.
-const ROOT_FORMAT: u32 = 3;
-/// Read bound of the WAL root: `MAX_ROOT_ENTRIES` seals of 49 bytes and as
-/// many retired ranges of 16 bytes, with room to spare.
-const MAX_ROOT_BYTES: u64 = 2 * 1024 * 1024;
-// A seal, a retired range and a pending retirement per entry, and a header.
-const _: () =
-    assert!((49 + 16 + 33) * retired_files::MAX_ROOT_ENTRIES as u64 + 4096 <= MAX_ROOT_BYTES);
 pub(super) const FRAME_BOUNDARY: &str = "replay position is not a frame boundary";
 
 /// How a page scan must treat its start offset.
@@ -148,113 +122,6 @@ pub(crate) fn aligned_replay_start(offset: u64, fragment_bytes: u64) -> u64 {
     offset - offset % fragment_bytes
 }
 
-/// Format 2: fixed-width bincode plus a trailing little-endian CRC32. Format 1
-/// (one offset per retired file) is refused: deployments use fresh databases.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct WalRoot {
-    format: u32,
-    database: [u8; 16],
-    partition: u32,
-    epoch: u64,
-    pub(super) generation: u64,
-    pub(super) scan_from: u64,
-    pub(super) synced_end: u64,
-    pub(super) retired: RetiredFiles,
-    /// Sorted by start; never retired.
-    pub(super) sealed_files: Vec<FileSeal>,
-    /// Sorted by start; every entry is retired.
-    pub(super) cleanup_pending: Vec<PendingRetirement>,
-}
-
-impl WalRoot {
-    pub(super) fn new(config: &PartitionConfig) -> Self {
-        Self {
-            format: ROOT_FORMAT,
-            database: config.inventory.database,
-            partition: config.partition,
-            epoch: config.inventory.epoch,
-            generation: 1,
-            scan_from: 0,
-            synced_end: 0,
-            retired: RetiredFiles::default(),
-            sealed_files: Vec::new(),
-            cleanup_pending: Vec::new(),
-        }
-    }
-
-    pub(super) fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let mut bytes = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .serialize(self)
-            .map_err(|_| StorageError::Invalid("WAL root serialization failed"))?;
-        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
-        Ok(bytes)
-    }
-
-    pub(super) fn install(&self, path: &Path) -> Result<(), StorageError> {
-        install_metadata(path, ROOT, &self.encode()?)?;
-        Ok(())
-    }
-
-    /// First file start at or above which no file is sealed or retired. Seals
-    /// are installed in ascending file order, so every unretired file below
-    /// this bound is sealed.
-    pub(super) fn seal_cursor(&self) -> u64 {
-        self.sealed_files
-            .last()
-            .map_or(0, |seal| seal.end)
-            .max(self.retired.end())
-    }
-
-    pub(super) fn open(path: &Path, config: &PartitionConfig) -> Result<Self, StorageError> {
-        let file = File::open(path.join(ROOT))?;
-        if file.metadata()?.len() > MAX_ROOT_BYTES {
-            return Err(StorageError::Invalid("WAL root exceeds metadata limit"));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_ROOT_BYTES + 1).read_to_end(&mut bytes)?;
-        let body_len = bytes
-            .len()
-            .checked_sub(4)
-            .ok_or(StorageError::Invalid("invalid WAL root CRC"))?;
-        if bytes[body_len..] != crc32fast::hash(&bytes[..body_len]).to_le_bytes() {
-            return Err(StorageError::Invalid("invalid WAL root CRC"));
-        }
-        // Fixed-width bincode writes `format` first as four little-endian bytes.
-        if bytes.get(..4) != Some(&ROOT_FORMAT.to_le_bytes()[..]) {
-            return Err(StorageError::Invalid(
-                "unsupported WAL root format: this release reads log frames (format 3) and does not migrate older logs",
-            ));
-        }
-        let root: Self = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .with_limit(body_len as u64)
-            .reject_trailing_bytes()
-            .deserialize(&bytes[..body_len])
-            .map_err(|_| StorageError::Invalid("invalid WAL root format"))?;
-        if root.database != config.inventory.database
-            || root.partition != config.partition
-            || root.epoch != config.inventory.epoch
-            || root.generation == 0
-            || root.synced_end < root.scan_from
-            || !root.scan_from.is_multiple_of(config.fragment_bytes)
-        {
-            return Err(StorageError::Invalid(
-                "WAL root differs from registered stream",
-            ));
-        }
-        validate_root_sets(
-            &root.retired,
-            &root.sealed_files,
-            &root.cleanup_pending,
-            root.synced_end,
-            root.generation,
-            config.wal_file_bytes,
-        )?;
-        Ok(root)
-    }
-}
-
 /// End, retired set, liveness and durable end of a sealed stream.
 pub(super) type SealedBounds = (u64, Option<Arc<WalRoot>>, bool, u64);
 
@@ -298,58 +165,8 @@ impl PartitionLog {
             .is_some_and(|retired_end| retired_end > last_start)
     }
 
-    /// Test helper: sync every WAL file and raise the root to `through` as
-    /// the synced end, with its fragment as the scan start. Production raises
-    /// the synced end only with a file seal.
-    #[cfg(test)]
-    pub(crate) fn persist_wal_through(&self, through: u64) -> Result<u64, StorageError> {
-        self.wal.persist_registered_files()?;
-        let _persistence = self.persistence.lock();
-        let current = self.state.lock().wal_root.clone();
-        let mut root = WalRoot::clone(
-            current
-                .as_deref()
-                .ok_or(StorageError::Invalid("request requires WAL replay history"))?,
-        );
-        let fragment = self.config().fragment_bytes;
-        root.synced_end = root.synced_end.max(through);
-        root.scan_from = root
-            .scan_from
-            .max(through.saturating_sub(1) / fragment * fragment);
-        root.generation += 1;
-        self.install_wal_root(&root)?;
-        let synced_end = root.synced_end;
-        self.state.lock().wal_root = Some(Arc::new(root));
-        Ok(synced_end)
-    }
-
     pub(super) fn install_wal_root(&self, root: &WalRoot) -> Result<(), StorageError> {
-        #[cfg(test)]
-        {
-            let fail = self
-                .fail_wal_root
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
-                    (1..=3).contains(&phase).then_some(0)
-                })
-                .unwrap_or(0);
-            if fail == 1 {
-                return Err(StorageError::Invalid(
-                    "injected crash before WAL root write",
-                ));
-            }
-            if fail == 2 || fail == 3 {
-                let temporary = self.path.join(format!(".{ROOT}.pending"));
-                let mut file = File::create(&temporary)?;
-                file.write_all(&root.encode()?)?;
-                file.sync_all()?;
-                if fail == 3 {
-                    fs::rename(temporary, self.path.join(ROOT))?;
-                }
-                return Err(StorageError::Invalid(
-                    "injected crash during WAL root rename",
-                ));
-            }
-        }
+        self.hooks.before_root_install(&self.path, root)?;
         root.install(&self.path)
     }
 
@@ -379,20 +196,8 @@ impl PartitionLog {
     pub(super) fn frame_header(&self, file: &File, offset: u64) -> Result<[u8; 8], StorageError> {
         let mut header = [0; 8];
         file.read_exact_at(&mut header, offset % self.config().wal_file_bytes)?;
-        self.count_scan_read(header.len());
+        self.hooks.scan_read(header.len());
         Ok(header)
-    }
-
-    #[cfg_attr(
-        not(test),
-        allow(clippy::unused_self, reason = "the counter exists in tests only")
-    )]
-    fn count_scan_read(&self, bytes: usize) {
-        #[cfg(test)]
-        self.scan_read_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
-        #[cfg(not(test))]
-        let _ = bytes;
     }
 
     /// Whether a valid group starts at `offset`. `Ok(false)` only for an absent or
@@ -468,8 +273,7 @@ impl PartitionLog {
                 member_position(position, *member, batch),
             ));
         }
-        #[cfg(test)]
-        self.replay_decodes.fetch_add(1, Ordering::Relaxed);
+        self.hooks.replay_decoded();
         Ok(DecodedGroup {
             group,
             receipts,
@@ -486,7 +290,7 @@ impl PartitionLog {
     ) -> Result<minibytes::Bytes, StorageError> {
         let mut bytes = vec![0; len];
         file.read_exact_at(&mut bytes, offset % self.config().wal_file_bytes)?;
-        self.count_scan_read(len);
+        self.hooks.scan_read(len);
         Ok(bytes.into())
     }
 
@@ -528,12 +332,12 @@ impl PartitionLog {
     ///
     /// The safety claim, stated once here and referred to elsewhere: the
     /// stored front is at or below the start offset of every batch that the
-    /// stored region's cut does not cover (I3/I4). A start at the largest group
+    /// stored region's cut does not cover. A start at the largest group
     /// boundary at or below the front therefore cannot skip an uncovered
     /// batch. The batches of the straddling group that precede the front are
     /// covered by the stored blobs, and replay drops them as below the cut.
-    /// Starting a whole fragment below the front, the coarse rule this
-    /// replaces, re-reads up to one fragment of such batches per stream.
+    /// Starting a whole fragment below the front would re-read up to one
+    /// fragment of such batches per stream.
     ///
     /// Two documented exceptions keep an open from failing when the front
     /// cannot name a group boundary: a front inside a retired interval resumes
@@ -693,8 +497,8 @@ impl PartitionLog {
             )
             .map_err(boundary_error)?;
             // A packed live extent pads the unused remainder of its last page
-            // with zeros and places the tail marker at the next page boundary
-            // (design §15.4), so a page scan reaches a zero header inside a
+            // with zeros and places the tail marker at the next page boundary,
+            // so a page scan reaches a zero header inside a
             // page. Cross that padding only on the proof `packed_tail_crossing`
             // states; zeros anywhere else are a page rewrite that never landed,
             // and the frames above them were never released.
@@ -773,12 +577,12 @@ impl PartitionLog {
     /// `cursor` holds an all-zero frame header inside a page, which
     /// [`crate::distributed::group::packed::packed_tail_skip`] maps to the next
     /// page boundary. A packed page write can tear at logical-block
-    /// granularity (design §16.1), so every byte of `[cursor, next)` must be
+    /// granularity, so every byte of `[cursor, next)` must be
     /// zero before the crossing; otherwise the old zero header and a later
     /// nonzero block of the same write would be skipped as padding.
     ///
-    /// The next page boundary must then be the tail the extent's close wrote
-    /// (design §15.4): the skip marker with zeros through the fragment end, or
+    /// The next page boundary must then be the tail the extent's close wrote:
+    /// the skip marker with zeros through the fragment end, or
     /// the fragment end itself when the padding is in the last page and no
     /// marker was written there. A fragment-end crossing must lie at or below
     /// `bound`, the caller's durable frontier or replay witness: a cut inside the
@@ -823,7 +627,7 @@ impl PartitionLog {
             }
             Err(error) => return Err(error),
         }
-        self.count_scan_read(len as usize);
+        self.hooks.scan_read(len as usize);
         if padding[..len as usize].iter().any(|byte| *byte != 0) {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
@@ -881,497 +685,12 @@ impl PartitionLog {
                 file.read_exact_at(&mut buffer[..count], cursor % self.config().wal_file_bytes)
                     .map_err(StorageError::Io),
             )?;
-            self.count_scan_read(count);
+            self.hooks.scan_read(count);
             if buffer[..count].iter().any(|byte| *byte != 0) {
                 return Err(StorageError::Invalid(FRAME_BOUNDARY));
             }
             cursor += count as u64;
         }
         Ok(())
-    }
-}
-
-impl PartitionLog {
-    #[allow(
-        clippy::expect_used,
-        reason = "the header read above opened this file, so it is present"
-    )]
-    pub(super) fn recover_wal_replay(
-        path: PathBuf,
-        registration: Registration,
-        shape: KeyShape,
-        lock: DbLock,
-        metrics: Arc<Metrics>,
-        live: bool,
-        start: ScanStart,
-    ) -> Result<Self, StorageError> {
-        let expected = &registration.config;
-        let root = WalRoot::open(&path, expected)?;
-        let mut inventory = std::collections::BTreeMap::new();
-        // Retired dirents are allowed only as the exact inode of a durable
-        // pending cleanup entry; anything else is not a permit to unlink.
-        let mut retired_present = Vec::new();
-        for entry in fs::read_dir(&path)? {
-            let entry = entry?;
-            if let Some((id, len)) = wal_file_entry(&entry, expected)? {
-                let offset = id * expected.wal_file_bytes;
-                if root.retired.contains(offset) {
-                    let metadata = entry.metadata()?;
-                    retired_present.push((offset, metadata.dev(), metadata.ino()));
-                } else {
-                    inventory.insert(offset, len);
-                }
-            }
-        }
-        retired_present.sort_unstable();
-        super::file_retirement::check_retired_dirents(&root.cleanup_pending, &retired_present)?;
-        if let (Some((&first, _)), Some((&last, _))) =
-            (inventory.first_key_value(), inventory.last_key_value())
-        {
-            // From the scan origin, so a lost file below the scan start of an
-            // unsealed stream fails here without being read.
-            let origin = root.scan_from / expected.wal_file_bytes * expected.wal_file_bytes;
-            let mut offset = first.min(origin);
-            while offset < last {
-                if !inventory.contains_key(&offset) {
-                    // A retired interval explains its whole span at once.
-                    offset = root
-                        .retired
-                        .skip_end(offset)
-                        .ok_or(StorageError::Invalid("unexplained missing WAL file"))?;
-                    continue;
-                }
-                offset = offset
-                    .checked_add(expected.wal_file_bytes)
-                    .ok_or(StorageError::Capacity)?;
-            }
-        }
-        let scan_end = inventory
-            .last_key_value()
-            .map_or(root.scan_from, |(offset, len)| offset + len);
-        let recorded = if path.join(SEAL).exists() {
-            Some(read_seal(
-                &path,
-                expected.inventory.epoch,
-                expected.inventory.segment_generation,
-            )?)
-        } else {
-            None
-        };
-        if let Some(sealed) = &recorded {
-            // A sealed stream is not read here, so only its last file is checked.
-            let last_file = sealed.physical_end.saturating_sub(1) / expected.wal_file_bytes
-                * expected.wal_file_bytes;
-            if sealed.physical_end > 0
-                && !root.retired.contains(last_file)
-                && !inventory.contains_key(&last_file)
-            {
-                return Err(StorageError::Invalid("unexplained missing WAL file"));
-            }
-        }
-        let physical_end = recorded.as_ref().map_or(0, |sealed| sealed.physical_end);
-        let wal = Wal::open_retained(&path, expected.layout(), metrics)?;
-        // Repeat the unlink of every pending dirent, then sync the directory
-        // even if none remained: an earlier unlink may not be durable yet.
-        // `cleanup_pending` stays in the root until target cleanup finishes.
-        let present = retired_present
-            .iter()
-            .map(|&(offset, _, _)| {
-                crate::wal::position::WalFileId::from_u64(offset / expected.wal_file_bytes)
-            })
-            .collect::<Vec<_>>();
-        wal.retire_files(&present)?;
-        if !root.cleanup_pending.is_empty() {
-            File::open(&path)?.sync_all()?;
-        }
-        let mut log = Self {
-            #[cfg(test)]
-            busy_events: Mutex::new(BusyEvents::default()),
-            state: Mutex::new(State {
-                open_live_extent: None,
-                plain_lease: None,
-                next_live_extent: None,
-                last_live_adoption: None,
-                live,
-                lifecycle: Lifecycle::Running,
-                writer: None,
-                wal_root: Some(Arc::new(root.clone())),
-                #[cfg(test)]
-                published: Vec::new(),
-                appended_end: physical_end,
-                durable_end: physical_end,
-                progress: ProgressTail::recovered(physical_end),
-                last_sequence: None,
-                file_last_sequences: Default::default(),
-                namespace_synced_file: None,
-                prepared_file: None,
-                poison: None,
-                sealed: true,
-                stats: PartitionStats::default(),
-                live_file_preparation: LiveFilePreparationStats::default(),
-                #[cfg(test)]
-                live_test_diagnostics: LiveTestDiagnostics::default(),
-            }),
-            durable_frontier: AtomicU64::new(physical_end),
-            replay_next: AtomicU64::new(u64::MAX),
-            #[cfg(test)]
-            replay_decodes: AtomicU64::new(0),
-            #[cfg(test)]
-            scan_read_bytes: AtomicU64::new(0),
-            #[cfg(test)]
-            listing_scans: AtomicU64::new(0),
-            #[cfg(test)]
-            listing_stats: AtomicU64::new(0),
-            frontier: std::sync::OnceLock::new(),
-            persistence: Mutex::new(()),
-            read_admission: parking_lot::RwLock::new(true),
-            serving_retirement: Mutex::new(()),
-            live_read_pins: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            live_stream: live,
-            // Set after the scan below.
-            recovery_hole: false,
-            #[cfg(test)]
-            fail_wal_root: AtomicU8::new(0),
-            #[cfg(test)]
-            fail_wal_retire: AtomicBool::new(false),
-            #[cfg(test)]
-            r1_crash: AtomicU8::new(0),
-            #[cfg(test)]
-            before_unlink: Mutex::new(None),
-            #[cfg(test)]
-            before_seal_sync: Mutex::new(None),
-            #[cfg(test)]
-            before_persist: file_seal::PersistPauseSlot::default(),
-            #[cfg(test)]
-            fail_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_live_progress: AtomicBool::new(false),
-            #[cfg(test)]
-            failed_live_progress: AtomicBool::new(false),
-            #[cfg(test)]
-            syncer_persist_hold_reached: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_appended_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            failed_appended_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_namespace_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            unready_grants: AtomicBool::new(false),
-            #[cfg(test)]
-            live_pause: Mutex::new(None),
-            #[cfg(test)]
-            fail_after_live_publish: AtomicBool::new(false),
-            wal,
-            registration,
-            shape: ArcSwap::new(Arc::new(shape)),
-            path,
-            _lock: lock,
-            _local_authority: None,
-        };
-        // A sealed stream was synced whole before its SEAL, and nothing behind
-        // the SEAL belongs to it: it is loaded without reading a frame.
-        // A hole is reported only by the recovery whose scan found it.
-        let (end, recovery_hole) = match recorded {
-            Some(sealed) => (sealed.physical_end, false),
-            None => {
-                let (end, recovery_hole) = log.scan_unsealed(&root, start, scan_end)?;
-                let expected = log.config();
-                let seal = SealedEnd {
-                    format: SEAL_FORMAT,
-                    epoch: expected.inventory.epoch,
-                    generation: expected.inventory.segment_generation,
-                    physical_end: end,
-                };
-                install_metadata(&log.path, SEAL, &encode_metadata(&seal)?)?;
-                (end, recovery_hole)
-            }
-        };
-        {
-            let mut state = log.state.lock();
-            state.appended_end = end;
-            state.durable_end = end;
-            state.progress = ProgressTail::recovered(end);
-        }
-        log.durable_frontier.store(end, Ordering::Release);
-        log.recovery_hole = recovery_hole;
-        Ok(log)
-    }
-
-    /// Scan an unsealed stream from the frame that holds `start.replay_from`,
-    /// publish its groups and sync its files. Returns the recovered end and
-    /// whether a valid frame lies above a defect. Nothing below the start is
-    /// read but frame headers; a frame missing or damaged below the durable end
-    /// (the root, the start and the coordinator's synced end) fails.
-    #[allow(
-        clippy::expect_used,
-        reason = "the header read above opened this file, so it is present"
-    )]
-    fn scan_unsealed(
-        &self,
-        root: &WalRoot,
-        start: ScanStart,
-        scan_end: u64,
-    ) -> Result<(u64, bool), StorageError> {
-        let expected = self.config();
-        let strict_end = root.synced_end.max(start.replay_from).max(start.synced_end);
-        let scan_bound = scan_end.max(strict_end);
-        let floor = root
-            .scan_from
-            .max(start.replay_from / expected.fragment_bytes * expected.fragment_bytes);
-        let mut cursor =
-            self.frame_start_at_or_below(floor, start.replay_from, Some(&root.retired), true)?;
-        let mut physical_end = cursor.min(start.replay_from.max(root.scan_from));
-        let mut file = None;
-        // Continuity evidence: a scan that ends early (lost, torn or invalid frame, or
-        // a lost skip marker) with a valid frame later left a hole below the recovered
-        // tail. Unwritten space at the tail is not a hole.
-        let mut gap = false;
-        // Where the first valid frame above the hole starts.
-        let mut hole_at = None;
-        // The first rejected record that was written (not unwritten space),
-        // where it costs nothing to tell: the header is read already.
-        let mut damaged_at = None;
-        let mut last_sequence = None;
-        // The scan stops at the first invalid record. Only present WAL files
-        // bound the uncheckpointed suffix.
-        while cursor < scan_bound {
-            let file_start = cursor / expected.wal_file_bytes * expected.wal_file_bytes;
-            if let Some(skip) = root.retired.skip_end(file_start) {
-                cursor = skip;
-                continue;
-            }
-            let fragment_end = (cursor / expected.fragment_bytes + 1) * expected.fragment_bytes;
-            let current_file = self.replay_file(&mut file, cursor);
-            // A real I/O error on the header read fails recovery here: a retry by
-            // the decode below could read a skip marker as an invalid frame and
-            // report a gap. A missing or short file falls through to the decode,
-            // which classifies it.
-            let header = match current_file.as_ref() {
-                Ok(current) => match read_result(
-                    RecoveryRead::ScanHeader,
-                    cursor,
-                    self.frame_header(current, cursor),
-                ) {
-                    Ok(header) => Some(header),
-                    Err(error) if frame_missing_or_invalid(&error) => None,
-                    Err(error) => return Err(error),
-                },
-                Err(_) => None,
-            };
-            // Packed extent tail: zeros pad the last page and the tail marker
-            // or the fragment end proves the padding (design §15.4).
-            // `packed_tail_crossing` refuses a torn page, an unproven tail and
-            // any fragment-end crossing above the durable end. A marker
-            // crossing may pass the durable end up to the scanned bound: the
-            // extent close proved every earlier frame completed first. A
-            // block-layout frame ends page-aligned and never takes this branch.
-            if let Some(header) = header.as_ref()
-                && let Ok(current) = current_file.as_ref()
-                && crate::distributed::group::packed::packed_tail_skip(cursor, header).is_some()
-            {
-                match self.packed_tail_crossing(
-                    current,
-                    cursor,
-                    header,
-                    fragment_end,
-                    strict_end,
-                    Some(scan_bound),
-                ) {
-                    Ok(Some(crossed)) => {
-                        cursor = crossed;
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(error) if cursor < strict_end || !frame_missing_or_invalid(&error) => {
-                        return Err(required_frame_error(error, cursor < strict_end));
-                    }
-                    Err(_) => {
-                        gap = true;
-                        break;
-                    }
-                }
-            }
-            if header == Some([0xff; 8]) {
-                if let Err(error) = self.validate_skip_suffix(
-                    current_file.as_ref().expect("header read file"),
-                    cursor,
-                    fragment_end,
-                ) {
-                    if cursor < strict_end || !frame_missing_or_invalid(&error) {
-                        return Err(required_frame_error(error, cursor < strict_end));
-                    }
-                    gap = true;
-                    damaged_at.get_or_insert(cursor);
-                    break;
-                }
-                cursor = fragment_end;
-                continue;
-            }
-            let written = header.is_some_and(|header| header != [0; 8]);
-            let decoded =
-                match current_file.and_then(|file| self.decode_group_from_file(file, cursor)) {
-                    Ok(decoded) => decoded,
-                    Err(error) if cursor < strict_end || !frame_missing_or_invalid(&error) => {
-                        return Err(required_frame_error(error, cursor < strict_end));
-                    }
-                    Err(_) => {
-                        gap = true;
-                        if written {
-                            damaged_at.get_or_insert(cursor);
-                        }
-                        break;
-                    }
-                };
-            // Only the version names a batch; a late retry repeats an
-            // operation id under a new one. The order rule is adoption's: a
-            // frame's sequences rise (`frame::accept`), so a first sequence
-            // above the last frame makes every one new.
-            let duplicate = last_sequence.is_some_and(|last| {
-                decoded
-                    .group
-                    .batches()
-                    .first()
-                    .is_some_and(|batch| batch.version().sequence <= last)
-            });
-            if duplicate {
-                if cursor >= strict_end {
-                    gap = true;
-                    damaged_at.get_or_insert(cursor);
-                    break;
-                }
-                return Err(StorageError::Invalid(
-                    "duplicate or out of order version in replay suffix",
-                ));
-            }
-            last_sequence = decoded
-                .group
-                .batches()
-                .last()
-                .map(|batch| batch.version().sequence);
-            #[cfg(test)]
-            self.state.lock().published.extend(
-                decoded
-                    .receipts
-                    .iter()
-                    .map(|&receipt| (receipt, decoded.frame_end)),
-            );
-            physical_end = physical_end.max(decoded.frame_end);
-            cursor = decoded
-                .frame_end
-                .checked_add(7)
-                .ok_or(StorageError::Capacity)?
-                & !7;
-        }
-        self.state.lock().last_sequence = last_sequence;
-        // The scan stops at its first defect; probe the first frame of every later
-        // fragment (bounded by the scan end) for a valid frame above it. An I/O error
-        // leaves continuity unknown, so it fails recovery instead of reading as clean.
-        let mut probe = (cursor / expected.fragment_bytes + 1) * expected.fragment_bytes;
-        while gap && hole_at.is_none() && probe < scan_end {
-            let file_start = probe / expected.wal_file_bytes * expected.wal_file_bytes;
-            if !root.retired.contains(file_start) && self.probe_valid_frame(&mut file, probe)? {
-                hole_at = Some(probe);
-            }
-            probe = probe
-                .checked_add(expected.fragment_bytes)
-                .ok_or(StorageError::Capacity)?;
-        }
-        if cursor < strict_end {
-            return Err(StorageError::Invalid("corrupt durable WAL frame"));
-        }
-        if let Some(offset) = damaged_at {
-            eprintln!(
-                "warning: owner partition {} generation {}: record damaged above the last \
-                 stored index position at offset {offset}, recovered up to {physical_end}",
-                expected.partition, expected.inventory.epoch,
-            );
-        }
-        // The frames recovered here are older than every later sync, and the
-        // index will name them: sync them and the directory now. Everything
-        // below `strict_end` was synced before that end was recorded.
-        self.wal.persist_registered_files_from(strict_end)?;
-        // A durable end in a retired file: the scan cannot see its frames, so
-        // without this floor it would end below `replay_from` and the
-        // coordinator's `require_end` check would refuse the generation for
-        // good. Every byte below `strict_end` is certified: a retired file
-        // always carried a durable seal (`validate_root_sets` refuses
-        // `seal.end > synced_end`), and the start came from a stored front or a
-        // reported sync. `RetiredFiles::end` is deliberately not a floor: the
-        // sealed-stream retirement path retires the last file with
-        // `start + size` above the true end, and a raised end would be reported
-        // as the durable end, keeping such generations non-trimmable.
-        let floor_file =
-            strict_end.saturating_sub(1) / expected.wal_file_bytes * expected.wal_file_bytes;
-        let end = if strict_end > physical_end && root.retired.contains(floor_file) {
-            strict_end
-        } else {
-            physical_end
-        };
-        // Nothing keeps the frames above a hole, so this line is the evidence.
-        if let Some(offset) = hole_at {
-            eprintln!(
-                "warning: owner partition {} generation {}: recovery left a hole, recovered up \
-                 to {end}, valid frame above it at offset {offset}",
-                expected.partition, expected.inventory.epoch,
-            );
-        }
-        Ok((end, hole_at.is_some()))
-    }
-
-    /// The start of the frame that holds `target`, or `target` itself at a frame
-    /// boundary, found by walking frame headers from `floor`. No body is read,
-    /// so damage in a frame below `target` never matters. Where a header proves
-    /// no further boundary, the walk returns that position and the caller's
-    /// decode classifies it.
-    fn frame_start_at_or_below(
-        &self,
-        floor: u64,
-        target: u64,
-        retired: Option<&RetiredFiles>,
-        live: bool,
-    ) -> Result<u64, StorageError> {
-        let fragment = self.config().fragment_bytes;
-        let wal_file = self.config().wal_file_bytes;
-        let mut at = floor;
-        let mut file = None;
-        while at < target {
-            // A retired interval holds no replayable group. Retirement is
-            // authorized only by a durable watermark, so a target inside one has
-            // every batch below the interval end covered by the stored cut.
-            if let Some(skip) =
-                retired.and_then(|retired| retired.skip_end(at / wal_file * wal_file))
-            {
-                if skip > target {
-                    return Ok(skip);
-                }
-                at = skip;
-                continue;
-            }
-            let header = match self
-                .replay_file(&mut file, at)
-                .and_then(|file| self.frame_header(file, at))
-            {
-                Ok(header) => header,
-                Err(error) if frame_missing_or_invalid(&error) => return Ok(at),
-                Err(error) => return Err(error),
-            };
-            let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-            let next = if header == [0xff; 8] {
-                (at / fragment + 1) * fragment
-            } else if len == 0 {
-                match crate::distributed::group::packed::packed_tail_skip(at, &header) {
-                    Some(page) if live => page,
-                    _ => return Ok(at),
-                }
-            } else {
-                (at + 8 + u64::from(len)).next_multiple_of(8)
-            };
-            if next > target {
-                return Ok(at);
-            }
-            at = next;
-        }
-        Ok(at)
     }
 }

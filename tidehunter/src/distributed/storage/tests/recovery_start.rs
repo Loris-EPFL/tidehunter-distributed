@@ -72,7 +72,7 @@ fn damage(path: &Path, config: &PartitionConfig, frame: u64) {
 }
 
 fn bytes_read(log: &PartitionLog) -> u64 {
-    log.scan_read_bytes.load(Ordering::Relaxed)
+    log.hooks.scan_read_bytes.load(Ordering::Relaxed)
 }
 
 fn replayed_from(log: &PartitionLog, from: u64) -> usize {

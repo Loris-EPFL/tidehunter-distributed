@@ -3,24 +3,17 @@
 //! A hybrid index position names the member frame itself, so these paths need no
 //! reference directory or descriptor: they resolve an address to an owner-pinned
 //! file range, plan a whole-frame read, and classify a retired address as
-//! `NotFound`. They live in a child module of `storage` to hold `storage.rs`
-//! under its length ratchet; everything stays inherent on `PartitionLog` and the
-//! two items other modules name are re-exported from `storage`.
+//! `NotFound`.
 //!
-//! Trust scope. Before the hybrid, the owner served only members that the
-//! coordinator had registered as batch members: a read named a reference, and
-//! the owner resolved it through the reference directory and the batch
-//! descriptor, so it could not be asked for any other bytes. Now a live member
-//! resolve is keyed by address alone: the owner grants any in-WAL range the
-//! authenticated, epoch-fenced coordinator names. Partition, segment
-//! generation and in-file bounds are checked, and the request's
+//! Trust scope. A live member resolve is keyed by address alone: the owner
+//! grants any in-WAL range the authenticated, epoch-fenced coordinator names.
+//! Partition, segment generation and in-file bounds are checked, and the request's
 //! `authority_epoch` must be the owner's active epoch (a fenced coordinator is
 //! refused); the content of the bytes is not checked here. This is safe because
 //! the authenticated session is the coordinator's authority over its own
 //! partition's WAL (it already writes it), the epoch fence excludes a deposed
 //! coordinator, and the content check is the member CRC-32 carried by the index
-//! position, verified before decoding (`hybrid::read`). That CRC-for-digest
-//! exchange is the owner-accepted weakening of the hybrid design.
+//! position, verified before decoding (`hybrid::read`).
 
 use super::*;
 
@@ -165,37 +158,4 @@ impl PartitionLog {
             _log: self.clone(),
         })
     }
-}
-
-/// The record address a validated reference descriptor names.
-///
-/// `reference.batch_address` is the batch: its header and records.
-/// `descriptor.offset`/`len` are relative to it and include the record's own
-/// 8-byte header. The result is therefore the exact bytes a hybrid position
-/// names, so both read paths transfer the same range.
-#[cfg(test)]
-pub(crate) fn member_address_of_reference(
-    reference: &ValueRecordReference,
-) -> Result<PhysicalValueAddress, StorageError> {
-    let end = reference
-        .descriptor
-        .offset
-        .checked_add(reference.descriptor.len)
-        .ok_or(StorageError::Invalid("member bounds overflow"))?;
-    let offset = reference
-        .batch_address
-        .offset
-        .checked_add(u64::from(reference.descriptor.offset))
-        .ok_or(StorageError::Invalid("member address overflow"))?;
-    if reference.descriptor.len < crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32
-        || end > reference.batch_address.len
-    {
-        return Err(StorageError::Invalid("member lies outside its batch"));
-    }
-    Ok(PhysicalValueAddress {
-        partition: reference.batch_address.partition,
-        segment_generation: reference.batch_address.segment_generation,
-        offset,
-        len: reference.descriptor.len,
-    })
 }

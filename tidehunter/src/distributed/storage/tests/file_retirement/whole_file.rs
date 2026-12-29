@@ -298,7 +298,7 @@ fn seal_root_crash_cuts_leave_every_file_and_recover() {
         fill(&log, &config, 0, 6);
         log.persist_wal_through(log.appended_frontier()).unwrap();
         if phase <= 3 {
-            log.fail_wal_root.store(phase, Ordering::Release);
+            log.hooks.fail_wal_root.store(phase, Ordering::Release);
         } else {
             log.arm_crash_cut(CrashCut::SealAfterRoot);
         }
@@ -354,7 +354,7 @@ fn retirement_crash_cuts_match_the_no_gc_control() {
             let victims = proofs(&log);
             assert_eq!(victims.len(), 3);
             if phase != 0 {
-                log.fail_wal_root.store(phase, Ordering::Release);
+                log.hooks.fail_wal_root.store(phase, Ordering::Release);
             }
             if let Some(cut) = cut {
                 log.arm_crash_cut(cut);
@@ -585,7 +585,7 @@ fn an_ambiguous_sealed_root_failure_poison_closes_until_recovery() {
             .reserve_sealed_retirement(&victims)
             .unwrap()
             .expect("premise: the unpinned victims are reserved");
-        log.fail_wal_root.store(phase, Ordering::Release);
+        log.hooks.fail_wal_root.store(phase, Ordering::Release);
         let error = log.finish_sealed_retirement(reservation).unwrap_err();
         let message = error.to_string();
         let pending = path.join(".partition-wal-root-v1.pending");

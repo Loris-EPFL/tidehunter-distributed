@@ -123,7 +123,7 @@ fn replay_page_walks_frames_and_fragments_in_order() {
     let log = recover(&path, &config).unwrap();
     let mut cursor = 0;
     let mut replayed = Vec::new();
-    let before_decodes = log.replay_decodes.load(Ordering::Relaxed);
+    let before_decodes = log.hooks.replay_decodes.load(Ordering::Relaxed);
     let mut pages = 0;
     let mut groups = 0;
     loop {
@@ -138,7 +138,7 @@ fn replay_page_walks_frames_and_fragments_in_order() {
         cursor = next;
     }
     assert_eq!(replayed, receipts);
-    assert!(log.replay_decodes.load(Ordering::Relaxed) - before_decodes <= groups + pages);
+    assert!(log.hooks.replay_decodes.load(Ordering::Relaxed) - before_decodes <= groups + pages);
     let oversized = log.replay_page(0, 1, usize::MAX, 0).unwrap();
     assert_eq!(oversized.groups.len(), 1);
     assert_eq!(oversized.groups[0].receipts.len(), 2);
@@ -175,7 +175,7 @@ fn replay_page_byte_budget_keeps_large_batch_paging_linear() {
     assert!(expected.last().unwrap().address().offset < config.fragment_bytes);
     log.persist_appended().unwrap();
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
-    let before_decodes = log.replay_decodes.load(Ordering::Relaxed);
+    let before_decodes = log.hooks.replay_decodes.load(Ordering::Relaxed);
     let mut pages = 0;
     let mut actual = Vec::new();
     let mut cursor = 0;
@@ -195,7 +195,7 @@ fn replay_page_byte_budget_keeps_large_batch_paging_linear() {
     assert_eq!(actual, expected);
     assert_eq!(pages, expected.len() as u64);
     assert!(
-        log.replay_decodes.load(Ordering::Relaxed) - before_decodes
+        log.hooks.replay_decodes.load(Ordering::Relaxed) - before_decodes
             <= expected.len() as u64 + pages
     );
     // A page never splits a group, even when the first one exceeds its byte bound.
@@ -258,7 +258,7 @@ fn retire_wal_files_records_root_before_unlink_and_survives_restart() {
         }
         log.persist_appended().unwrap();
         log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
-        log.fail_wal_retire.store(cut, Ordering::Release);
+        log.hooks.fail_wal_retire.store(cut, Ordering::Release);
         assert_eq!(log.retire_wal_files(&[0]).is_err(), cut);
         assert_eq!(path.join("wal_0000000000000000").exists(), cut);
         drop(log);
@@ -281,7 +281,7 @@ fn wal_root_barrier_and_rename_crash_cuts_recover_the_synced_suffix() {
             append_live_fixture(&log, &config, n);
         }
         let through = log.appended_frontier();
-        log.fail_wal_root.store(phase, Ordering::Release);
+        log.hooks.fail_wal_root.store(phase, Ordering::Release);
         assert!(log.persist_wal_through(through).is_err());
         drop(log);
         let recovered = recover(&path, &config).unwrap();
