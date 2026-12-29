@@ -211,10 +211,7 @@ impl HybridTable {
             loader.as_ref(),
         );
         table.attach_background_health(health.clone());
-        let opened_fronts = region
-            .as_ref()
-            .map(|region| region.streams.clone())
-            .unwrap_or_default();
+        let region_loaded = region.is_some();
         let opened_cut = region
             .as_ref()
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
@@ -230,11 +227,11 @@ impl HybridTable {
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
                 region.stored_head
             });
-        let stored_cell_bytes = region
-            .as_ref()
-            .map(|region| region.cell_bytes.clone())
-            .unwrap_or_default();
         let stored_byte_counter = region.as_ref().map_or(0, |region| region.byte_counter);
+        // Moved out last: `snapshot` borrows the region until the table is built.
+        let (opened_fronts, stored_cell_bytes) = region
+            .map(|region| (region.streams, region.cell_bytes))
+            .unwrap_or_default();
         let allocation = Arc::new(AllocationView::new(partitions.len()));
         for (stream, partition) in partitions.iter().enumerate() {
             let stream = u32::try_from(stream)
@@ -254,7 +251,7 @@ impl HybridTable {
             opened_cut,
             opened_published_floor,
             opened_stored_head,
-            region_loaded: region.is_some(),
+            region_loaded,
             region_load_ns,
             pass: Mutex::new(false),
             cuts,
@@ -286,11 +283,9 @@ impl HybridTable {
         // Register the promotion threads before the open returns, as native
         // `Db::open` does: the first publication must never miss a wakeup
         // because a worker had not registered yet.
-        let num_shards = inner.pending_promotion_threads.len();
-        for shard_idx in 0..num_shards {
-            let handle =
-                start_pending_promotion_job(Arc::downgrade(&inner), shard_idx, num_shards)?;
-            inner.pending_promotion_threads[shard_idx]
+        for (shard_idx, registered) in inner.pending_promotion_threads.iter().enumerate() {
+            let handle = start_pending_promotion_job(&inner, shard_idx)?;
+            registered
                 .set(handle.thread().clone())
                 .map_err(|_| LocalDbError::new("pending-promotion thread registered twice"))?;
         }
@@ -301,7 +296,7 @@ impl HybridTable {
     /// native `Db::open` does: a pass can request an async flush of a cell, and
     /// the replay spill flushes that cell itself and asserts that none runs.
     pub(crate) fn start_flat_promotion(&self) -> Result<(), LocalDbError> {
-        let handle = start_flat_promotion_job(Arc::downgrade(&self.inner))?;
+        let handle = start_flat_promotion_job(&self.inner)?;
         self.inner
             .flat_promotion_thread
             .set(handle.thread().clone())
