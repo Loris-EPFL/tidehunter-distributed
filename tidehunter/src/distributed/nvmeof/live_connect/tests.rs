@@ -9,6 +9,7 @@ mod connect;
 mod geometry;
 mod keep_alive;
 mod kernel;
+mod removal;
 mod resolver;
 mod retirement;
 mod retry;

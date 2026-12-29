@@ -112,6 +112,8 @@ pub(super) struct RegistryHooks {
     pub(super) spawn_refused: AtomicU32,
     pub(super) worker_pauses: Mutex<VecDeque<WorkerPause>>,
     pub(super) connect_clock: Mutex<Option<ConnectClock>>,
+    /// Stand-in for the time limit of one removal.
+    pub(super) removal_limit: Mutex<Option<Duration>>,
 }
 
 /// Takes one of the armed events of `count`.
@@ -134,6 +136,13 @@ impl RegistryHooks {
             Some(clock) => clock(),
             None => Instant::now(),
         }
+    }
+
+    pub(super) fn removal_limit(&self) -> Duration {
+        self.removal_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(CLEANUP_TIMEOUT)
     }
 
     pub(super) fn after_reserve(&self) -> io::Result<()> {

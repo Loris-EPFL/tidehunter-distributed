@@ -161,33 +161,16 @@ impl LiveControllerPool {
         }
         // One thread per controller: a delete blocks in the kernel for every
         // namespace of its controller, and the pool capacity bounds the count.
-        let worker_count = items.len();
-        let results_capacity = items.len();
-        let queue = Mutex::new(VecDeque::from(items));
-        let results = Mutex::new(Vec::with_capacity(results_capacity));
-        std::thread::scope(|scope| {
-            for _ in 1..worker_count {
-                let spawned = std::thread::Builder::new()
-                    .name("nvme-controller-shutdown".into())
-                    .spawn_scoped(scope, || {
-                        Self::drain_shutdown_queue(
-                            &queue,
-                            &results,
-                            settle_deadline,
-                            per_controller,
-                        );
-                    });
-                if spawned.is_err() {
-                    break;
-                }
-            }
-            // The caller always participates, so a spawn failure still drains
-            // every controller even with fewer workers.
-            Self::drain_shutdown_queue(&queue, &results, settle_deadline, per_controller);
-        });
-        let results = results
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let results = run_side_by_side(
+            "nvme-controller-shutdown",
+            items.len(),
+            items,
+            |(key, mut controller)| {
+                let deadline = per_controller.map_or(settle_deadline, |per| Instant::now() + per);
+                let result = controller.disconnect_after_udev_settle(deadline);
+                (key, controller, result)
+            },
+        );
         let mut state = self
             .state
             .lock()
@@ -222,32 +205,6 @@ impl LiveControllerPool {
             )),
             (Some(error), None) | (None, Some(error)) => Err(error),
             (None, None) => Ok(()),
-        }
-    }
-
-    pub(super) fn drain_shutdown_queue(
-        queue: &Mutex<VecDeque<(PoolKey, LiveController)>>,
-        results: &Mutex<Vec<(PoolKey, LiveController, io::Result<()>)>>,
-        settle_deadline: Instant,
-        per_controller: Option<Duration>,
-    ) {
-        loop {
-            let item = queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pop_front();
-            let Some((key, mut controller)) = item else {
-                break;
-            };
-            let deadline = match per_controller {
-                Some(per) => Instant::now() + per,
-                None => settle_deadline,
-            };
-            let result = controller.disconnect_after_udev_settle(deadline);
-            results
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((key, controller, result));
         }
     }
 }
