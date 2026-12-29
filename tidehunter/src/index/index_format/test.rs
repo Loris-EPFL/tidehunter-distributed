@@ -111,8 +111,7 @@ pub fn test_index_lookup_random_inner(pi: &impl IndexFormat) {
     let mut rng = ThreadRng::default();
     let target_bucket = rng.gen_range(0..((M * P) as u32));
     let bucket_size = (MAX_U32_PLUS_ONE / ((M * P) as u64)) as u32;
-    let target_range =
-        target_bucket * bucket_size..(target_bucket + 1).saturating_mul(bucket_size);
+    let target_range = target_bucket * bucket_size..(target_bucket + 1).saturating_mul(bucket_size);
 
     const ITERATIONS: usize = 100_000;
     for _ in 0..ITERATIONS {

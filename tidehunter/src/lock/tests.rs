@@ -104,8 +104,7 @@ fn _subprocess_lock_holder() {
         return;
     };
     let path = PathBuf::from(path);
-    let _lock =
-        DbLock::acquire(&path, Duration::ZERO).expect("subprocess failed to acquire lock");
+    let _lock = DbLock::acquire(&path, Duration::ZERO).expect("subprocess failed to acquire lock");
     // Signal parent via file — avoids libtest stdout capture interference
     std::fs::write(path.join(".ready"), b"").unwrap();
     // Block until parent closes stdin

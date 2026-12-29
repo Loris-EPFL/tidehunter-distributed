@@ -123,8 +123,7 @@ fn make_ctx(auto_sharding: bool, frag_size: u64) -> KsContext {
     if !auto_sharding {
         config.disable_index_auto_sharding();
     }
-    let shape =
-        KeyShape::new_single_config(8, 1, KeyType::uniform(8), KeySpaceConfig::default());
+    let shape = KeyShape::new_single_config(8, 1, KeyType::uniform(8), KeySpaceConfig::default());
     let ks_id = KeySpace::first();
     let ks = shape.ks(ks_id).clone();
     KsContext::new(
@@ -197,8 +196,7 @@ fn empty_flush_over_l1_writes_no_l0() {
         IndexLevels::promoted(l1_pos),
     );
 
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert_eq!(new_levels.l0(), None);
     assert_eq!(new_levels.l1(), Some(l1_pos));
@@ -269,8 +267,7 @@ fn auto_sharding_off_writes_single_l1_even_when_huge() {
     // flusher must keep today's single-blob shape.
     let dirty = build_table(1000);
     let cmd = flush_command(ctx.id(), dirty, IndexLevels::new());
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
     assert!(!new_levels.is_sharded());
     assert_eq!(new_levels.l0(), None);
     assert!(new_levels.l1().is_some(), "expected promoted [INVALID, L1]");
@@ -285,8 +282,7 @@ fn auto_sharding_on_small_l1_stays_unsharded() {
     let loader = RecordingLoader::new();
     let dirty = build_table(200);
     let cmd = flush_command(ctx.id(), dirty, IndexLevels::new());
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
     assert!(!new_levels.is_sharded());
     assert!(new_levels.l1().is_some());
     assert_eq!(loader.flush_count(), 1);
@@ -306,8 +302,7 @@ fn auto_sharding_on_large_l1_splits_into_multiple_shards() {
     );
 
     let cmd = flush_command(ctx.id(), dirty, IndexLevels::new());
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
     assert!(new_levels.is_sharded(), "expected sharded IndexLevels");
     assert_eq!(
         new_levels.l1(),
@@ -481,8 +476,7 @@ fn case_b_untouched_shards_keep_their_position() {
     let dirty = build_dirty(&dirty_entries);
 
     let cmd = flush_command(ctx.id(), dirty, current_levels);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert!(new_levels.is_sharded(), "still sharded after re-sharding");
     assert_eq!(new_levels.shards().len(), 2, "two shards expected");
@@ -518,8 +512,7 @@ fn case_b_tombstones_drop_keys_from_shard() {
     let dirty = build_dirty(&dirty_entries);
 
     let cmd = flush_command(ctx.id(), dirty, current_levels);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
     assert!(new_levels.is_sharded());
     assert_eq!(new_levels.shards().len(), 2);
 
@@ -631,8 +624,7 @@ fn case_b_gap_key_routed_to_predecessor_shard() {
     let dirty = build_dirty(&dirty_entries);
 
     let cmd = flush_command(ctx.id(), dirty, current_levels);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
     let new_a = new_levels.shards().get(&shard_key(1)).unwrap();
     assert_eq!(
         new_a.max_key,
@@ -663,8 +655,7 @@ fn case_b_rewritten_shard_splits_when_oversized() {
     let dirty = build_dirty(&dirty_entries);
 
     let cmd = flush_command(ctx.id(), dirty, current_levels);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
     assert!(new_levels.is_sharded());
     // Started with 2 shards; A got split into multiple, B is untouched.
     assert!(
@@ -698,8 +689,7 @@ fn case_b_all_keys_tombstoned_collapses_to_empty_promoted() {
     let dirty = build_dirty(&dirty_entries);
 
     let cmd = flush_command(ctx.id(), dirty, current_levels);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
     assert!(
         !new_levels.is_sharded(),
         "empty-shard cell collapses to unsharded",
@@ -724,8 +714,7 @@ fn case_b_sharded_l0_path_preserves_shards() {
     let dirty = build_dirty(&dirty_entries);
 
     let cmd = flush_command(ctx.id(), dirty, current_levels);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert!(new_levels.is_sharded(), "shards preserved on L0-only flush");
     assert!(new_levels.l0().is_some(), "new L0 written");
@@ -766,8 +755,7 @@ fn sharded_force_relocate_rewrites_only_flagged_shards() {
     let pos_b = positions[1];
 
     let cmd = force_relocate_command(ctx.id(), current_levels, [pos_a]);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert!(new_levels.is_sharded(), "sharded shape preserved");
     assert_eq!(new_levels.shards().len(), 2);
@@ -795,8 +783,7 @@ fn sharded_force_relocate_rewrites_all_flagged() {
     let (current_levels, positions) = seed_sharded_cell(&loader, &[(1, 5), (100, 110)]);
 
     let cmd = force_relocate_command(ctx.id(), current_levels, [positions[0], positions[1]]);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert!(new_levels.is_sharded());
     assert_eq!(new_levels.shards().len(), 2);
@@ -825,8 +812,7 @@ fn sharded_force_relocate_rewrites_l0_when_flagged() {
     let levels = IndexLevels::sharded_with_l0(l0_pos, sharded_levels.shards().clone());
 
     let cmd = force_relocate_command(ctx.id(), levels, [l0_pos]);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert!(new_levels.is_sharded());
     // L0 moved.
@@ -854,10 +840,8 @@ fn dirty_sharded_l0_write_relocates_flagged_shard() {
 
     // 5 dirty entries — well below l0_max_entries=64, so no promote.
     let dirty: Vec<(u64, Option<u64>)> = (1..=5u64).map(|k| (k, Some(k + 1000))).collect();
-    let cmd =
-        flush_command_with_relocation(ctx.id(), build_dirty(&dirty), current_levels, [pos_a]);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let cmd = flush_command_with_relocation(ctx.id(), build_dirty(&dirty), current_levels, [pos_a]);
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     // Shape: sharded with fresh L0.
     assert!(new_levels.is_sharded());
@@ -885,10 +869,8 @@ fn dirty_sharded_resharding_relocates_untouched_flagged_shard() {
 
     // 65 overwrites in shard A's range → re-sharding rewrites A. Flag shard B.
     let dirty: Vec<(u64, Option<u64>)> = (1..=65u64).map(|k| (k, Some(k + 10_000))).collect();
-    let cmd =
-        flush_command_with_relocation(ctx.id(), build_dirty(&dirty), current_levels, [pos_b]);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let cmd = flush_command_with_relocation(ctx.id(), build_dirty(&dirty), current_levels, [pos_b]);
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert!(new_levels.is_sharded());
     assert_eq!(new_levels.l0(), None, "promote vacated L0");
@@ -919,8 +901,7 @@ fn dirty_unsharded_l0_write_relocates_stale_l1() {
     let dirty: Vec<(u64, Option<u64>)> = (1..=5u64).map(|k| (k, Some(k + 1000))).collect();
     let cmd =
         flush_command_with_relocation(ctx.id(), build_dirty(&dirty), current_levels, [l1_pos]);
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     assert!(!new_levels.is_sharded());
     assert!(new_levels.l0().is_some(), "fresh L0 written");
@@ -951,12 +932,10 @@ fn promote_reclaims_index_entries_below_min_wal_position() {
 
     // > l0_max_entries=64 dirty entries, all above the floor, so the
     // flusher promotes L0 into L1.
-    let dirty: Vec<(u64, Option<u64>)> =
-        (100..=200u64).map(|k| (k, Some(k + 10_000))).collect();
+    let dirty: Vec<(u64, Option<u64>)> = (100..=200u64).map(|k| (k, Some(k + 10_000))).collect();
     let cmd = flush_command(ctx.id(), build_dirty(&dirty), IndexLevels::promoted(l1_pos));
 
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     let new_l1 = new_levels.l1().expect("promote writes a new L1");
     let keys: Vec<u64> = index_entries(&loader, new_l1)
@@ -994,8 +973,7 @@ fn sharded_promote_reclaims_entries_below_min_wal_position() {
     let dirty: Vec<(u64, Option<u64>)> = (1..=65u64).map(|k| (k, Some(k + 10_000))).collect();
     let cmd = flush_command(ctx.id(), build_dirty(&dirty), current_levels);
 
-    let (_orig, new_levels) =
-        handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+    let (_orig, new_levels) = handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
 
     let shard_a = new_levels.shards().get(&shard_key(1)).unwrap();
     let keys: Vec<u64> = index_entries(&loader, shard_a.position)
@@ -1252,8 +1230,7 @@ fn resharding_repeated_promotes_stay_consistent() {
     // Promote 2: 65 overwrites in shard B's range. Shard A is now
     // "untouched" by this promote — its btree entry should carry the
     // position written in promote 1, not the original seed.
-    let dirty2: Vec<(u64, Option<u64>)> =
-        (200..=264u64).map(|k| (k, Some(k + 20_000))).collect();
+    let dirty2: Vec<(u64, Option<u64>)> = (200..=264u64).map(|k| (k, Some(k + 20_000))).collect();
     let cmd2 = flush_command(ctx.id(), build_dirty(&dirty2), levels_after_1.clone());
     let (_orig, levels_after_2) =
         handle_command(&loader, &cmd2, &ctx, RelocationFlush::None).unwrap();

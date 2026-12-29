@@ -71,8 +71,7 @@ fn test_key_at_window_edge() {
     //
     // For demonstration, we'll do it directly:
     let key_40 = 40_u64.to_be_bytes();
-    let found =
-        index_format.lookup_unloaded::<WalPosition>(ks, &mock_reader, &key_40, &metrics);
+    let found = index_format.lookup_unloaded::<WalPosition>(ks, &mock_reader, &key_40, &metrics);
     assert_eq!(
         found,
         Some(WalPosition::test_value(40)),
@@ -81,8 +80,7 @@ fn test_key_at_window_edge() {
 
     // 7) Similarly, check key=50 (which is the last in the chunk)
     let key_50 = 50_u64.to_be_bytes();
-    let found_50 =
-        index_format.lookup_unloaded::<WalPosition>(ks, &mock_reader, &key_50, &metrics);
+    let found_50 = index_format.lookup_unloaded::<WalPosition>(ks, &mock_reader, &key_50, &metrics);
     assert_eq!(
         found_50,
         Some(WalPosition::test_value(50)),
@@ -91,8 +89,7 @@ fn test_key_at_window_edge() {
 
     // 8) Also confirm a missing key (key=45) isn't found in that partial chunk
     let key_45 = 45_u64.to_be_bytes();
-    let missing =
-        index_format.lookup_unloaded::<WalPosition>(ks, &mock_reader, &key_45, &metrics);
+    let missing = index_format.lookup_unloaded::<WalPosition>(ks, &mock_reader, &key_45, &metrics);
     assert_eq!(missing, None, "Key=45 should not be found");
 }
 
@@ -143,8 +140,7 @@ fn test_probable_window_accuracy_with_random_keys() {
 
         // do the lookup
         let key_bytes = key.to_be_bytes();
-        let found =
-            index_format.lookup_unloaded::<WalPosition>(ks, &reader, &key_bytes, &metrics);
+        let found = index_format.lookup_unloaded::<WalPosition>(ks, &reader, &key_bytes, &metrics);
 
         // confirm correctness, though you can skip if you only care about stats
         assert_eq!(
@@ -266,8 +262,7 @@ fn test_singlehopindex_with_short_keys() {
 
     // 6) Also ensure that a random short key that doesn't exist returns None
     let not_inserted = Bytes::from(vec![7, 8, 9, 10]);
-    let found4 =
-        single_hop.lookup_unloaded::<WalPosition>(ks, &reader, &not_inserted, &metrics);
+    let found4 = single_hop.lookup_unloaded::<WalPosition>(ks, &reader, &not_inserted, &metrics);
     assert_eq!(found4, None, "Key {not_inserted:?} unexpectedly found");
 }
 

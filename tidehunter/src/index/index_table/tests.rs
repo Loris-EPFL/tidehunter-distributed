@@ -380,8 +380,7 @@ fn test_retain_unprocessed_is_per_position() {
 
     assert!(index.flat.is_empty());
     assert_eq!(index.get(&[2]), None);
-    let positions =
-        |key: &[u8]| -> Vec<u64> { index.data[key].iter().map(|v| v.offset).collect() };
+    let positions = |key: &[u8]| -> Vec<u64> { index.data[key].iter().map(|v| v.offset).collect() };
     assert_eq!(positions(&[1]), vec![500]);
     assert_eq!(positions(&[3]), vec![400, 600]);
     assert_eq!(index.get_at(&[1], LastProcessed::new(300)), None);

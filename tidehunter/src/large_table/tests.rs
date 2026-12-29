@@ -101,11 +101,7 @@ impl Loader for ReplayFilterLoader {
     type Position = WalPosition;
     type Error = io::Error;
 
-    fn load(
-        &self,
-        _ks: &KeySpaceDesc,
-        _position: WalPosition,
-    ) -> Result<IndexTable, Self::Error> {
+    fn load(&self, _ks: &KeySpaceDesc, _position: WalPosition) -> Result<IndexTable, Self::Error> {
         unreachable!("replay filter tests never load blobs")
     }
 
@@ -955,15 +951,9 @@ fn test_next_in_cell_sharded_reverse() {
     let mut prev: Option<Bytes> = None;
     let mut caches = IndexIterCaches::new();
     loop {
-        let next = LargeTable::next_in_cell(
-            &loader,
-            &mut row,
-            &cell_id,
-            prev.clone(),
-            true,
-            &mut caches,
-        )
-        .unwrap();
+        let next =
+            LargeTable::next_in_cell(&loader, &mut row, &cell_id, prev.clone(), true, &mut caches)
+                .unwrap();
         let Some((key, _)) = next else {
             break;
         };

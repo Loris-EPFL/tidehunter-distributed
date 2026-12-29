@@ -159,8 +159,8 @@ fn test_varlen_sentinel_offset_entry_written_as_tombstone() {
         );
         table.insert(Bytes::from(vec![2u8]), WalPosition::test_value(100));
         table.clean_self();
-        let deserialized = LookupHeaderIndex
-            .deserialize_index(ks, LookupHeaderIndex.serialize_index(&table, ks));
+        let deserialized =
+            LookupHeaderIndex.deserialize_index(ks, LookupHeaderIndex.serialize_index(&table, ks));
         assert_eq!(deserialized.get(&[1]), Some(WalPosition::INVALID));
         assert_eq!(deserialized.get(&[2]), Some(WalPosition::test_value(100)));
     }
