@@ -47,11 +47,6 @@ pub(crate) enum Sqe {
         offset: u64,
         fixed_file: bool,
     },
-    /// `fixed_file` is the same registered-file index as on `Read`.
-    DataSync {
-        fd: std::os::fd::RawFd,
-        fixed_file: bool,
-    },
     /// Wait until `fd` reports `POLLIN`. The owner uses it on the worker wake
     /// eventfd, so a producer write posts a CQE and wakes a
     /// blocked `io_uring_enter`; the eventfd counter is read by the owner when

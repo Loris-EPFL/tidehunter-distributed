@@ -136,11 +136,7 @@ impl LiveIo {
             };
             self.stats.queue_ns += started.duration_since(op.queued).as_nanos();
             op.submitted = Some(started);
-            self.hooks.sqe_submitted(op.write, || {
-                self.requests
-                    .get(&op.request)
-                    .is_some_and(|request| request.flush)
-            });
+            self.hooks.sqe_submitted(op.write);
         }
         self.stats.submit_ns += elapsed.as_nanos();
         if requests != 0 {

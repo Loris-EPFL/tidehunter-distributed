@@ -102,13 +102,10 @@ impl LiveIo {
             if let Some(started) = submitted {
                 let in_flight = clock().saturating_duration_since(started).as_nanos();
                 self.stats.submit_to_cq_ns += in_flight;
-                if req.flush {
-                    self.stats.barrier_ns += in_flight;
-                }
             }
             let mut result = result;
             // A retry never outlives the request: past its deadline or after a
-            // cancel the existing error path decides. A flush has no retry. An
+            // cancel the existing error path decides. An
             // abandoned write queue issues no new command: the reaper drains it
             // while a resume may already rewrite the same bytes on a new queue.
             // Asked only after an error, so a success reads no clock.
@@ -116,7 +113,7 @@ impl LiveIo {
             let may_retry = || !cancelled && clock() < deadline && !(write && self.closed);
             // Only the operation's own kind counts the retry, so a write's
             // pages never move the read counters and the reverse.
-            let failed_fd = retry.as_ref().map(|retry| retry.target.file);
+            let failed_fd = Some(retry.target.file);
             let (retries, exhausted) = if write {
                 (
                     &mut self.stats.write_eio_retries,
@@ -128,39 +125,36 @@ impl LiveIo {
                     &mut self.stats.read_eio_exhausted,
                 )
             };
-            let next = match retry {
-                Some(retry) => match retry.paged {
-                    None if result == -libc::EIO && may_retry() => {
-                        *retries += 1;
-                        Some(Retry {
-                            paged: Some(0),
-                            ..retry
-                        })
-                    }
-                    Some(done) => {
-                        let (_, page) = retry.next_page(done);
-                        if result == page as i32 {
-                            let done = done + page;
-                            if done == retry.len {
-                                // Every page arrived: the operation is complete.
-                                result = retry.len as i32;
-                                None
-                            } else if may_retry() {
-                                Some(Retry {
-                                    paged: Some(done),
-                                    ..retry
-                                })
-                            } else {
-                                result = -libc::EIO;
-                                None
-                            }
+            let next = match retry.paged {
+                None if result == -libc::EIO && may_retry() => {
+                    *retries += 1;
+                    Some(Retry {
+                        paged: Some(0),
+                        ..retry
+                    })
+                }
+                Some(done) => {
+                    let (_, page) = retry.next_page(done);
+                    if result == page as i32 {
+                        let done = done + page;
+                        if done == retry.len {
+                            // Every page arrived: the operation is complete.
+                            result = retry.len as i32;
+                            None
+                        } else if may_retry() {
+                            Some(Retry {
+                                paged: Some(done),
+                                ..retry
+                            })
                         } else {
-                            *exhausted += 1;
+                            result = -libc::EIO;
                             None
                         }
+                    } else {
+                        *exhausted += 1;
+                        None
                     }
-                    None => None,
-                },
+                }
                 None => None,
             };
             if let Some(retry) = next {
@@ -188,12 +182,7 @@ impl LiveIo {
                 // next terminal CQE; a read page is the kernel's to fill and a
                 // write page holds the same bytes the first command sent, which
                 // only the kernel reads. The file target is the one the first
-                // submission used; detach runs only after the grant is idle, and
-                // even a concurrent fixed-file update leaves this request holding
-                // its file through the kernel's old resource-node reference until
-                // this terminal CQE (same path for sparse and dense fallback).
-                // This token's previous SQE has completed, so the submission
-                // queue has a free entry.
+                // submission used, held open as for it.
                 if unsafe { self.ring.push(&[(entry, user_data)]) } {
                     resubmitted = true;
                     if write {
@@ -212,7 +201,7 @@ impl LiveIo {
                             owned,
                             queued: Instant::now(),
                             submitted: None,
-                            retry: Some(retry),
+                            retry,
                         },
                     );
                     continue;
@@ -227,7 +216,7 @@ impl LiveIo {
             let complete = usize::try_from(result).is_ok_and(|n| n == buffer.len);
             if !complete {
                 self.stats.errors += 1;
-                if write && !req.flush {
+                if write {
                     if result < 0 {
                         self.stats.failed_write_ops += 1;
                     } else if usize::try_from(result).is_ok_and(|n| n < buffer.len) {
@@ -248,8 +237,6 @@ impl LiveIo {
                         ))
                     });
                 }
-            } else if req.flush {
-                // Fsync returns zero and transfers no bytes.
             } else if write {
                 self.stats.completed_write_bytes += buffer.len as u64;
                 self.stats.completed_write_ops += 1;
@@ -277,7 +264,7 @@ impl LiveIo {
                 // The CQE retired the device reference: only now may the
                 // allocation serve another frame.
                 self.write_pool.release(buffer);
-            } else if !req.flush {
+            } else {
                 Self::return_buffer(
                     &mut self.pool,
                     &mut self.retained_bytes,
@@ -296,10 +283,9 @@ impl LiveIo {
                 self.used_bytes -= req.charge;
                 // A read whose every CQE reports success is a success even when
                 // the queue observes it after the deadline: the deadline bounds
-                // the wait, not the data. Writes and flushes keep the late rule
-                // because an acknowledgement time is part of their contract.
-                let read_complete =
-                    !req.write && !req.flush && req.error.is_none() && req.cancelled_at.is_none();
+                // the wait, not the data. Writes keep the late rule because an
+                // acknowledgement time is part of their contract.
+                let read_complete = !req.write && req.error.is_none() && req.cancelled_at.is_none();
                 let timed_out = !read_complete && clock() >= req.deadline;
                 if timed_out {
                     self.stats.timeouts += 1;
@@ -316,8 +302,6 @@ impl LiveIo {
                     Err(LiveIoError::Cancelled)
                 } else if timed_out {
                     Err(LiveIoError::Timeout)
-                } else if req.flush {
-                    Ok(LiveIoResult::Flushed)
                 } else if req.write {
                     Ok(LiveIoResult::Written)
                 } else {

@@ -60,13 +60,6 @@ impl Ring {
         Err(unsupported())
     }
 
-    pub(crate) fn register_files_sparse(&self, _nr: u32) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "io_uring unsupported",
-        ))
-    }
-
     pub(crate) fn register_files_update(
         &self,
         _offset: u32,

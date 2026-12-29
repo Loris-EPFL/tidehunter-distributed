@@ -2,8 +2,6 @@
 
 use super::*;
 
-const MAX_ATTACHED_NAMESPACES: usize = 1024;
-
 impl ReadPlan {
     /// SQE slots this plan takes.
     pub(crate) fn slots(&self) -> usize {
@@ -13,87 +11,11 @@ impl ReadPlan {
     /// Buffer bytes of the direct reads: each block range plus the 4095-byte
     /// alignment slack of a 4 KiB block.
     pub(crate) fn bytes(&self) -> usize {
-        self.reads
-            .iter()
-            .filter(|read| read.len != 0)
-            .map(|read| read.len + 4095)
-            .sum()
+        self.reads.iter().map(|read| read.len + 4095).sum()
     }
 }
 
 impl LiveIo {
-    pub(crate) fn attach(
-        &mut self,
-        namespace: Arc<LiveNamespace>,
-    ) -> Result<NamespaceSlot, LiveIoError> {
-        if self.closed {
-            return Err(LiveIoError::Invalid("queue closed"));
-        }
-        if namespace.block_size != self.block_size {
-            return Err(LiveIoError::Invalid(
-                "attached namespace block size differs",
-            ));
-        }
-        let (slot, reused) = match self.attached.iter().position(Option::is_none) {
-            Some(index) => (index, true),
-            None => {
-                if self.attached.len() >= MAX_ATTACHED_NAMESPACES {
-                    return Err(LiveIoError::Invalid("too many attached namespaces"));
-                }
-                (self.attached.len(), false)
-            }
-        };
-        let fd = namespace.file.as_raw_fd();
-        if !reused {
-            self.attached.push(Some(namespace));
-            self.slot_registered.push(false);
-        } else {
-            self.attached[slot] = Some(namespace);
-        }
-        if self.fixed_table
-            && self
-                .ring
-                .register_files_update(slot as u32 + 1, &[fd])
-                .is_ok_and(|updated| updated == 1)
-        {
-            self.slot_registered[slot] = true;
-        }
-        Ok(NamespaceSlot(slot as u32))
-    }
-
-    /// Plan one read against an attached namespace.
-    pub(crate) fn plan_read_request_at(
-        &self,
-        slot: NamespaceSlot,
-        ranges: &[(u64, usize)],
-    ) -> Result<ReadPlan, LiveIoError> {
-        let namespace = self
-            .attached
-            .get(slot.0 as usize)
-            .and_then(Option::as_ref)
-            .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
-        let reads = self.plan_reads_single(slot.0 as usize + 1, namespace.bytes, ranges)?;
-        Ok(ReadPlan { reads })
-    }
-
-    /// Submit a read planned against an attached namespace.
-    pub(crate) fn submit_planned_reads_at(
-        &mut self,
-        id: u64,
-        slot: NamespaceSlot,
-        plan: ReadPlan,
-        deadline: Instant,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        if !self
-            .attached
-            .get(slot.0 as usize)
-            .is_some_and(Option::is_some)
-        {
-            return Err(LiveIoError::Invalid("invalid namespace slot"));
-        }
-        self.submit_planned(id, plan, deadline, Instant::now(), true)
-    }
-
     /// Submit now for an ordinary lane, or enqueue the SQEs for a deferred
     /// lane-worker batch without entering the kernel.
     pub(crate) fn submit_planned_reads_or_deferred(
@@ -129,17 +51,9 @@ impl LiveIo {
         (self.slots, self.max_bytes)
     }
 
+    /// Plans a read of the queue's own namespace.
     pub(super) fn plan_reads(
         &self,
-        bytes: u64,
-        ranges: &[(u64, usize)],
-    ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
-        self.plan_reads_single(0, bytes, ranges)
-    }
-
-    fn plan_reads_single(
-        &self,
-        file_index: usize,
         bytes: u64,
         ranges: &[(u64, usize)],
     ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
@@ -152,7 +66,6 @@ impl LiveIo {
         for (index, &(offset, len)) in ranges.iter().enumerate() {
             let (start, size, member) = self.range(bytes, offset, len)?;
             aligned.push(AlignedRange {
-                file_index,
                 direct_fd: None,
                 offset: start,
                 len: size,
@@ -187,7 +100,6 @@ impl LiveIo {
         self.submit(
             id,
             smallvec::smallvec![PlannedRead {
-                file_index: 0,
                 direct_fd: None,
                 offset: start,
                 len: size,
@@ -212,7 +124,7 @@ impl LiveIo {
             .namespace
             .as_ref()
             .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
-        let reads = self.plan_reads_single(0, namespace.bytes, ranges)?;
+        let reads = self.plan_reads(namespace.bytes, ranges)?;
         Ok(ReadPlan { reads })
     }
 

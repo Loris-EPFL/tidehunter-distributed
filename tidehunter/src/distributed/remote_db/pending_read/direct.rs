@@ -20,8 +20,7 @@
 
 use super::admission::{GateHold, byte_limits};
 use super::{
-    Frames, PositionHashBuilder, SPLIT, State, check_frame_bound, deadline_error,
-    transport_error,
+    Frames, PositionHashBuilder, SPLIT, State, check_frame_bound, deadline_error, transport_error,
 };
 use crate::distributed::nvmeof::live_io::{
     LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome, MAX_MERGE_MEMBERS,
@@ -1885,7 +1884,7 @@ impl DirectReads {
                     release?;
                     return Ok(output);
                 }
-                Ok(LiveIoResult::Written | LiveIoResult::Flushed) => {
+                Ok(LiveIoResult::Written) => {
                     let error = self.protocol_error("unexpected live write completion");
                     let _ = call.finish();
                     return Err(error);

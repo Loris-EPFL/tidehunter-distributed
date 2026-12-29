@@ -274,7 +274,6 @@ fn a_write_eio_after_shutdown_is_not_retried() {
     assert_eq!(stats.failed_write_ops, 1, "the failed CQE is terminal");
 }
 
-/// A flush has no retry: its outcome is the existing unknown-write class.
 /// A re-read spanning several pages issues one command per page, in order,
 /// into the same buffer, and returns the whole range.
 #[test]

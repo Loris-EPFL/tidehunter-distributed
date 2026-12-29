@@ -1,6 +1,7 @@
-//! Bounded live namespace data plane. Plain write CQEs do not prove persistence;
-//! explicit flushes are the barrier. Receipts and publication belong to the
-//! caller. Cancellation and deadlines report only after all operations retire.
+//! Bounded live namespace data plane. A write CQE does not prove persistence:
+//! the storage owner syncs the backing files. Receipts and publication belong to
+//! the caller. Cancellation and deadlines report only after all operations
+//! retire.
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::distributed::sys::{self, Ring, Sqe, timed_wait_supported};
@@ -79,7 +80,6 @@ pub enum LiveSubmitOutcome {
 #[derive(Debug)]
 pub enum LiveIoResult {
     Written,
-    Flushed,
     /// Member slices of aligned I/O blocks, in request order. A block returns to
     /// the queue's pool only after every slice and clone of it dropped; long-term
     /// retention of a slice keeps its whole block (at least one device block)
@@ -103,12 +103,8 @@ pub struct LiveCompletion {
 }
 
 struct PlannedRead {
-    /// Target namespace: `0` is this queue's own namespace, `i + 1` is
-    /// `attached[i]`. One plan may read several WAL namespaces of a subsystem
-    /// in one submission, so every read carries its own target.
-    file_index: usize,
-    /// A private read ring names the namespace descriptor directly. Direct
-    /// reads never attach a namespace to a ring fixed-file table.
+    /// The namespace descriptor of a read ring's read, so that one plan may read
+    /// several namespaces. `None` is the queue's own namespace.
     direct_fd: Option<RawFd>,
     offset: u64,
     len: usize,
@@ -118,7 +114,6 @@ struct PlannedRead {
 /// One validated range before sorted merge: its target namespace and the
 /// original range index that names its record slot on completion.
 struct AlignedRange {
-    file_index: usize,
     direct_fd: Option<RawFd>,
     offset: u64,
     len: usize,
@@ -157,9 +152,8 @@ struct Operation {
     owned: bool,
     queued: Instant,
     submitted: Option<Instant>,
-    /// Present for a read or a data write: what a resubmission after `EIO`
-    /// needs. A flush has no retry.
-    retry: Option<Retry>,
+    /// What a resubmission after `EIO` needs.
+    retry: Retry,
 }
 
 /// Page size of a page-by-page retry after an `EIO`, for a read or a write.
@@ -218,11 +212,15 @@ impl Retry {
         (done as usize, to_boundary.min(left) as u32)
     }
 }
+/// No value of this type exists: the queue has no slots for further namespaces.
+/// `tcp::live_read` declares its file slots with it and keeps every one `None`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NamespaceSlot {}
+
 struct Request {
     remaining: usize,
     records: Vec<Option<Bytes>>,
     write: bool,
-    flush: bool,
     deadline: Instant,
     cancelled_at: Option<Instant>,
     error: Option<LiveIoError>,
@@ -230,31 +228,15 @@ struct Request {
     charge: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NamespaceSlot(pub(crate) u32);
-
-/// Fixed-file slots registered once per ring: slot 0 is a queue's own
-/// namespace, slots `1..=1024` are attached namespaces. The sparse table is
-/// filled and cleared slot by slot with `IORING_REGISTER_FILES_UPDATE`, so no
-/// namespace attach or detach waits for the ring to become idle.
-const FIXED_FILE_TABLE: u32 = 1025;
-
 pub struct LiveIo {
     ring: Ring,
     /// Own namespace of a single-namespace queue (write queues and test
-    /// fixtures). A read lane's shared ring has none: every read names an
-    /// attached namespace slot.
+    /// fixtures). A read ring has none: every read names its descriptor.
     namespace: Option<Arc<LiveNamespace>>,
     block_size: u32,
-    /// Stable namespace slots. A shared read-lane ring attaches namespaces of
-    /// several subsystem grants here; a detached slot is reused by a later
-    /// attach, while the kernel keeps the old file until its in-flight
-    /// requests complete.
-    attached: Vec<Option<Arc<LiveNamespace>>>,
-    /// Whether `attached[i]` currently fills fixed-file slot `i + 1`.
-    slot_registered: Vec<bool>,
+    /// The own namespace is slot 0 of the ring's registered file table, so
+    /// that its submissions skip the kernel's per-operation `fget`/`fput`.
     own_registered: bool,
-    fixed_table: bool,
     slots: usize,
     max_bytes: usize,
     allocated_bytes: usize,
@@ -267,7 +249,6 @@ pub struct LiveIo {
     /// retained slices and returns from whichever thread drops the last one,
     /// while a registered region must be fixed at creation and must outlive
     /// every reference into it, including past a ring that is being torn down.
-    /// File descriptors are registered in the ring's fixed-file table instead.
     pool: Vec<Buffer>,
     /// Owned DMA write buffers. Empty until configured; then one buffer per
     /// slot of the leased write window, each one maximum frame long. A buffer
@@ -340,7 +321,7 @@ impl LiveIo {
     pub(crate) fn pending_fds(&self) -> impl Iterator<Item = (RawFd, Instant)> + '_ {
         self.operations
             .values()
-            .filter_map(|operation| Some((operation.retry?.target.file, operation.submitted?)))
+            .filter_map(|operation| Some((operation.retry.target.file, operation.submitted?)))
     }
 
     /// Accepted SQE operations without a terminal CQE.
