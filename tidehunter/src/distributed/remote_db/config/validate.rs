@@ -163,11 +163,11 @@ impl RemoteDatabaseConfig {
     }
 
     fn validate_page_write_window(&self) -> Result<(), LocalDbError> {
-        if let Some(target) = self.target_inflight {
+        if let Some(target) = self.page_write_window {
             let in_flight_bound = self.leased_in_flight_bound();
             if !(1..=in_flight_bound).contains(&target) {
                 return Err(LocalDbError::new(format!(
-                    "target_inflight {target} outside 1..={in_flight_bound}"
+                    "page_write_window {target} outside 1..={in_flight_bound}"
                 )));
             }
         }
@@ -238,7 +238,7 @@ impl RemoteDatabaseConfig {
         // The page writes in flight at their largest size fit the writer's page
         // write budget. Its page flush waits for queue credit under
         // `max_inflight_bytes`.
-        let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_WRITES_ROOM);
+        let page_writes = self.page_write_window.unwrap_or(PACKED_PAGE_WRITES_ROOM);
         let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
             live.max_inflight_bytes,
         );

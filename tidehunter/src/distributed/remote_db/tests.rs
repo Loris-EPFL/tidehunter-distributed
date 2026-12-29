@@ -175,25 +175,25 @@ fn page_write_window_parses_and_validates() {
         serialized
             .as_object_mut()
             .unwrap()
-            .remove("target_inflight")
+            .remove("page_write_window")
             .is_none(),
-        "a default config must not serialize target_inflight"
+        "a default config must not serialize page_write_window"
     );
     let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert_eq!(config.target_inflight, None);
+    assert_eq!(config.page_write_window, None);
     config.validate().unwrap();
 
     // A configured window must fit the append window.
-    config.target_inflight = Some(1);
+    config.page_write_window = Some(1);
     config.validate().unwrap();
     let bound = config.leased_in_flight_bound();
     for target in [0, bound + 1] {
-        config.target_inflight = Some(target);
+        config.page_write_window = Some(target);
         let error = config
             .validate()
             .expect_err("an out-of-range target must refuse the open")
             .to_string();
-        assert!(error.contains("target_inflight"), "{error}");
+        assert!(error.contains("page_write_window"), "{error}");
     }
 
     // Two largest page writes fit the two-window page write budget; three do
@@ -203,13 +203,13 @@ fn page_write_window_parses_and_validates() {
     config.storage.fragment_bytes = 128 * 1024;
     config.storage.wal_file_bytes = 256 * 1024;
     config.live_nvme.max_inflight_bytes = 110 * 1024;
-    config.target_inflight = None;
+    config.page_write_window = None;
     config
         .validate()
         .expect("without a setting a queue that holds two page writes opens");
-    config.target_inflight = Some(2);
+    config.page_write_window = Some(2);
     config.validate().unwrap();
-    config.target_inflight = Some(3);
+    config.page_write_window = Some(3);
     let error = config
         .validate()
         .expect_err("three largest packed writes must not fit the retention budget")

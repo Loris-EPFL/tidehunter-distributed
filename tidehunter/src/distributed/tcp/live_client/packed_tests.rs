@@ -872,8 +872,8 @@ fn a_fully_written_mid_page_frontier_is_not_flushable() {
 }
 
 #[test]
-fn target_inflight_one_reproduces_the_serial_page_sequence() {
-    // `target_inflight = 1` is the serial page sequence: one write in flight,
+fn page_write_window_one_reproduces_the_serial_page_sequence() {
+    // `page_write_window = 1` is the serial page sequence: one write in flight,
     // and nothing else until it completes.
     let fixture = Fixture::single_partition(1 << 20);
     let mut scripted = ScriptedPages::new(fixture);

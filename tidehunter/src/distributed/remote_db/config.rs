@@ -16,7 +16,7 @@ pub struct RemoteEndpoint {
 }
 
 /// Distinct packed page writes in flight per owner stream when
-/// `target_inflight` is absent. One reproduces the single-page-write sequence
+/// `page_write_window` is absent. One reproduces the single-page-write sequence
 /// exactly.
 ///
 /// A wider window than this gained little write throughput. A confirmed batch
@@ -24,7 +24,7 @@ pub struct RemoteEndpoint {
 /// window also puts more confirmed batches behind a stalled write.
 pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 8;
 
-/// The page writes a queue must hold without `target_inflight`. A wider default
+/// The page writes a queue must hold without `page_write_window`. A wider default
 /// window needs no more: a page flush without queue credit waits for the writes
 /// in flight.
 pub(super) const PACKED_PAGE_WRITES_ROOM: usize = 2;
@@ -70,15 +70,14 @@ pub struct RemoteDatabaseConfig {
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
     pub owner_append_occupancy: usize,
-    /// Page writes of packed frames an owner stream keeps in flight; frames are
-    /// bounded by the append window, not by this. Absent means
-    /// `PACKED_PAGE_INFLIGHT_DEFAULT`. A configured value must be within the
-    /// append window and satisfy `page_writes * max_write_bytes <= page write
-    /// budget` (two write windows, 64 MiB cap), where `max_write_bytes` is the
-    /// largest page write; without one the budget must hold two page writes.
-    /// Else open fails.
+    /// Page writes of packed frames an owner stream keeps in flight. It does not
+    /// bound the frames in flight: the append window does. Absent means 8. A
+    /// configured value must be within the append window, and that many page
+    /// writes of the largest size must fit the page write budget (two write
+    /// windows, 64 MiB cap); without one the budget must hold two. Else open
+    /// fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_inflight: Option<usize>,
+    pub page_write_window: Option<usize>,
     /// Parallel tracker linger window, in microseconds. After a tracker pass
     /// that left the cursor backlog empty, the off-path tracker parks with this
     /// timeout instead of blocking immediately, so a lone write on an idle
