@@ -39,9 +39,9 @@ impl LiveTargetManager {
     }
 
     /// Export `file` under its deterministic subsystem forever (until the file
-    /// is retired). A sealed file may only be exported read-only: the read-only
-    /// commissioning order leaves the namespace unreachable from the public
-    /// host and port until write protection is verified.
+    /// is retired). A sealed file may only be exported read-only: its sealed
+    /// marker is durable before the public host and port reach the namespace.
+    /// The namespace is not write-protected; readers open it read-only.
     pub fn export_permanent(
         &mut self,
         name: &super::live_storage::WalExportName,

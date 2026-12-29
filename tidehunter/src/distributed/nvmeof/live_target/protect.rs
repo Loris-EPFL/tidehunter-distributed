@@ -189,11 +189,14 @@ impl LiveTargetManager {
                     Err(error) => failure = Some(error),
                 }
             }
-            self.remove_link(&private_link)?;
-            self.remove_link(&private_host_link)?;
+            let unlinked = self
+                .remove_link(&private_link)
+                .and_then(|()| self.remove_link(&private_host_link));
+            // The unlink's own error must not hide why the protection failed.
             if let Some(error) = failure {
                 return Err(error);
             }
+            unlinked?;
         }
         self.write_sealed_all(selected.iter().map(|&at| &self.exports[at].file))?;
         self.sealed_directory.sync_all()?;
