@@ -26,7 +26,8 @@ time.
 1. **Choose an owner.** The calling thread draws two owners and takes the one with fewer
    unfinished batches.
 2. **Admit.** The write takes its share of the limits on unfinished batches and bytes, in total
-   and per owner, so that a slow owner leaves room for the others. It waits if there is none.
+   and per owner, so that a slow owner leaves room for the others. If there is none it waits, and
+   fails after `admission_timeout` (by default the outcome timeout of a write).
 3. **Assign a version.** A version is the *generation*, the number of this coordinator session,
    and a sequence number. It orders all writes of the database. The caller encodes the records,
    each with a CRC-32, and queues the batch for the owner.
@@ -58,7 +59,7 @@ the read cache of the coordinator (`read_cache_bytes`, 8 MiB by default), or fro
 the owner's namespace on an `io_uring` ring of the calling thread.
 
 A read from an owner checks the record CRC, the length against the position and the key, as
-single-node does. A device error or a short read fails that read. A file that is being retired
+single-node does; a read that fails a check fails. A file that is being retired
 carries a reader count and a retiring flag, so that a reader and the retirement cannot miss each
 other (`tidehunter-sync-core`); a reader whose record was retired resolves the key again.
 
@@ -146,7 +147,7 @@ A storage node takes one configuration file:
 listen: 10.0.0.2:9000
 tls:
   transport:
-    kind: tcp          # mutual TLS; `tcp-trusted` is plain TCP
+    kind: tcp          # mutual TLS
   ca: /etc/tidehunter/ca.pem
   cert: /etc/tidehunter/node.pem
   key: /etc/tidehunter/node.key
@@ -167,9 +168,12 @@ sudo ./target/release/tidehunter-storage-node node.yaml
 ```
 
 The node prints `listening on <address>` and stops on SIGTERM or SIGINT, after it has removed
-its targets. `trusted_coordinator_id` in `host` names the one coordinator that a node admits
-over `tcp-trusted`. `root` and every directory above it must belong to root and be writable by
-root only.
+its targets. `root` and every directory above it must belong to root and be writable by root
+only.
+
+For plain TCP on an isolated network, set `kind: tcp-trusted`, leave `ca`, `cert` and `key`
+out, and give `host` a `trusted_coordinator_id` of 32 bytes, the identity under which the node
+admits its coordinator.
 
 The coordinator opens a database with `tidehunter::distributed::sui::Db::open_remote`, given a
 `RemoteDatabaseConfig`: the partitions and their WAL geometry, one endpoint per owner, the TLS
@@ -178,17 +182,17 @@ version and use the same transport.
 
 ## Requirements and host settings
 
-* Linux on every machine. Storage nodes need the `nvmet` module with `nvmet-tcp` or
-  `nvmet-rdma`, a mounted configfs and root. Coordinators need `nvme-tcp` or `nvme-rdma` and
-  access to the NVMe devices.
+* Linux and root on every machine. Storage nodes need the `nvmet` module with `nvmet-tcp` or
+  `nvmet-rdma` and a mounted configfs. Coordinators need `nvme-tcp` or `nvme-rdma`: they connect
+  through `/dev/nvme-fabrics` and use the block devices.
 * RDMA needs network cards whose drivers serve both the NVMe/RDMA host and target.
 * Each owner log must be reached over one path: set `nvme_core.multipath=N` on coordinator
   hosts, or keep every other host away from these subsystems, and do not connect to them or
   reset their controllers by hand.
 * With NVMe/TCP, load `nvme_tcp` with `wq_unbound=1`. A worker bound to one CPU starves beside
   busy callers; the open of a database warns when the option is off.
-* The kernel's file-backed target can answer a buffered read with fewer bytes than asked. Such a
-  read fails with an error.
+* The kernel's file-backed target can fail a buffered read or write that it could only partly
+  serve without blocking. The coordinator then repeats the range one 4 KiB page per command.
 
 ## Tests
 

@@ -28,8 +28,8 @@ over NVMe-oF (TCP or RDMA), and the application reads and writes them directly. 
 guarantees of a single-node database; see [distributed Tidehunter](docs/distributed.md) for how
 it works, where the guarantees are weaker and how to run it.
 
-It needs Linux. Storage nodes need the `nvmet` kernel modules and root, application hosts
-`nvme-tcp` or `nvme-rdma`.
+It needs Linux, and root both for the storage nodes, which use the `nvmet` kernel modules, and
+for the application, which connects with `nvme-tcp` or `nvme-rdma`.
 
 ```bash
 cargo build --release -p tidehunter --features experimental-distributed
