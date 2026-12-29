@@ -3,8 +3,7 @@
 //! exhaustive corruption. No input below may panic the decoder.
 
 use super::super::{
-    BatchDescriptors, BatchLimits, CodecError, CompleteBatch, HEADER_LEN, Kind, MEMBER_HEADER_LEN,
-    Mutation, RangeMemberDescriptor,
+    BatchLimits, CodecError, CompleteBatch, HEADER_LEN, Kind, MEMBER_HEADER_LEN, Mutation,
 };
 use crate::cell::CellId;
 use crate::distributed::frame::{Stream, batch_header, parse_batch_header};
@@ -12,16 +11,6 @@ use crate::distributed::types::{BatchId, BatchVersion};
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use minibytes::Bytes;
 use smallvec::SmallVec;
-
-impl CompleteBatch {
-    /// Framing of the `DropCells` member.
-    fn range_member(&self) -> Option<RangeMemberDescriptor> {
-        match &self.descriptors {
-            BatchDescriptors::DropCells(member) => Some(*member),
-            BatchDescriptors::Points(_) => None,
-        }
-    }
-}
 
 const UNIFORM: KeySpace = KeySpace(0);
 const PREFIXED: KeySpace = KeySpace(1);
@@ -140,9 +129,6 @@ fn uniform_and_prefixed_members_round_trip_without_descriptors() {
         assert!(batch.record_descriptors().is_empty());
         assert_eq!(batch.mutations(), std::slice::from_ref(&mutation));
         assert!(batch.drop_cells().is_some());
-        let member = batch.range_member().unwrap();
-        assert_eq!(member.offset as usize, HEADER_LEN);
-        assert_eq!(member.len as usize, batch.encoded().len() - HEADER_LEN);
         assert_eq!(mutation.point_key(), None);
         let decoded = decode(batch.encoded().to_vec()).unwrap();
         assert_eq!(decoded.mutations(), batch.mutations());

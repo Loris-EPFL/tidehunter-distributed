@@ -70,30 +70,6 @@ impl BatchLimits {
     }
 }
 
-/// Framing of the one `DropCells` member: offset and length inside the
-/// payload. Not a value record reference.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RangeMemberDescriptor {
-    pub offset: u32,
-    pub len: u32,
-}
-
-/// Point batches carry one record descriptor per member; a `DropCells`
-/// batch carries one member and zero record descriptors.
-#[derive(Clone, Debug)]
-enum BatchDescriptors {
-    Points(Descriptors),
-    DropCells(
-        // The validated framing of the one member. Readers need only the
-        // decoded cells; the codec tests check the framing.
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "member framing is checked by codec tests only")
-        )]
-        RangeMemberDescriptor,
-    ),
-}
-
 /// The point members of an encoded batch, as slices of `encoded`: construction
 /// already checked the descriptors, so rebasing needs no parsing.
 fn canonical_mutations(encoded: &Bytes, descriptors: &[RecordDescriptor]) -> PointMutations {
@@ -125,7 +101,8 @@ pub struct CompleteBatch {
     kind: Kind,
     /// Point members slice `encoded`: no constructor retains caller buffers.
     mutations: PointMutations,
-    descriptors: BatchDescriptors,
+    /// One per member of a point batch; empty for a `DropCells` batch.
+    descriptors: Descriptors,
     /// The batch header and its records.
     encoded: Bytes,
     /// Length and CRC-32 of each member's entry, as its record header carries
@@ -294,18 +271,10 @@ impl CompleteBatch {
             }
         }
         let encoded: Bytes = encoded.freeze().into();
-        let (mutations, descriptors) = if range {
-            let len = encoded.len() - HEADER_LEN;
-            (
-                // A DropCells member owns its cell identities.
-                mutations.iter().cloned().collect(),
-                BatchDescriptors::DropCells(range_member(len)?),
-            )
+        let mutations = if range {
+            mutations.iter().cloned().collect()
         } else {
-            (
-                canonical_mutations(&encoded, &descriptors),
-                BatchDescriptors::Points(descriptors),
-            )
+            canonical_mutations(&encoded, &descriptors)
         };
         Ok(Self {
             id,
@@ -416,11 +385,6 @@ impl CompleteBatch {
             return Err(CodecError::TrailingBytes);
         }
         relocated::check_members(kind, &mutations)?;
-        let descriptors = if kind == Kind::DropCells {
-            BatchDescriptors::DropCells(range_member(encoded.len() - HEADER_LEN)?)
-        } else {
-            BatchDescriptors::Points(descriptors)
-        };
         Ok(Self {
             id,
             version,
@@ -448,10 +412,7 @@ impl CompleteBatch {
     /// Point record descriptors; empty for a `DropCells` batch, which has one
     /// member but no value record.
     pub fn record_descriptors(&self) -> &[RecordDescriptor] {
-        match &self.descriptors {
-            BatchDescriptors::Points(descriptors) => descriptors,
-            BatchDescriptors::DropCells(_) => &[],
-        }
+        &self.descriptors
     }
 
     /// The validated cell range of a singleton `DropCells` batch.
@@ -483,14 +444,6 @@ enum RecordCrcs {
     /// The bytes are a window of an accepted frame, whose acceptance checked
     /// every record CRC.
     Accepted,
-}
-
-/// Framing of the one `DropCells` member, which follows the batch header.
-fn range_member(len: usize) -> Result<RangeMemberDescriptor, CodecError> {
-    Ok(RangeMemberDescriptor {
-        offset: HEADER_LEN as u32,
-        len: u32::try_from(len).map_err(|_| CodecError::TooLarge)?,
-    })
 }
 
 /// `None` for `DropCells`, which has no record descriptor.
