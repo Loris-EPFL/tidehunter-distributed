@@ -47,6 +47,7 @@ use super::super::{
 use super::completion::Harvested;
 use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
+use super::hooks::{self, TestRequest};
 use super::range::{Deferred, RangeGate, overflow_error};
 use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::native_publication;
@@ -133,10 +134,6 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
     Capture {
         reply: mpsc::SyncSender<CaptureView>,
     },
-    /// The exclusive published prefix, for a test that compares it with the
-    /// floor (a scalar, so it does not clone the capture view).
-    #[cfg(test)]
-    PublishedNext { reply: mpsc::SyncSender<u64> },
     /// The manifest alone, for the offline trim maintenance at open.
     Manifest {
         reply: mpsc::SyncSender<AuthorityManifest>,
@@ -170,12 +167,9 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
     Fail { reply: mpsc::SyncSender<()> },
     /// Drain, publish the residue, fail the floor, reply, exit.
     Stop { reply: mpsc::SyncSender<()> },
-    /// Test-only observation or state edit, serialised like any other request.
-    #[cfg(test)]
-    Inspect {
-        apply: Box<dyn FnOnce(&mut PublisherState) + Send>,
-        reply: mpsc::SyncSender<()>,
-    },
+    /// A test's observation or state edit, serialised like any other request.
+    #[allow(dead_code, reason = "no value of the type exists outside tests")]
+    Test(TestRequest),
 }
 
 /// What one publication returned to the owner worker.
@@ -489,13 +483,8 @@ impl<'a> ChargeToken<'a> {
         if charge.is_empty() {
             return;
         }
-        #[cfg(test)]
-        if let Some(owner) = charge.owner {
-            self.core
-                .test_hooks
-                .lock()
-                .terminal_returns
-                .push((owner.owner, owner.batches));
+        if let Some(owner) = &charge.owner {
+            self.core.test_hooks.terminal_return(owner);
         }
         // Outside every slot lock, so a fail-stop here cannot deadlock.
         if let Err(error) = self.core.admission.release(&charge) {
@@ -508,48 +497,6 @@ impl<'a> ChargeToken<'a> {
 impl Drop for ChargeToken<'_> {
     fn drop(&mut self) {
         self.release();
-    }
-}
-
-/// Runs a test's hook for a handed-off slot, without the slot lock.
-#[cfg(test)]
-fn run_handoff_hooks(core: &WriteCore, slot: &super::sequencer::Slot) {
-    if !slot.turn_ready.load(Ordering::Acquire) {
-        return;
-    }
-    let (panic_here, hook) = {
-        let mut hooks = core.test_hooks.lock();
-        let panic_here = std::mem::take(&mut hooks.panic_before_handoff_claim);
-        let hook = if panic_here {
-            None
-        } else {
-            hooks.before_handoff_claim.take()
-        };
-        (panic_here, hook)
-    };
-    if panic_here {
-        panic!("injected caller wait panic");
-    }
-    if let Some((entered, resume)) = hook {
-        let _ = entered.try_send(());
-        let _ = resume.recv();
-    }
-}
-
-/// Whether a test holds the publication of `sequence` back.
-fn publication_held(core: &WriteCore, sequence: u64) -> bool {
-    #[cfg(test)]
-    {
-        let hooks = core.test_hooks.lock();
-        hooks.hold_publication == Some(sequence)
-            || hooks
-                .hold_publication_above
-                .is_some_and(|floor| sequence > floor)
-    }
-    #[cfg(not(test))]
-    {
-        let _ = (core, sequence);
-        false
     }
 }
 
@@ -647,27 +594,6 @@ impl PublisherHandle {
             running: std::sync::Mutex::new(None),
             pending_actor: std::sync::Mutex::new(Some(pending)),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn handoffs_in_flight(&self) -> usize {
-        self.shared.handoff_in_flight.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(super) fn harvesters_in_flight(&self) -> usize {
-        self.shared.harvesters_in_flight.load(Ordering::Acquire) as usize
-    }
-
-    /// Test-only: publishes one sequence on the calling thread, as
-    /// `publish_one` does; also a duplicate or racing dispatch.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn redispatch(
-        &self,
-        core: &WriteCore,
-        sequence: u64,
-    ) -> Result<bool, LocalDbError> {
-        self.publish_sequence(core, sequence, false, &mut ChargeToken::new(core))
     }
 
     /// Publishes one harvested frame on the calling thread (parallel mode):
@@ -780,7 +706,7 @@ impl PublisherHandle {
         // Read before the claim: a range drop below `sequence` raised its flag
         // before `sequence` was drawn. Behind a range, the barrier decides
         // after the receipt is in the slot, so the tracker finds it there.
-        if self.shared.range.sequence().is_some() || publication_held(core, sequence) {
+        if self.shared.range.sequence().is_some() || core.test_hooks.publication_held(sequence) {
             self.accept_receipt(core, sequence, durable, &mut slot.data.lock())?;
             return self.publish_sequence(core, sequence, false, returns);
         }
@@ -887,7 +813,7 @@ impl PublisherHandle {
                 return Ok(false);
             }
         }
-        if publication_held(core, sequence) {
+        if core.test_hooks.publication_held(sequence) {
             return Ok(false);
         }
         // Declared before the slot lock: see `claim_payload`.
@@ -977,16 +903,7 @@ impl PublisherHandle {
                 Ok(None)
             }
             Ok(true) => {
-                #[cfg(test)]
-                {
-                    let panic_here = core
-                        .test_hooks
-                        .lock()
-                        .panic_after_claim
-                        .take_if(|target| *target == sequence)
-                        .is_some();
-                    assert!(!panic_here, "injected claim panic");
-                }
+                core.test_hooks.claim_won(sequence);
                 match (data.receipt, data.publication.take()) {
                     (Some(durable), Some(publication))
                         if data.last_mutation == Some(publication.last_mutation) =>
@@ -1021,14 +938,7 @@ impl PublisherHandle {
             epoch: core.epoch,
             sequence,
         };
-        #[cfg(test)]
-        {
-            let hook = core.test_hooks.lock().pause_after_claim.take();
-            if let Some((entered, resume)) = hook {
-                let _ = entered.try_send(());
-                let _ = resume.recv();
-            }
-        }
+        core.test_hooks.before_apply();
         match self.apply_claimed_inner(core, sequence, durable, publication, source, returns) {
             Ok(version) => {
                 guard.disarm();
@@ -1089,24 +999,11 @@ impl PublisherHandle {
             address.partition,
             address.segment_generation,
         )?;
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("publication_before");
-        #[cfg(test)]
-        if core.test_hooks.lock().fail_publication == Some(sequence) {
-            return Err(LocalDbError::new("injected publication callback failure"));
-        }
-        #[cfg(test)]
-        {
-            let panic_here = core.test_hooks.lock().panic_publication == Some(sequence);
-            if panic_here {
-                panic!("injected publication callback panic");
-            }
-        }
+        core.test_hooks.publication_starts(sequence)?;
         // (5) Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
         native_publication::publish(&batch, durable, &core.table, source)
             .map_err(LocalDbError::component)?;
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("publication_after");
+        core.test_hooks.publication_inserted();
         let slot = core.sequencer.slot(sequence);
         let version = batch.version();
         let (charge, published) = {
@@ -1116,14 +1013,7 @@ impl PublisherHandle {
                     "publication slot changed during the index insert",
                 ));
             }
-            #[cfg(test)]
-            {
-                let hook = core.test_hooks.lock().pause_before_published_check.take();
-                if let Some((entered, resume)) = hook {
-                    let _ = entered.try_send(());
-                    let _ = resume.recv();
-                }
-            }
+            core.test_hooks.before_published_check();
             core.ensure_healthy()?;
             if core.sequencer.resolution(sequence) != Some(Resolution::Inserting) {
                 return Err(LocalDbError::new(
@@ -1136,20 +1026,7 @@ impl PublisherHandle {
             });
             core.sequencer
                 .transition(sequence, Resolution::Inserting, Resolution::Published)?;
-            #[cfg(test)]
-            {
-                let panic_here = {
-                    let mut hooks = core.test_hooks.lock();
-                    let panic_here = hooks.panic_after_published_transition == Some(sequence);
-                    if panic_here {
-                        hooks.panic_after_published_transition = None;
-                    }
-                    panic_here
-                };
-                if panic_here {
-                    panic!("injected post-Published transition panic");
-                }
-            }
+            core.test_hooks.published_transition(sequence);
             core.stats.published_batches.fetch_add(1, Ordering::Relaxed);
             data.outcome = Some(Ok(version));
             debug_assert!(
@@ -1167,29 +1044,8 @@ impl PublisherHandle {
         if let Some(charge) = charge {
             returns.add(charge);
         }
-        #[cfg(test)]
-        {
-            let hook = core.test_hooks.lock().before_terminal_drop.take();
-            if let Some((entered, resume)) = hook {
-                let _ = entered.try_send(());
-                let _ = resume.recv();
-            }
-            let panic_here = core
-                .test_hooks
-                .lock()
-                .panic_before_terminal_drop
-                .take_if(|target| *target == sequence)
-                .is_some();
-            assert!(!panic_here, "injected panic before the charge drop");
-        }
-        #[cfg(test)]
-        if core.test_hooks.lock().panic_after_published == Some(sequence) {
-            panic!("injected post-publication panic");
-        }
-        #[cfg(test)]
-        let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
-        #[cfg(not(test))]
-        let suppress_wakes = false;
+        core.test_hooks.terminal_captured(sequence);
+        let suppress_wakes = core.test_hooks.suppress_backlog_wakes();
         // Above an unpublished head the cursor cannot move, so neither a
         // backlog nor a parked tracker is a reason to wake it there; the head's
         // own publication wakes it.
@@ -1239,8 +1095,7 @@ impl PublisherHandle {
         deadline: Instant,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = core.sequencer.slot(version.sequence);
-        #[cfg(test)]
-        run_handoff_hooks(core, slot);
+        core.test_hooks.handoff_wait(slot);
         // Declaration order is drop order in reverse: an unwind drops the slot
         // lock first, then the apply guard (fail-stop), then the handoff count,
         // which stays until the outcome or the fail-stop.
@@ -1291,17 +1146,9 @@ impl PublisherHandle {
                         "write outcome not resolved before deadline",
                     )));
                 }
-                #[cfg(test)]
-                {
-                    core.test_hooks.lock().caller_parks += 1;
-                }
+                core.test_hooks.caller_parks();
                 expired = slot.done.wait_until(&mut data, deadline).timed_out();
-                #[cfg(test)]
-                {
-                    core.test_hooks.lock().caller_wakes += 1;
-                    // The handoff hooks run without the slot lock.
-                    parking_lot::MutexGuard::unlocked(&mut data, || run_handoff_hooks(core, slot));
-                }
+                core.test_hooks.caller_woke(&mut data, slot);
             }
         };
         match step {
@@ -1567,8 +1414,7 @@ impl PublisherActor {
                 // Every control sender dropped: the owner is gone.
                 ControlWait::Closed => break,
             }
-            #[cfg(test)]
-            self.test_pause();
+            hooks::actor_woke(&self.core);
             while drained.len() < CONTROL_CAPACITY {
                 match control.try_recv() {
                     Ok(message) => drained.push(message),
@@ -1588,10 +1434,6 @@ impl PublisherActor {
                         // capture_replies below), so the checkpoint sees the
                         // cut it advanced.
                         capture_replies.push(reply);
-                    }
-                    #[cfg(test)]
-                    ControlMsg::PublishedNext { reply } => {
-                        let _ = reply.send(state.published_next);
                     }
                     ControlMsg::Manifest { reply } => {
                         let _ = reply.send(state.manifest.clone());
@@ -1626,11 +1468,7 @@ impl PublisherActor {
                     ControlMsg::Stop { reply } => {
                         stop = Some(reply);
                     }
-                    #[cfg(test)]
-                    ControlMsg::Inspect { apply, reply } => {
-                        apply(&mut state);
-                        let _ = reply.send(());
-                    }
+                    ControlMsg::Test(request) => request.serve(&mut state),
                 }
             }
             if let Some(reply) = failed {
@@ -1767,20 +1605,6 @@ impl PublisherActor {
                 ControlWait::Message(message)
             }
             Err(_) => ControlWait::Closed,
-        }
-    }
-
-    /// Test rendezvous, taken after the wake, before anything is consumed. The hook is one-shot, so the actor runs
-    /// free afterwards.
-    #[cfg(test)]
-    fn test_pause(&self) {
-        let hook = self
-            .core
-            .upgrade()
-            .and_then(|core| core.test_hooks.lock().actor_pause.take());
-        if let Some((entered, resume)) = hook {
-            let _ = entered.try_send(());
-            let _ = resume.recv();
         }
     }
 
@@ -2082,10 +1906,7 @@ fn tracker_pass(
 /// authoritative.
 fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError> {
     let Published { batch, address, .. } = entry;
-    #[cfg(test)]
-    if core.test_hooks.lock().fail_warm_published == Some(batch.version().sequence) {
-        return Err(LocalDbError::new("injected cache warm failure"));
-    }
+    core.test_hooks.warm(batch.version().sequence)?;
     if core.config.read_cache_bytes != 0 {
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
@@ -2114,26 +1935,14 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
             core.read_cache.insert_batch(fills);
         }
     }
-    #[cfg(test)]
-    {
-        core.test_hooks.lock().warmed_batches += 1;
-    }
+    core.test_hooks.warmed();
     Ok(())
 }
 
 impl WriteCore {
     /// Publishes one harvested frame on the calling owner worker.
     pub(super) fn on_durable(&self, owner: u32, receipts: Harvested) -> Offered {
-        #[cfg(test)]
-        {
-            // One-shot pause on the worker before the hand-off: a dropped
-            // resume sender also unblocks.
-            let pause = self.test_hooks.lock().before_publish.take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.try_send(());
-                let _ = resume.recv();
-            }
-        }
+        self.test_hooks.before_publish();
         if let Some(cut) = self.durable_cut.get()
             && let Some(&index) = self.partition_indexes.get(&owner)
             && let Some(last) = receipts.iter().map(|(sequence, _)| *sequence).max()
@@ -2205,3 +2014,5 @@ impl WriteCore {
 
 #[cfg(test)]
 mod parallel_tests;
+#[cfg(test)]
+mod test_access;

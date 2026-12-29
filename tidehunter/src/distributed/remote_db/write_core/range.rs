@@ -130,14 +130,6 @@ impl RangeGate {
         Deferred::Accepted
     }
 
-    /// Test-only: whether `sequence` is held: deferred behind the range, or
-    /// the range itself waiting for the prefix.
-    #[cfg(test)]
-    pub(super) fn holds(&self, sequence: u64) -> bool {
-        let state = self.state.lock();
-        state.sequence == Some(sequence) || state.deferred.contains(&sequence)
-    }
-
     /// Releases the barrier and takes the deferred suffix, in the order the
     /// actor saw it.
     pub(super) fn release(&self) -> Option<Vec<u64>> {
@@ -228,5 +220,7 @@ pub(super) fn overflow_error() -> LocalDbError {
     LocalDbError::new("publication barrier deferred set exceeded its window")
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;

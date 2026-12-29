@@ -145,14 +145,6 @@ impl Sequencer {
         }
     }
 
-    /// [`Self::draw`] and [`Self::initialise`] in one.
-    #[cfg(test)]
-    pub(super) fn allocate(&self, database: [u8; 16], epoch: u64, charge: WriteGrant) -> u64 {
-        let sequence = self.draw();
-        self.initialise(sequence, database, epoch, charge);
-        sequence
-    }
-
     /// Draws the next sequence. Its drawer must [initialise](Self::initialise)
     /// its slot; until then the slot reads as an older generation.
     pub(super) fn draw(&self) -> u64 {
@@ -265,14 +257,6 @@ impl Sequencer {
             6 => Some(Resolution::Inserting),
             _ => None,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn resolved(&self, sequence: u64) -> bool {
-        // Acquire pairs with the publisher's resolution transition. A newer
-        // generation proves this sequence resolved before returning its credit.
-        let state = self.slot(sequence).state.load(Ordering::Acquire);
-        state >> SHIFT > sequence || (state >> SHIFT == sequence && resolved(state))
     }
 
     pub(super) fn transition(
@@ -432,5 +416,7 @@ fn resolved(state: u64) -> bool {
     matches!(state & RESOLUTION, n if n == Resolution::Published as u64)
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;

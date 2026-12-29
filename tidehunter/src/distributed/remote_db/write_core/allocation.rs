@@ -214,18 +214,6 @@ impl ExtentQueue {
     pub(super) fn cap_hits(&self) -> u64 {
         self.cap_hits
     }
-
-    /// Queued entries.
-    #[cfg(test)]
-    pub(super) fn queued(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// The start offsets of the queued entries, oldest first.
-    #[cfg(test)]
-    pub(super) fn starts(&self) -> Vec<u64> {
-        self.pending.iter().map(|entry| entry.offset).collect()
-    }
 }
 
 /// Saturating `u32` count for the evidence atomic; a queue never holds more than
@@ -234,5 +222,7 @@ fn len_u32(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;

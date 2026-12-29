@@ -2,6 +2,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::super::*;
 use super::allocation::ExtentQueue;
+use super::hooks;
 use super::stop_writes;
 use crate::distributed::hybrid::loader::AllocationView;
 use tidehunter_sync_core::wake::WaitAt;
@@ -651,10 +652,7 @@ impl ClientWorker {
                             // takes what woke it. The client stays locked: no
                             // other exchange can start while the slot is taken.
                             // A guard regression would wait here with a frame in flight.
-                            #[cfg(test)]
-                            if client.leased_flights_in_flight() != 0 {
-                                client.leased_test_note_flight_adoption_wait();
-                            }
+                            hooks::adoption_wait(&mut client);
                             // With credit blocked a READY entry cannot be taken
                             // either, so waiting without its wake is correct.
                             if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {

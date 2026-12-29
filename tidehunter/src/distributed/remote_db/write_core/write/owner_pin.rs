@@ -41,7 +41,7 @@ fn pinned_to<T>(candidates: VecDeque<(usize, usize)>, write: impl FnOnce() -> T)
     write()
 }
 
-pub(super) fn next_pinned() -> Option<(usize, usize)> {
+pub(in crate::distributed::remote_db::write_core) fn next_pinned() -> Option<(usize, usize)> {
     PIN.with_borrow_mut(|pin| {
         let next = pin.front().copied()?;
         pin.rotate_left(1);
