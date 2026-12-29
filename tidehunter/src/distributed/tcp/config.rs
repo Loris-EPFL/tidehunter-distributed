@@ -212,12 +212,6 @@ impl ServeShutdown {
 /// probes once more after this pause and decides once. Never a retry loop.
 pub(crate) const CONTROLLER_LOSS_REPROBE: Duration = Duration::from_millis(1);
 
-/// A namespace open that failed because the pinned controller is gone is the
-/// same resumable break as an EIO on the queue, so the write and read paths
-/// reconnect. Every other open failure keeps its own class.
-///
-/// The cause is carried by the typed `VerifyError` inside the `io::Error`
-/// (`nvmeof::live_namespace::controller_lost`), never matched by message.
 /// The bound a lost-controller teardown gets: its own connect window, never the
 /// caller's nearly spent operation deadline.
 pub(crate) fn controller_teardown_deadline(connect_timeout_ms: u64) -> Instant {

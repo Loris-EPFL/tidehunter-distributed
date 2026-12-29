@@ -179,6 +179,12 @@ pub(crate) fn is_lost_io_errno(errno: i32) -> bool {
     matches!(errno, libc::EIO | libc::EBADF | libc::ENOSPC)
 }
 
+/// A namespace open that failed because the pinned controller is gone is the
+/// same resumable break as an EIO on the queue, so the write and read paths
+/// reconnect. Every other open failure keeps its own class.
+///
+/// The cause is carried by the typed `VerifyError` inside the `io::Error`
+/// (`nvmeof::live_namespace::controller_lost`), never matched by message.
 pub(crate) fn namespace_open_error(error: std::io::Error) -> TcpError {
     if crate::distributed::nvmeof::live_namespace::controller_lost(&error) {
         return TcpError::with_kind(

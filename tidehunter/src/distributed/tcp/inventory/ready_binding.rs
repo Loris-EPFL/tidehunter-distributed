@@ -2,10 +2,9 @@
 //!
 //! A grant whose file was prepared and published in the background, and a read
 //! of an exported file, need no target work, so they take only the inventory
-//! mutex: never the lifecycle gate that file maintenance (seal-time nothing,
-//! retirement-time revoke and tombstone removal), the deferred teardown and
-//! preparation hold. This is what keeps foreground writes, prepared rollovers
-//! and reads independent of that work.
+//! mutex. They never take the lifecycle gate, which retirement (revoke and
+//! tombstone removal), the deferred teardown and preparation hold. This keeps
+//! foreground writes, prepared rollovers and reads independent of that work.
 use super::*;
 
 impl NodeInventory {
