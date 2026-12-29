@@ -12,12 +12,13 @@ pub mod control;
 #[doc(hidden)] // Used by benchmarks and tools for WAL writes
 pub mod crc;
 pub mod db;
-mod decompress_cache;
 #[cfg(test)]
 mod failpoints;
 pub mod file_reader;
 mod flusher;
+mod gen_watermark;
 pub mod index;
+mod index_blob_cache;
 pub mod iterators;
 pub mod key_shape;
 #[doc(hidden)] // Used by tools/tideconsole for control region inspection
@@ -26,6 +27,7 @@ mod lock;
 pub mod lookup;
 mod math;
 pub mod metrics;
+mod position_cache;
 mod primitives;
 mod relocation;
 mod replay_buffer;

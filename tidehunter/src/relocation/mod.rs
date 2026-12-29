@@ -1,16 +1,19 @@
 use crate::WalPosition;
 use crate::batch::RelocatedWriteBatch;
+use crate::cell::CellId;
 use crate::db::{Db, DbResult, WalEntry};
-use crate::index::index_table::IndexTable;
+use crate::flusher::RelocationFlush;
 use crate::key_shape::KeySpace;
 use crate::metrics::Metrics;
 use crate::relocation::watermark::RelocationWatermarks;
 use crate::wal::WalError;
-use crate::wal::position::LastProcessed;
+use crate::wal::position::{LastProcessed, WalFileId};
 pub use cell_reference::CellReference;
 use minibytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 
@@ -62,6 +65,95 @@ pub fn compute_target_position_from_ratio(db: &Arc<Db>, ratio: f64) -> Option<u6
     Some(target.min(last_processed))
 }
 
+/// WAL range one relocation stripe covers: `stripe_bytes` rounded down to
+/// whole WAL files, and at least one file.
+fn stripe_range(stripe_bytes: u64, wal_file_size: u64) -> u64 {
+    (stripe_bytes / wal_file_size).max(1) * wal_file_size
+}
+
+/// Raises `Db::relocation_running` for the duration of a WAL-based run, which
+/// pauses the periodic snapshot thread's size-triggered snapshots.
+struct PeriodicSnapshotPause<'a>(&'a AtomicBool);
+
+impl<'a> PeriodicSnapshotPause<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for PeriodicSnapshotPause<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Bytes of live records per side-WAL file, counted over the as-of index of
+/// every cell that holds promoted records. Indexed by `generation - 1`.
+struct SideWalLiveBytes {
+    /// The file each side WAL was writing to when the count began. Only the
+    /// files below it are counted in full: a record promoted while the
+    /// count runs lands at or above it.
+    tail_files: Vec<WalFileId>,
+    live: Vec<HashMap<WalFileId, u64>>,
+    /// The cells the count saw an entry pointing into a side WAL in, each
+    /// with the files of those entries as a mask per side WAL (see
+    /// [`file_bit`]). Copies land at or above `tail_files`, so after the
+    /// count no cell gains an entry in a file below it: reclaiming such
+    /// files needs only the cells whose mask has the bit of one of them.
+    cells: Vec<(KeySpace, CellId, Vec<u64>)>,
+    /// The masks of the cell being counted.
+    cell_files: Vec<u64>,
+}
+
+/// The bit of `file` in a [`SideWalLiveBytes::cells`] mask.
+fn file_bit(file: WalFileId) -> u64 {
+    1 << (file.number() % u64::BITS as u64)
+}
+
+impl SideWalLiveBytes {
+    /// `None` when there is nothing to reclaim from: no side WAL, or
+    /// reclamation is switched off.
+    fn begin(db: &Db) -> Option<Self> {
+        if db.config.side_wal_min_occupancy_pct == 0 || db.generation_wals.is_empty() {
+            return None;
+        }
+        let tail_files = db
+            .generation_wals
+            .iter()
+            .zip(&db.generation_writers)
+            .map(|(wal, writer)| wal.layout().locate_file(writer.position()))
+            .collect::<Vec<_>>();
+        let live = vec![HashMap::new(); tail_files.len()];
+        let cell_files = vec![0; tail_files.len()];
+        Some(Self {
+            tail_files,
+            live,
+            cells: Vec::new(),
+            cell_files,
+        })
+    }
+
+    /// Counts the record an index entry of the cell being counted points
+    /// at, if it is in a side WAL.
+    fn record(&mut self, db: &Db, position: WalPosition) {
+        if let Some((idx, file, bytes)) = db.side_wal_location(position) {
+            *self.live[idx].entry(file).or_default() += bytes;
+            self.cell_files[idx] |= file_bit(file);
+        }
+    }
+
+    /// Ends the count of `cell`, whose entries were passed to
+    /// [`Self::record`].
+    fn end_cell(&mut self, cell: &CellReference) {
+        if self.cell_files.iter().any(|mask| *mask != 0) {
+            let masks = std::mem::replace(&mut self.cell_files, vec![0; self.tail_files.len()]);
+            self.cells
+                .push((cell.keyspace, cell.cell_id.clone(), masks));
+        }
+    }
+}
+
 pub(crate) struct Relocator(pub(crate) mpsc::Sender<RelocationCommand>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +190,9 @@ impl<F> RelocationFilter for F where F: Fn(&[u8], &[u8]) -> Decision + Send + Sy
 struct CellProcessingContext {
     batch: RelocatedWriteBatch,
     highest_wal_position: WalPosition,
+    /// The lowest main-WAL position of the records a
+    /// `Decision::StopRelocation` left in place, if the filter stopped.
+    lowest_left_in_place: Option<u64>,
     entries_removed: u64,
     entries_kept: u64,
 }
@@ -107,6 +202,7 @@ impl CellProcessingContext {
         Self {
             batch,
             highest_wal_position: WalPosition::new(0, 0),
+            lowest_left_in_place: None,
             entries_removed: 0,
             entries_kept: 0,
         }
@@ -175,21 +271,39 @@ impl RelocationDriver {
         }
     }
 
-    fn save_progress(
+    /// Saves the cursor of an index-based run, `watermarks`, from which a
+    /// later run resumes without revisiting the cells before it. When the
+    /// run re-pointed cells since the last save (`cells_processed`), a
+    /// control region listing their new blobs is stored first: after a
+    /// crash a reopen from an older one would point those cells at the
+    /// originals, and the resumed run's garbage collection deletes them.
+    fn save_cursor(
         &mut self,
         db: &Db,
         watermarks: &RelocationWatermarks,
-        watermark_only: bool,
+        cells_processed: bool,
     ) -> DbResult<()> {
-        watermarks.save()?;
-        if watermark_only {
-            return Ok(());
+        if cells_processed {
+            let _: u64 = db.rebuild_control_region()?;
         }
+        watermarks.save()?;
+        db.large_table.fp.fp_index_relocation_after_cursor_save();
+        Ok(())
+    }
 
-        let gc_watermark = std::cmp::min(
-            watermarks.gc_watermark(),
-            db.control_region_store.lock().last_position(),
-        );
+    /// Saves the progress of a completed index-based run and reclaims the
+    /// main WAL below its garbage-collection bound.
+    fn save_progress(&mut self, db: &Db, watermarks: &RelocationWatermarks) -> DbResult<()> {
+        watermarks.save()?;
+
+        // The pass re-pointed cells at copies through relocation flushes, so
+        // only their new blobs reach the copies: replay skips relocated
+        // frames. Store a control region listing those blobs before the
+        // originals go, as the WAL-based pass does after each stripe;
+        // otherwise a reopen from the previous control region reads the
+        // pre-pass blobs, which point into the deleted files.
+        let replay_from = db.rebuild_control_region()?;
+        let gc_watermark = std::cmp::min(watermarks.gc_watermark(), replay_from);
 
         db.wal_writer.gc(gc_watermark)?;
         Ok(())
@@ -226,11 +340,18 @@ impl RelocationDriver {
         let should_restart = watermarks.data.next_to_process.is_none()
             || watermarks.data.target_position != target_position;
 
-        // Get starting cell reference from saved progress or restart
-        let mut current_cell_ref = if should_restart {
-            CellReference::first(&db, KeySpace::first())
+        // Get starting cell reference from saved progress or restart. A
+        // resumed run keeps the saved garbage-collection bound: the cells
+        // before its cursor were relocated only up to it, and a record
+        // written to them since lies above it.
+        let (mut current_cell_ref, mut highest_wal_position, mut gc_limit) = if should_restart {
+            (CellReference::first(&db, KeySpace::first()), 0, upper_limit)
         } else {
-            watermarks.data.next_to_process.clone()
+            (
+                watermarks.data.next_to_process.clone(),
+                watermarks.data.highest_wal_position,
+                watermarks.data.upper_limit.min(upper_limit),
+            )
         };
         // A saved watermark may point into a keyspace destroyed since it was
         // written; its cells no longer exist, so re-anchor to the next live
@@ -244,13 +365,16 @@ impl RelocationDriver {
         }
 
         let mut cells_processed = 0;
-        let mut highest_wal_position = 0u64;
+        let mut cells_since_save = 0;
+        let mut cancelled = false;
         let mut current_ks_id = None;
 
         while let Some(cell_ref) = current_cell_ref.take() {
             // Check for cancellation periodically
             if cells_processed % Self::NUM_ITERATIONS_IN_BATCH == 0 {
                 if self.should_cancel_relocation() {
+                    current_cell_ref = Some(cell_ref);
+                    cancelled = true;
                     break;
                 }
                 // Save progress periodically
@@ -258,11 +382,11 @@ impl RelocationDriver {
                     watermarks.set(
                         Some(cell_ref.clone()),
                         highest_wal_position,
-                        upper_limit,
+                        gc_limit,
                         target_position,
                     );
-                    self.save_progress(&db, &watermarks, true)?;
-                    // Save watermark only
+                    self.save_cursor(&db, &watermarks, cells_since_save > 0)?;
+                    cells_since_save = 0;
                 }
             }
 
@@ -274,11 +398,21 @@ impl RelocationDriver {
             }
 
             // Process each cell
-            let context = self.process_single_cell(&cell_ref, &db, effective_limit)?;
+            let context = self.process_single_cell(
+                &cell_ref,
+                &db,
+                effective_limit,
+                RelocationStrategy::IndexBased(target_position),
+            )?;
 
             // Track the highest WAL position seen
             if context.highest_wal_position.offset() > highest_wal_position {
                 highest_wal_position = context.highest_wal_position.offset();
+            }
+            // The records the filter stopped at stay where they are, so the
+            // garbage collection must not reach them.
+            if let Some(lowest) = context.lowest_left_in_place {
+                gc_limit = gc_limit.min(lowest);
             }
 
             // Relocate entries if any were marked for keeping
@@ -299,19 +433,25 @@ impl RelocationDriver {
                 .inc();
 
             cells_processed += 1;
+            cells_since_save += 1;
 
             // Get next cell reference
             current_cell_ref = cell_ref.next(&db);
         }
 
-        // Save final progress with upper_limit and highest WAL position
         watermarks.set(
             current_cell_ref.clone(),
             highest_wal_position,
-            upper_limit,
+            gc_limit,
             target_position,
         );
-        self.save_progress(&db, &watermarks, false)?;
+        if cancelled {
+            // The cells from the cursor on were not visited, and may hold
+            // records anywhere below the bound: the run that resumes there
+            // reclaims the WAL.
+            return self.save_cursor(&db, &watermarks, cells_since_save > 0);
+        }
+        self.save_progress(&db, &watermarks)?;
         Ok(())
     }
 
@@ -325,6 +465,9 @@ impl RelocationDriver {
             db.config.batch_codec.is_none(),
             "wal-based relocation does not support Config::batch_codec yet"
         );
+        // Raised before the scan below, so a periodic snapshot already under
+        // way when the run starts can finish while the scan reads the WAL.
+        let _paused = PeriodicSnapshotPause::new(&db.relocation_running);
         let last_processed = db.wal_writer.last_processed();
         let upper_limit = last_processed.as_u64();
         let min_wal_position = db.wal.min_wal_position();
@@ -377,70 +520,307 @@ impl RelocationDriver {
         if target_position < (db.wal.wal_file_size() + min_wal_position) {
             return Ok(());
         }
-        let mut current_cell = CellReference::first(&db, KeySpace::first());
+        let stripe_range = stripe_range(db.config.relocation_stripe_bytes, db.wal.wal_file_size());
+        let mut stripe_start = min_wal_position;
+        let mut cutoff = Some(terminal_position);
+        // The last stripe reads the index of every cell like the others, and
+        // while it does it counts the live bytes of each side-WAL file for
+        // the reclamation that ends the run.
+        let mut side_wal_live = None;
+        while stripe_start < target_position {
+            let stripe_end = stripe_start
+                .saturating_add(stripe_range)
+                .min(target_position);
+            if stripe_end == target_position {
+                side_wal_live = SideWalLiveBytes::begin(&db);
+            }
+            self.relocate_stripe(
+                &db,
+                stripe_end,
+                cutoff.take(),
+                last_processed,
+                side_wal_live.as_mut(),
+            )?;
+            // Every entry below `stripe_end` is now re-pointed or dropped in
+            // the index; persist that before the WAL below it is reclaimed.
+            // The stripe's snapshot stands in for the periodic one, so it
+            // force-unloads behind the live tail as that would. Cells written
+            // since the run started are flushed too, and replay after a crash
+            // starts no earlier than the last stripe's snapshot.
+            let unload_threshold = db
+                .wal_writer
+                .position()
+                .saturating_sub(db.config.snapshot_unload_threshold());
+            db.rebuild_control_region_from(stripe_end.max(unload_threshold))?;
+            let replay_from = db.control_region_store.lock().last_position();
+            db.wal_writer.gc(stripe_end.min(replay_from))?;
+            self.metrics.relocation_stripes.inc();
+            db.large_table.fp.fp_relocation_after_stripe();
+            stripe_start = stripe_end;
+        }
+        if let Some(side_wal_live) = side_wal_live {
+            self.reclaim_side_wal_files(&db, side_wal_live)?;
+        }
+        Ok(())
+    }
+
+    /// Reclaims the side-WAL files that hold mostly dead records.
+    ///
+    /// A side WAL only grows by promotion, and a promoted record that is
+    /// overwritten or removed afterwards stays in its file as dead bytes.
+    /// Given the live bytes of every file (`live`, counted by the run's last
+    /// stripe), this takes the files below the tail file whose live share is
+    /// under `Config::side_wal_min_occupancy_pct`, the emptiest first, up to
+    /// one `relocation_stripe_bytes` of live records; copies those records
+    /// to the tail of the same side WAL and re-points the index at the
+    /// copies; and only then marks the files reclaimed, stores a control
+    /// region that lists them, and deletes them. Only the cells the count
+    /// saw an entry in one of those files in are read again
+    /// (`SideWalLiveBytes::cells`).
+    ///
+    /// A record counts as live when the as-of view of its cell holds it,
+    /// the view a held checkpoint reads, so a version a checkpoint still
+    /// needs keeps its file or is copied with it. An entry that the copies
+    /// did not re-point is one the index no longer serves: a newer write
+    /// shadows it, and reading it finds a reclaimed file, which reads as a
+    /// reclaimed record does in the main WAL.
+    ///
+    /// A crash before the control region is stored leaves the old one with
+    /// every file it points into; the copies are dead bytes at the tail,
+    /// counted as such by a later run. A crash after it leaves files the
+    /// control region lists as reclaimed, which the next open deletes.
+    fn reclaim_side_wal_files(&self, db: &Arc<Db>, live: SideWalLiveBytes) -> DbResult<()> {
+        let wal_file_size = db.wal.wal_file_size();
+        let threshold = wal_file_size * db.config.side_wal_min_occupancy_pct as u64 / 100;
+        let budget = db.config.relocation_stripe_bytes;
+        let mut reclaim: Vec<HashSet<WalFileId>> = vec![HashSet::new(); live.live.len()];
+        let mut bytes_to_copy = 0u64;
+        for (idx, wal) in db.generation_wals.iter().enumerate() {
+            let mut files: Vec<(u64, WalFileId)> = wal
+                .file_ids()
+                .into_iter()
+                .filter(|file| {
+                    *file < live.tail_files[idx] && !db.side_wal_file_reclaimed(idx, *file)
+                })
+                .map(|file| (live.live[idx].get(&file).copied().unwrap_or(0), file))
+                .collect();
+            let label = &[wal.layout().label.as_str()];
+            let live_bytes: u64 = files.iter().map(|(bytes, _)| bytes).sum();
+            self.metrics
+                .side_wal_live_bytes
+                .with_label_values(label)
+                .set(live_bytes as i64);
+            self.metrics
+                .side_wal_file_bytes
+                .with_label_values(label)
+                .set((files.len() as u64 * wal_file_size) as i64);
+            files.retain(|(bytes, _)| *bytes < threshold);
+            files.sort();
+            for (bytes, file) in files {
+                // A file with no live record costs nothing to reclaim.
+                if bytes > 0 && bytes_to_copy > 0 && bytes_to_copy + bytes > budget {
+                    break;
+                }
+                bytes_to_copy += bytes;
+                reclaim[idx].insert(file);
+            }
+        }
+        if reclaim.iter().all(HashSet::is_empty) {
+            // Files an earlier run reclaimed but could not delete yet.
+            let _: u64 = db.delete_reclaimed_side_wal_files()?;
+            return Ok(());
+        }
+
+        if bytes_to_copy > 0 {
+            // Views as of the current frontier: a key written during the run
+            // is seen at its new position and its old record is not copied.
+            // A held checkpoint pins this frontier, so the versions it reads
+            // are in the views.
+            let last_processed = db.wal_writer.last_processed();
+            let batch_limit = db.config.relocation_batch_max_bytes();
+            let reclaimed_bits: Vec<u64> = reclaim
+                .iter()
+                .map(|files| files.iter().fold(0, |bits, file| bits | file_bit(*file)))
+                .collect();
+            for (keyspace, cell_id, cell_files) in &live.cells {
+                let points_into_reclaimed = cell_files
+                    .iter()
+                    .zip(&reclaimed_bits)
+                    .any(|(cell_bits, bits)| cell_bits & bits != 0);
+                if !points_into_reclaimed {
+                    continue;
+                }
+                let context = db.ks_context(*keyspace);
+                let Some(mut index) = db.large_table.get_index_for_cell(
+                    context,
+                    cell_id,
+                    db.as_ref(),
+                    last_processed,
+                )?
+                else {
+                    continue;
+                };
+                let mut batches: Vec<Option<RelocatedWriteBatch>> =
+                    reclaim.iter().map(|_| None).collect();
+                for (reduced_key, position) in index.iter(context) {
+                    let Some((idx, file, _)) = db.side_wal_location(position) else {
+                        continue;
+                    };
+                    if !reclaim[idx].contains(&file) {
+                        continue;
+                    }
+                    let Some((key, value)) =
+                        db.read_record_for_indexed_key(context, position, reduced_key.as_ref())?
+                    else {
+                        continue;
+                    };
+                    let batch = batches[idx].get_or_insert_with(|| {
+                        RelocatedWriteBatch::of_side_wal_records(
+                            *keyspace,
+                            cell_id.clone(),
+                            idx as u8 + 1,
+                        )
+                    });
+                    batch.write_from(key, value, position);
+                    if batch.size_bytes() >= batch_limit
+                        && let Some(full) = batches[idx].take()
+                    {
+                        db.write_relocated_batch(full)?;
+                    }
+                }
+                db.write_relocated_batches(batches.into_iter().flatten())?;
+            }
+        }
+
+        db.large_table.fp.fp_side_wal_reclaim_before_store();
+        // No cell points into the files any more. Marked only now: a control
+        // region stored while the copies were under way must not list them.
+        for (idx, files) in reclaim.iter().enumerate() {
+            let files: Vec<WalFileId> = files.iter().copied().collect();
+            db.mark_side_wal_files_reclaimed(idx, &files);
+        }
+        let _: u64 = db.rebuild_control_region()?;
+        let _: u64 = db.delete_reclaimed_side_wal_files()?;
+        Ok(())
+    }
+
+    /// One pass over every cell for the stripe ending at `stripe_end`. Key
+    /// spaces without a relocation filter get their live entries below
+    /// `stripe_end` copied to the WAL tail, or to a side WAL when the key
+    /// space promotes (see `Db::relocation_target_generation`), and their
+    /// index re-pointed at the copies; entries below the previous stripe's
+    /// end were moved by that stripe, and either kind of copy sits above
+    /// every stripe end. Key spaces with a filter only drop the entries
+    /// below `cutoff`, which the first stripe does for the whole run.
+    /// With `side_wal_live`, the pass also counts the side-WAL record every
+    /// entry it reads points at.
+    fn relocate_stripe(
+        &self,
+        db: &Arc<Db>,
+        stripe_end: u64,
+        cutoff: Option<u64>,
+        last_processed: LastProcessed,
+        mut side_wal_live: Option<&mut SideWalLiveBytes>,
+    ) -> DbResult<()> {
+        let mut current_cell = CellReference::first(db, KeySpace::first());
         while let Some(cell) = current_cell.take() {
-            current_cell = cell.next(&db);
+            current_cell = cell.next(db);
             let ks = db.key_shape.ks(cell.keyspace);
             // For keyspaces with relocation filter, flush and clear stale entries
             if ks.relocation_filter().is_some() {
-                db.large_table.sync_flush_for_relocation(
-                    db.ks_context(cell.keyspace),
-                    &cell.cell_id,
-                    db.as_ref(),
-                    None,
-                    Some(terminal_position),
-                )?;
+                if let Some(cutoff) = cutoff {
+                    let dropped = db.large_table.sync_flush_for_relocation(
+                        db.ks_context(cell.keyspace),
+                        &cell.cell_id,
+                        db.as_ref(),
+                        RelocationFlush::Cutoff(cutoff),
+                    )?;
+                    db.retire_index_blobs(&dropped);
+                }
                 continue;
             }
-            // For keyspaces without relocation filter, relocate entries
-            let batch_limit = db.config.relocation_batch_max_bytes();
-            let mut batch =
-                RelocatedWriteBatch::new(cell.keyspace, cell.cell_id.clone(), target_position);
+            // For keyspaces without relocation filter, relocate entries.
             // Relocate the value as of the checkpoint frontier, not the live
             // latest: a post-frontier overwrite would otherwise strand the
             // as-of value (which GC reclaims) that a held checkpoint reads.
             // `get_index_for_cell` returns that as-of view directly — the overlay
             // is filtered to < `last_processed` before any latest-per-key collapse,
             // and the on-disk levels it merges under are already as-of-safe.
-            let index = db
-                .large_table
-                .get_index_for_cell(
-                    db.ks_context(cell.keyspace),
-                    &cell.cell_id,
-                    db.as_ref(),
-                    last_processed,
-                )?
-                .unwrap_or(IndexTable::default().into());
             let context = db.ks_context(cell.keyspace);
-            for (reduced_key, position) in index.iter() {
-                if position.offset() < target_position
-                    && let Some((key, value)) =
-                        db.read_record_for_indexed_key(context, position, reduced_key.as_ref())?
+            let Some(mut index) = db.large_table.get_index_for_cell(
+                context,
+                &cell.cell_id,
+                db.as_ref(),
+                last_processed,
+            )?
+            else {
+                continue;
+            };
+            let batch_limit = db.config.relocation_batch_max_bytes();
+            // Where the key space's records are promoted to (0: nowhere), and
+            // how many passes a record must have survived by then. A record
+            // read here has survived this pass; one that is itself a
+            // relocation copy survived an earlier pass as well.
+            let promote_to =
+                db.relocation_target_generation(cell.keyspace, RelocationStrategy::WalBased);
+            let promote_after = ks.promote_after_passes();
+            // The copies re-point a key only while its latest position is
+            // still below `stripe_end`, i.e. the original this stripe read.
+            let new_batch = |target_generation| {
+                RelocatedWriteBatch::new(
+                    cell.keyspace,
+                    cell.cell_id.clone(),
+                    stripe_end,
+                    target_generation,
+                )
+            };
+            let mut main_batch = new_batch(0);
+            let mut promoted_batch = new_batch(promote_to);
+            for (reduced_key, position) in index.iter(context) {
+                if let Some(side_wal_live) = &mut side_wal_live {
+                    side_wal_live.record(db, position);
+                }
+                if position.offset() < stripe_end
+                    && let Some((key, value, recopied)) =
+                        db.read_record_for_relocation(context, position, reduced_key.as_ref())?
                 {
+                    let promote = promote_to != 0 && (promote_after <= 1 || recopied);
+                    let batch = if promote {
+                        &mut promoted_batch
+                    } else {
+                        &mut main_batch
+                    };
                     batch.write(key, value);
+                    let ks_name = &[ks.name()];
                     self.metrics
                         .relocation_kept
-                        .with_label_values(&[ks.name()])
+                        .with_label_values(ks_name)
                         .inc();
+                    if recopied {
+                        self.metrics
+                            .relocation_recopied
+                            .with_label_values(ks_name)
+                            .inc();
+                    }
+                    if promote {
+                        self.metrics
+                            .relocation_promoted
+                            .with_label_values(ks_name)
+                            .inc();
+                    }
                     if batch.size_bytes() >= batch_limit {
-                        db.write_relocated_batch(batch)?;
-                        batch = RelocatedWriteBatch::new(
-                            cell.keyspace,
-                            cell.cell_id.clone(),
-                            target_position,
-                        );
+                        let full = std::mem::replace(batch, new_batch(batch.target_generation));
+                        db.write_relocated_batch(full)?;
                     }
                 }
             }
-            if !batch.is_empty() {
-                db.write_relocated_batch(batch)?;
+            if let Some(side_wal_live) = &mut side_wal_live {
+                side_wal_live.end_cell(&cell);
             }
+            // One relocation flush for both: a cell can hold records this pass
+            // keeps in the main WAL and records it promotes.
+            db.write_relocated_batches([main_batch, promoted_batch])?;
         }
-        db.rebuild_control_region_from(target_position)?;
-        db.wal_writer.gc(std::cmp::min(
-            target_position,
-            db.control_region_store.lock().last_position(),
-        ))?;
         Ok(())
     }
 
@@ -467,21 +847,27 @@ impl RelocationDriver {
         cell_ref: &CellReference,
         db: &Arc<Db>,
         effective_limit: u64,
+        strategy: RelocationStrategy,
     ) -> DbResult<CellProcessingContext> {
         // The CAS threshold must be the same frontier the as-of index view
         // below is built with. Any write newer than that view sits at an
         // offset >= `effective_limit`; a higher threshold (e.g. the live
         // frontier) would let the CAS re-point such a write to the relocated
         // copy of the older as-of value, losing the overwrite. (The WAL-based
-        // path passes its `target_position` for the same reason.)
-        let batch =
-            RelocatedWriteBatch::new(cell_ref.keyspace, cell_ref.cell_id.clone(), effective_limit);
+        // path passes each stripe's end, which lies at or below the frontier
+        // its view is built with.)
+        let batch = RelocatedWriteBatch::new(
+            cell_ref.keyspace,
+            cell_ref.cell_id.clone(),
+            effective_limit,
+            db.relocation_target_generation(cell_ref.keyspace, strategy),
+        );
         let mut context = CellProcessingContext::new(batch);
         let mut removed_count = 0;
 
         // Phase A: Get shared reference to cell index, as of the relocation
         // frontier (filters the overlay before any latest-per-key collapse).
-        let index = match db.large_table.get_index_for_cell(
+        let mut index = match db.large_table.get_index_for_cell(
             db.ks_context(cell_ref.keyspace),
             &cell_ref.cell_id,
             db.as_ref(),
@@ -514,21 +900,25 @@ impl RelocationDriver {
         // (see the WAL-based path for why). `get_index_for_cell` already returns
         // the as-of view; the loop below skips any on-disk entry still at >= the
         // cutoff.
-        for (key, position) in index.iter() {
+        let mut entries = index.iter(ks_context);
+        while let Some((reduced_key, position)) = entries.next() {
             if position.offset() >= effective_limit {
                 continue;
             }
 
-            // Read the actual value from WAL
-            let value = match db.read_record_for_indexed_key(ks_context, position, key.as_ref())? {
-                Some((_, val)) => val,
-                None => {
-                    // Entry might have been deleted or corrupted, skip it
-                    context.mark_entry_removed(position);
-                    removed_count += 1;
-                    continue;
-                }
-            };
+            // Read the record from WAL. The index holds the reduced key (a hash
+            // or a key range for such keyspaces); the filter and the relocated
+            // copy take the full key the record carries, as on the WAL-based path.
+            let (key, value) =
+                match db.read_record_for_indexed_key(ks_context, position, reduced_key.as_ref())? {
+                    Some(record) => record,
+                    None => {
+                        // Entry might have been deleted or corrupted, skip it
+                        context.mark_entry_removed(position);
+                        removed_count += 1;
+                        continue;
+                    }
+                };
 
             // Simplified decision logic for index-based relocation. Since we're iterating through
             // current index entries, we only need to check the relocation filter
@@ -538,13 +928,21 @@ impl RelocationDriver {
 
             match decision {
                 Decision::Keep => {
-                    context.add_entry_to_relocate(key.clone(), value, position);
+                    context.add_entry_to_relocate(key, value, position);
                 }
                 Decision::Remove => {
                     context.mark_entry_removed(position);
                     removed_count += 1;
                 }
                 Decision::StopRelocation => {
+                    // This record and the rest of the cell stay where they
+                    // are: the run's garbage collection stops below the
+                    // lowest of them.
+                    let lowest = entries
+                        .map(|(_, position)| position.offset())
+                        .filter(|offset| *offset < effective_limit)
+                        .fold(position.offset(), u64::min);
+                    context.lowest_left_in_place = Some(lowest);
                     break;
                 }
             }
@@ -561,7 +959,8 @@ impl RelocationDriver {
         Ok(context)
     }
 
-    /// Relocate entries following the same pattern as WAL-based relocation
+    /// Writes the copies of one cell of an index-based pass, following the
+    /// same pattern as WAL-based relocation.
     fn relocate_entries(&self, batch: RelocatedWriteBatch, db: &Arc<Db>) -> DbResult<u64> {
         let successful_inserts = batch.len() as u64;
 

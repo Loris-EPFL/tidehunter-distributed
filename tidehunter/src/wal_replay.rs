@@ -29,20 +29,20 @@
 //! Lives in its own module so `db.rs` doesn't carry the loop body.
 
 use crate::compressed_batch::{InnerIter, decompress_wal_entry};
-use crate::context::KsContextVec;
 use crate::db::{DbResult, WalEntry};
 use crate::key_shape::KeyShape;
 use crate::large_table::LargeTable;
 use crate::metrics::Metrics;
 use crate::replay_buffer::ReplayBuffer;
+use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{WalError, WalIterator, WalWriter};
 
 pub(crate) fn replay_wal(
-    contexts: &KsContextVec,
     large_table: &LargeTable,
     key_shape: &KeyShape,
     mut wal_iterator: WalIterator,
     metrics: &Metrics,
+    last_processed: SharedLastProcessed,
 ) -> DbResult<WalWriter> {
     let mut buffer = ReplayBuffer::new(key_shape);
     // Number of records still expected inside the currently-open
@@ -56,7 +56,8 @@ pub(crate) fn replay_wal(
     let writer = loop {
         let entry = wal_iterator.next();
         if matches!(entry, Err(WalError::Crc(_) | WalError::EndOfWal)) {
-            break wal_iterator.into_writer(batch_start_position);
+            break wal_iterator
+                .into_writer_with_last_processed(batch_start_position, last_processed);
         }
         let (position, raw_entry) = entry?;
         let entry = WalEntry::from_bytes(raw_entry);
@@ -68,7 +69,7 @@ pub(crate) fn replay_wal(
             match entry {
                 WalEntry::Record(ks, k, _v, relocated) => {
                     metrics.replayed_wal_records.inc();
-                    let context = contexts.ks_context(ks);
+                    let context = large_table.ks_context(ks);
                     if !relocated && !context.destroyed() {
                         let reduced_key = context.ks_config.reduced_key_bytes(k);
                         let cell = context.ks_config.cell_id(&reduced_key);
@@ -77,7 +78,7 @@ pub(crate) fn replay_wal(
                 }
                 WalEntry::Remove(ks, k) => {
                     metrics.replayed_wal_records.inc();
-                    let context = contexts.ks_context(ks);
+                    let context = large_table.ks_context(ks);
                     if !context.destroyed() {
                         let reduced_key = context.ks_config.reduced_key_bytes(k);
                         let cell = context.ks_config.cell_id(&reduced_key);
@@ -102,7 +103,7 @@ pub(crate) fn replay_wal(
                     // Nothing needs to be done for the relocated record
                     continue;
                 }
-                let context = contexts.ks_context(ks);
+                let context = large_table.ks_context(ks);
                 if context.destroyed() {
                     continue;
                 }
@@ -115,7 +116,7 @@ pub(crate) fn replay_wal(
             }
             WalEntry::Remove(ks, k) => {
                 metrics.replayed_wal_records.inc();
-                let context = contexts.ks_context(ks);
+                let context = large_table.ks_context(ks);
                 if context.destroyed() {
                     continue;
                 }
@@ -145,14 +146,15 @@ pub(crate) fn replay_wal(
             }
             WalEntry::DropCells(ks, from_cell, to_cell) => {
                 metrics.replayed_wal_records.inc();
-                let context = contexts.ks_context(ks);
+                let context = large_table.ks_context(ks);
                 if context.destroyed() {
                     continue;
                 }
                 // Drop on both sides: the buffer (so pre-drop writes don't
-                // resurrect at apply time) and `large_table` (in case the
-                // cells exist as Unloaded entries from a CR snapshot loaded
-                // at replay start).
+                // resurrect at apply time) and `large_table`: a control
+                // region stored while the live drop waited out a flush holds
+                // the cells with their levels and a replay_from at or below
+                // this frame.
                 buffer.drop_cells_in_range(ks, &from_cell, &to_cell);
                 large_table.drop_cells_in_range(context, &from_cell, &to_cell);
             }
@@ -166,7 +168,7 @@ pub(crate) fn replay_wal(
                     metrics.replayed_wal_records.inc();
                     match inner {
                         WalEntry::Record(ks, key, _value, _relocated) => {
-                            let context = contexts.ks_context(ks);
+                            let context = large_table.ks_context(ks);
                             if context.destroyed() {
                                 continue;
                             }
@@ -175,7 +177,7 @@ pub(crate) fn replay_wal(
                             buffer.insert(ks, cell, reduced_key, position);
                         }
                         WalEntry::Remove(ks, key) => {
-                            let context = contexts.ks_context(ks);
+                            let context = large_table.ks_context(ks);
                             if context.destroyed() {
                                 continue;
                             }
