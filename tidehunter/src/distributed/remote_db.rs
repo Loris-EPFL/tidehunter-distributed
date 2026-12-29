@@ -177,7 +177,7 @@ const NVME_TCP_WQ_UNBOUND: &str = "/sys/module/nvme_tcp/parameters/wq_unbound";
 fn bound_nvme_tcp_warning(wq_unbound: std::io::Result<String>) -> Option<&'static str> {
     (wq_unbound.ok()?.trim_end() == "N").then_some(
         "warning: nvme_tcp runs with wq_unbound=N, its I/O worker starves beside busy callers; \
-         see docs/distributed-read-tuning.md, NVMe/TCP host settings",
+         set the module option wq_unbound=1 before the first connection",
     )
 }
 
@@ -192,8 +192,7 @@ fn bound_nvme_tcp_warning(wq_unbound: std::io::Result<String>) -> Option<&'stati
 /// p99.9 latency stayed within 9% of that of 4.
 ///
 /// A confirmed batch above an unfinished earlier one is lost by a coordinator
-/// crash (`docs/distributed/DURABILITY_TIERS.md`), so a wider window puts more
-/// confirmed batches behind a stalled write.
+/// crash, so a wider window puts more confirmed batches behind a stalled write.
 pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 8;
 
 /// The page writes a queue must hold without `target_inflight`. A wider default

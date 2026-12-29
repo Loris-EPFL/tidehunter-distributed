@@ -14,10 +14,7 @@ pub(super) fn checkpoint_put(key: u32, value: u8) -> Mutation {
 #[test]
 fn only_a_bound_nvme_tcp_worker_is_warned_about() {
     let warning = bound_nvme_tcp_warning(Ok("N\n".into())).expect("off is warned about");
-    assert!(
-        warning.contains("docs/distributed-read-tuning.md"),
-        "{warning}"
-    );
+    assert!(warning.contains("wq_unbound=1"), "{warning}");
     assert_eq!(bound_nvme_tcp_warning(Ok("Y\n".into())), None, "on");
     assert_eq!(
         bound_nvme_tcp_warning(Err(std::io::ErrorKind::NotFound.into())),

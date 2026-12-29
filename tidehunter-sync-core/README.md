@@ -15,10 +15,8 @@ the same build. A tiny crate owns the swap instead:
   compiles the models.
 
 `tidehunter` depends on it without the feature, so neither shuttle nor its 31
-dev-only crates reach a release binary. The arrangement and the required
-`shuttle 0.9.10` release are the outcome of the crate survey
-(`docs/research/RUST-CRATE-SURVEY-2026-12-02.md`, sections 4 and 6). `shuttle`
-is Apache-2.0; it is enabled only by model tests.
+dev-only crates reach a release binary. `shuttle` is pinned to 0.9.10, is
+Apache-2.0 and is enabled only by model tests.
 
 `--features loom` selects [Loom](https://docs.rs/loom/0.7.3/loom/) types
 instead. Loom 0.7.3 (MIT, `tokio-rs/loom`) is pinned, off by default, enabled

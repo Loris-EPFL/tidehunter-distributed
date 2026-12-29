@@ -1,8 +1,0 @@
-{
-  "synthetic": true,
-  "backend_info": {
-    "configuration": {
-      "transport": "tcp"
-    }
-  }
-}

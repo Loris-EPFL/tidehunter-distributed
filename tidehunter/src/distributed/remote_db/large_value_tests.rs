@@ -89,8 +89,8 @@ fn round_trip(len: usize) {
 }
 
 /// One value of `len` bytes that native takes with its default settings, taken
-/// through the Sui adapter with the limits of
-/// `experiments/sui-checkpoint/deployment.py`, and read back after a reopen.
+/// through the Sui adapter with the limits of a Sui deployment, and read back
+/// after a reopen.
 fn sui_takes_what_native_takes(len: usize) {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let (ks, key, value) = (KeySpace(0), 1u32.to_be_bytes(), value(1, len));

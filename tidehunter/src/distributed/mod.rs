@@ -1,10 +1,8 @@
 //! Experimental building blocks for a physically sharded, authoritative Value WAL.
 //!
 //! This module is opt-in and does not replace [`crate::db::Db`]. Physical addresses
-//! are deliberately separate from logical mutation versions. See
-//! `docs/distributed/ARCHITECTURE.md` for the leased NVMe-oF design: the
-//! recovery and publication contract and the supported subset. No wire format
-//! or disk-format stability is promised yet.
+//! are deliberately separate from logical mutation versions. No wire format or
+//! disk-format stability is promised yet.
 
 #![deny(
     clippy::unwrap_used,

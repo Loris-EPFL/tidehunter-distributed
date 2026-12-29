@@ -2,7 +2,7 @@
 //!
 //! This deliberately does not call the implementation under test: exhaustive
 //! state exploration should catch mistakes in the proposed protocol, rather than
-//! restate its Rust methods. See `docs/distributed/MODEL.md` for scope and sources.
+//! restate its Rust methods.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;

@@ -10,7 +10,7 @@
 //!
 //! Every read is resolved at a sampled cut: the LRU answers a loaded cell only
 //! while the key is unchanged since that cut, and an unloaded cell while the
-//! cut covers its flushed prefix (see `docs/distributed/ARCHITECTURE.md`).
+//! cut covers its flushed prefix.
 //!
 //! The scalar cases use the exclusive [`RemoteDatabase`], whose value reader
 //! counts identity-cache misses: a miss is exactly a read that fetches from an
