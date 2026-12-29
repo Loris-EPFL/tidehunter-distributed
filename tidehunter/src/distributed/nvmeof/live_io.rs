@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "live_io/tests/access.rs"]
+mod access;
 mod buffers;
 mod enter;
 #[cfg_attr(test, path = "live_io/tests/hooks.rs")]
