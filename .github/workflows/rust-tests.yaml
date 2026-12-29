@@ -19,7 +19,9 @@ env:
 jobs:
   test:
     name: Run Tests
-    runs-on: ubuntu-latest
+    # RocksDB, used by the benchmark crate, does not build with the compiler of
+    # newer images.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
         with:
@@ -55,7 +57,7 @@ jobs:
 
   distributed-lint:
     name: Distributed Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
         with:
@@ -94,7 +96,7 @@ jobs:
 
   distributed-test:
     name: Distributed Tests (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
