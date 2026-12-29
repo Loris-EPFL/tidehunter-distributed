@@ -289,6 +289,7 @@ impl<P: IndexPosition, H: FlusherHost<P>> IndexFlusherThread<P, H> {
                     let Some(db) = self.db.upgrade() else {
                         return;
                     };
+
                     let ks_context = db.ks_context(command.ks);
                     let is_relocation =
                         matches!(command.flush_kind, FlushKind::ForceRelocate { .. });
@@ -310,6 +311,7 @@ impl<P: IndexPosition, H: FlusherHost<P>> IndexFlusherThread<P, H> {
                             );
                         }
                     }
+
                     self.metrics
                         .flush_time_mcs
                         .with_label_values(&[&self.thread_id.to_string()])
