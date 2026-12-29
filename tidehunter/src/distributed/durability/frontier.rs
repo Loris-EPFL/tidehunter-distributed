@@ -36,6 +36,10 @@
 //! success for lost data). The frontier fails, every waiter gets [`FrontierError::Failed`],
 //! and the synced frontier never advances again. The owner must reopen and recover.
 
+mod hooks;
+#[cfg(test)]
+mod tests;
+
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::io;
@@ -100,49 +104,6 @@ impl std::fmt::Display for FrontierError {
 
 impl std::error::Error for FrontierError {}
 
-/// A WAL position with the number of batches covered up to it since the frontier started.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FrontierPoint {
-    pub end: u64,
-    pub batches: u64,
-}
-
-/// Snapshot of the frontier counters. Lag is appended minus synced.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FrontierStats {
-    pub appended: FrontierPoint,
-    pub synced: FrontierPoint,
-    pub lag_bytes: u64,
-    pub lag_batches: u64,
-    /// Age of the oldest appended-but-unsynced position, zero when synced. An upper-bound
-    /// estimate during an fsync: positions appended while the fsync runs count from the
-    /// fsync start, which can only overestimate their age.
-    pub lag_age: Duration,
-    /// Largest lag observed at the start of any fsync.
-    pub peak_lag_bytes: u64,
-    pub peak_lag_batches: u64,
-    pub peak_lag_age: Duration,
-    pub pending_completions: usize,
-    pub peak_pending_completions: usize,
-    /// Completions that blocked on the full out-of-order buffer.
-    pub completion_full_waits: u64,
-    pub fsync_calls: u64,
-    pub fsync_failures: u64,
-    /// Bytes and batches made durable by successful fsyncs.
-    pub fsync_bytes: u64,
-    pub fsync_batches: u64,
-    pub max_batches_per_fsync: u64,
-    /// Explicit flush requests, the subset whose wait blocked on the condition
-    /// variable, and their blocked time. A wait that finds its condition already
-    /// true (or the frontier failed or stopped) without parking is not counted.
-    pub flush_requests: u64,
-    pub flush_waits: u64,
-    pub flush_wait_ns: u64,
-    pub flush_wait_max_ns: u64,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Completion {
     start: u64,
@@ -199,16 +160,7 @@ struct State {
     syncer_exited: bool,
     failure: Option<String>,
     counters: Counters,
-    /// Waits that reached their first park, by kind, and syncer rounds that found
-    /// unsynced data with nothing due. Test barriers only, see
-    /// [`Frontier::wait_parked_flush_waits`] and [`Frontier::wait_undue_rounds_above`].
-    #[cfg(test)]
-    parked_flush_waits: u64,
-    #[cfg(test)]
-    undue_rounds: u64,
-    /// Completions that woke the syncer. Test observation only.
-    #[cfg(test)]
-    completion_wakes: u64,
+    hooks: hooks::Counts,
 }
 
 /// The appended frontier at the instant the syncer picked its fsync target.
@@ -234,9 +186,7 @@ pub struct Frontier {
     syncer_cv: Condvar,
     /// Notified when the pending buffer shrinks, on stop and on failure.
     space_cv: Condvar,
-    /// Notified when a flush wait first parks. Test barrier only.
-    #[cfg(test)]
-    parked_cv: Condvar,
+    hooks: hooks::Signal,
 }
 
 impl Frontier {
@@ -265,23 +215,16 @@ impl Frontier {
                 syncer_exited: false,
                 failure: None,
                 counters: Counters::default(),
-                #[cfg(test)]
-                parked_flush_waits: 0,
-                #[cfg(test)]
-                undue_rounds: 0,
-                #[cfg(test)]
-                completion_wakes: 0,
+                hooks: hooks::Counts::default(),
             }),
             synced_cv: Condvar::new(),
             syncer_cv: Condvar::new(),
             space_cv: Condvar::new(),
-            #[cfg(test)]
-            parked_cv: Condvar::new(),
+            hooks: hooks::Signal::default(),
         }))
     }
 
     /// Highest position below which every position is appended. Lock-free.
-    #[cfg(test)]
     #[must_use]
     pub fn appended(&self) -> u64 {
         self.appended.load(Ordering::Acquire)
@@ -293,37 +236,10 @@ impl Frontier {
         self.synced.load(Ordering::Acquire)
     }
 
-    /// Both frontiers with their batch counts, read under one lock acquisition.
-    #[cfg(test)]
-    #[must_use]
-    pub fn points(&self) -> (FrontierPoint, FrontierPoint) {
-        let st = self.state.lock();
-        (
-            FrontierPoint {
-                end: st.appended_end,
-                batches: st.appended_batches,
-            },
-            FrontierPoint {
-                end: st.synced_end,
-                batches: st.synced_batches,
-            },
-        )
-    }
-
     /// Why the frontier failed, if it did.
     #[must_use]
     pub fn failure(&self) -> Option<String> {
         self.state.lock().failure.clone()
-    }
-
-    /// Record that `batches` batches occupying `[start, end)` are completely written,
-    /// in any order relative to other completions. Advances the appended frontier over
-    /// every now-contiguous completion. Blocks while the out-of-order buffer is full
-    /// (see the module documentation).
-    #[cfg(test)]
-    pub fn complete(&self, start: u64, end: u64, batches: u64) -> Result<(), FrontierError> {
-        let mut st = self.state.lock();
-        self.complete_locked(&mut st, Some(start), end, batches)
     }
 
     /// Record that every position below `end` is complete, for callers that already
@@ -381,10 +297,7 @@ impl Frontier {
                 // demands and stop wake the syncer themselves. A busy syncer
                 // reads the frontier again before it waits.
                 if st.appended_end / self.fragment_bytes > before / self.fragment_bytes {
-                    #[cfg(test)]
-                    {
-                        st.completion_wakes += 1;
-                    }
+                    st.hooks.completion_wake();
                     self.syncer_cv.notify_one();
                 }
                 return Ok(());
@@ -400,8 +313,7 @@ impl Frontier {
                 if !counted_full_wait {
                     counted_full_wait = true;
                     st.counters.completion_full_waits += 1;
-                    #[cfg(test)]
-                    self.parked_cv.notify_all();
+                    self.hooks.notify();
                 }
                 self.space_cv.wait(st);
                 continue;
@@ -517,31 +429,6 @@ impl Frontier {
         self.state.lock().barriers_served
     }
 
-    /// Test wait for a passive syncer round: return once `synced_end >= target`
-    /// without raising a sync demand. Panics are never part of this path.
-    #[cfg(test)]
-    pub(super) fn wait_synced_passive(
-        &self,
-        target: u64,
-        deadline: Instant,
-    ) -> Result<(), FrontierError> {
-        let mut st = self.state.lock();
-        loop {
-            if st.synced_end >= target {
-                return Ok(());
-            }
-            if st.failure.is_some() {
-                return Err(FrontierError::Failed);
-            }
-            if st.syncer_exited {
-                return Err(FrontierError::Stopped);
-            }
-            if self.synced_cv.wait_until(&mut st, deadline).timed_out() && st.synced_end < target {
-                return Err(FrontierError::Timeout);
-            }
-        }
-    }
-
     /// Wait for the position returned by [`Frontier::request_sync`] to be synced and
     /// return the synced frontier. Counted as a flush wait if it blocks.
     pub fn wait_flush(&self, target: u64, deadline: Option<Instant>) -> Result<u64, FrontierError> {
@@ -576,11 +463,8 @@ impl Frontier {
             // therefore knows the waiter is parked or past its park, so it will be counted.
             if !parked {
                 parked = true;
-                #[cfg(test)]
-                {
-                    st.parked_flush_waits += 1;
-                    self.parked_cv.notify_all();
-                }
+                st.hooks.parked_flush_wait();
+                self.hooks.notify();
             }
             match deadline {
                 None => self.synced_cv.wait(&mut st),
@@ -605,85 +489,6 @@ impl Frontier {
         counters.flush_wait_ns = counters.flush_wait_ns.saturating_add(blocked);
         counters.flush_wait_max_ns = counters.flush_wait_max_ns.max(blocked);
         outcome
-    }
-
-    /// Test barrier: block until `count` flush waits have parked at least once. Panics
-    /// with a message if `deadline` (a hang guard, never a premise) passes first.
-    ///
-    /// `flush_waits` counts only waits that park. A test that releases an fsync while a
-    /// flusher may still be before its park races the flusher: the flusher can find the
-    /// target synced and not wait at all. Releasing the fsync only after this barrier
-    /// returns removes that race.
-    #[cfg(test)]
-    pub(super) fn wait_parked_flush_waits(&self, count: u64, deadline: Instant) {
-        self.wait_test_counter("parked flush waits", count, deadline, |st| {
-            st.parked_flush_waits
-        });
-    }
-
-    /// Test hook: how many times the syncer found unsynced data but nothing due.
-    #[cfg(test)]
-    pub(super) fn undue_rounds(&self) -> u64 {
-        self.state.lock().undue_rounds
-    }
-
-    /// Test hook: how many completions woke the syncer.
-    #[cfg(test)]
-    pub(super) fn completion_wakes(&self) -> u64 {
-        self.state.lock().completion_wakes
-    }
-
-    /// Test barrier: wake the syncer and block until it has evaluated its cadence with
-    /// unsynced data and found nothing due, more times than `baseline` (read through
-    /// [`Frontier::undue_rounds`] before the completion under test). Panics with a message
-    /// if `deadline` (a hang guard, never a premise) passes first.
-    ///
-    /// A test that asserts "nothing was synced" after this barrier asserts it at a point
-    /// where the syncer provably ran its policy on the data, so the check cannot pass
-    /// because the syncer was merely late.
-    #[cfg(test)]
-    pub(super) fn wait_undue_rounds_above(&self, baseline: u64, deadline: Instant) {
-        // A completion inside a fragment does not wake the syncer; this wake is the
-        // spurious one the syncer must tolerate. The lock keeps it from being lost.
-        {
-            let _state = self.state.lock();
-            self.syncer_cv.notify_one();
-        }
-        self.wait_test_counter("undue syncer rounds", baseline + 1, deadline, |st| {
-            st.undue_rounds
-        });
-    }
-
-    /// Wait on `parked_cv` until `read(state) >= target`. The counters live under the
-    /// state lock, so a satisfied check is ordered after the event it counts.
-    #[cfg(test)]
-    fn wait_test_counter(
-        &self,
-        what: &str,
-        target: u64,
-        deadline: Instant,
-        read: impl Fn(&State) -> u64,
-    ) {
-        let mut st = self.state.lock();
-        while read(&st) < target {
-            let timed_out = self.parked_cv.wait_until(&mut st, deadline).timed_out();
-            assert!(
-                !timed_out || read(&st) >= target,
-                "{what} stayed below {target} (now {}) before the hang-guard deadline",
-                read(&st)
-            );
-        }
-    }
-
-    /// Test barrier: block until `count` writers counted a full-buffer wait. The count is
-    /// taken under the state lock right before the writer parks, so a test that sees it
-    /// knows the writer is parked. Panics with a message if `deadline` (a hang guard,
-    /// never a premise) passes first.
-    #[cfg(test)]
-    pub(super) fn wait_full_waits(&self, count: u64, deadline: Instant) {
-        self.wait_test_counter("completion full waits", count, deadline, |st| {
-            st.counters.completion_full_waits
-        });
     }
 
     /// Poison the frontier. Every waiter and later completion gets [`FrontierError::Failed`].
@@ -712,13 +517,6 @@ impl Frontier {
         self.wake_all();
     }
 
-    /// True once [`Frontier::stop`] ran: the syncer is on its final drain.
-    #[cfg(test)]
-    #[must_use]
-    pub fn stopping(&self) -> bool {
-        self.state.lock().stopping
-    }
-
     /// True once the syncer thread ended: the drain completed, the frontier
     /// stopped or failed, or the thread panicked. A barrier demand raised now can
     /// never run.
@@ -731,58 +529,6 @@ impl Frontier {
         self.synced_cv.notify_all();
         self.syncer_cv.notify_all();
         self.space_cv.notify_all();
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn stats(&self) -> FrontierStats {
-        self.stats_with(Instant::now)
-    }
-
-    /// The statistics as seen at `now`: only `lag_age` depends on the time. A test passes
-    /// a chosen time, so it checks the age without a wait.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn stats_at(&self, now: Instant) -> FrontierStats {
-        self.stats_with(|| now)
-    }
-
-    /// `clock` is called inside the state lock and only when unsynced data exists, as
-    /// `Instant::elapsed` was before the split.
-    #[cfg(test)]
-    fn stats_with(&self, clock: impl FnOnce() -> Instant) -> FrontierStats {
-        let st = self.state.lock();
-        let c = &st.counters;
-        FrontierStats {
-            appended: FrontierPoint {
-                end: st.appended_end,
-                batches: st.appended_batches,
-            },
-            synced: FrontierPoint {
-                end: st.synced_end,
-                batches: st.synced_batches,
-            },
-            lag_bytes: st.appended_end - st.synced_end,
-            lag_batches: st.appended_batches - st.synced_batches,
-            lag_age: st.unsynced_since.map_or(Duration::ZERO, |since| {
-                clock().saturating_duration_since(since)
-            }),
-            peak_lag_bytes: c.peak_lag_bytes,
-            peak_lag_batches: c.peak_lag_batches,
-            peak_lag_age: c.peak_lag_age,
-            pending_completions: st.pending.len(),
-            peak_pending_completions: c.peak_pending,
-            completion_full_waits: c.completion_full_waits,
-            fsync_calls: c.fsync_calls,
-            fsync_failures: c.fsync_failures,
-            fsync_bytes: c.fsync_bytes,
-            fsync_batches: c.fsync_batches,
-            max_batches_per_fsync: c.max_batches_per_fsync,
-            flush_requests: c.flush_requests,
-            flush_waits: c.flush_waits,
-            flush_wait_ns: c.flush_wait_ns,
-            flush_wait_max_ns: c.flush_wait_max_ns,
-        }
     }
 
     /// Block until an fsync is due and capture its target, the whole appended frontier.
@@ -818,11 +564,8 @@ impl Frontier {
                         taken: now,
                     });
                 }
-                #[cfg(test)]
-                {
-                    st.undue_rounds += 1;
-                    self.parked_cv.notify_all();
-                }
+                st.hooks.undue_round();
+                self.hooks.notify();
                 // Fragment, demand, stop and failure changes notify the syncer.
                 self.syncer_cv.wait(&mut st);
             } else if st.stopping {
@@ -859,8 +602,7 @@ impl Frontier {
         // predicate is checked under: a parking_lot notify outside it can find
         // no registered waiter and be dropped.
         self.synced_cv.notify_all();
-        #[cfg(test)]
-        self.parked_cv.notify_all();
+        self.hooks.notify();
     }
 
     fn fail_sync(&self, reason: String) {
@@ -896,7 +638,7 @@ impl Drop for SyncerExit<'_> {
 /// Shutdown: [`Syncer::shutdown`] or drop stops the frontier, drains with one final
 /// fsync of the appended frontier, and joins the thread.
 pub struct Syncer {
-    frontier: Arc<Frontier>,
+    pub(super) frontier: Arc<Frontier>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -946,12 +688,6 @@ impl Syncer {
                 Err(error)
             }
         }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn frontier(&self) -> &Arc<Frontier> {
-        &self.frontier
     }
 
     /// Stop, drain, and join. `Err(Failed)` if the frontier failed.

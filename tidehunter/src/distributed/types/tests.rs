@@ -1,5 +1,14 @@
 use super::*;
 
+impl ValueRecordReference {
+    pub fn mutation_version(self) -> MutationVersion {
+        MutationVersion {
+            batch: self.batch_version,
+            operation_index: self.descriptor.operation_index,
+        }
+    }
+}
+
 fn hex(value: &impl Serialize) -> String {
     bincode::serialize(value)
         .unwrap()

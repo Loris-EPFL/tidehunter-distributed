@@ -3,7 +3,8 @@
 //! exhaustive corruption. No input below may panic the decoder.
 
 use super::super::{
-    BatchLimits, CodecError, CompleteBatch, HEADER_LEN, Kind, MEMBER_HEADER_LEN, Mutation,
+    BatchDescriptors, BatchLimits, CodecError, CompleteBatch, HEADER_LEN, Kind, MEMBER_HEADER_LEN,
+    Mutation, RangeMemberDescriptor,
 };
 use crate::cell::CellId;
 use crate::distributed::frame::{Stream, batch_header, parse_batch_header};
@@ -11,6 +12,16 @@ use crate::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use minibytes::Bytes;
 use smallvec::SmallVec;
+
+impl CompleteBatch {
+    /// Framing of the `DropCells` member.
+    fn range_member(&self) -> Option<RangeMemberDescriptor> {
+        match &self.descriptors {
+            BatchDescriptors::DropCells(member) => Some(*member),
+            BatchDescriptors::Points(_) => None,
+        }
+    }
+}
 
 const UNIFORM: KeySpace = KeySpace(0);
 const PREFIXED: KeySpace = KeySpace(1);

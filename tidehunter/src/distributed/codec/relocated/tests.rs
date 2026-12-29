@@ -1,11 +1,30 @@
 //! Relocated-copy batches: round trip, byte identity of members, and the
 //! members a relocated batch refuses.
 
-use super::super::MEMBER_HEADER_LEN;
+use super::super::{BatchId, BatchVersion, MEMBER_HEADER_LEN};
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::frame::{Stream, batch_header, parse_batch_header};
 use crate::key_shape::{KeySpace, KeyType};
+
+impl CompleteBatch {
+    /// Encodes `mutations` (all `Put`) as a relocated-copy batch. Same
+    /// validation and limits as [`CompleteBatch::new`].
+    ///
+    /// # Errors
+    /// Any `new` error, or `InvalidMutation` for a non-`Put` member.
+    pub(crate) fn new_relocated(
+        shape: &KeyShape,
+        database: [u8; 16],
+        version: BatchVersion,
+        mutations: Vec<Mutation>,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_members(Kind::Relocated, &mutations)?;
+        let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
+        Self::encode_validated(database, version, &mutations, size, Kind::Relocated)
+    }
+}
 
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))

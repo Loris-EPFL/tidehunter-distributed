@@ -128,15 +128,5 @@ pub struct ValueRecordReference {
     pub descriptor: RecordDescriptor,
 }
 
-impl ValueRecordReference {
-    #[cfg(test)]
-    pub fn mutation_version(self) -> MutationVersion {
-        MutationVersion {
-            batch: self.batch_version,
-            operation_index: self.descriptor.operation_index,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

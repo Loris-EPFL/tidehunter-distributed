@@ -552,15 +552,6 @@ impl CompleteBatch {
         }
     }
 
-    /// Framing of the `DropCells` member, for codec tests.
-    #[cfg(test)]
-    pub(crate) fn range_member(&self) -> Option<RangeMemberDescriptor> {
-        match &self.descriptors {
-            BatchDescriptors::DropCells(member) => Some(*member),
-            BatchDescriptors::Points(_) => None,
-        }
-    }
-
     /// The validated cell range of a singleton `DropCells` batch.
     pub(crate) fn drop_cells(&self) -> Option<(KeySpace, &CellId, &CellId)> {
         match self.mutations.as_slice() {

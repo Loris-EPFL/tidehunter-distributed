@@ -83,13 +83,6 @@ impl IntoFrameBatches for Vec<Arc<CompleteBatch>> {
     }
 }
 
-#[cfg(test)]
-impl IntoFrameBatches for Vec<CompleteBatch> {
-    fn into_frame_batches(self) -> FrameBatches {
-        self.into_iter().map(Arc::new).collect()
-    }
-}
-
 /// The record bytes, headers and order key of each batch, as the frame writer
 /// takes them.
 fn sources<B: Borrow<CompleteBatch>>(batches: &[B]) -> SmallVec<[BatchSource<'_>; 1]> {
@@ -144,14 +137,6 @@ impl LiveFrame {
         Ok(Self { batches, len })
     }
 
-    /// Bytes of the frame of `batches`, header included.
-    #[cfg(test)]
-    pub(crate) fn frame_len_for_batches<B: Borrow<CompleteBatch>>(
-        batches: &[B],
-    ) -> Result<usize, GroupError> {
-        Ok(FRAME_HEADER_LEN + CompleteGroup::encoded_len_for_batches(batches)?)
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -202,21 +187,6 @@ impl LiveFrame {
     ) -> Result<(), GroupError> {
         frame::encode_range(offset, &sources(&self.batches), crc, from, out)?;
         Ok(())
-    }
-
-    /// Encode this frame at `at` inside a larger page buffer whose first byte is
-    /// at log offset `base`. Bytes outside the frame are untouched.
-    #[cfg(test)]
-    pub(crate) fn encode_into_at(
-        &self,
-        stream: &Stream,
-        base: u64,
-        page: &mut [u8],
-        at: usize,
-    ) -> Result<(), GroupError> {
-        let end = at.checked_add(self.len).ok_or(GroupError::TooLarge)?;
-        let frame = page.get_mut(at..end).ok_or(GroupError::InvalidFormat)?;
-        self.encode_into(stream, base + at as u64, frame)
     }
 }
 

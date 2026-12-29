@@ -17,8 +17,6 @@
 //! relocation checks. Only `Put` members exist: a relocation moves bytes, it
 //! does not write tombstones.
 
-#[cfg(test)]
-use super::{BatchId, BatchVersion};
 use super::{
     BatchLimits, CodecError, CompleteBatch, HEADER_LEN, Kind, MEMBER_HEADER_LEN, Mutation,
     ValidatedMutations,
@@ -39,24 +37,6 @@ pub(super) fn check_members(kind: Kind, mutations: &[Mutation]) -> Result<(), Co
 }
 
 impl CompleteBatch {
-    /// Encodes `mutations` (all `Put`) as a relocated-copy batch. Same
-    /// validation and limits as [`CompleteBatch::new`].
-    ///
-    /// # Errors
-    /// Any `new` error, or `InvalidMutation` for a non-`Put` member.
-    #[cfg(test)]
-    pub(crate) fn new_relocated(
-        shape: &KeyShape,
-        database: [u8; 16],
-        version: BatchVersion,
-        mutations: Vec<Mutation>,
-        limits: BatchLimits,
-    ) -> Result<Self, CodecError> {
-        check_members(Kind::Relocated, &mutations)?;
-        let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
-        Self::encode_validated(database, version, &mutations, size, Kind::Relocated)
-    }
-
     /// Validates `mutations` (all `Put`) for a relocated-copy batch without
     /// encoding: the write path encodes under its own batch id and version, as it
     /// does for any batch, and the header marks the batch as relocated.
