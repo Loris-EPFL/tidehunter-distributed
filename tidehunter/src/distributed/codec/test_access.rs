@@ -2,8 +2,33 @@
 //! from untrusted bytes, and single members by their references.
 
 use super::*;
+use crate::distributed::types::{PhysicalValueAddress, ValueRecordReference};
 
 impl CompleteBatch {
+    /// Create membership metadata only after the complete batch was validated.
+    /// The caller must establish storage ownership/durability separately.
+    pub fn record_reference(
+        &self,
+        address: PhysicalValueAddress,
+        operation_index: usize,
+    ) -> Result<ValueRecordReference, CodecError> {
+        if address.len as usize != self.encoded.len() {
+            return Err(CodecError::InvalidReference);
+        }
+        let descriptor = *self
+            .record_descriptors()
+            .get(operation_index)
+            .ok_or(CodecError::InvalidReference)?;
+        let reference = ValueRecordReference {
+            batch_id: self.id,
+            batch_version: self.version,
+            batch_address: address,
+            descriptor,
+        };
+        validate_reference_bounds(&reference)?;
+        Ok(reference)
+    }
+
     /// Fallible, bounded parser for arbitrary disk/network backing, of the log
     /// `stream` names. Detaches before integrity validation: a read-only mmap
     /// can still be modified by another file writer. Mutations share the
@@ -101,6 +126,43 @@ impl CompleteBatch {
     }
 }
 
+/// Validate untrusted address arithmetic before any storage I/O or allocation.
+/// Membership, generation and lifetime still require the owning storage node.
+pub fn validate_reference_bounds(reference: &ValueRecordReference) -> Result<(), CodecError> {
+    let descriptor = &reference.descriptor;
+    let batch_len = reference.batch_address.len as usize;
+    if !(HEADER_LEN + MIN_MEMBER_LEN..NATIVE_FRAME_MAX_EXCLUSIVE).contains(&batch_len)
+        || descriptor.operation_index >= NATIVE_BATCH_MAX_EXCLUSIVE
+        || descriptor.offset < HEADER_LEN as u32
+        || descriptor.len < MIN_MEMBER_LEN as u32
+        || descriptor.key_len as usize > MAX_KEY_LEN
+        || (descriptor.offset as usize)
+            .checked_add(descriptor.len as usize)
+            .is_none_or(|end| end > batch_len)
+        || reference
+            .batch_address
+            .offset
+            .checked_add(batch_len as u64)
+            .is_none()
+    {
+        return Err(CodecError::InvalidReference);
+    }
+    let native_header_len = match descriptor.kind {
+        RecordKind::Put => 4,
+        RecordKind::Delete => 2,
+    };
+    let expected_value_offset = (MEMBER_HEADER_LEN as u32)
+        .checked_add(native_header_len)
+        .and_then(|len| len.checked_add(descriptor.key_len));
+    if expected_value_offset != Some(descriptor.value_offset)
+        || descriptor.value_offset.checked_add(descriptor.value_len) != Some(descriptor.len)
+        || (descriptor.kind == RecordKind::Delete && descriptor.value_len != 0)
+    {
+        return Err(CodecError::InvalidReference);
+    }
+    Ok(())
+}
+
 fn checked_record_native<'a>(
     reference: &ValueRecordReference,
     encoded_member: &'a [u8],
@@ -135,7 +197,7 @@ fn decode_record_mutation(
         descriptor.offset as usize,
         &mutation,
     )
-    .ok_or(CodecError::DropCellsReference)?;
+    .ok_or(CodecError::InvalidReference)?;
     if *descriptor != expected {
         return Err(CodecError::InvalidReference);
     }

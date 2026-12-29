@@ -8,7 +8,7 @@ use super::super::{
 };
 use crate::cell::CellId;
 use crate::distributed::frame::{Stream, batch_header, parse_batch_header};
-use crate::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::{BatchId, BatchVersion};
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use minibytes::Bytes;
 use smallvec::SmallVec;
@@ -147,18 +147,6 @@ fn uniform_and_prefixed_members_round_trip_without_descriptors() {
         let decoded = decode(batch.encoded().to_vec()).unwrap();
         assert_eq!(decoded.mutations(), batch.mutations());
         assert!(decoded.record_descriptors().is_empty());
-        let address = PhysicalValueAddress {
-            partition: 0,
-            segment_generation: version().epoch,
-            offset: 0,
-            len: batch.encoded().len() as u32,
-        };
-        let error = batch.record_reference(address, 0).unwrap_err();
-        assert!(matches!(error, CodecError::DropCellsReference));
-        assert_eq!(
-            error.to_string(),
-            "DropCells does not have a value reference"
-        );
     }
 }
 

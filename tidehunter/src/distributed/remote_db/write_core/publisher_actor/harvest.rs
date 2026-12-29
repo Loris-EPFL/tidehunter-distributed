@@ -14,6 +14,7 @@ use super::guards::{
 use super::{
     HarvestContext, PARK_STATE_INDEFINITELY, PARK_STATE_LINGERING, PublishOutcome, PublisherHandle,
 };
+use crate::distributed::codec::CodecError;
 use crate::distributed::native_publication;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use smallvec::SmallVec;
@@ -514,18 +515,17 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
+            if address.len as usize != batch.encoded().len() {
+                return Err(LocalDbError::component(CodecError::InvalidReference));
+            }
             let mut fills = SmallVec::<[_; 1]>::with_capacity(batch.mutations().len());
-            for (operation, mutation) in batch.mutations().iter().enumerate() {
+            for (descriptor, mutation) in batch.record_descriptors().iter().zip(batch.mutations()) {
                 let Mutation::Put {
                     keyspace, value, ..
                 } = mutation
                 else {
                     continue;
                 };
-                let descriptor = batch
-                    .record_reference(address, operation)
-                    .map_err(LocalDbError::component)?
-                    .descriptor;
                 let identity = MutationVersion {
                     batch: batch.version(),
                     operation_index: descriptor.operation_index,

@@ -30,8 +30,6 @@ pub enum CodecError {
     InvalidDropCells {
         keyspace: u8,
     },
-    /// A value reference was requested for the `DropCells` member.
-    DropCellsReference,
 }
 
 /// Only the frame writer's refusal of an entry reaches the codec.
@@ -53,7 +51,6 @@ impl fmt::Display for CodecError {
             Self::InvalidDropCells { keyspace } => {
                 write!(f, "invalid DropCells cell encoding for keyspace {keyspace}")
             }
-            Self::DropCellsReference => f.write_str("DropCells does not have a value reference"),
             _ => write!(f, "invalid complete batch: {self:?}"),
         }
     }

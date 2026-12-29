@@ -25,10 +25,7 @@ mod replay;
 
 pub use super::frame::Stream;
 use super::frame::{self, Kind, RecordHeader};
-pub(crate) use super::types::{
-    BatchId, BatchVersion, MutationVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
-    ValueRecordReference,
-};
+pub(crate) use super::types::{BatchId, BatchVersion, MutationVersion, RecordDescriptor, RecordKind};
 use crate::cell::CellId;
 use crate::db::MAX_KEY_LEN;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};
@@ -471,32 +468,6 @@ impl CompleteBatch {
         }
     }
 
-    /// Create membership metadata only after the complete batch was validated.
-    /// The caller must establish storage ownership/durability separately.
-    pub fn record_reference(
-        &self,
-        address: PhysicalValueAddress,
-        operation_index: usize,
-    ) -> Result<ValueRecordReference, CodecError> {
-        let BatchDescriptors::Points(descriptors) = &self.descriptors else {
-            return Err(CodecError::DropCellsReference);
-        };
-        if address.len as usize != self.encoded.len() {
-            return Err(CodecError::InvalidReference);
-        }
-        let descriptor = *descriptors
-            .get(operation_index)
-            .ok_or(CodecError::InvalidReference)?;
-        let reference = ValueRecordReference {
-            batch_id: self.id,
-            batch_version: self.version,
-            batch_address: address,
-            descriptor,
-        };
-        validate_reference_bounds(&reference)?;
-        Ok(reference)
-    }
-
     pub fn mutation_version(&self, operation_index: usize) -> Option<MutationVersion> {
         (operation_index < self.mutations.len()).then_some(MutationVersion {
             batch: self.version,
@@ -545,43 +516,6 @@ fn describe_mutation(
         value_offset: value_offset as u32,
         value_len: value_len as u32,
     })
-}
-
-/// Validate untrusted address arithmetic before any storage I/O or allocation.
-/// Membership, generation and lifetime still require the owning storage node.
-pub fn validate_reference_bounds(reference: &ValueRecordReference) -> Result<(), CodecError> {
-    let descriptor = &reference.descriptor;
-    let batch_len = reference.batch_address.len as usize;
-    if !(HEADER_LEN + MIN_MEMBER_LEN..NATIVE_FRAME_MAX_EXCLUSIVE).contains(&batch_len)
-        || descriptor.operation_index >= NATIVE_BATCH_MAX_EXCLUSIVE
-        || descriptor.offset < HEADER_LEN as u32
-        || descriptor.len < MIN_MEMBER_LEN as u32
-        || descriptor.key_len as usize > MAX_KEY_LEN
-        || (descriptor.offset as usize)
-            .checked_add(descriptor.len as usize)
-            .is_none_or(|end| end > batch_len)
-        || reference
-            .batch_address
-            .offset
-            .checked_add(batch_len as u64)
-            .is_none()
-    {
-        return Err(CodecError::InvalidReference);
-    }
-    let native_header_len = match descriptor.kind {
-        RecordKind::Put => 4,
-        RecordKind::Delete => 2,
-    };
-    let expected_value_offset = (MEMBER_HEADER_LEN as u32)
-        .checked_add(native_header_len)
-        .and_then(|len| len.checked_add(descriptor.key_len));
-    if expected_value_offset != Some(descriptor.value_offset)
-        || descriptor.value_offset.checked_add(descriptor.value_len) != Some(descriptor.len)
-        || (descriptor.kind == RecordKind::Delete && descriptor.value_len != 0)
-    {
-        return Err(CodecError::InvalidReference);
-    }
-    Ok(())
 }
 
 fn decode_native(shape: &KeyShape, encoded: &Bytes) -> Result<Mutation, CodecError> {
