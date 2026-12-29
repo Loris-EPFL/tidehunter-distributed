@@ -1,6 +1,33 @@
 use super::*;
 use crate::distributed::nvmeof::LiveTargetStats;
 use crate::distributed::nvmeof::live_metrics::{LiveFenceEvidence, LiveTimingStage};
+
+/// Dashboards and alerts name these series: a name, type or help text changes
+/// only together with this list.
+#[test]
+fn exported_names_types_and_help_texts_are_stable() {
+    let registry = prometheus::Registry::new();
+    register(&registry, LiveNvmeMetrics::new()).unwrap();
+    let mut exported: Vec<String> = registry
+        .gather()
+        .iter()
+        .map(|family| {
+            let kind = match family.get_field_type() {
+                MetricType::GAUGE => "gauge",
+                MetricType::COUNTER => "counter",
+                _ => "other",
+            };
+            format!("{}\t{kind}\t{}\n", family.name(), family.help())
+        })
+        .collect();
+    exported.sort();
+    let exported = exported.concat();
+    let listed = include_str!("exported_metrics.txt");
+    assert!(
+        exported == listed,
+        "the exported series differ from exported_metrics.txt; exported now:\n{exported}"
+    );
+}
 #[test]
 fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     let metrics = LiveNvmeMetrics::new();
