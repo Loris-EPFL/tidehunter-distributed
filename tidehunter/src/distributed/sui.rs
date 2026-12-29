@@ -84,11 +84,6 @@ struct StageTimer<'a> {
     failed: bool,
 }
 impl Stage {
-    fn reset(&self) {
-        self.ns.store(0, Ordering::Relaxed);
-        self.calls.store(0, Ordering::Relaxed);
-        self.errors.store(0, Ordering::Relaxed);
-    }
     fn record(&self, ns: u64, failed: bool) {
         self.ns.fetch_add(ns, Ordering::Relaxed);
         if failed {
@@ -128,9 +123,7 @@ impl Drop for StageTimer<'_> {
 /// Shards of the [`ArmGate`]; more committing threads than this share shards.
 const ARM_GATE_SHARDS: usize = 16;
 
-/// Which diagnostic write sample is armed; the commit stage timers record only
-/// while one is.
-const WRITE_PROFILE_ARMED: u8 = 1;
+/// The write timeline is armed; the commit stage timers record only while it is.
 const WRITE_TIMELINE_ARMED: u8 = 2;
 
 static NEXT_ARM_SHARD: AtomicUsize = AtomicUsize::new(0);
@@ -177,239 +170,6 @@ macro_rules! visit_stages {
     };
 }
 
-#[derive(Default)]
-struct NativeWriteProfile {
-    limit: AtomicU64,
-    remaining: AtomicU64,
-    barrier: Stage,
-    file_calls: AtomicU64,
-    file_successes: AtomicU64,
-    file_ns: AtomicU64,
-    namespace_calls: AtomicU64,
-    namespace_successes: AtomicU64,
-    namespace_ns: AtomicU64,
-}
-impl NativeWriteProfile {
-    fn select(&self) -> bool {
-        self.remaining.load(Ordering::Relaxed) != 0
-            && self
-                .remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-    }
-    fn record(&self, profile: crate::db::ValueWalPersistenceProfile) {
-        self.file_calls
-            .fetch_add(profile.file_calls, Ordering::Relaxed);
-        self.file_successes
-            .fetch_add(profile.file_successes, Ordering::Relaxed);
-        self.file_ns.fetch_add(profile.file_ns, Ordering::Relaxed);
-        self.namespace_calls
-            .fetch_add(profile.namespace_calls, Ordering::Relaxed);
-        self.namespace_successes
-            .fetch_add(profile.namespace_successes, Ordering::Relaxed);
-        self.namespace_ns
-            .fetch_add(profile.namespace_ns, Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn visit_write_connection_profile(
-    set: &mut impl FnMut(&'static str, u64),
-    profile: super::tcp::ConnectionProfile,
-) {
-    macro_rules! fields {
-        ($prefix:literal, $value:expr; $($field:ident),+ $(,)?) => {
-            $(set(concat!($prefix, stringify!($field)), $value.$field as u64);)+
-        };
-    }
-    macro_rules! work {
-        ($prefix:literal, $value:expr) => {
-            fields!($prefix, $value; ns, calls, bytes, errors);
-        };
-    }
-    fields!(
-        "write_profile_connection_",
-        profile;
-        requests,
-        receive_frame_including_idle_ns,
-        request_decode_ns,
-        handler_ns,
-        response_encode_ns,
-        response_send_ns,
-        read_response_recheck_wait_ns,
-        read_response_recheck_ns,
-        read_response_recheck_samples,
-        read_response_recheck_errors,
-        control_queue_ns,
-        control_queue_samples,
-        control_execution_ns,
-        control_execution_samples,
-    );
-    fields!(
-        "write_profile_client_",
-        profile.client;
-        request_encode_ns,
-        exchange_ns,
-        request_send_ns,
-        response_header_ns,
-        response_body_ns,
-        response_decode_ns,
-        record_verify_ns,
-        requests,
-    );
-    fields!(
-        "write_profile_client_socket_",
-        profile.client.socket;
-        read_ns,
-        write_ns,
-        timeout_setup_ns,
-        read_calls,
-        write_calls,
-        timeout_sets,
-        read_bytes,
-        write_bytes,
-    );
-    fields!(
-        "write_profile_server_socket_",
-        profile.socket;
-        read_ns,
-        write_ns,
-        timeout_setup_ns,
-        read_calls,
-        write_calls,
-        timeout_sets,
-        read_bytes,
-        write_bytes,
-    );
-    fields!(
-        "write_profile_client_transport_",
-        profile.client_transport;
-        frame_gate_stalls,
-        frames_submitted,
-        output_frames,
-        peak_output_frames,
-        output_bytes,
-        peak_output_bytes,
-        retained_reply_credit_bytes,
-        peak_retained_reply_credit_bytes,
-        output_queue_ns,
-        output_queue_samples,
-        output_submit_ns,
-        output_submit_samples,
-    );
-    work!(
-        "write_profile_client_transport_frame_encode_",
-        profile.client_transport.frame_encode
-    );
-    work!(
-        "write_profile_client_transport_frame_decode_",
-        profile.client_transport.frame_decode
-    );
-    work!(
-        "write_profile_client_transport_plaintext_write_",
-        profile.client_transport.plaintext_write
-    );
-    work!(
-        "write_profile_client_transport_plaintext_read_",
-        profile.client_transport.plaintext_read
-    );
-    work!(
-        "write_profile_client_transport_plaintext_buffer_resize_",
-        profile.client_transport.plaintext_buffer_resize
-    );
-    work!(
-        "write_profile_client_transport_tls_write_",
-        profile.client_transport.tls_write
-    );
-    work!(
-        "write_profile_client_transport_tls_read_",
-        profile.client_transport.tls_read
-    );
-    work!(
-        "write_profile_client_transport_tls_process_",
-        profile.client_transport.tls_process
-    );
-    fields!(
-        "write_profile_transport_",
-        profile.transport;
-        frame_gate_stalls,
-        frames_submitted,
-        output_frames,
-        peak_output_frames,
-        output_bytes,
-        peak_output_bytes,
-        retained_reply_credit_bytes,
-        peak_retained_reply_credit_bytes,
-        output_queue_ns,
-        output_queue_samples,
-        output_submit_ns,
-        output_submit_samples,
-    );
-    work!(
-        "write_profile_transport_frame_encode_",
-        profile.transport.frame_encode
-    );
-    work!(
-        "write_profile_transport_frame_decode_",
-        profile.transport.frame_decode
-    );
-    work!(
-        "write_profile_transport_plaintext_write_",
-        profile.transport.plaintext_write
-    );
-    work!(
-        "write_profile_transport_plaintext_read_",
-        profile.transport.plaintext_read
-    );
-    work!(
-        "write_profile_transport_plaintext_buffer_resize_",
-        profile.transport.plaintext_buffer_resize
-    );
-    work!(
-        "write_profile_transport_tls_write_",
-        profile.transport.tls_write
-    );
-    work!(
-        "write_profile_transport_tls_read_",
-        profile.transport.tls_read
-    );
-    work!(
-        "write_profile_transport_tls_process_",
-        profile.transport.tls_process
-    );
-    fields!(
-        "write_profile_polling_",
-        profile.polling;
-        progress_sweeps,
-        idle_wait_calls,
-        idle_wait_ns,
-        scheduler_yields,
-        busy_spin_hints,
-        request_first_poll_gap_ns,
-        request_first_poll_gap_max_ns,
-        request_first_poll_samples,
-    );
-    fields!(
-        "write_profile_storage_",
-        profile.storage_write;
-        persist_calls,
-        persist_errors,
-        persist_noops,
-        persisted_receipts,
-        persist_total_ns,
-        persist_serialization_lock_wait_ns,
-        persist_state_lock_wait_ns,
-        persist_validation_ns,
-        persist_wal_file_ns,
-        persist_namespace_ns,
-        persist_publication_ns,
-        file_persist_calls,
-        file_persist_successes,
-        namespace_persist_calls,
-        namespace_persist_successes,
-        durable_publications,
-    );
-}
-
 pub struct Db {
     backend: Backend,
     shape: KeyShape,
@@ -424,7 +184,6 @@ pub struct Db {
     write_armed: AtomicU8,
     write_gate_wait: Stage,
     durable_native: AtomicBool,
-    native_write_profile: NativeWriteProfile,
     /// Remote commits; every writer adds, so it is split per thread.
     operations: ShardedCounter,
     /// Read by the Sui metrics sampler. Every read adds to both, so each is
@@ -912,7 +671,6 @@ impl Db {
             write_armed: AtomicU8::new(0),
             write_gate_wait: Stage::default(),
             durable_native: AtomicBool::new(false),
-            native_write_profile: NativeWriteProfile::default(),
             operations: ShardedCounter::new(),
             read_calls: ShardedCounter::new(),
             read_keys: ShardedCounter::new(),
@@ -964,48 +722,6 @@ impl Db {
             stage.errors.fetch_add(1, Ordering::Relaxed);
         }
         result
-    }
-    /// Select the first N native foreground durability barriers; zero adds no clocks.
-    /// Configure before serving. Maintenance/audit persistence is not sampled.
-    pub fn set_native_write_profile_limit(&self, limit: u64) {
-        self.native_write_profile
-            .limit
-            .store(limit, Ordering::Relaxed);
-        self.native_write_profile
-            .remaining
-            .store(limit, Ordering::Relaxed);
-    }
-    /// Arm a new bounded write sample after warm-up. Remote owners activate
-    /// their append-connection profilers only after the barrier is acknowledged.
-    pub fn arm_write_profile(&self, limit: usize) -> Result<()> {
-        if limit > 65_536 {
-            return Err(error("write profile limit exceeds 65536"));
-        }
-        match &self.backend {
-            Backend::Native(_) => {
-                let _gate = self.write_gate();
-                let profile = &self.native_write_profile;
-                profile.limit.store(limit as u64, Ordering::Relaxed);
-                profile.remaining.store(limit as u64, Ordering::Relaxed);
-                profile.barrier.reset();
-                for counter in [
-                    &profile.file_calls,
-                    &profile.file_successes,
-                    &profile.file_ns,
-                    &profile.namespace_calls,
-                    &profile.namespace_successes,
-                    &profile.namespace_ns,
-                ] {
-                    counter.store(0, Ordering::Relaxed);
-                }
-            }
-            Backend::Remote(remote) => {
-                self.switch_sample(WRITE_PROFILE_ARMED, limit != 0, || {
-                    remote.db.arm_write_profile(limit)
-                })?;
-            }
-        }
-        Ok(())
     }
     /// Arms or disarms one remote write sample while no commit holds a shard.
     /// A failed switch keeps the state the sample had.
@@ -1061,23 +777,6 @@ impl Db {
         export.map_err(remote_error)
     }
 
-    /// Drain admitted remote writes and finalize finite per-connection profile
-    /// samples before a local metrics snapshot is collected.
-    pub fn finish_write_profile(&self) -> Result<()> {
-        match &self.backend {
-            // Waits for a durable native commit still recording its sample.
-            Backend::Native(_) => {
-                let _gate = self.write_gate();
-            }
-            Backend::Remote(remote) => {
-                let _gate = self.commits.arm();
-                let finished = remote.db.finish_write_profile();
-                self.set_write_armed(WRITE_PROFILE_ARMED, false);
-                finished.map_err(remote_error)?;
-            }
-        }
-        Ok(())
-    }
     /// Refresh the cold memory-gauge snapshot when its configured interval
     /// elapsed. A cold reporter thread calls this; there is no data-path work.
     pub fn refresh_memory_stats_if_due(&self) -> bool {
@@ -1112,51 +811,6 @@ impl Db {
     pub fn visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) {
         self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
-        let profile = &self.native_write_profile;
-        set(
-            "native_profile_limit",
-            profile.limit.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_available",
-            u64::from(matches!(&self.backend, Backend::Native(_))),
-        );
-        set(
-            "native_profile_barrier_calls",
-            profile.barrier.calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_errors",
-            profile.barrier.errors.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_ns",
-            profile.barrier.ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_calls",
-            profile.file_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_successes",
-            profile.file_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_ns",
-            profile.file_ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_calls",
-            profile.namespace_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_successes",
-            profile.namespace_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_ns",
-            profile.namespace_ns.load(Ordering::Relaxed),
-        );
         set(
             "remote_timing_available",
             u64::from(self.native().is_none()),
@@ -1211,11 +865,8 @@ impl Db {
             remote.db.visit_write_metrics(|snapshot| {
                 coordinator_evidence::visit_coordinator_io(&mut set);
                 let authority = snapshot.authority;
-                set("write_authority_prepare_ns", authority.authority_prepare_ns);
-                set("write_authority_admit_ns", authority.authority_admit_ns);
                 set("write_authority_windows", authority.authority_windows);
                 set("write_authority_batches", authority.authority_batches);
-                set("write_storage_wait_ns", authority.storage_wait_ns);
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
                 set("write_concurrent_admitted", pipeline.concurrent_admitted);
@@ -1239,96 +890,12 @@ impl Db {
                 set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
                 set("cache_admitted_bytes", cache.admitted_bytes);
                 set("cache_entries", cache.entries as u64);
-                let write_profile = snapshot.write_profile;
-                set(
-                    "write_profile_limit",
-                    write_profile.limit_per_connection as u64,
-                );
-                set(
-                    "write_profile_expected_connections",
-                    write_profile.expected_connections as u64,
-                );
-                set(
-                    "write_profile_captured_connections",
-                    write_profile.captured_connections as u64,
-                );
-                set(
-                    "write_profile_activation_errors",
-                    write_profile.profile_activation_errors,
-                );
-                set(
-                    "write_profile_capture_errors",
-                    write_profile.profile_capture_errors,
-                );
-                set(
-                    "write_profile_sampled_requests",
-                    write_profile.sampled_requests,
-                );
-                set(
-                    "write_profile_available",
-                    u64::from(
-                        write_profile.limit_per_connection != 0
-                            && write_profile.expected_connections != 0
-                            && write_profile.captured_connections
-                                == write_profile.expected_connections
-                            && write_profile.profile_activation_errors == 0
-                            && write_profile.profile_capture_errors == 0,
-                    ),
-                );
-                if write_profile.limit_per_connection != 0 {
-                    visit_write_connection_profile(&mut set, write_profile.profile);
-                }
             });
         }
     }
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
         self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
-        let profile = &self.native_write_profile;
-        set(
-            "native_profile_limit",
-            profile.limit.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_available",
-            u64::from(matches!(&self.backend, Backend::Native(_))),
-        );
-        set(
-            "native_profile_barrier_calls",
-            profile.barrier.calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_errors",
-            profile.barrier.errors.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_barrier_ns",
-            profile.barrier.ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_calls",
-            profile.file_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_successes",
-            profile.file_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_file_ns",
-            profile.file_ns.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_calls",
-            profile.namespace_calls.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_successes",
-            profile.namespace_successes.load(Ordering::Relaxed),
-        );
-        set(
-            "native_profile_namespace_ns",
-            profile.namespace_ns.load(Ordering::Relaxed),
-        );
         set(
             "remote_timing_available",
             u64::from(self.native().is_none()),
@@ -1383,11 +950,8 @@ impl Db {
             remote.db.try_visit_write_metrics(|snapshot| {
                 coordinator_evidence::visit_coordinator_io(&mut set);
                 let authority = snapshot.authority;
-                set("write_authority_prepare_ns", authority.authority_prepare_ns);
-                set("write_authority_admit_ns", authority.authority_admit_ns);
                 set("write_authority_windows", authority.authority_windows);
                 set("write_authority_batches", authority.authority_batches);
-                set("write_storage_wait_ns", authority.storage_wait_ns);
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
                 set("write_concurrent_admitted", pipeline.concurrent_admitted);
@@ -1411,45 +975,6 @@ impl Db {
                 set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
                 set("cache_admitted_bytes", cache.admitted_bytes);
                 set("cache_entries", cache.entries as u64);
-                let write_profile = snapshot.write_profile;
-                set(
-                    "write_profile_limit",
-                    write_profile.limit_per_connection as u64,
-                );
-                set(
-                    "write_profile_expected_connections",
-                    write_profile.expected_connections as u64,
-                );
-                set(
-                    "write_profile_captured_connections",
-                    write_profile.captured_connections as u64,
-                );
-                set(
-                    "write_profile_activation_errors",
-                    write_profile.profile_activation_errors,
-                );
-                set(
-                    "write_profile_capture_errors",
-                    write_profile.profile_capture_errors,
-                );
-                set(
-                    "write_profile_sampled_requests",
-                    write_profile.sampled_requests,
-                );
-                set(
-                    "write_profile_available",
-                    u64::from(
-                        write_profile.limit_per_connection != 0
-                            && write_profile.expected_connections != 0
-                            && write_profile.captured_connections
-                                == write_profile.expected_connections
-                            && write_profile.profile_activation_errors == 0
-                            && write_profile.profile_capture_errors == 0,
-                    ),
-                );
-                if write_profile.limit_per_connection != 0 {
-                    visit_write_connection_profile(&mut set, write_profile.profile);
-                }
             })?;
         }
         Some(())
@@ -1618,7 +1143,7 @@ impl Db {
                 .load(Ordering::Relaxed)
                 .then(|| self.write_gate());
             db.insert(ks, key, value)?;
-            return self.native_barrier(true);
+            return self.native_barrier();
         }
         self.commit_one(ks, key.into(), Some(value.into()))
     }
@@ -1629,7 +1154,7 @@ impl Db {
                 .load(Ordering::Relaxed)
                 .then(|| self.write_gate());
             db.remove(ks, key)?;
-            return self.native_barrier(true);
+            return self.native_barrier();
         }
         self.commit_one(ks, key.into(), None)
     }
@@ -1663,21 +1188,11 @@ impl Db {
         }
         result
     }
-    fn native_barrier(&self, foreground: bool) -> Result<()> {
+    fn native_barrier(&self) -> Result<()> {
         if self.durable_native.load(Ordering::Relaxed)
             && let Backend::Native(db) = &self.backend
         {
-            if foreground && self.native_write_profile.select() {
-                let mut profile = crate::db::ValueWalPersistenceProfile::default();
-                let result = self
-                    .native_write_profile
-                    .barrier
-                    .run(|| db.persist_value_wal_profiled_for_benchmark(&mut profile));
-                self.native_write_profile.record(profile);
-                result?;
-            } else {
-                db.persist_value_wal_for_benchmark()?;
-            }
+            db.persist_value_wal_for_benchmark()?;
         }
         Ok(())
     }
@@ -1997,7 +1512,7 @@ impl Db {
                 .load(Ordering::Relaxed)
                 .then(|| self.write_gate());
             db.drop_cells_in_range(ks, from, to)?;
-            return self.native_barrier(false);
+            return self.native_barrier();
         }
         // One singleton DropCells batch under the commit gate; see
         // `drop_cells::drop_remote_cells`.
@@ -2048,7 +1563,7 @@ impl WriteBatch {
                 .durable_native
                 .load(Ordering::Relaxed)
                 .then(|| self.db.write_gate());
-            batch.commit().and_then(|()| self.db.native_barrier(true))
+            batch.commit().and_then(|()| self.db.native_barrier())
         } else {
             let _guard = self.db.commit_gate();
             self.db.commit_remote(self.mutations, None)

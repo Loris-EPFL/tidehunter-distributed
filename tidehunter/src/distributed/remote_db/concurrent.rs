@@ -692,7 +692,6 @@ pub struct ConcurrentRemoteDatabase {
     pub(super) reader: Arc<ValueReader>,
     pub(super) reads: Arc<ReadService>,
     pub(super) cache: Arc<ReadCache>,
-    write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     live_metrics: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub(crate) write_timeline: Arc<WriteTimeline>,
     pub(super) shape: KeyShape,
@@ -960,7 +959,6 @@ impl ConcurrentRemoteDatabase {
             reader: Arc::clone(&database.reader),
             reads: Arc::clone(&core.reads),
             cache: Arc::clone(&core.read_cache),
-            write_profile: Arc::clone(&core.write_profile),
             live_metrics: core.live_metrics.clone(),
             write_timeline: Arc::clone(&core.write_timeline),
             shape: core.shape.clone(),
@@ -1244,14 +1242,12 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// Visit one local-only snapshot of write owner, checkpoint, and cache metrics.
-    /// This performs no diagnostic RPC and does not enable sampled profiling.
+    /// This performs no diagnostic RPC.
     pub fn visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) {
-        let write_profile = *self.write_profile.lock();
         visit(WriteMetricsSnapshot {
             authority: self.database.core.authority_write_stats(),
             pipeline: self.pipeline_stats(),
             read_cache: self.cache.stats(),
-            write_profile,
         });
     }
     /// Bounded metrics snapshot; lock contention makes the whole snapshot unavailable.
@@ -1261,7 +1257,6 @@ impl ConcurrentRemoteDatabase {
         let stored = self.database.core.stats.write();
         let mut pipeline = self.database.core.stats.pipeline();
         let (requests, bytes) = self.admission.pipeline_peaks();
-        let profile = *self.write_profile.try_lock()?;
         pipeline.concurrent_pending_peak = requests;
         pipeline.concurrent_queue_bytes_peak = bytes;
         pipeline.concurrent_queued_peak = requests;
@@ -1276,7 +1271,6 @@ impl ConcurrentRemoteDatabase {
             authority: stored,
             pipeline,
             read_cache: self.cache.stats(),
-            write_profile: profile,
         };
         visit(snapshot);
         Some(())
@@ -1362,16 +1356,6 @@ impl ConcurrentRemoteDatabase {
             metrics: metrics.snapshot(),
             targets,
         })
-    }
-    /// Arm a fresh bounded profile after warm-up has drained.
-    pub fn arm_write_profile(&self, limit: usize) -> Result<(), LocalDbError> {
-        self.database.core.arm_write_profile(limit)
-    }
-    /// Drain admitted writes and finalize any partial opt-in storage write profiles.
-    /// This is the only call apart from the configured sample boundary that may
-    /// perform profile-control RPCs; the metrics visitor remains local-only.
-    pub fn finish_write_profile(&self) -> Result<(), LocalDbError> {
-        self.database.core.finish_write_profile()
     }
     fn stop(&mut self) -> Result<(), LocalDbError> {
         self.database.shutdown()

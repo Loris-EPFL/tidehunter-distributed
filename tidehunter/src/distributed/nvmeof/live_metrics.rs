@@ -100,7 +100,6 @@ macro_rules! counter_fields {
             $($(#[$attr])* $name: AtomicU64,)+
             $($peak: AtomicU64,)+
             $($(#[$hattr])* $hist: [AtomicU64; $buckets],)+
-            pub(crate) write_stages: Arc<WriteStageGate>,
         }
 
         impl LiveNvmeCounters {
@@ -130,39 +129,6 @@ macro_rules! counter_fields {
             }
         }
     };
-}
-
-/// Sample budget for the leased put stage timers. Not exported: it gates
-/// instrumentation only, so a spent budget costs one relaxed load per stage
-/// check and no clock.
-///
-/// The budget is spent by the caller at write entry, so exactly `limit` puts
-/// are sampled and each carries its own token for the rest of the call. The
-/// token rides the put's batch through the owner-queue handoff (see
-/// `GroupCompletion::sampled`), so the frame that submits that batch is the
-/// cohort of the put: encode, submit and completion all come from the frame of
-/// the same put that admission and acknowledgement come from. The owner worker
-/// never samples on its own.
-#[derive(Default)]
-pub(crate) struct WriteStageGate {
-    puts: AtomicU64,
-}
-
-impl WriteStageGate {
-    fn arm(&self, limit: u64) {
-        // Relaxed: arming happens at a quiescent benchmark boundary.
-        self.puts.store(limit, Ordering::Relaxed);
-    }
-    /// Consume one put; `false` once the budget is spent.
-    fn take(&self) -> bool {
-        self.puts.load(Ordering::Relaxed) != 0
-            && self
-                .puts
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    left.checked_sub(1)
-                })
-                .is_ok()
-    }
 }
 
 counter_fields!(
@@ -244,28 +210,6 @@ counter_fields!(
     leased_write_ns,
     /// Samples of submission return to local CQE harvest; includes worker wake delay; not device time.
     leased_write_samples,
-    // The five stages of one sampled put: caller admission, frame encode, WAL
-    // append submission, owner completion and the caller's acknowledgement.
-    // Every one of them comes from the same put's token, so they share one
-    // population. Armed by `arm_write_stages`.
-    /// Caller admission: write entry to the window READY (validation, credit
-    /// reservation, allocation and slot encode).
-    leased_put_admission_ns,
-    leased_put_admission_samples,
-    /// Frame encode and copy: the leased group build before any submission.
-    leased_put_encode_ns,
-    leased_put_encode_samples,
-    /// WAL append submission: build complete to submission return (lease or
-    /// extent step, receipts, io_uring submit).
-    leased_put_submit_ns,
-    leased_put_submit_samples,
-    /// Owner completion of the sampled put's frame: submission return to the
-    /// local CQE harvest (the `leased_write` span of this put's frame).
-    leased_put_completion_ns,
-    leased_put_completion_samples,
-    /// Caller acknowledgement of the sampled put: its return after publication.
-    leased_put_ack_ns,
-    leased_put_ack_samples,
     extent_switch_ns,
     extent_switch_samples,
     lease_reserve_ns,
@@ -461,16 +405,6 @@ pub enum LiveTimingStage {
     ControllerConnect,
     ControllerDisconnect,
     LeasedWrite,
-    /// Caller admission of one sampled leased put.
-    LeasedPutAdmission,
-    /// Leased frame encode and copy of one sampled put.
-    LeasedPutEncode,
-    /// WAL append submission of one sampled put.
-    LeasedPutSubmit,
-    /// Owner completion of the sampled put's frame.
-    LeasedPutCompletion,
-    /// Caller acknowledgement of the sampled put, after publication.
-    LeasedPutAck,
     ExtentSwitch,
     AdoptionAsync,
     AdoptionSettle,
@@ -856,23 +790,6 @@ impl LiveNvmeCounters {
     pub fn record_timing(&self, stage: LiveTimingStage, nanoseconds: u64, samples: u64) {
         let (sum, count) = match stage {
             LiveTimingStage::LeasedWrite => (&self.leased_write_ns, &self.leased_write_samples),
-            LiveTimingStage::LeasedPutAdmission => (
-                &self.leased_put_admission_ns,
-                &self.leased_put_admission_samples,
-            ),
-            LiveTimingStage::LeasedPutEncode => {
-                (&self.leased_put_encode_ns, &self.leased_put_encode_samples)
-            }
-            LiveTimingStage::LeasedPutSubmit => {
-                (&self.leased_put_submit_ns, &self.leased_put_submit_samples)
-            }
-            LiveTimingStage::LeasedPutCompletion => (
-                &self.leased_put_completion_ns,
-                &self.leased_put_completion_samples,
-            ),
-            LiveTimingStage::LeasedPutAck => {
-                (&self.leased_put_ack_ns, &self.leased_put_ack_samples)
-            }
             LiveTimingStage::ExtentSwitch => (&self.extent_switch_ns, &self.extent_switch_samples),
             LiveTimingStage::AdoptionAsync => {
                 (&self.adoption_async_ns, &self.adoption_async_samples)
@@ -898,13 +815,6 @@ impl LiveNvmeCounters {
         };
         sum.fetch_add(nanoseconds, Ordering::Relaxed);
         count.fetch_add(samples, Ordering::Relaxed);
-    }
-
-    /// Consume one sampled put; `false` once the put budget is spent. The
-    /// caller holds the decision for the whole put, and it travels with the
-    /// put's batch to the frame that submits it.
-    pub(crate) fn select_write_stage(&self) -> bool {
-        self.write_stages.take()
     }
 
     /// One parallel-publication bounded claim the CAS lost: another
@@ -1029,21 +939,11 @@ struct Registry {
 #[derive(Default)]
 pub struct LiveNvmeMetrics {
     registry: Mutex<Registry>,
-    /// One leased put stage budget for every producer, current and future.
-    write_stages: Arc<WriteStageGate>,
 }
 
 impl LiveNvmeMetrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
-    }
-
-    /// Arm the leased put stage sample budget for every producer of this
-    /// database. The coordinator samples a put on its own counters and the
-    /// owner worker times the same put's stages on its client's counters, so
-    /// the budget must be shared, not per producer.
-    pub(crate) fn arm_write_stages(&self, limit: u64) {
-        self.write_stages.arm(limit);
     }
 
     pub fn register(&self) -> std::io::Result<Arc<LiveNvmeCounters>> {
@@ -1053,10 +953,7 @@ impl LiveNvmeMetrics {
                 "live NVMe metrics producer capacity exhausted",
             ));
         }
-        let counters = Arc::new(LiveNvmeCounters {
-            write_stages: Arc::clone(&self.write_stages),
-            ..LiveNvmeCounters::default()
-        });
+        let counters = Arc::new(LiveNvmeCounters::default());
         registry.producers.push(Arc::clone(&counters));
         Ok(counters)
     }

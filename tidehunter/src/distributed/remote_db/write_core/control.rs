@@ -1,5 +1,5 @@
 use super::super::{
-    AuthorityWriteStats, LocalDbError, PipelineStats, WriteProfileSnapshot,
+    AuthorityWriteStats, LocalDbError, PipelineStats,
     failure_context, receive,
 };
 use super::completion::DrainStop;
@@ -8,7 +8,6 @@ use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::types::BatchVersion;
-use crate::lock_metrics::{self, EvidenceSource};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -339,53 +338,6 @@ impl WriteCore {
         if let Some(sender) = sender {
             let _ = sender.try_send(self.pipeline_stats());
         }
-    }
-
-    pub(in crate::distributed::remote_db) fn arm_write_profile(
-        self: &Arc<Self>,
-        limit: usize,
-    ) -> Result<(), LocalDbError> {
-        if limit > 65_536 {
-            return Err(LocalDbError::new("write profile limit exceeds 65536"));
-        }
-        self.drain()?;
-        lock_metrics::arm(EvidenceSource::WriteProfile, limit != 0);
-        *self.write_profile.lock() = WriteProfileSnapshot {
-            limit_per_connection: limit,
-            expected_connections: self.clients.len(),
-            ..WriteProfileSnapshot::default()
-        };
-        // The leased put stage timers share this sample budget: at most `limit`
-        // puts are timed, then they disarm. Every producer reads the same gate.
-        if let Some(metrics) = &self.live_metrics {
-            metrics.arm_write_stages(limit as u64);
-        }
-        for worker in &self.clients {
-            worker.arm_profile(limit)?;
-        }
-        Ok(())
-    }
-
-    pub(in crate::distributed::remote_db) fn finish_write_profile(
-        &self,
-    ) -> Result<(), LocalDbError> {
-        self.drain()?;
-        // The capture is complete: stop timing puts even if the budget is not
-        // spent, so no case pays for a stage timer it does not report.
-        if let Some(metrics) = &self.live_metrics {
-            metrics.arm_write_stages(0);
-        }
-        lock_metrics::arm(EvidenceSource::WriteProfile, false);
-        if self.write_profile.lock().limit_per_connection == 0 {
-            return Ok(());
-        }
-        let mut result = Ok(());
-        for worker in &self.clients {
-            if let Err(error) = worker.finish_profile() {
-                combine_error(&mut result, error);
-            }
-        }
-        result
     }
 
     pub(in crate::distributed::remote_db) fn shutdown(

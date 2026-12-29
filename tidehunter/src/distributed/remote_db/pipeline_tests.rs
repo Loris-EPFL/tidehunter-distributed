@@ -107,7 +107,6 @@ pub(super) fn coordinator_config(
         cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
-        write_profile_limit: 0,
         // No scheduler-starvation lapses in fixtures; lapse tests set their own.
         coordinator_lease_ms: 30_000,
         resume_transient_writes: true,
@@ -2105,18 +2104,3 @@ fn acknowledged_writes_are_visible_to_reads() {
     db.shutdown().unwrap();
 }
 
-#[test]
-fn write_profile_limit_stops_dispatch_after_one_selected_append() {
-    let mut fixture = Fixture::new();
-    fixture.config.write_profile_limit = 1;
-    let db = fixture.open();
-    for key in 0..4u64 {
-        on_owner(0, || db.submit(vec![put(key as u32, key as u8)])).unwrap();
-    }
-    db.drain().unwrap();
-    db.finish_write_profile().unwrap();
-    let profile = *db.core.write_profile.lock();
-    assert_eq!(profile.sampled_requests, 1);
-    assert_eq!(profile.captured_connections, 1);
-    db.shutdown().unwrap();
-}

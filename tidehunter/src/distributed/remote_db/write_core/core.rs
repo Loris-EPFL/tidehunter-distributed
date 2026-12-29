@@ -5,7 +5,7 @@
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
     MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
-    WriteProfileSnapshot, WriteTimeline, concurrent, failure_context, record_first_failure,
+    WriteTimeline, concurrent, failure_context, record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
@@ -90,11 +90,6 @@ pub(in crate::distributed::remote_db) struct CoreCounters {
     /// of admitted batches or windows is this one.
     pub admitted_batches: ShardedCounter,
     pub published_batches: ShardedCounter,
-    // The times below are added only while a profile is armed.
-    pub storage_wait_ns: ShardedCounter,
-    /// Validation, routing and encoding of the batches.
-    pub prepare_ns: ShardedCounter,
-    pub authority_admit_ns: ShardedCounter,
     /// The open's recovery outcome; immutable after construction.
     recovery: RecoveryStats,
 }
@@ -104,9 +99,6 @@ impl CoreCounters {
         Self {
             admitted_batches: ShardedCounter::new(),
             published_batches: ShardedCounter::new(),
-            storage_wait_ns: ShardedCounter::new(),
-            prepare_ns: ShardedCounter::new(),
-            authority_admit_ns: ShardedCounter::new(),
             recovery,
         }
     }
@@ -115,25 +107,18 @@ impl CoreCounters {
         self.recovery.clone()
     }
 
-    /// The stored `LocalDbStats` fields; the caller adds the read-side timers.
     pub(in crate::distributed::remote_db) fn database(&self) -> LocalDbStats {
         LocalDbStats {
             admitted_batches: self.admitted_batches.load(Ordering::Relaxed),
             published_batches: self.published_batches.load(Ordering::Relaxed),
-            validation_ns: self.prepare_ns.load(Ordering::Relaxed),
-            storage_wait_ns: self.storage_wait_ns.load(Ordering::Relaxed),
-            ..LocalDbStats::default()
         }
     }
 
     pub(in crate::distributed::remote_db) fn write(&self) -> AuthorityWriteStats {
-        let database = self.database();
+        let admitted = self.admitted_batches.load(Ordering::Relaxed);
         AuthorityWriteStats {
-            storage_wait_ns: database.storage_wait_ns,
-            authority_prepare_ns: database.validation_ns,
-            authority_admit_ns: self.authority_admit_ns.load(Ordering::Relaxed),
-            authority_windows: database.admitted_batches,
-            authority_batches: database.admitted_batches,
+            authority_windows: admitted,
+            authority_batches: admitted,
         }
     }
 
@@ -159,7 +144,6 @@ pub(in crate::distributed::remote_db) struct OpenState {
     pub read_cache: Arc<ReadCache>,
     /// Stream bytes per owner that the RDMA controller budget can serve.
     pub controller_end: u64,
-    pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     pub clients: Vec<super::super::ClientWorker>,
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
@@ -311,7 +295,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
-    pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     /// The publication actor's owner side: receipt inboxes, the control
     /// channel and the thread handle. The actor thread owns the publisher
@@ -447,7 +430,6 @@ impl WriteCore {
             partition_indexes: open.partition_indexes,
             reads: open.reads,
             read_cache: open.read_cache,
-            write_profile: open.write_profile,
             write_timeline: open.write_timeline,
             floor,
             range,
@@ -482,12 +464,6 @@ impl WriteCore {
         // already has its publisher and the offline maintenance below can use
         // the control path.
         core.publisher.spawn(&core)?;
-        // The leased put stage sample budget follows the write profile: an open
-        // that arms the profile gets the stage split, and a zero limit leaves
-        // every stage timer disarmed (one relaxed load per check, no clock).
-        if let Some(metrics) = &core.live_metrics {
-            metrics.arm_write_stages(core.config.write_profile_limit as u64);
-        }
         Ok(core)
     }
 

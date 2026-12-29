@@ -104,9 +104,6 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
         timing["iterator_walked_entries"] >= 259,
         "the scanned pages walked every yielded row: {timing:?}"
     );
-    assert!(timing.contains_key("write_profile_expected_connections"));
-    assert!(timing.contains_key("write_profile_captured_connections"));
-    assert!(timing.contains_key("write_profile_sampled_requests"));
     db.flush().unwrap();
 
     // Each collected iterator and the checkpoint above release their clone of

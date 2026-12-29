@@ -97,21 +97,6 @@ pub struct Wal {
     populate_maps: bool,
 }
 
-/// Sampled native benchmark barrier work, not isolated device latency.
-/// Counts include failed attempts; nanoseconds cover the same attempts.
-#[cfg(feature = "experimental-distributed")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ValueWalPersistenceProfile {
-    /// Number of files in the registry snapshot used by this profiled barrier.
-    pub registered_files: u64,
-    pub file_calls: u64,
-    pub file_successes: u64,
-    pub file_ns: u64,
-    pub namespace_calls: u64,
-    pub namespace_successes: u64,
-    pub namespace_ns: u64,
-}
-
 pub struct WalIterator {
     wal: Arc<Wal>,
     maps: WalMaps,
@@ -1336,31 +1321,6 @@ impl Wal {
         }
         File::open(&files.base_path)?.sync_all()?;
         Ok(synced)
-    }
-
-    /// Profile the same conservative barrier without adding clocks to its
-    /// unprofiled path. A failing call still contributes its attempted work.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn persist_registered_files_profiled(
-        &self,
-        profile: &mut ValueWalPersistenceProfile,
-    ) -> io::Result<()> {
-        let files = self.files.load_full();
-        profile.registered_files = files.files.len() as u64;
-        for file in files.files.values() {
-            let began = std::time::Instant::now();
-            let result = file.sync_all();
-            profile.file_ns += began.elapsed().as_nanos() as u64;
-            profile.file_calls += 1;
-            profile.file_successes += u64::from(result.is_ok());
-            result?;
-        }
-        let began = std::time::Instant::now();
-        let result = File::open(&files.base_path).and_then(|directory| directory.sync_all());
-        profile.namespace_ns += began.elapsed().as_nanos() as u64;
-        profile.namespace_calls += 1;
-        profile.namespace_successes += u64::from(result.is_ok());
-        result
     }
 
     /// Persist the file containing a completed frame, even if mapping lookahead

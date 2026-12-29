@@ -65,17 +65,6 @@ impl RemoteDatabase {
         self.core.durable_cut_stats()
     }
 
-    /// Arm a fresh bounded write profile after warm-up, once the admitted
-    /// writes have drained.
-    pub(crate) fn arm_write_profile(&self, limit: usize) -> Result<(), LocalDbError> {
-        self.core.arm_write_profile(limit)
-    }
-
-    /// Capture partial opt-in write profiles after all admitted writes have drained.
-    pub(crate) fn finish_write_profile(&self) -> Result<(), LocalDbError> {
-        self.core.finish_write_profile()
-    }
-
     pub(crate) fn read_cache_stats(&self) -> ReadCacheStats {
         self.core.read_cache.stats()
     }

@@ -254,7 +254,6 @@ impl Fixture {
             cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
-            write_profile_limit: 0,
             // No scheduler-starvation lapse in a fixture: a test binary runs
             // several fixtures at once, and a lapse test sets its own lease.
             coordinator_lease_ms: 30_000,

@@ -387,8 +387,12 @@ fn cancelled_control_reply_drains_before_worker_shutdown() {
     let db = fixture.open();
     on_owner(0, || db.write_batch(vec![put(1)])).unwrap();
     let (reply, cancelled) = mpsc::sync_channel(1);
+    let below_every_batch = BatchVersion {
+        epoch: 0,
+        sequence: 0,
+    };
     db.core.clients[0]
-        .send(Command::FinishProfile(reply))
+        .send(Command::DrainTo(below_every_batch, reply))
         .unwrap();
     drop(cancelled);
     on_owner(0, || db.write_batch(vec![put(2)])).unwrap();
