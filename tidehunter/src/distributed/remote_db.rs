@@ -37,7 +37,6 @@ use super::tcp::{
     Receipts, TlsFiles,
 };
 use super::types::{BatchVersion, MutationVersion};
-use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
 use crate::db::CONTROL_REGION_FILE;
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::large_table::LevelStamp;
@@ -2234,9 +2233,6 @@ impl RemoteDatabase {
         // The read lanes take the map these sessions paged: the workers own
         // the sessions from here on.
         let archive_maps: Vec<_> = clients.iter().map(Client::shared_live_archive).collect();
-        let write_timeline = Arc::new(WriteTimeline::with_owners(
-            config.endpoints.iter().map(|endpoint| endpoint.partition),
-        ));
         let concurrent_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first_failure = Arc::new(std::sync::OnceLock::new());
         let owner_window = concurrent::WriteBounds::new(&config, clients.len()).share;
@@ -2260,7 +2256,6 @@ impl RemoteDatabase {
                 concurrent_failure.clone(),
                 WorkerDiagnostics {
                     timeout: config.timeout,
-                    write_timeline: write_timeline.clone(),
                     first_failure: first_failure.clone(),
                     partition,
                     policy: WorkerPolicy::new(
@@ -2471,7 +2466,6 @@ impl RemoteDatabase {
             reads,
             read_cache,
             controller_end,
-            write_timeline,
             live_pool,
             live_metrics,
             config,
@@ -3386,7 +3380,6 @@ impl StreamControls {
 enum Command {
     QueueReady,
     Seal(u64, Reply<()>),
-    OwnerTimelineArm(usize, Reply<()>),
     Control(Box<dyn FnOnce(&mut Client) + Send>),
     DrainTo(BatchVersion, Reply<()>),
 }
@@ -3397,22 +3390,6 @@ enum Command {
 enum WorkerItem {
     Append(FrameBatches, GroupCompletion),
     Control(Command),
-}
-fn trace_worker_dequeue(timeline: &WriteTimeline, partition: u32, command: &WorkerItem) {
-    let WorkerItem::Append(batches, _) = command else {
-        return;
-    };
-    timeline.wait_leave(WriteWait::OwnerEnqueueToDequeue, batches.len());
-    if timeline.enabled() {
-        for batch in batches {
-            timeline.batch_event(
-                batch.version(),
-                WriteTimelineStage::WorkerDequeued,
-                Some(partition),
-                None,
-            );
-        }
-    }
 }
 #[derive(Clone)]
 struct ControlHandle {
@@ -3442,15 +3419,7 @@ impl ControlHandle {
         Ok(pending)
     }
 
-    fn owner_timeline_arm(&self, limit: usize) -> Result<(), LocalDbError> {
-        let (reply, pending) = mpsc::sync_channel(1);
-        self.sender
-            .upgrade()
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-            .send(Command::OwnerTimelineArm(limit, reply))?;
-        self.wake_worker()?;
-        receive(pending)
-    }
+    #[cfg(test)]
     fn control<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
@@ -3473,27 +3442,6 @@ impl ControlHandle {
         self.wake_worker()?;
         Ok(pending)
     }
-    fn control_until<T: Send + 'static>(
-        &self,
-        deadline: Instant,
-        operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
-    ) -> Result<T, LocalDbError> {
-        let (reply, pending) = mpsc::sync_channel(1);
-        let command = Command::Control(Box::new(move |client| {
-            if Instant::now() < deadline {
-                let _ = reply.send(operation(client).map_err(LocalDbError::component));
-            }
-        }));
-        let sender = self
-            .sender
-            .upgrade()
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
-        sender.send_until(command, deadline)?;
-        self.wake_worker()?;
-        pending
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| LocalDbError::new("owner timeline control deadline expired"))?
-    }
 }
 /// One caller group of a sealed frame. The type is the one the slot ring
 /// stores; the alias keeps the worker's signatures readable.
@@ -3505,7 +3453,6 @@ type LeasedMembers = crate::distributed::tcp::LeasedMembers;
 fn release_leased_replies(
     released: &mut Vec<(u64, Receipts)>,
     members: impl IntoIterator<Item = (u64, LeasedMembers)>,
-    write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     // One release walk fills both lists, so their frame ids are in the same
     // order; `members` may also name frames whose receipts went elsewhere.
@@ -3523,8 +3470,6 @@ fn release_leased_replies(
             )
             .into());
         }
-        write_timeline.wait_enter(WriteWait::HarvestToDurable, receipts.len());
-        write_timeline.wait_wake(WriteWait::HarvestToDurable, true);
         if frame_members.len() == 1 {
             if let Some((_, _, reply)) = frame_members.pop() {
                 hand_off(reply, receipts)?;
@@ -3630,7 +3575,6 @@ impl SubmitSeam {
 
 struct WorkerDiagnostics {
     timeout: Duration,
-    write_timeline: Arc<WriteTimeline>,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
     partition: u32,
     policy: WorkerPolicy,

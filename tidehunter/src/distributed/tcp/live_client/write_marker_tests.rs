@@ -11,7 +11,6 @@ use crate::distributed::codec::CompleteBatch;
 use crate::distributed::group::LiveFrame;
 use crate::distributed::group::packed;
 use crate::distributed::storage::DurableBatch;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -67,7 +66,8 @@ impl Scenario {
 }
 
 fn submit_batch(client: &mut Client, batch: CompleteBatch) -> u64 {
-    match client.submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, true)
+    match client
+        .submit_leased_group(1, vec![batch], true)
         .expect("leased submission")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -118,10 +118,10 @@ fn fill_extent(fixture: &Fixture) -> FullExtent {
     batches.push(warmup.clone());
     submit_batch(&mut client, warmup);
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the warm-up frame completes");
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(&mut released)
         .expect("the warm-up frame is adopted");
     client
         .submit_leased_adoption(false)
@@ -167,7 +167,7 @@ fn fill_extent(fixture: &Fixture) -> FullExtent {
     // The roll-over waits for every slot and page write of the closing extent
     // before it writes the marker.
     client
-        .drain_leased_flights(&mut released, None)
+        .drain_leased_flights(&mut released)
         .expect("the closing extent's writes settle");
     // The next frame does not fit and triggers the roll-over, whose marker
     // takes the partial tail block.
@@ -208,7 +208,8 @@ fn rollover_state(fixture: Fixture) -> Scenario {
         .extent
         .token;
     batches.extend(switch.iter().cloned());
-    match client.submit_leased_group(1, switch, &WriteTimeline::default(), 2, true)
+    match client
+        .submit_leased_group(1, switch, true)
         .expect("leased switch submission")
     {
         LeasedSubmit::Submitted(_) => {}
@@ -257,7 +258,7 @@ fn packed_rollover_completes_the_marker_before_the_next_extent() {
     );
     scenario
         .client
-        .close_leased_extent(&mut scenario.released, None)
+        .close_leased_extent(&mut scenario.released)
         .expect("the close succeeds");
     scenario.assert_all_readable();
 }
@@ -281,11 +282,10 @@ fn a_data_break_at_the_marker_keeps_every_confirmed_frame() {
     );
     // The first submission of the roll-over is the marker.
     client.leased_test_fail_submit(libc::ENODEV);
-    let error =
-        match client.submit_leased_group(1, switch, &WriteTimeline::default(), 2, true) {
-            Err(error) => error,
-            Ok(_) => panic!("a data break at the marker fail-stops"),
-        };
+    let error = match client.submit_leased_group(1, switch, true) {
+        Err(error) => error,
+        Ok(_) => panic!("a data break at the marker fail-stops"),
+    };
     assert!(
         error.to_string().contains("reopen required"),
         "the refusal asks for a reopen: {error}"
@@ -325,7 +325,7 @@ fn a_rollover_closes_mid_file_and_at_a_file_end() {
         let mut scenario = rollover_state(fixture);
         scenario
             .client
-            .close_leased_extent(&mut scenario.released, None)
+            .close_leased_extent(&mut scenario.released)
             .expect("the close succeeds");
         scenario.assert_all_readable();
     }
@@ -378,7 +378,7 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
         );
         scenario
             .client
-            .close_leased_extent(&mut scenario.released, None)
+            .close_leased_extent(&mut scenario.released)
             .expect("the close succeeds after the lost reply");
         scenario.assert_all_readable();
     }

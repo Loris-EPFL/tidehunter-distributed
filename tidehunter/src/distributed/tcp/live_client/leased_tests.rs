@@ -5,7 +5,6 @@ use crate::distributed::tcp::{
     self, Client, NodeConfig, ServeShutdown, StorageNode, TlsFiles, Transport,
 };
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::write_timeline::WriteTimeline;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -423,7 +422,7 @@ pub(crate) fn leased_latencies(
 
 fn write(client: &mut Client, batch: &tcp::CompleteBatch) -> tcp::DurableBatch {
     client
-        .submit_and_drain_leased_group(1, vec![batch.clone()], &WriteTimeline::default(), 2)
+        .submit_and_drain_leased_group(1, vec![batch.clone()])
         .unwrap()[0]
 }
 
@@ -431,7 +430,7 @@ fn write(client: &mut Client, batch: &tcp::CompleteBatch) -> tcp::DurableBatch {
 /// next control exchange is the test's own.
 fn write_and_settle(client: &mut Client, batch: &tcp::CompleteBatch) -> tcp::DurableBatch {
     let receipt = write(client, batch);
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.wait_leased_control(&mut Vec::new()).unwrap();
     receipt
 }
 
@@ -454,7 +453,7 @@ fn leased_acknowledge_cqe_and_match_owner_receipts() {
                 previous_adoptions
             );
             assert_eq!(owner_read(&fixture, &reference), batch.mutations());
-            client.settle_leased_extent(&mut Vec::new(), None).unwrap();
+            client.settle_leased_extent(&mut Vec::new()).unwrap();
             let adopted = client.live_leased.current.as_mut().unwrap().adopted;
             assert_eq!(
                 adopted.end,
@@ -473,7 +472,7 @@ fn leased_acknowledge_cqe_and_match_owner_receipts() {
         );
         assert_eq!(counts.lease_exchanges, 1);
         assert_eq!(counts.leased_write_samples, 3);
-        client.close_leased_extent(&mut Vec::new(), None).unwrap();
+        client.close_leased_extent(&mut Vec::new()).unwrap();
         assert!(client.live_leased.current.is_none());
     }
 }
@@ -516,7 +515,7 @@ fn a_sequence_below_the_last_framed_one_stops_the_writer_before_it_writes() {
     write(&mut client, &fixture.batch(2));
     let written = fixture.metrics.snapshot().counts.completed_write_ops;
     let error = client
-        .submit_and_drain_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2)
+        .submit_and_drain_leased_group(1, vec![fixture.batch(1)])
         .expect_err("a lower sequence must not be framed");
     assert!(
         error.to_string().contains("not above the last framed one"),
@@ -536,12 +535,7 @@ fn leased_duplicate_group_is_rejected_before_lease_or_submission() {
     let batch = fixture.batch(0);
     assert!(
         client
-            .submit_and_drain_leased_group(
-                1,
-                vec![batch.clone(), batch],
-                &WriteTimeline::default(),
-                2
-            )
+            .submit_and_drain_leased_group(1, vec![batch.clone(), batch],)
             .is_err()
     );
     let counts = fixture.metrics.snapshot().counts;
@@ -556,7 +550,7 @@ fn leased_group_limit_is_rejected_before_lease_or_buffer() {
     client.expected.group_limits.max_encoded_bytes = 32;
     assert!(
         client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
+            .submit_and_drain_leased_group(1, vec![fixture.batch(0)])
             .is_err()
     );
     assert!(client.live_writer.is_none());
@@ -611,7 +605,7 @@ fn leased_async_adoption_accepts_self_adopted_later_prefix() {
         client.live_leased.current.as_mut().unwrap().prefixes.len(),
         1
     );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -674,7 +668,7 @@ fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
             .unwrap();
         assert_eq!(owner_read(&fixture, &reference), batch.mutations());
     }
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -702,7 +696,7 @@ fn leased_refused_async_submission_records_no_timing() {
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -711,17 +705,17 @@ fn leased_bad_digest_poison_prevents_later_write_or_control() {
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     client.live_leased.current.as_mut().unwrap().prefixes[0].digest ^= 1;
-    assert!(client.settle_leased_extent(&mut Vec::new(), None).is_err());
+    assert!(client.settle_leased_extent(&mut Vec::new()).is_err());
     let before = fixture.metrics.snapshot().counts;
     assert_eq!(before.adoption_async_samples, 0);
     assert_eq!(before.adoption_settle_samples, 0);
     assert_eq!(before.adoption_history_full_settles, 0);
     assert!(
         client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2)
+            .submit_and_drain_leased_group(1, vec![fixture.batch(1)])
             .is_err()
     );
-    assert!(client.close_leased_extent(&mut Vec::new(), None).is_err());
+    assert!(client.close_leased_extent(&mut Vec::new()).is_err());
     let after = fixture.metrics.snapshot().counts;
     assert_eq!(after.completed_write_ops, before.completed_write_ops);
     assert_eq!(after.metadata_requests, before.metadata_requests);
@@ -757,12 +751,7 @@ fn leased_adoption_rejects_shortfall_nonboundary_and_future_offsets() {
         let before = fixture.metrics.snapshot().counts.completed_write_ops;
         assert!(
             client
-                .submit_and_drain_leased_group(
-                    1,
-                    vec![fixture.page_batch(2, 1)],
-                    &WriteTimeline::default(),
-                    2
-                )
+                .submit_and_drain_leased_group(1, vec![fixture.page_batch(2, 1)],)
                 .is_err()
         );
         assert_eq!(
@@ -835,11 +824,11 @@ fn leased_async_timing_counts_only_validated_completion() {
     let submitted = fixture.metrics.snapshot().counts;
     assert_eq!(submitted.adoption_async_exchanges, 1);
     assert_eq!(submitted.adoption_async_samples, 0);
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.wait_leased_control(&mut Vec::new()).unwrap();
     let completed = fixture.metrics.snapshot().counts;
     assert_eq!(completed.adoption_async_samples, 1);
     assert!(completed.adoption_async_ns > 0);
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     assert_eq!(fixture.metrics.snapshot().counts.adoption_settle_samples, 0);
 }
 
@@ -866,7 +855,7 @@ fn adoption_queued_behind_an_in_flight_round_records_its_wait() {
         queued.adoption_queue_wait_samples, 0,
         "a queued request records its wait only when it submits"
     );
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.wait_leased_control(&mut Vec::new()).unwrap();
     client.submit_leased_adoption(true).unwrap();
     let submitted = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -908,9 +897,9 @@ fn leased_history_full_settles_before_another_submission() {
         client.live_leased.current.as_mut().unwrap().prefixes.len(),
         1
     );
-    client.settle_leased_extent(&mut Vec::new(), None).unwrap();
+    client.settle_leased_extent(&mut Vec::new()).unwrap();
     assert_eq!(fixture.metrics.snapshot().counts.adoption_settle_samples, 2);
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     assert_eq!(
         fixture
             .metrics
@@ -957,42 +946,17 @@ fn omitted_optional_keys_default_and_removed_write_mode_is_rejected() {
 }
 
 #[test]
-fn leased_traced_failed_and_short_completions_keep_unknown_write_contract() {
-    use crate::distributed::write_timeline::WriteTimelineStage as Stage;
+fn leased_failed_and_short_completions_keep_unknown_write_contract() {
     for result in [-libc::EIO, 2048] {
         let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
         client.leased_test_fail_write(result);
-        let timeline = WriteTimeline::default();
-        timeline.arm(1, 1).unwrap();
-        let batch = fixture.batch(0);
-        let sample = timeline.begin(0).unwrap();
-        timeline.batch(sample, batch.id().operation, batch.version());
         assert!(
             client
-                .submit_and_drain_leased_group(1, vec![batch], &timeline, 2)
+                .submit_and_drain_leased_group(1, vec![fixture.batch(0)])
                 .is_err()
         );
         assert!(client.live_write_failed);
-        let export = timeline.finish().unwrap();
-        let stages: Vec<_> = export.records[0]
-            .events
-            .iter()
-            .map(|event| event.stage)
-            .collect();
-        let start = stages
-            .iter()
-            .position(|stage| *stage == Stage::LiveIoStarted)
-            .unwrap();
-        assert_eq!(
-            &stages[start..],
-            &[
-                Stage::LiveIoStarted,
-                Stage::LiveFrameEncoded,
-                Stage::LiveIoSubmitted,
-                Stage::LiveIoCompleted,
-            ]
-        );
         assert_eq!(fixture.metrics.snapshot().counts.unknown_writes, 1);
         let mut failed = client.take_failed_live_writer().unwrap();
         failed.drain_failed().unwrap();
@@ -1022,12 +986,7 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
         }
         assert!(
             client
-                .submit_and_drain_leased_group(
-                    1,
-                    vec![fixture.batch(0)],
-                    &WriteTimeline::default(),
-                    2
-                )
+                .submit_and_drain_leased_group(1, vec![fixture.batch(0)],)
                 .is_err()
         );
         assert!(client.live_write_failed);
@@ -1041,15 +1000,10 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
         assert_eq!(submitted, 1);
         assert!(
             client
-                .submit_and_drain_leased_group(
-                    1,
-                    vec![fixture.batch(1)],
-                    &WriteTimeline::default(),
-                    2
-                )
+                .submit_and_drain_leased_group(1, vec![fixture.batch(1)],)
                 .is_err()
         );
-        assert!(client.settle_leased_extent(&mut Vec::new(), None).is_err());
+        assert!(client.settle_leased_extent(&mut Vec::new()).is_err());
         assert_eq!(
             client
                 .live_writer
@@ -1111,7 +1065,7 @@ fn leased_error_completion_publishes_completed_counts_before_returning() {
         .expire_after_submit();
     assert!(
         client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
+            .submit_and_drain_leased_group(1, vec![fixture.batch(0)])
             .is_err(),
         "a write observed past its deadline fails with an unknown outcome"
     );
@@ -1134,7 +1088,7 @@ fn leased_client_drop_publishes_late_terminal_counts_without_latency() {
     client.leased_test_timeout_write();
     assert!(
         client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2,)
+            .submit_and_drain_leased_group(1, vec![fixture.batch(0)])
             .is_err()
     );
     assert_eq!(client.live_writer.as_ref().unwrap().io.outstanding(), 1);
@@ -1161,12 +1115,7 @@ fn leased_rejects_wrong_geometry_without_submitting_a_write() {
         assert!(client.live_write_failed);
         assert!(
             client
-                .submit_and_drain_leased_group(
-                    1,
-                    vec![fixture.batch(0)],
-                    &WriteTimeline::default(),
-                    2
-                )
+                .submit_and_drain_leased_group(1, vec![fixture.batch(0)],)
                 .is_err()
         );
         assert_eq!(fixture.metrics.snapshot().counts.completed_write_ops, 0);
@@ -1179,7 +1128,7 @@ fn leased_checks_epoch_before_write() {
     let mut client = fixture.writer();
     assert!(
         client
-            .submit_and_drain_leased_group(2, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
+            .submit_and_drain_leased_group(2, vec![fixture.batch(0)])
             .is_err()
     );
     assert_eq!(fixture.metrics.snapshot().counts.metadata_requests, 0);
@@ -1236,8 +1185,6 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
                         fixture.big_batch(2),
                         fixture.big_batch(3)
                     ],
-                    &WriteTimeline::default(),
-                    2,
                 )
                 .is_err()
         );
@@ -1278,8 +1225,6 @@ fn leased_refused_successor_does_not_sample_extent_switch() {
                     fixture.big_batch(2),
                     fixture.big_batch(3)
                 ],
-                &WriteTimeline::default(),
-                2,
             )
             .is_err()
     );
@@ -1317,7 +1262,7 @@ fn leased_switch_preserves_a_multi_block_zero_suffix() {
         fixture.big_batch(3),
     ];
     let receipts = client
-        .submit_and_drain_leased_group(1, group.clone(), &WriteTimeline::default(), 2)
+        .submit_and_drain_leased_group(1, group.clone())
         .unwrap();
     assert_eq!(
         client
@@ -1344,7 +1289,7 @@ fn leased_switch_preserves_a_multi_block_zero_suffix() {
             .unwrap();
         assert_eq!(owner_read(&fixture, &reference), batch.mutations());
     }
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -1353,7 +1298,7 @@ fn leased_lower_through_retry_uses_retired_proof() {
     let mut client = fixture.writer();
     write(&mut client, &fixture.page_batch(0, 1));
     write(&mut client, &fixture.page_batch(1, 1));
-    client.settle_leased_extent(&mut Vec::new(), None).unwrap();
+    client.settle_leased_extent(&mut Vec::new()).unwrap();
     assert!(
         client
             .live_leased
@@ -1395,7 +1340,7 @@ fn leased_lower_through_retry_uses_retired_proof() {
             .prefixes
             .is_empty()
     );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -1413,8 +1358,6 @@ fn lease_ahead_switch_sends_no_synchronous_owner_request() {
                 fixture.big_batch(2),
                 fixture.big_batch(3),
             ],
-            &WriteTimeline::default(),
-            2,
         )
         .unwrap();
     let after = fixture.metrics.snapshot().counts;
@@ -1428,7 +1371,7 @@ fn lease_ahead_switch_sends_no_synchronous_owner_request() {
         client.live_leased.current.as_ref().unwrap().adopted.count,
         0
     );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     for (sequence, receipt) in (1..=3).zip(receipts) {
         let batch = fixture.big_batch(sequence);
         let reference = batch
@@ -1454,13 +1397,11 @@ fn lease_ahead_switch_waits_when_prelease_is_late() {
                 fixture.big_batch(2),
                 fixture.big_batch(3),
             ],
-            &WriteTimeline::default(),
-            2,
         )
         .unwrap();
     assert_eq!(fixture.metrics.snapshot().counts.extent_switch_waits, 1);
     assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     assert_eq!(fixture.node.log_for_test(1).receipt_count(), 4);
 }
 
@@ -1470,7 +1411,7 @@ fn lease_ahead_close_releases_unused_preleased_extent() {
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     client.wait_closing_extent(true).unwrap();
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
     assert!(client.live_leased.current.is_none());
     assert!(client.live_leased.closing.is_none());
     assert!(client.live_leased.next.is_none());
@@ -1484,11 +1425,11 @@ fn lease_ahead_close_releases_unused_preleased_extent() {
     let next = client.lease_live_extent(1).unwrap();
     assert_eq!(next.extent.start, 32768);
     client.install_leased_extent(next).unwrap();
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
-fn leased_rotation_exports_owner_profiles_and_timeline_stages() {
+fn leased_rotation_exports_owner_profiles() {
     for fail in [false, true] {
         let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
@@ -1496,56 +1437,9 @@ fn leased_rotation_exports_owner_profiles_and_timeline_stages() {
         if fail {
             client.leased_test_fail_write(-libc::EIO);
         }
-        let timeline = WriteTimeline::default();
-        timeline.arm(3, 1).unwrap();
         let batches: Vec<_> = (1..=3).map(|n| fixture.big_batch(n)).collect();
-        let samples: Vec<_> = batches
-            .iter()
-            .enumerate()
-            .map(|(index, batch)| {
-                let sample = timeline.begin(index as u64).unwrap();
-                timeline.batch(sample, batch.id().operation, batch.version());
-                sample
-            })
-            .collect();
-        let result = client.submit_and_drain_leased_group(1, batches, &timeline, 2);
+        let result = client.submit_and_drain_leased_group(1, batches);
         assert_eq!(result.is_err(), fail);
-        for sample in samples {
-            timeline.complete(sample, None);
-        }
-        let export = serde_json::to_value(timeline.finish().unwrap()).unwrap();
-        assert_eq!(export["dropped_events"], 0);
-        for row in export["records"].as_array().unwrap() {
-            let stages: Vec<_> = row["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|event| event["stage"].as_str().unwrap())
-                .collect();
-            assert!(stages.contains(&"live_extent_switch_started"));
-            assert_eq!(stages.contains(&"live_extent_switch_completed"), !fail);
-            if !fail {
-                let start = stages
-                    .iter()
-                    .position(|s| *s == "live_extent_switch_started")
-                    .unwrap();
-                let end = stages
-                    .iter()
-                    .position(|s| *s == "live_extent_switch_completed")
-                    .unwrap();
-                assert!(start < end);
-                let io = stages.iter().position(|s| *s == "live_io_started").unwrap();
-                assert_eq!(
-                    &stages[io..io + 4],
-                    &[
-                        "live_io_started",
-                        "live_frame_encoded",
-                        "live_io_submitted",
-                        "live_io_completed",
-                    ]
-                );
-            }
-        }
         if !fail {
             // The close of the old extent is asynchronous.
             client.wait_closing_extent(false).unwrap();
@@ -1564,7 +1458,7 @@ fn leased_rotation_exports_owner_profiles_and_timeline_stages() {
         } else {
             assert!(counts.adopt_owner_ns > 0);
             assert_eq!(counts.adopt_close_scan_bytes, 12288);
-            client.close_leased_extent(&mut Vec::new(), None).unwrap();
+            client.close_leased_extent(&mut Vec::new()).unwrap();
         }
     }
 }
@@ -1596,9 +1490,7 @@ fn leased_switch_moves_a_delayed_adoption_to_the_closing_extent() {
     ];
     // The successor is already leased: the switch does not wait for the
     // delayed adoption, which now belongs to the closing extent.
-    client
-        .submit_and_drain_leased_group(1, group, &WriteTimeline::default(), 2)
-        .unwrap();
+    client.submit_and_drain_leased_group(1, group).unwrap();
     assert_eq!(
         client.live_leased.pending.map(|pending| pending.target),
         Some(PendingTarget::Closing)
@@ -1617,49 +1509,9 @@ fn leased_switch_moves_a_delayed_adoption_to_the_closing_extent() {
             .start,
         16384
     );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
-#[test]
-fn control_timeline_captures_leased_requests_and_owner_phases() {
-    let fixture = Fixture::new(128 * 1024);
-    let mut client = fixture.writer();
-    let timeline = Arc::new(WriteTimeline::default());
-    client.trace_controls(timeline.clone(), 2);
-    client.owner_timeline_arm(32).unwrap();
-    timeline.arm(32, 1).unwrap();
-    client
-        .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &timeline, 2)
-        .unwrap();
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
-    client.submit_leased_adoption(true).unwrap();
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    let (records, dropped, incomplete, error) = client.owner_timeline_fetch_partial();
-    assert!(error.is_none());
-    assert_eq!((dropped, incomplete), (0, 0));
-    let export = timeline.finish().unwrap();
-    for kind in ["lease", "prelease", "adoption", "closing_adoption"] {
-        let submitted = export
-            .control_events
-            .iter()
-            .find(|event| event.target.kind == kind && event.stage == "submit")
-            .unwrap();
-        let completed = export
-            .control_events
-            .iter()
-            .find(|event| event.envelope_id == submitted.envelope_id && event.stage == "complete")
-            .unwrap();
-        assert_eq!(completed.success, Some(true));
-        assert!(completed.elapsed_ns >= submitted.elapsed_ns);
-        let owner = records
-            .iter()
-            .find(|record| record.envelope_id == submitted.envelope_id)
-            .unwrap();
-        assert!(owner.control_queue_ns.is_some());
-        assert!(owner.handler_ns.is_some());
-    }
-}
 #[test]
 fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     let fixture = Fixture::new(32768);
@@ -1671,10 +1523,9 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
         fixture.metrics.snapshot().counts.leased_eventfd_unavailable,
         1
     );
-    let timeline = WriteTimeline::default();
     assert!(matches!(
         client
-            .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true)
+            .submit_leased_group(1, vec![fixture.batch(0)], true)
             .unwrap(),
         LeasedSubmit::Submitted(1)
     ));
@@ -1683,7 +1534,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     while released.is_empty() {
         assert!(Instant::now() < deadline);
         client.wait_leased_flights().unwrap();
-        client.progress_leased_flights(&mut released, None).unwrap();
+        client.progress_leased_flights(&mut released).unwrap();
     }
     assert_eq!(released[0].0, 1);
     client.clear_worker_wake();
@@ -1692,7 +1543,6 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
 fn progress_until(
     client: &mut Client,
     released: &mut Vec<(u64, crate::distributed::tcp::Receipts)>,
-    timeline: &WriteTimeline,
     ready: impl Fn(&Client) -> bool,
 ) {
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -1702,57 +1552,36 @@ fn progress_until(
             "leased test progress deadline expired"
         );
         client.wait_leased_flights().unwrap();
-        client
-            .progress_leased_flights(released, Some(timeline))
-            .unwrap();
+        client.progress_leased_flights(released).unwrap();
     }
 }
 
 #[test]
-fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
-    {
-        let fixture = Fixture::new(32768);
-        let mut client = fixture.writer();
-        client.leased_test_set_window(1);
-        let timeline = WriteTimeline::default();
-        timeline.arm(1, 1).unwrap();
-        assert!(matches!(
-            client
-                .submit_leased_group(1, vec![fixture.page_batch(0, 1)], &timeline, 2, true)
-                .unwrap(),
-            LeasedSubmit::Submitted(1)
-        ));
-        let batch = fixture.page_batch(1, 1);
-        let call = timeline.begin(1).unwrap();
-        timeline.batch(call, batch.id().operation, batch.version());
-        let mut batches: crate::distributed::group::FrameBatches =
-            smallvec::smallvec![std::sync::Arc::new(batch)];
-        for _ in 0..3 {
-            let LeasedSubmit::Deferred(returned) = client.submit_leased_group(1, batches, &timeline, 2, true)
-                .unwrap()
-            else {
-                panic!("full window admitted another frame");
-            };
-            batches = returned;
-        }
+fn leased_window_defers_and_returns_the_batches() {
+    let fixture = Fixture::new(32768);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(1);
+    assert!(matches!(
         client
-            .drain_leased_flights(&mut Vec::new(), Some(&timeline))
-            .unwrap();
-        client
-            .submit_and_drain_leased_group(1, batches, &timeline, 2)
-            .unwrap();
-        timeline.complete(call, None);
-        let export = timeline.finish().unwrap();
-        assert_eq!(export.live_groups.len(), 1);
-        assert_eq!(export.dropped_live_groups, 0);
-        assert_eq!(export.live_groups[0].wal_position, Some(4096));
-        assert!(
-            export.records[0]
-                .events
-                .windows(2)
-                .all(|events| events[0].elapsed_ns <= events[1].elapsed_ns)
-        );
+            .submit_leased_group(1, vec![fixture.page_batch(0, 1)], true)
+            .unwrap(),
+        LeasedSubmit::Submitted(1)
+    ));
+    let mut batches: crate::distributed::group::FrameBatches =
+        smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(1, 1))];
+    for _ in 0..3 {
+        let LeasedSubmit::Deferred(returned) =
+            client.submit_leased_group(1, batches, true).unwrap()
+        else {
+            panic!("full window admitted another frame");
+        };
+        batches = returned;
     }
+    client.drain_leased_flights(&mut Vec::new()).unwrap();
+    client.submit_and_drain_leased_group(1, batches).unwrap();
+    // The owner holds receipts for the frames it adopted.
+    client.settle_leased_extent(&mut Vec::new()).unwrap();
+    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 2);
 }
 
 /// The flight id of a frame that was sealed at once. Page writes and tail
@@ -1786,22 +1615,15 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
-    let timeline = WriteTimeline::default();
-    timeline.arm(4, 1).unwrap();
-    let mut calls = Vec::new();
     let mut ids = Vec::new();
     for sequence in 0..4 {
         let batch = fixture.page_batch(sequence, 1);
-        let call = timeline.begin(sequence).unwrap();
-        timeline.batch(call, batch.id().operation, batch.version());
-        calls.push(call);
         ids.push(submitted_id(
-            client.submit_leased_group(1, vec![batch], &timeline, 2, true)
-                .unwrap(),
+            client.submit_leased_group(1, vec![batch], true).unwrap(),
         ));
     }
     let mut released = Vec::new();
-    progress_until(&mut client, &mut released, &timeline, |client| {
+    progress_until(&mut client, &mut released, |client| {
         client
             .live_leased
             .slots
@@ -1817,21 +1639,17 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     let current = client.live_leased.current.as_ref().unwrap();
     assert_eq!((current.cursor(), current.written_end), (16384, 0));
     assert!(
-        matches!(client.submit_leased_group(1, vec![fixture.page_batch(4, 1)], &timeline, 2, true).unwrap(),
+        matches!(client.submit_leased_group(1, vec![fixture.page_batch(4, 1)], true).unwrap(),
         LeasedSubmit::Deferred(batches) if batches.len() == 1)
     );
     client.leased_test_release_held();
-    client
-        .drain_leased_flights(&mut released, Some(&timeline))
-        .unwrap();
+    client.drain_leased_flights(&mut released).unwrap();
     assert_eq!(sorted_ids(&released), ids);
     assert_eq!(
         client.live_leased.current.as_ref().unwrap().written_end,
         16384
     );
-    client
-        .settle_leased_extent(&mut Vec::new(), Some(&timeline))
-        .unwrap();
+    client.settle_leased_extent(&mut Vec::new()).unwrap();
     let owner = fixture.node.log_for_test(1);
     assert_eq!(owner.receipt_count(), 4);
     for (_, receipts) in &released {
@@ -1842,17 +1660,6 @@ fn leased_window_releases_later_completions_before_the_held_front() {
             .unwrap();
         assert_eq!(owner_read(&fixture, &reference), batch.mutations());
     }
-    for call in calls {
-        timeline.complete(call, None);
-    }
-    let export = timeline.finish().unwrap();
-    for (sequence, group) in export.live_groups.iter().enumerate() {
-        assert_eq!(group.wal_position, Some(sequence as u64 * 4096));
-        assert_eq!(group.file_offset, group.wal_position);
-        assert_eq!(group.frame_len, Some(4096));
-        assert_eq!(group.wal_file, Some(0));
-        assert_eq!(group.namespace_block_size, Some(4096));
-    }
 }
 
 #[test]
@@ -1861,18 +1668,12 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
     {
         let fixture = Fixture::new(32768);
         let mut client = fixture.writer();
-        let timeline = WriteTimeline::default();
+
         let _hold = client.leased_test_hold(HeldWrite::Frame(1));
         for sequence in 0..4 {
             assert!(matches!(
                 client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.page_batch(sequence, 1)],
-                        &timeline,
-                        2,
-                        true,
-                    )
+                    .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true,)
                     .unwrap(),
                 LeasedSubmit::Submitted(_)
             ));
@@ -1881,7 +1682,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         let failed = client.leased_test_submitted_ids()[1];
         client.leased_test_fail_flight(failed, -libc::EIO);
         let mut released = Vec::new();
-        progress_until(&mut client, &mut released, &timeline, |client| {
+        progress_until(&mut client, &mut released, |client| {
             client
                 .live_leased
                 .slots
@@ -1939,24 +1740,18 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
     {
         let fixture = Fixture::new(6 * 4096);
         let mut client = fixture.writer();
-        let timeline = WriteTimeline::default();
+
         let mut released = Vec::new();
         let _hold = client.leased_test_hold(HeldWrite::Frame(0));
         for sequence in 0..4 {
             assert!(matches!(
                 client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.page_batch(sequence, 1)],
-                        &timeline,
-                        2,
-                        true,
-                    )
+                    .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true,)
                     .unwrap(),
                 LeasedSubmit::Submitted(_)
             ));
         }
-        progress_until(&mut client, &mut released, &timeline, |client| {
+        progress_until(&mut client, &mut released, |client| {
             client
                 .live_leased
                 .slots
@@ -1966,7 +1761,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         });
         assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
         client.leased_test_release_held();
-        client.drain_leased_flights(&mut released, None).unwrap();
+        client.drain_leased_flights(&mut released).unwrap();
         // A two-block frame leaves one block. The next two-block frame needs a skip.
         for sequence in 4..7 {
             let batch = if sequence < 5 {
@@ -1975,7 +1770,8 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
                 fixture.page_batch(sequence, 2)
             };
             loop {
-                match client.submit_leased_group(1, vec![batch.clone()], &timeline, 2, true)
+                match client
+                    .submit_leased_group(1, vec![batch.clone()], true)
                     .unwrap()
                 {
                     LeasedSubmit::Submitted(_) => break,
@@ -1983,26 +1779,27 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
                         if sequence == 5 {
                             assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
                         }
-                        client.drain_leased_flights(&mut released, None).unwrap();
+                        client.drain_leased_flights(&mut released).unwrap();
                     }
                 }
             }
         }
-        client.drain_leased_flights(&mut released, None).unwrap();
+        client.drain_leased_flights(&mut released).unwrap();
         for sequence in 7..10 {
             let batch = fixture.page_batch(sequence, 2);
             loop {
-                match client.submit_leased_group(1, vec![batch.clone()], &timeline, 2, true)
+                match client
+                    .submit_leased_group(1, vec![batch.clone()], true)
                     .unwrap()
                 {
                     LeasedSubmit::Submitted(_) => break,
                     LeasedSubmit::Deferred(_) => {
-                        client.drain_leased_flights(&mut released, None).unwrap()
+                        client.drain_leased_flights(&mut released).unwrap()
                     }
                 }
             }
         }
-        client.close_leased_extent(&mut released, None).unwrap();
+        client.close_leased_extent(&mut released).unwrap();
         assert_eq!(released.len(), 10);
         let log = fixture.node.log_for_test(1);
         assert_eq!(log.receipt_count(), 10);
@@ -2050,7 +1847,7 @@ fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wa
         "one `through` frontier covers the whole prefix"
     );
     assert_eq!(pending.target, PendingTarget::Current);
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.wait_leased_control(&mut Vec::new()).unwrap();
     assert!(!client.leased_adoption_pending());
     assert_eq!(
         client.live_leased.current.as_ref().unwrap().adopted.end,
@@ -2080,7 +1877,7 @@ fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wa
         client.leased_adoption_pending(),
         "a flush submits the written prefix below the trigger"
     );
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.wait_leased_control(&mut Vec::new()).unwrap();
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
         counts.adoption_frontier_frames,
@@ -2091,7 +1888,7 @@ fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wa
         client.live_leased.current.as_ref().unwrap().adopted.end,
         (ADOPTION_COALESCE_FRAMES as u64 + 1) * 4096
     );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -2108,7 +1905,7 @@ fn leased_control_close_flushes_the_prefix_without_waiting_for_a_coalesced_reque
     // it adopts the written prefix synchronously and never waits for a
     // coalesced asynchronous request that was never submitted.
     client
-        .close_leased_extent_for_control(&mut Vec::new(), None)
+        .close_leased_extent_for_control(&mut Vec::new())
         .unwrap();
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -2139,7 +1936,7 @@ fn leased_control_flushes_the_prefix_before_closing_the_extent() {
     // A closing control settles the leased route first and closes the extent
     // afterwards. Pin the synchronous adoption before the control returns.
     client
-        .close_leased_extent_for_control(&mut Vec::new(), None)
+        .close_leased_extent_for_control(&mut Vec::new())
         .unwrap();
     assert_eq!(
         log.receipt_count(),
@@ -2182,10 +1979,11 @@ fn releases_completed_frames_and_pops_the_prefix(window: usize) {
         .step_by(2)
         .map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)))
         .collect();
-    let timeline = WriteTimeline::default();
+
     let mut ids = Vec::new();
     for sequence in 0..window as u64 {
-        let submit = client.submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], &timeline, 2, true)
+        let submit = client
+            .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true)
             .unwrap();
         let LeasedSubmit::Submitted(id) = submit else {
             panic!("frame {sequence} was not sealed");
@@ -2193,7 +1991,7 @@ fn releases_completed_frames_and_pops_the_prefix(window: usize) {
         ids.push(id);
     }
     let mut released = Vec::new();
-    progress_until(&mut client, &mut released, &timeline, |client| {
+    progress_until(&mut client, &mut released, |client| {
         (1..window).step_by(2).all(|frame| {
             client
                 .live_leased
@@ -2221,9 +2019,7 @@ fn releases_completed_frames_and_pops_the_prefix(window: usize) {
         );
     }
     client.leased_test_release_held();
-    client
-        .drain_leased_flights(&mut released, Some(&timeline))
-        .unwrap();
+    client.drain_leased_flights(&mut released).unwrap();
     let mut ordered = released.clone();
     ordered.sort_by_key(|entry| entry.0);
     assert_eq!(
@@ -2264,10 +2060,11 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
         let mut client = fixture.writer();
         client.leased_test_set_window(window);
         let _hold = client.leased_test_hold(HeldWrite::Every);
-        let timeline = WriteTimeline::default();
+
         let mut ids = Vec::new();
         for sequence in 0..window as u64 {
-            let submit = client.submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, true)
+            let submit = client
+                .submit_leased_group(1, vec![fixture.batch(sequence)], true)
                 .unwrap();
             let LeasedSubmit::Submitted(id) = submit else {
                 panic!("window {window}: the lone frame {sequence} was not sealed at once");
@@ -2280,8 +2077,6 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
                     .submit_leased_group(
                         1,
                         vec![fixture.batch(window as u64)],
-                        &timeline,
-                        2,
                         true,
                     )
                     .unwrap(),
@@ -2296,9 +2091,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
         );
         let mut released = Vec::new();
         client.leased_test_release_held();
-        client
-            .drain_leased_flights(&mut released, Some(&timeline))
-            .unwrap();
+        client.drain_leased_flights(&mut released).unwrap();
         assert_eq!(
             sorted_ids(&released),
             ids,
@@ -2318,13 +2111,14 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
     // Every frame needs its own page write while all of them are held.
     client.set_packed_page_inflight(4);
     let _holds = [0, 1, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
-    let timeline = WriteTimeline::default();
+
     // Grant the successor before the switch, as the worker's adoption step
     // does, so the switch itself is not deferred on a missing prelease.
     client.wait_closing_extent(true).unwrap();
     let mut ids = Vec::new();
     for sequence in 0..3 {
-        let submit = client.submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], &timeline, 2, true)
+        let submit = client
+            .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true)
             .unwrap();
         let LeasedSubmit::Submitted(id) = submit else {
             panic!("frame {sequence} was not submitted on the first grant");
@@ -2332,7 +2126,8 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
         ids.push(id);
     }
     // A two-block frame does not fit the one block the grant has left.
-    let LeasedSubmit::Deferred(batches) = client.submit_leased_group(1, vec![fixture.page_batch(3, 2)], &timeline, 2, true)
+    let LeasedSubmit::Deferred(batches) = client
+        .submit_leased_group(1, vec![fixture.page_batch(3, 2)], true)
         .unwrap()
     else {
         panic!("the switch ran with page writes in flight");
@@ -2350,15 +2145,13 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
     );
     let mut released = Vec::new();
     client.leased_test_release_held();
-    client.drain_leased_flights(&mut released, None).unwrap();
+    client.drain_leased_flights(&mut released).unwrap();
     assert_eq!(
         sorted_ids(&released),
         ids,
         "the first grant's frames did not all release"
     );
-    let receipts = client
-        .submit_and_drain_leased_group(1, batches, &timeline, 2)
-        .unwrap();
+    let receipts = client.submit_and_drain_leased_group(1, batches).unwrap();
     assert_eq!(
         fixture.metrics.snapshot().counts.leased_skip_markers,
         1,
@@ -2389,7 +2182,7 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
         .record_reference(receipts[0].appended().address(), 0)
         .unwrap();
     assert_eq!(owner_read(&fixture, &reference), batch.mutations());
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
 /// A preleased successor that lives on another namespace binding cannot share
@@ -2404,10 +2197,11 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     // Every frame needs its own page write while all of them are held.
     client.set_packed_page_inflight(4);
     let _holds = [0, 1, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
-    let timeline = WriteTimeline::default();
+
     client.wait_closing_extent(true).unwrap();
     for sequence in 0..3 {
-        let submit = client.submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], &timeline, 2, true)
+        let submit = client
+            .submit_leased_group(1, vec![fixture.page_batch(sequence, 1)], true)
             .unwrap();
         assert!(
             matches!(submit, LeasedSubmit::Submitted(_)),
@@ -2419,7 +2213,8 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     let successor = client.live_leased.next.as_mut().expect("a prelease");
     let original_nsid = successor.binding.nsid;
     successor.binding.nsid += 1;
-    let LeasedSubmit::Deferred(batches) = client.submit_leased_group(1, vec![fixture.page_batch(3, 2)], &timeline, 2, true)
+    let LeasedSubmit::Deferred(batches) = client
+        .submit_leased_group(1, vec![fixture.page_batch(3, 2)], true)
         .unwrap()
     else {
         panic!("the switch ran across a namespace rebind with slots in flight");
@@ -2447,15 +2242,13 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
         .nsid = original_nsid;
     let mut released = Vec::new();
     client.leased_test_release_held();
-    client.drain_leased_flights(&mut released, None).unwrap();
+    client.drain_leased_flights(&mut released).unwrap();
     assert_eq!(
         released.len(),
         3,
         "the closing grant's frames did not release"
     );
-    let receipts = client
-        .submit_and_drain_leased_group(1, batches, &timeline, 2)
-        .unwrap();
+    let receipts = client.submit_and_drain_leased_group(1, batches).unwrap();
     assert_eq!(
         client
             .leased_test_write_submissions()
@@ -2470,5 +2263,5 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
         !receipts.is_empty(),
         "the retried frame released no receipt"
     );
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.close_leased_extent(&mut Vec::new()).unwrap();
 }

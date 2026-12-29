@@ -437,7 +437,6 @@ fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> Ser
         output_started: None,
         control_queued: None,
         is_append: false,
-        owner_trace: false,
     }
 }
 
@@ -800,45 +799,6 @@ fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
         assert_eq!(retained, 0);
         assert_eq!(pair.session.stats.retained_reply_credit_bytes, 0);
     }
-}
-
-#[test]
-fn owner_timeline_maximal_record_fits_minimum_wire_frame() {
-    use crate::distributed::write_timeline::OwnerTimelineRecord;
-    use bincode::Options;
-    let record = OwnerTimelineRecord {
-        owner: u32::MAX,
-        envelope_id: u64::MAX,
-        epoch: Some(u64::MAX),
-        success: false,
-        error: Some("\u{1}".repeat(128)),
-        error_truncated: true,
-        control_queue_ns: Some(u64::MAX),
-        session_admission_wait_ns: Some(u64::MAX),
-        appender_queue_ns: Some(u64::MAX),
-        wal_file_persist_ns: Some(u64::MAX),
-        handler_ns: Some(u64::MAX),
-        response_ready_ns: Some(u64::MAX),
-        namespace_persist_ns: Some(u64::MAX),
-        file_persist_calls: u64::MAX,
-        namespace_persist_calls: u64::MAX,
-        persistence_capture: Some(crate::distributed::storage::PersistenceCapture {
-            durable_end: u64::MAX,
-            captured_appended_end: u64::MAX,
-            cumulative_appended_groups: u64::MAX,
-        }),
-    };
-    let minimum_frame = Envelope {
-        protocol: PROTOCOL,
-        id: u64::MAX,
-        body: Response::OwnerTimelinePage {
-            records: vec![record.clone()],
-            dropped: u64::MAX,
-            incomplete: u64::MAX,
-            more: true,
-        },
-    };
-    assert!(wire_codec(1024).serialized_size(&minimum_frame).unwrap() <= 1024);
 }
 
 /// A lease or an adoption must not reserve a whole frame of session credit, or

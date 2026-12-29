@@ -871,13 +871,9 @@ fn small_put_multiowner_workstation() {
             client.set_live_metrics(live.clone()).unwrap();
         }
         let db = ConcurrentRemoteDatabase::new(original).unwrap();
-        // Retain calls across the entire deterministic sequence, not just its
-        // first prefix. Whole-window span counters do not depend on this sample.
-        let stride = calls.div_ceil(512);
-        db.arm_write_timeline(512, stride).unwrap();
         let gate = Barrier::new(writers + 1);
         // Owner workers now frame, submit and publish; callers allocate and
-        // encode on the writer threads, which are not sampled here.
+        // encode on the writer threads, whose time is not counted here.
         let owner_worker_ticks = || -> u64 {
             fs::read_dir("/proc/self/task")
                 .unwrap()
@@ -905,12 +901,7 @@ fn small_put_multiowner_workstation() {
                         gate.wait();
                         for sequence in (writer..calls).step_by(writers) {
                             let began = Instant::now();
-                            let sample = db.write_timeline.begin(sequence as u64);
-                            db.write_batch_traced(vec![put(sequence, value)], sample)
-                                .unwrap();
-                            if let Some(sample) = sample {
-                                db.write_timeline.complete(sample, None);
-                            }
+                            db.write_batch(vec![put(sequence, value)]).unwrap();
                             samples.push(began.elapsed().as_nanos() as u64);
                         }
                         samples
@@ -926,9 +917,6 @@ fn small_put_multiowner_workstation() {
             (samples, began.elapsed())
         });
         let cpu_ticks_after = owner_worker_ticks();
-        let timeline = db
-            .finish_write_timeline_until(Instant::now() + Duration::from_secs(60))
-            .unwrap();
         let mut sorted = samples.clone();
         sorted.sort_unstable();
         let quantile = |p: usize, scale: usize| sorted[(p * sorted.len()).div_ceil(scale) - 1];
@@ -948,7 +936,7 @@ fn small_put_multiowner_workstation() {
             "mean_api_inflight": samples.iter().map(|n| *n as u128).sum::<u128>() as f64 / elapsed.as_nanos() as f64,
             "p50_ns": quantile(50, 100), "p99_ns": quantile(99, 100),
             "p999_ns": quantile(999, 1000), "api_ns": samples,
-            "live": live.snapshot().counts, "counters": counters, "timeline": timeline,
+            "live": live.snapshot().counts, "counters": counters,
             "scope": "one workstation; four owners; mTLS control; local-file io_uring; FUA; not remote hardware decision data"
         });
         fs::write(

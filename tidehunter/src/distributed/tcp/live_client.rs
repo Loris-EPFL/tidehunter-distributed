@@ -557,10 +557,6 @@ struct Slot {
     /// Receipts and caller handles were released on this slot's completion.
     /// The ring keeps the slot until the contiguous front passes it.
     released: bool,
-    sample: Option<crate::distributed::write_timeline::LiveGroupSample>,
-    /// When the page write that covered a sampled frame's last byte was
-    /// submitted. Emitted with its completion, which has the timeline.
-    io_submitted: Option<Instant>,
     frame_len: usize,
     /// Exact encoded length before block rounding, for the padding evidence of
     /// this frame's release. Zero on a skip slot.
@@ -569,15 +565,6 @@ struct Slot {
     payload_bytes: u64,
     /// Mutations the frame carries.
     frame_members: u64,
-}
-
-/// Record the page write of a sampled frame: its submission and completion.
-fn complete_live_io(timeline: &crate::distributed::write_timeline::WriteTimeline, slot: &Slot) {
-    use crate::distributed::write_timeline::WriteTimelineStage as Stage;
-    if let Some(at) = slot.io_submitted {
-        timeline.live_group_event_at(slot.sample, Stage::LiveIoSubmitted, at);
-    }
-    timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
 }
 
 /// The §5.5 seal predicate over the facts an owner observes. `k_target` is the
@@ -1322,43 +1309,6 @@ fn leased_write_span_ewma(previous: Option<u64>, sample: u64) -> u64 {
     }
 }
 
-/// Armed-only completion-to-front-pass bookkeeping for one owner client.
-/// Off is `None`; the completion map and histogram allocate only when armed.
-struct LeasedTailState {
-    armed_at: Instant,
-    completed: std::collections::HashMap<u64, Instant>,
-    histogram: crate::distributed::write_timeline::LeasedTailHistogram,
-}
-
-fn record_tail_completion(
-    tail: &mut Option<LeasedTailState>,
-    slots: &SlotRing,
-    slot_id: u64,
-    completed_at: Instant,
-    timeline_enabled: bool,
-) {
-    if !timeline_enabled {
-        return;
-    }
-    let Some(tail) = tail.as_mut() else {
-        return;
-    };
-    let Some(slot) = slots.iter().find(|slot| slot.id == slot_id) else {
-        return;
-    };
-    if slot.frame_len == 0 || slot.submitted_at < tail.armed_at {
-        return;
-    }
-    let overtaken = slots
-        .iter()
-        .take_while(|other| other.id != slot_id)
-        .any(|other| !other.completed);
-    if overtaken {
-        tail.histogram.overtaken = tail.histogram.overtaken.saturating_add(1);
-    }
-    tail.completed.insert(slot_id, completed_at);
-}
-
 /// The helper that opens the next WAL file's namespace ahead of the switch. At
 /// most one runs; dropping joins it, which its connect deadline bounds.
 #[derive(Default)]
@@ -1470,11 +1420,8 @@ pub(super) struct LeasedWriter {
     /// Highest exclusive end of an extent granted to this writer, for the
     /// coordinator's stream room.
     granted_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    queue_rebound: bool,
     /// Packed frame assembly.
     packed: PackedPages,
-    /// Armed-only tail diagnostic state; `None` whenever the timeline is off.
-    leased_tail: Option<LeasedTailState>,
     /// Packed frames whose covering page write has not been submitted yet,
     /// with the gate that deferred them (W2/W3 evidence). Bounded by the
     /// leased flight window; cleared when an extent is installed.
@@ -1786,12 +1733,11 @@ impl super::Client {
     pub(crate) fn drain_live_writer(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let closed = if self.live_write_failed {
             Ok(())
         } else {
-            self.close_leased_extent(released, timeline)
+            self.close_leased_extent(released)
         };
         // The helper holds a controller lease, which the pool shutdown needs.
         // Joined after the close, which can start one.
@@ -1849,10 +1795,9 @@ impl super::Client {
     pub(crate) fn close_live_writer(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let deadline = Instant::now() + self.timeout;
-        self.close_live_writer_until(released, timeline, deadline)
+        self.close_live_writer_until(released, deadline)
     }
 
     /// Close the writer with an explicit shutdown deadline for any unavoidable
@@ -1860,12 +1805,11 @@ impl super::Client {
     pub(crate) fn close_live_writer_until(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
         deadline: Instant,
     ) -> Result<(), super::TcpError> {
         self.live_writer_closing = true;
         let previous = self.live_leased.close_deadline.replace(deadline);
-        let result = self.drain_live_writer(released, timeline);
+        let result = self.drain_live_writer(released);
         self.live_leased.close_deadline = previous;
         result
     }
@@ -1904,7 +1848,7 @@ impl super::Client {
                     self.live_leased.slots.is_empty(),
                     "queue change has waiting leased replies"
                 );
-                self.drain_live_writer(&mut Vec::new(), None)?;
+                self.drain_live_writer(&mut Vec::new())?;
             }
             self.live_config = Some(selected.into_owned());
             #[cfg(test)]
@@ -2115,53 +2059,6 @@ impl Extent {
 }
 
 impl super::Client {
-    /// Arm or disarm this client's tail diagnostic. Non-zero arms a fresh
-    /// per-client side table; zero drops it without reading a clock twice.
-    pub(crate) fn leased_tail_arm(&mut self, limit: usize) {
-        if limit == 0 {
-            self.live_leased.leased_tail = None;
-            return;
-        }
-        self.live_leased.leased_tail = Some(LeasedTailState {
-            armed_at: Instant::now(),
-            completed: std::collections::HashMap::new(),
-            histogram: crate::distributed::write_timeline::LeasedTailHistogram::default(),
-        });
-    }
-
-    /// Collect completed frames still in the ring at their age so far, then
-    /// disarm. Frames already popped contributed at their pop pass.
-    pub(crate) fn leased_tail_collect(
-        &mut self,
-    ) -> crate::distributed::write_timeline::LeasedTailHistogram {
-        let Some(mut tail) = self.live_leased.leased_tail.take() else {
-            return crate::distributed::write_timeline::LeasedTailHistogram::default();
-        };
-        let now = Instant::now();
-        for slot in self.live_leased.slots.iter() {
-            if slot.frame_len == 0 {
-                continue;
-            }
-            if let Some(completed_at) = tail.completed.remove(&slot.id) {
-                if slot.completed {
-                    let elapsed = now
-                        .saturating_duration_since(completed_at)
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64;
-                    tail.histogram.record(elapsed);
-                    tail.histogram.collected_before_front_pass =
-                        tail.histogram.collected_before_front_pass.saturating_add(1);
-                }
-            } else if slot.submitted_at < tail.armed_at {
-                tail.histogram.pre_arm_frames_skipped =
-                    tail.histogram.pre_arm_frames_skipped.saturating_add(1);
-            }
-        }
-        let mut histogram = tail.histogram;
-        histogram.finalize();
-        histogram
-    }
-
     /// Install the distinct-page bound of the pack layout (design §17.2). The
     /// caller passes `target_inflight` when the document sets it, else the
     /// §19.2 default of two; zero is meaningless and clamped to one.
@@ -2657,14 +2554,14 @@ impl super::Client {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn wait_leased_control(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = self.leased_step(BreakKind::Session, "wait_control", |client| {
             client
-                .drain_leased_flights(released, timeline)
+                .drain_leased_flights(released)
                 .and_then(|()| client.wait_leased_adoption())
         });
         if result.is_err() {
@@ -2676,7 +2573,6 @@ impl super::Client {
     pub(crate) fn settle_leased_extent(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let started = Instant::now();
         let has_extent = self.live_leased.current.is_some();
@@ -2684,7 +2580,7 @@ impl super::Client {
         // runs it again from the owner's real frontier.
         let result = self.leased_step(BreakKind::Session, "settle_extent", |client| {
             client
-                .drain_leased_flights(released, timeline)
+                .drain_leased_flights(released)
                 .and_then(|()| client.wait_closing_extent(false))
                 .and_then(|()| client.adopt_leased_sync(false))
         });
@@ -2705,9 +2601,8 @@ impl super::Client {
     pub(crate) fn close_leased_extent(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
-        self.close_leased_extent_inner(released, timeline, false)
+        self.close_leased_extent_inner(released, false)
     }
 
     /// The close of a checkpoint or lifecycle control request. It records how
@@ -2716,15 +2611,13 @@ impl super::Client {
     pub(crate) fn close_leased_extent_for_control(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
-        self.close_leased_extent_inner(released, timeline, true)
+        self.close_leased_extent_inner(released, true)
     }
 
     fn close_leased_extent_inner(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
         control_wait: bool,
     ) -> Result<(), super::TcpError> {
         // One measurement per close: the first pass stamps it, so a resumed
@@ -2740,7 +2633,7 @@ impl super::Client {
         let outer_deadline = self.live_leased.close_deadline.replace(close_deadline);
         let result = self.leased_step(BreakKind::Session, "close_extent", |client| {
             client.ensure_leased_healthy()?;
-            client.drain_leased_flights(released, timeline)?;
+            client.drain_leased_flights(released)?;
             if control_wait
                 && !counted
                 && (client.live_leased.pending.is_some() || client.live_leased.closing.is_some())
@@ -2828,7 +2721,6 @@ impl super::Client {
                     ));
                 }
             }
-            self.live_leased.queue_rebound = true;
             if self
                 .live_writer
                 .as_ref()
@@ -3157,16 +3049,12 @@ impl super::Client {
         &mut self,
         epoch: u64,
         batches: impl crate::distributed::group::IntoFrameBatches,
-        timeline: &crate::distributed::write_timeline::WriteTimeline,
-        owner: u32,
     ) -> Result<Vec<super::DurableBatch>, super::TcpError> {
-        let LeasedSubmit::Submitted(id) =
-            self.submit_leased_group(epoch, batches, timeline, owner, true)?
-        else {
+        let LeasedSubmit::Submitted(id) = self.submit_leased_group(epoch, batches, true)? else {
             return Err(super::TcpError::new("test group unexpectedly deferred"));
         };
         let mut released = Vec::new();
-        self.drain_leased_flights(&mut released, Some(timeline))?;
+        self.drain_leased_flights(&mut released)?;
         if released.len() != 1 || released[0].0 != id {
             return Err(super::TcpError::new("test group release differs"));
         }
@@ -3634,9 +3522,8 @@ impl super::Client {
     pub(crate) fn progress_leased_flights(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
-        let result = self.progress_leased_flights_inner(released, timeline);
+        let result = self.progress_leased_flights_inner(released);
         if result.is_err() {
             self.live_write_failed = true;
             self.live_leased.data_failed = true;
@@ -3650,11 +3537,10 @@ impl super::Client {
     fn progress_leased_flights_inner(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let mut resumes = 0u32;
         loop {
-            match self.progress_leased_flights_once(released, timeline) {
+            match self.progress_leased_flights_once(released) {
                 Err(error) => {
                     let Some(kind) = self.break_kind(&error) else {
                         return Err(error);
@@ -3678,18 +3564,10 @@ impl super::Client {
     fn progress_leased_flights_once(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         use crate::distributed::nvmeof::live_io::LiveIoResult;
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
-        use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
-        // A lifecycle drain passes no timeline and says nothing about it.
-        if self.live_leased.leased_tail.is_some()
-            && timeline.is_some_and(|timeline| !timeline.enabled())
-        {
-            self.live_leased.leased_tail = None;
-        }
         if self.live_leased.slots.is_empty() && self.live_leased.packed.inflight.is_empty() {
             // A wake CQE can remain here: the ring poll fires on producer and
             // writes even with no frame in flight. It can make one
@@ -3845,14 +3723,6 @@ impl super::Client {
                     // frame it covers may be released. A page-write retry holds
                     // this id until its last page finishes, so a failed CQE
                     // never frees the page early.
-                    if let Some(timeline) = timeline {
-                        // The write of each sampled frame in flight ended.
-                        for slot in self.live_leased.slots.iter_mut() {
-                            if !slot.completed && slot.io_submitted.is_some() {
-                                complete_live_io(timeline, slot);
-                            }
-                        }
-                    }
                     self.live_leased.packed.abort(completion.id);
                     let errno = completion.errno;
                     let lost = writer.completion_controller_lost(errno);
@@ -3875,9 +3745,6 @@ impl super::Client {
                 // the ones below this write's fill point.
                 let frontier = self.live_leased.packed.written_end;
                 self.live_leased.packed.trim_to(frontier)?;
-                let tail_armed = self.live_leased.leased_tail.is_some();
-                let mut newly_completed = [0u64; LEASED_SLOT_COUNT];
-                let mut newly_completed_len = 0usize;
                 for slot in self.live_leased.slots.iter_mut() {
                     // A slot with no frame bytes is a skip marker: it owes its
                     // own CQE and no page write covers it.
@@ -3886,10 +3753,6 @@ impl super::Client {
                         && PackedPages::covers(&self.live_leased.packed, slot.start, slot.end)
                     {
                         slot.completed = true;
-                        if tail_armed && newly_completed_len < LEASED_SLOT_COUNT {
-                            newly_completed[newly_completed_len] = slot.id;
-                            newly_completed_len += 1;
-                        }
                         let elapsed = completion
                             .completed_at
                             .saturating_duration_since(slot.submitted_at)
@@ -3902,20 +3765,7 @@ impl super::Client {
                         if let Some(counters) = &self.live_counters {
                             counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
                         }
-                        if let Some(timeline) = timeline {
-                            complete_live_io(timeline, slot);
-                        }
                     }
-                }
-                let timeline_enabled = timeline.is_some_and(|timeline| timeline.enabled());
-                for id in newly_completed.iter().take(newly_completed_len) {
-                    record_tail_completion(
-                        &mut self.live_leased.leased_tail,
-                        &self.live_leased.slots,
-                        *id,
-                        completion.completed_at,
-                        timeline_enabled,
-                    );
                 }
                 debug_assert!(
                     self.live_leased.packed.inflight.iter().all(|write| {
@@ -3942,9 +3792,6 @@ impl super::Client {
                     write_lost,
                 ));
             };
-            if let Some(timeline) = timeline {
-                complete_live_io(timeline, slot);
-            }
             if !matches!(completion.result, Ok(LiveIoResult::Written)) {
                 if let Some(counters) = &self.live_counters {
                     let failure = if after.timeouts > before.timeouts {
@@ -3980,17 +3827,9 @@ impl super::Client {
             if let Some(counters) = &self.live_counters {
                 counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
             }
-            let completed_id = slot.id;
             slot.completed = true;
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_frame_completed");
-            record_tail_completion(
-                &mut self.live_leased.leased_tail,
-                &self.live_leased.slots,
-                completed_id,
-                completion.completed_at,
-                timeline.is_some_and(|timeline| timeline.enabled()),
-            );
         }
         // One post-harvest sample serves the trailing flight and flush probes.
         // Holding a flush past its deadline never releases a frame, because
@@ -4060,9 +3899,6 @@ impl super::Client {
                     None,
                 );
             }
-            if let Some(timeline) = timeline {
-                timeline.live_group_event(slot.sample, Stage::LiveReceiptsValidated);
-            }
             released.push((id, std::mem::take(&mut slot.receipts)));
             if !slot.members.is_empty() {
                 released_members.push((id, std::mem::take(&mut slot.members)));
@@ -4070,11 +3906,6 @@ impl super::Client {
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_receipt_released");
         }
-        let popped_at = self
-            .live_leased
-            .leased_tail
-            .as_ref()
-            .map(|_| Instant::now());
         loop {
             let Some(front) = self.live_leased.slots.front() else {
                 break;
@@ -4096,21 +3927,6 @@ impl super::Client {
             // written_end, and it stops at the first incomplete front.
             extent.written_end = front.end;
             extent.acknowledged = front.prefix;
-            if front.frame_len != 0
-                && let Some(popped_at) = popped_at
-                && let Some(tail) = self.live_leased.leased_tail.as_mut()
-            {
-                if let Some(completed_at) = tail.completed.remove(&front.id) {
-                    let elapsed = popped_at
-                        .saturating_duration_since(completed_at)
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64;
-                    tail.histogram.record(elapsed);
-                } else if front.submitted_at < tail.armed_at {
-                    tail.histogram.pre_arm_frames_skipped =
-                        tail.histogram.pre_arm_frames_skipped.saturating_add(1);
-                }
-            }
             self.live_leased.slots.drop_front();
         }
         // Keep the baseline while the queue still owns a terminal completion:
@@ -4131,7 +3947,6 @@ impl super::Client {
     pub(crate) fn drain_leased_flights(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
-        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = (|| {
             while !self.live_leased.slots.is_empty() || !self.live_leased.packed.inflight.is_empty()
@@ -4158,7 +3973,7 @@ impl super::Client {
                         None => return Err(error),
                     },
                 }
-                self.progress_leased_flights(released, timeline)?;
+                self.progress_leased_flights(released)?;
             }
             Ok(())
         })();
@@ -4408,8 +4223,6 @@ impl super::Client {
             submitted_at,
             completed: false,
             released: false,
-            sample: None,
-            io_submitted: None,
             frame_len: 0,
             encoded_len: 0,
             payload_bytes: 0,
@@ -4423,7 +4236,7 @@ impl super::Client {
         // its place in the release order instead and is reaped by the worker.
         //
         if self.live_leased.slots.len() == 1 {
-            self.drain_leased_flights(&mut Vec::new(), None)?;
+            self.drain_leased_flights(&mut Vec::new())?;
         }
         if let Some(counters) = &self.live_counters {
             counters.record_leased_skip();
@@ -4507,20 +4320,17 @@ impl super::Client {
             submitted_at,
         });
         self.live_leased.packed.flushed_through = self.live_leased.packed.submitted_frontier();
-        let frontier = self.live_leased.packed.flushed_through;
         for slot in self.live_leased.slots.iter_mut() {
             // A frame of several writes is as late as its latest one.
             if !slot.completed && slot.start < write_end && slot.end > base {
                 slot.deadline = deadline;
-            }
-            if slot.sample.is_some() && slot.io_submitted.is_none() && slot.end <= frontier {
-                slot.io_submitted = Some(submitted_at);
             }
         }
         let mut deferrals = 0u64;
         let mut deferral_ns = 0u64;
         let mut overlaps = 0u64;
         let mut overlap_ns = 0u64;
+        let frontier = self.live_leased.packed.flushed_through;
         if !self.live_leased.packed_waits.is_empty() {
             let resolved_at = Instant::now();
             self.live_leased.packed_waits.retain(|wait| {
@@ -4565,12 +4375,10 @@ impl super::Client {
         &mut self,
         epoch: u64,
         batches: impl crate::distributed::group::IntoFrameBatches,
-        timeline: &crate::distributed::write_timeline::WriteTimeline,
-        owner: u32,
         queue_empty: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
         let batches = batches.into_frame_batches();
-        let result = self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty);
+        let result = self.submit_leased_group_inner(epoch, batches, queue_empty);
         if result.is_err() {
             self.live_write_failed = true;
             // A control step hands its group back; any other refusal is about
@@ -4638,14 +4446,11 @@ impl super::Client {
         &mut self,
         epoch: u64,
         batches: crate::distributed::group::FrameBatches,
-        timeline: &crate::distributed::write_timeline::WriteTimeline,
-        owner: u32,
         queue_empty: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
         use crate::distributed::frame;
         use crate::distributed::group::LiveFrame;
         use crate::distributed::nvmeof::live_storage::extend_live_receipt_digest;
-        use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
         if self.live_writer_closing || !self.live_nvme_configured() {
             return Err(super::TcpError::new(
@@ -4673,12 +4478,10 @@ impl super::Client {
         let last_framed = batches
             .last()
             .map(|batch| (epoch, batch.version().sequence));
-        let build_started = timeline.enabled().then(Instant::now);
         // Keep ownership of immutable members, but encode only in the queue buffer.
         let group = LiveFrame::new(batches, self.expected.group_limits)
             .map_err(super::TcpError::component)?;
         let frame_len = group.len();
-        let build_completed = build_started.map(|_| Instant::now());
         if frame_len as u64 > self.expected.fragment_bytes {
             return Err(super::TcpError::new("leased frame exceeds the fragment"));
         }
@@ -4697,20 +4500,13 @@ impl super::Client {
         {
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
-        // Deferred attempts do not consume timeline membership or group capacity.
-        let sample =
-            timeline.live_group(owner, group.batches().iter().map(|batch| batch.version()));
-        if let (Some(started), Some(completed)) = (build_started, build_completed) {
-            timeline.live_group_event_at(sample, Stage::LiveGroupBuildStarted, started);
-            timeline.live_group_event_at(sample, Stage::LiveGroupBuilt, completed);
-        }
         if self
             .live_leased
             .current
             .as_ref()
             .is_some_and(|current| current.prefixes.len() == 1024)
         {
-            if let Err(error) = self.settle_leased_extent(&mut Vec::new(), Some(timeline)) {
+            if let Err(error) = self.settle_leased_extent(&mut Vec::new()) {
                 self.live_leased.refused = Some(group.into_batches());
                 return Err(error);
             }
@@ -4794,7 +4590,6 @@ impl super::Client {
                     return Ok(LeasedSubmit::Deferred(group.into_batches()));
                 }
             }
-            timeline.live_group_event(sample, Stage::LiveExtentSwitchStarted);
             let started = std::time::Instant::now();
             if self.live_leased.closing.is_some() || self.live_leased.next.is_none() {
                 if let Some(counters) = &self.live_counters {
@@ -4864,7 +4659,6 @@ impl super::Client {
                     1,
                 );
             }
-            timeline.live_group_event(sample, Stage::LiveExtentSwitchCompleted);
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_extent_switched");
             // The tail marker took the last free slot of the window. The new
@@ -4884,7 +4678,6 @@ impl super::Client {
             .current
             .as_ref()
             .ok_or_else(|| super::TcpError::new("lease missing"))?;
-        timeline.live_group_token(sample, current.lease.extent.token);
         let token = current.lease.extent.token;
         // Bytes before position (I5): the frame is encoded and submitted at
         // the reservation front, and only its successful submission reserves
@@ -4953,10 +4746,8 @@ impl super::Client {
             .checked_add(1)
             .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
         self.live_leased.next_flight_id = id;
-        timeline.live_group_event(sample, Stage::LiveIoStarted);
         self.live_leased.framed = last_framed;
         let frame_crc = self.live_leased.packed.append(cursor, &group, &stream)?;
-        timeline.live_group_event(sample, Stage::LiveFrameEncoded);
         prefix.digest = extend_live_receipt_digest(prefix.digest, frame_crc);
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
@@ -5009,8 +4800,6 @@ impl super::Client {
             submitted_at: now,
             completed: false,
             released: false,
-            sample,
-            io_submitted: None,
             frame_len,
             encoded_len: frame_encoded_len,
             payload_bytes: frame_payload_bytes,
@@ -5043,43 +4832,6 @@ impl super::Client {
                 kind,
             });
         }
-        timeline.owner_frame(
-            owner,
-            group.batches().len(),
-            || {
-                group
-                    .batches()
-                    .iter()
-                    .map(|batch| {
-                        batch
-                            .mutations()
-                            .iter()
-                            .filter(|mutation| {
-                                matches!(mutation, crate::distributed::codec::Mutation::Put { .. })
-                            })
-                            .count()
-                    })
-                    .sum()
-            },
-            false,
-        );
-        if sample.is_some()
-            && let Some(namespace) = self
-                .live_writer
-                .as_ref()
-                .and_then(|writer| writer.io.namespace())
-            && let Some(current) = self.live_leased.current.as_ref()
-        {
-            let bytes = current.lease.extent.segment.bytes;
-            timeline.live_group_position(
-                sample,
-                cursor,
-                cursor % bytes,
-                frame_len as u32,
-                cursor / bytes,
-                namespace.block_size,
-            );
-        }
         if let Some(counters) = &self.live_counters {
             // The one seal-shape sample of this frame, after the page write
             // this submission may have started: the flights count includes
@@ -5087,9 +4839,6 @@ impl super::Client {
             // the mutation values the frame sealed, not its batch count.
             counters
                 .record_leased_frame_shape(frame_members, self.leased_frames_in_flight() as u64);
-        }
-        if std::mem::take(&mut self.live_leased.queue_rebound) {
-            timeline.live_group_event(sample, Stage::LiveQueueRebound);
         }
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.invalidate_adoption_token)
@@ -5117,8 +4866,6 @@ mod namespace_late_tests;
 mod resume_tests;
 #[cfg(test)]
 mod seal_policy_tests;
-#[cfg(test)]
-mod tail_tests;
 #[cfg(test)]
 mod write_marker_tests;
 

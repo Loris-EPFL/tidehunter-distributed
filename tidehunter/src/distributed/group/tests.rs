@@ -1,7 +1,7 @@
 use super::*;
-use crate::distributed::codec::Mutation;
+use crate::distributed::codec::{BatchLimits, Mutation};
 use crate::distributed::types::BatchVersion;
-use crate::key_shape::KeyType;
+use crate::key_shape::{KeyShape, KeyType};
 
 impl CompleteGroup {
     /// Bytes of the frame, header included.

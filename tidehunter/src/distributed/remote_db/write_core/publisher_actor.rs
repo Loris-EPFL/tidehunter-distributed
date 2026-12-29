@@ -42,7 +42,7 @@
 use super::super::stream_positions;
 use super::super::{
     AuthorityManifest, CompleteBatch, DurableBatch, LocalDbError, Mutation, MutationVersion,
-    RemoteDatabaseConfig, StreamPosition, WriteTimelineStage,
+    RemoteDatabaseConfig, StreamPosition,
 };
 use super::completion::Harvested;
 use super::core::{PendingExtent, PublisherState, WriteCore};
@@ -821,8 +821,6 @@ impl PublisherHandle {
         core.sequencer
             .transition(sequence, Resolution::Ready, Resolution::Durable)?;
         data.receipt = Some(durable);
-        core.write_timeline
-            .batch_event(version, WriteTimelineStage::DurableObserved, None, None);
         Ok(())
     }
 
@@ -1231,8 +1229,6 @@ impl PublisherHandle {
             self.wake();
         }
         warm_published(core, Published { batch, address })?;
-        core.write_timeline
-            .batch_event(version, WriteTimelineStage::CallerReplyQueued, None, None);
         Ok(version)
     }
 
@@ -2173,10 +2169,6 @@ impl WriteCore {
                 let _ = resume.recv();
             }
         }
-        // The leased worker's ordered receipt release entered W3 for these
-        // receipts; publication leaves it after the hand-off below.
-        self.write_timeline
-            .wait_leave(super::super::WriteWait::HarvestToDurable, receipts.len());
         if let Some(cut) = self.durable_cut.get()
             && let Some(&index) = self.partition_indexes.get(&owner)
             && let Some(last) = receipts.iter().map(|(sequence, _)| *sequence).max()
