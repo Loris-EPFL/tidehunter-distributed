@@ -739,7 +739,7 @@ pub(super) use record::{
     reject_commit_ledgers,
 };
 use record::{EpochCut, FORMAT};
-pub(super) use recovery::RecoveryPlan;
+pub(super) use recovery::{RecoveryPlan, RecoveryResult};
 pub use recovery::{RecoveredCut, RecoveryReason};
 
 #[cfg(test)]
