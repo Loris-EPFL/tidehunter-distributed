@@ -1,0 +1,47 @@
+[package]
+name = "tidehunter-lmcache"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: a Python extension and a lab program must not be part of
+# the engine's default build, tests or lint.
+[workspace]
+
+[lib]
+name = "tidehunter_lmcache"
+path = "src/lib.rs"
+# `cdylib` is the Python extension; `rlib` serves the lab program and tests.
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "th-lmcache-lab"
+path = "src/bin/th-lmcache-lab.rs"
+required-features = ["lab"]
+
+[features]
+# The extension module LMCache imports.
+python = ["dep:pyo3", "pyo3/extension-module"]
+# The lab program: storage processes, configuration preparation and the
+# large-value checks against real NVMe-oF.
+lab = ["dep:serde", "dep:serde_json", "tidehunter/test_methods"]
+
+[dependencies]
+tidehunter = { path = "../../tidehunter", features = ["experimental-distributed"] }
+blake2 = "0.10.6"
+libc = "0.2.169"
+rand = "0.8.5"
+prometheus = "0.14"
+serde_yaml = "0.9.21"
+serde = { version = "1.0.208", features = ["derive"], optional = true }
+serde_json = { version = "1.0.140", optional = true }
+# The Python binding (MIT OR Apache-2.0): LMCache loads a connector as a Python
+# class, so a binding crate is needed; PyO3 is the maintained one and needs no
+# C++ shim. abi3 from 3.11 gives one build for all later interpreters and the
+# buffer protocol.
+pyo3 = { version = "=0.30.1", features = ["abi3-py311"], optional = true }
+
+# As the engine's own builds (repository .cargo/config.toml): a panic ends the
+# process. A visible failure instead of a half-dead engine inside a server.
+[profile.release]
+panic = "abort"
