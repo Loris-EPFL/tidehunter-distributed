@@ -6,7 +6,6 @@ impl LiveNvmeCounters {
     pub(crate) fn counts(&self) -> LiveNvmeCounts {
         self.snapshot()
     }
-
 }
 
 /// Bucket of every boundary of the three frame-shape histograms.

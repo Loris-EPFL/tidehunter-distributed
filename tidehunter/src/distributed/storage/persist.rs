@@ -93,11 +93,9 @@ impl PartitionLog {
         if let Some(existing) = self.frontier.get() {
             return Ok(existing.clone());
         }
-        let frontier = durability::frontier::Frontier::new(
-            state.durable_end,
-            self.config().fragment_bytes,
-        )
-        .map_err(|_| StorageError::Invalid("invalid durability frontier configuration"))?;
+        let frontier =
+            durability::frontier::Frontier::new(state.durable_end, self.config().fragment_bytes)
+                .map_err(|_| StorageError::Invalid("invalid durability frontier configuration"))?;
         if state.appended_end > state.durable_end {
             frontier
                 .publish_appended(state.appended_end, 0)

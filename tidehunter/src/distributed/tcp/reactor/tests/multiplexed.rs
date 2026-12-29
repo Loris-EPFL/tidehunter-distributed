@@ -25,7 +25,10 @@ impl Running {
             },
         )
     }
-    pub(in crate::distributed::tcp) fn with_limits(transport: Transport, limits: TcpLimits) -> Self {
+    pub(in crate::distributed::tcp) fn with_limits(
+        transport: Transport,
+        limits: TcpLimits,
+    ) -> Self {
         Self::with_config(transport, limits, |_| {})
     }
     fn with_config(
