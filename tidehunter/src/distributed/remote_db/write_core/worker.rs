@@ -157,6 +157,3 @@ impl ClientWorker {
         })
     }
 }
-
-#[cfg(test)]
-mod seal_policy_tests;

@@ -26,7 +26,6 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
-use std::time::Instant;
 use tidehunter_sync_core::wake::WaitAt;
 
 /// What the owner thread shares with the database and its callers.
@@ -65,9 +64,6 @@ pub(super) struct OwnerLoop<'a> {
     /// lock.
     pub(super) allocations: ExtentQueue,
     pub(super) disconnected: bool,
-    /// First turn a ready stage found no free flight below `K_target`. Read
-    /// only when `max_wait_us` is non-zero.
-    pub(super) seal_wait_since: Option<Instant>,
     pub(super) submit_hook: SubmitHook,
 }
 
@@ -87,7 +83,6 @@ impl<'a> OwnerLoop<'a> {
             queued: VecDeque::new(),
             allocations,
             disconnected: false,
-            seal_wait_since: None,
             submit_hook,
         }
     }

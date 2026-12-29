@@ -62,8 +62,8 @@ mod read;
 mod stats;
 pub(crate) use client_worker::StreamControls;
 use client_worker::*;
-pub use config::{LeasedSealMode, RemoteDatabaseConfig, RemoteEndpoint};
-pub(crate) use config::{LeasedSealPolicy, PACKED_PAGE_INFLIGHT_DEFAULT};
+pub(crate) use config::PACKED_PAGE_INFLIGHT_DEFAULT;
+pub use config::{RemoteDatabaseConfig, RemoteEndpoint};
 use manifest::*;
 pub use stats::{AuthorityWriteStats, PipelineStats, RecoveryStats, WriteMetricsSnapshot};
 mod callback_starts;
@@ -375,7 +375,7 @@ mod packing_bytes_tests;
 #[cfg(test)]
 mod admission_timeout_tests;
 #[cfg(test)]
-mod seal_mode_config_tests;
+mod config_document_tests;
 
 #[cfg(test)]
 mod retained_generation_counter_tests;

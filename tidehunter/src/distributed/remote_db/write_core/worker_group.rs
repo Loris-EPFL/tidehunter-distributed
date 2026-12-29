@@ -1,6 +1,5 @@
 use super::super::{
-    AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, WorkerItem,
-    check_frame_capacity,
+    AppendByteBudget, Client, LocalDbError, PartitionConfig, WorkerItem, check_frame_capacity,
 };
 use super::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
@@ -16,8 +15,6 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub window: usize,
     pub append_occupancy: usize,
     pub append_bytes: AppendByteBudget,
-    /// Seal policy of the leased write path.
-    pub seal: LeasedSealPolicy,
 }
 
 impl WorkerPolicy {
@@ -25,7 +22,6 @@ impl WorkerPolicy {
         storage: PartitionConfig,
         window: usize,
         append_occupancy: usize,
-        seal: LeasedSealPolicy,
     ) -> Result<Self, LocalDbError> {
         let largest_charge = storage
             .group_limits
@@ -43,7 +39,6 @@ impl WorkerPolicy {
             window,
             append_occupancy,
             append_bytes,
-            seal,
         })
     }
 }

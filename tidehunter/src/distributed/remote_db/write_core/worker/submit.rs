@@ -6,12 +6,9 @@ use super::super::worker_group::ready_left;
 use super::owner_loop::OwnerLoop;
 use super::{leased_failure_stage, record_lease_reservations};
 use crate::distributed::group::{FRAME_HEADER_LEN, FrameBatches};
-use crate::distributed::remote_db::{
-    GroupDrain, LeasedMembers, LeasedSealMode, LocalDbError, WorkerItem,
-};
+use crate::distributed::remote_db::{GroupDrain, LeasedMembers, LocalDbError, WorkerItem};
 use crate::distributed::tcp::{Client, LeasedSubmit, LiveGroupBudget};
 use std::ops::ControlFlow;
-use std::time::Instant;
 
 /// The queued groups that go into the next frame.
 struct NextFrame {
@@ -101,50 +98,12 @@ impl OwnerLoop<'_> {
         }
     }
 
-    /// The seal rule, and the start of the wait of a frame it holds back.
-    fn seals_now(&mut self, client: &mut Client, frame: &NextFrame) -> bool {
-        let seal = &self.shared.policy.seal;
-        // Adaptive seal: `unresolved` counts this owner's READY groups plus the
-        // members of every frame still in flight, the caller occupancy the
-        // coalescing bound divides by `p_min`. The bound is structural, not a
-        // timer. Only the adaptive rule reads it, so the default does not walk
-        // the queue.
-        let unresolved = match seal.mode {
-            LeasedSealMode::Adaptive => self
-                .queued
-                .iter()
-                .map(|item| match item {
-                    WorkerItem::Append(batches, _) => batches.len(),
-                    WorkerItem::Control(_) => 0,
-                })
-                .sum::<usize>()
-                .saturating_add(client.leased_members_in_flight()),
-            LeasedSealMode::WorkConserving => 0,
-        };
-        let k_target = seal.k_target(unresolved, client.leased_seal_limit());
-        // `max_wait_us == 0` keeps the default path free of any clock read.
-        let waited_us = if seal.max_wait_us == 0 {
-            0
-        } else {
-            self.seal_wait_since.map_or(0, |since| {
-                since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
-            })
-        };
-        let seal_now = frame.take != 0
+    /// The seal rule: the frame goes out on the turn that assembled it, unless
+    /// it must wait for a page write in flight or for a free slot.
+    fn seals_now(&self, client: &mut Client, frame: &NextFrame) -> bool {
+        frame.take != 0
             && !client.leased_packed_seal_withheld(frame.len)
-            && client.leased_seal_now(k_target, seal.max_wait_us, frame.full, waited_us);
-        if seal_now {
-            self.seal_wait_since = None;
-        } else if frame.take != 0 && seal.max_wait_us != 0 {
-            // The ready stage waits for a free flight, or for an in-flight
-            // packed page to finish before its seal gate admits it. The page
-            // write's own deadline bounds the latter; this knob bounds the
-            // flight wait.
-            self.seal_wait_since.get_or_insert_with(Instant::now);
-        } else if frame.take == 0 {
-            self.seal_wait_since = None;
-        }
-        seal_now
+            && client.leased_seal_now(frame.full)
     }
 
     fn submit_frame(

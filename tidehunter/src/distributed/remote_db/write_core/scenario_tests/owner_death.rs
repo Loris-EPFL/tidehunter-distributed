@@ -3,7 +3,6 @@
 //! cost the confirmed writes above it. Helpers are the parent's.
 
 use super::*;
-use crate::distributed::remote_db::LeasedSealMode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
 fn fixture() -> Fixture {
@@ -151,8 +150,6 @@ fn an_unsent_page_image_below_a_confirmed_frame_is_written() {
         config.storage.group_limits.max_encoded_bytes = 16 * 1024;
         config.storage.fragment_bytes = 64 * 1024;
         config.storage.wal_file_bytes = 1024 * 1024;
-        // Each frame goes out at once, also with others in flight.
-        config.leased_seal_mode = LeasedSealMode::WorkConserving;
     });
     let db = fixture.open();
     let core = Arc::clone(&db.core);

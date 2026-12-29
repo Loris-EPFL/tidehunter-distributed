@@ -29,102 +29,6 @@ pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 8;
 /// in flight.
 pub(super) const PACKED_PAGE_WRITES_ROOM: usize = 2;
 
-/// The seal rule an owner worker applies to leased frames.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LeasedSealMode {
-    /// Seal when the frame is full, nothing is in flight, in-flight is below
-    /// the adaptive `K_target` (see `LeasedSealPolicy::k_target`), or the
-    /// wait deadline expires.
-    Adaptive,
-    /// Work-conserving, the default: seal every assembled frame on the turn
-    /// that found it. `K_target` becomes the transport limit, so a lone write
-    /// seals at once and the frame carries the writes already queued; the
-    /// flight window stays the only bound and no timer is read.
-    #[default]
-    WorkConserving,
-}
-
-impl LeasedSealMode {
-    /// The config label, also used by documentation and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Adaptive => "adaptive",
-            Self::WorkConserving => "work_conserving",
-        }
-    }
-
-    /// Whether this is [`Self::WorkConserving`], the value an absent key means.
-    #[must_use]
-    pub const fn is_default(&self) -> bool {
-        matches!(self, Self::WorkConserving)
-    }
-}
-
-/// The seal policy an owner worker applies. It holds only the configured knobs;
-/// the worker reads the observed in-flight count from the transport and
-/// computes `K_target` each turn.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LeasedSealPolicy {
-    /// `None` applies only the transport limit.
-    pub(crate) target_inflight: Option<usize>,
-    pub(crate) max_wait_us: u64,
-    pub(crate) min_batches_per_frame: f64,
-    /// Which seal rule applies; the default is `WorkConserving`.
-    pub(crate) mode: LeasedSealMode,
-}
-
-impl Default for LeasedSealPolicy {
-    fn default() -> Self {
-        Self {
-            target_inflight: None,
-            max_wait_us: 0,
-            min_batches_per_frame: 2.0,
-            mode: LeasedSealMode::default(),
-        }
-    }
-}
-
-impl LeasedSealPolicy {
-    /// `K_target = clamp(ceil(unresolved / p_min), floor, cap)`, where `cap` is
-    /// the configured target bounded by the transport limit.
-    ///
-    /// The floor is two frames as soon as two callers are unresolved: a lone
-    /// caller can never form a second frame, and two callers must overlap as
-    /// they do without this policy. Without the floor, `p_min = 2` would put
-    /// the second caller a full round trip behind the first — at low load,
-    /// where no coalescing gain exists.
-    ///
-    /// `p_min <= 0` disables the coalescing bound, so only the configured
-    /// target and the transport limit apply. `limit` is never zero.
-    ///
-    /// `LeasedSealMode::WorkConserving` returns `limit` unchanged: every
-    /// assembled frame seals on the turn that found it, so `in_flight <
-    /// k_target` holds for every submittable assembly and the transport
-    /// window stays the only bound.
-    pub(crate) fn k_target(&self, unresolved: usize, limit: usize) -> usize {
-        let limit = limit.max(1);
-        if matches!(self.mode, LeasedSealMode::WorkConserving) {
-            return limit;
-        }
-        let cap = self
-            .target_inflight
-            .map_or(limit, |target| target.max(1).min(limit));
-        if self.min_batches_per_frame.is_nan() || self.min_batches_per_frame <= 0.0 {
-            // Non-positive and NaN both mean "no coalescing bound".
-            return cap;
-        }
-        let floor = if unresolved >= 2 { 2.min(cap) } else { 1 };
-        let target = (unresolved as f64 / self.min_batches_per_frame).ceil();
-        if target >= cap as f64 {
-            cap
-        } else {
-            (target as usize).clamp(floor, cap)
-        }
-    }
-}
-
 /// Unknown keys fail at parse: a key of a removed mode (for example
 /// `history_persistence` or `checkpoint_mode`) is never silently ignored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,47 +70,15 @@ pub struct RemoteDatabaseConfig {
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
     pub owner_append_occupancy: usize,
-    /// Adaptive leased seal policy: the owner keeps at most this many frames
-    /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
-    /// would allow. Absent means the transport flight window;
-    /// packed pages use `PACKED_PAGE_INFLIGHT_DEFAULT`. A configured value
-    /// must satisfy `page_writes * max_write_bytes <= page write budget` (two
-    /// write windows, 64 MiB cap), where `max_write_bytes` is the largest page
-    /// write; without one the budget must hold two page writes. Else open
-    /// fails.
+    /// Page writes of packed frames an owner stream keeps in flight; frames are
+    /// bounded by the append window, not by this. Absent means
+    /// `PACKED_PAGE_INFLIGHT_DEFAULT`. A configured value must be within the
+    /// append window and satisfy `page_writes * max_write_bytes <= page write
+    /// budget` (two write windows, 64 MiB cap), where `max_write_bytes` is the
+    /// largest page write; without one the budget must hold two page writes.
+    /// Else open fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_inflight: Option<usize>,
-    /// Microseconds a ready group may wait at the in-flight bound for a free
-    /// flight before it seals anyway. Absent or zero, the default, adds no
-    /// deadline.
-    /// A packed frame whose end lies inside an in-flight page is withheld
-    /// until that page write completes; its own I/O deadline bounds that wait,
-    /// and this knob does not shorten it.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub max_wait_us: u64,
-    /// `p_min` of the seal policy: `K_target = ceil(unresolved / p_min)` keeps
-    /// `batches_per_frame >= p_min` in steady state, so write amplification is
-    /// structural, not statistical. Absent means 2.0; zero disables the
-    /// coalescing bound and leaves only `target_inflight`.
-    #[serde(
-        default = "default_leased_min_batches_per_frame",
-        skip_serializing_if = "is_default_leased_min_batches_per_frame"
-    )]
-    pub leased_min_batches_per_frame: f64,
-    /// Which leased seal rule the owner workers apply. Absent means
-    /// `work_conserving`, the default: every assembled frame seals on the
-    /// turn that found it, `K_target` becomes the transport limit, so a lone
-    /// write seals at once and the frame carries the writes already queued.
-    /// It ignores `target_inflight` and `leased_min_batches_per_frame`; the
-    /// flight window stays the only bound, and the resume-retain budget
-    /// already covers every frame it admits (two write windows). On the
-    /// packed native tier a ready frame ending inside an in-flight page write
-    /// is withheld until that page's completion or I/O deadline, so it joins
-    /// the next larger frame instead of waiting on the page overlap. `adaptive`
-    /// selects [`LeasedSealMode::Adaptive`]. The key is always serialized, so a
-    /// written configuration names the mode it ran.
-    #[serde(default)]
-    pub leased_seal_mode: LeasedSealMode,
     /// Parallel tracker linger window, in microseconds. After a tracker pass
     /// that left the cursor backlog empty, the off-path tracker parks with this
     /// timeout instead of blocking immediately, so a lone write on an idle
@@ -288,15 +160,6 @@ pub(super) fn default_max_pending_read_bytes() -> usize {
     64 * 1024 * 1024
 }
 
-pub(super) fn default_leased_min_batches_per_frame() -> f64 {
-    LeasedSealPolicy::default().min_batches_per_frame
-}
-pub(super) fn is_default_leased_min_batches_per_frame(value: &f64) -> bool {
-    *value == default_leased_min_batches_per_frame()
-}
-pub(super) fn is_zero_u64(value: &u64) -> bool {
-    *value == 0
-}
 pub(super) fn default_tracker_linger_us() -> u64 {
     200
 }
@@ -417,16 +280,6 @@ impl RemoteDatabaseConfig {
     /// its encoding plus a few hundred bytes per record), and it stays below
     /// the `u32` bound the admission ledger asserts for one charge.
     pub const MAX_PENDING_BYTES: usize = 4000 << 20;
-
-    /// The seal policy the owner workers apply.
-    pub(crate) const fn leased_seal_policy(&self) -> LeasedSealPolicy {
-        LeasedSealPolicy {
-            target_inflight: self.target_inflight,
-            max_wait_us: self.max_wait_us,
-            min_batches_per_frame: self.leased_min_batches_per_frame,
-            mode: self.leased_seal_mode,
-        }
-    }
 
     /// Hard bound of an owner's frames in flight, from the transport alone:
     /// the configured or admitted append window, capped by the request slots.
