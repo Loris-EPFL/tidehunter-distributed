@@ -17,7 +17,7 @@
 //!   sharded by owner). Critical sections hold no I/O, no callbacks and no allocation.
 //!   Lock order: this is the only lock in the module; the sync callback runs with it
 //!   released.
-//! * Readers of the frontiers use two atomics and never take the lock. Both are stored
+//! * Readers of the synced frontier use an atomic and never take the lock. It is stored
 //!   with `Release` while the lock is held and read with `Acquire`: a reader that sees
 //!   `synced() >= x` also sees everything the syncer did before publishing, including the
 //!   fsync that made `x` durable.
@@ -101,9 +101,7 @@ struct State {
 /// See the module documentation.
 pub struct Frontier {
     fragment_bytes: u64,
-    /// Mirror of `State::appended_end`; `Release` store under the lock, `Acquire` load.
-    appended: AtomicU64,
-    /// Mirror of `State::synced_end`; same ordering.
+    /// Mirror of `State::synced_end`; `Release` store under the lock, `Acquire` load.
     synced: AtomicU64,
     state: Mutex<State>,
     /// Notified when the synced frontier advances, on syncer exit and on failure.
@@ -130,7 +128,6 @@ impl Frontier {
         }
         Ok(Arc::new(Self {
             fragment_bytes,
-            appended: AtomicU64::new(start),
             synced: AtomicU64::new(start),
             state: Mutex::new(State {
                 appended_end: start,
@@ -181,8 +178,6 @@ impl Frontier {
         let first_unsynced = before == st.synced_end;
         st.appended_end = end;
         st.hooks.appended(batches, first_unsynced);
-        // Release: pairs with the Acquire in `appended()`.
-        self.appended.store(end, Ordering::Release);
         // An append makes a sync due only when it finishes a fragment; demands and
         // stop wake the syncer themselves. A busy syncer reads the frontier again
         // before it waits.
