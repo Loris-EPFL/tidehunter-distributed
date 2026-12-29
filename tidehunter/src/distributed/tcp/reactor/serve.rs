@@ -475,8 +475,10 @@ pub(in crate::distributed::tcp) fn serve_session(
     stream.abort();
     // A disconnected caller cancels delivery, not accepted control work. Join
     // the bounded worker completions before releasing this session's credits.
-    while workers != 0 {
-        completions.recv().map_err(TcpError::component)?;
+    // Without the session's own sender, a request that died with its worker
+    // closes the channel instead of being waited for.
+    drop(completed);
+    while workers != 0 && completions.recv().is_ok() {
         workers -= 1;
     }
     // The session can no longer release its own pins: drop them here so a
