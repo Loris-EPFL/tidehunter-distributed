@@ -119,7 +119,6 @@ impl OwnerPages for PrefetchedPages<'_, '_, '_> {
         generation: u64,
         from: u64,
         limit: usize,
-        _require_end: u64,
     ) -> Result<RecoveryPage, ReplaySourceError> {
         let index = self
             .starts

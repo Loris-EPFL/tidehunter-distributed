@@ -68,15 +68,13 @@ pub(crate) struct ReplayTransport<'a> {
 
 /// One owner's replayable WAL suffix.
 pub(crate) trait OwnerPages {
-    /// Whole validated batches from `from`, in stream order. `require_end` is
-    /// the offset the owner's sealed WAL must still cover.
+    /// Whole validated batches from `from`, in stream order.
     fn read_page(
         &mut self,
         partition: u32,
         generation: u64,
         from: u64,
         limit: usize,
-        require_end: u64,
     ) -> Result<RecoveryPage, ReplaySourceError>;
 }
 

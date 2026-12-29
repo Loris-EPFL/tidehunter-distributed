@@ -210,7 +210,8 @@ impl VersionPosition {
         })
     }
 
-    /// The only constructor from a published batch member.
+    /// The only constructor from a batch member, published or replayed; the
+    /// address of a replayed frame is peer data, so every cap is checked.
     ///
     /// `batch_address` locates the complete batch frame; `descriptor` locates
     /// the member inside the batch payload (offsets exclude the outer native
@@ -237,28 +238,6 @@ impl VersionPosition {
             address.offset,
             address.len,
             operation_index,
-        )
-    }
-
-    /// Fallible member constructor for the replay path.
-    ///
-    /// The batch address and member offset of a replayed frame are peer data,
-    /// not validated publication input; an overflow is a bad frame, not a
-    /// corruption to report later. The result is byte-identical to
-    /// [`Self::member`] for every valid address.
-    pub(super) fn member_checked(
-        batch: BatchVersion,
-        location_id: u32,
-        batch_address: PhysicalValueAddress,
-        operation_index: u32,
-        descriptor: RecordDescriptor,
-    ) -> Result<Self, LocalDbError> {
-        Self::member(
-            batch,
-            location_id,
-            batch_address,
-            operation_index,
-            descriptor,
         )
     }
 

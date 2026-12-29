@@ -27,14 +27,12 @@ struct Stream {
     /// Last version accepted from this stream. A non-increasing version is
     /// corruption: a batch lives on exactly one owner.
     last: Option<BatchVersion>,
-    /// Stored start, also the offset the owner's sealed WAL must cover.
-    replay_from: u64,
 }
 
 /// A batch whose frames are being handed to the replay driver.
 struct BatchCursor {
-    /// Point members; empty for a range clear.
-    members: Vec<(RecordDescriptor, Mutation)>,
+    /// Point members not yet yielded; none for a range clear.
+    members: std::vec::IntoIter<(RecordDescriptor, Mutation)>,
     version: BatchVersion,
     address: PhysicalValueAddress,
     location_id: u32,
@@ -42,6 +40,7 @@ struct BatchCursor {
     range: Option<(KeySpace, CellId, CellId)>,
     /// The leading `BatchStart` (or the range member) has been yielded.
     started: bool,
+    /// Index of the next member in its batch.
     next_member: usize,
 }
 
@@ -54,7 +53,7 @@ impl BatchCursor {
         location_id: u32,
     ) -> Self {
         Self {
-            members,
+            members: members.into_iter(),
             version,
             address,
             location_id,
@@ -100,12 +99,11 @@ impl BatchCursor {
                 })?,
             }));
         }
-        let index = self.next_member;
         // Every member was yielded: the batch is exhausted.
-        let Some((descriptor, mutation)) = self.members.get(index) else {
+        let Some((descriptor, mutation)) = self.members.next() else {
             return Ok(None);
         };
-        let operation_index = u32::try_from(index).map_err(|_| {
+        let operation_index = u32::try_from(self.next_member).map_err(|_| {
             ReplaySourceError::InvalidPage("member index exceeds the position encoding")
         })?;
         let entry = match mutation {
@@ -113,8 +111,8 @@ impl BatchCursor {
                 keyspace,
                 key,
                 value,
-            } => WalEntry::Record(*keyspace, key.clone(), value.clone(), false),
-            Mutation::Delete { keyspace, key } => WalEntry::Remove(*keyspace, key.clone()),
+            } => WalEntry::Record(keyspace, key, value, false),
+            Mutation::Delete { keyspace, key } => WalEntry::Remove(keyspace, key),
             // A range clear is the singleton handled above.
             Mutation::DropCells { .. } => {
                 return Err(ReplaySourceError::InvalidPage(
@@ -122,12 +120,12 @@ impl BatchCursor {
                 ));
             }
         };
-        let position = VersionPosition::member_checked(
+        let position = VersionPosition::member(
             self.version,
             self.location_id,
             self.address,
             operation_index,
-            *descriptor,
+            descriptor,
         )
         .map_err(ReplaySourceError::Position)?;
         self.next_member += 1;
@@ -202,7 +200,6 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 })?,
                 batches: VecDeque::new(),
                 last: None,
-                replay_from: start.from,
             });
         }
         let mut source = Self {
@@ -256,18 +253,11 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
             let Some(cursor) = self.streams[index].cursor else {
                 return Ok(());
             };
-            // Copy the request out before borrowing the page reader: `Stream`
-            // owns a `VecDeque`, so it cannot be destructured through an index.
-            let partition = self.streams[index].partition;
-            let generation = self.streams[index].generation;
-            let replay_from = self.streams[index].replay_from;
-            let page = self.pages.read_page(
-                partition,
-                generation,
-                cursor as u64,
-                self.page_limit,
-                replay_from,
-            )?;
+            let stream = &self.streams[index];
+            let (partition, generation) = (stream.partition, stream.generation);
+            let page =
+                self.pages
+                    .read_page(partition, generation, cursor as u64, self.page_limit)?;
             if page.batches.len() > self.page_limit {
                 return Err(ReplaySourceError::InvalidPage("page exceeds its limit"));
             }
