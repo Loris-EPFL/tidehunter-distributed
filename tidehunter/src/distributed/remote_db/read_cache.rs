@@ -252,7 +252,6 @@ pub struct ReadCache {
     mask: usize,
     shard_budget_bytes: usize,
     shard_metadata_bytes: usize,
-    budget_bytes: usize,
     enabled: bool,
 }
 
@@ -271,6 +270,7 @@ impl ReadCache {
         shards * CacheTable::metadata_bytes(budget_bytes / shards)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(budget_bytes: usize) -> Self {
         Self::new_with_policy(budget_bytes, ReadCachePolicy::default())
     }
@@ -301,7 +301,6 @@ impl ReadCache {
             mask: shards - 1,
             shard_budget_bytes,
             shard_metadata_bytes,
-            budget_bytes,
             enabled: shard_metadata_bytes != 0,
         }
     }
@@ -496,10 +495,10 @@ impl ReadCache {
 mod hooks;
 mod stats;
 mod table;
-pub use stats::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use stats::ShardCounters;
 #[cfg(test)]
 use stats::bump;
+pub use stats::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use table::{AccessHistory, CacheKey, CacheTable, Entry, InsertPreparation, detach};
 
 #[cfg(test)]

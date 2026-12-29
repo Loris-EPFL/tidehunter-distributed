@@ -129,13 +129,8 @@ impl RemoteDatabase {
             &hooks,
         )?;
         let epoch = fenced.epoch;
-        let (config, archives) = archive::plan_archives(
-            config,
-            &live_pool,
-            &mut clients,
-            &fenced.reports,
-            epoch,
-        )?;
+        let (config, archives) =
+            archive::plan_archives(config, &live_pool, &mut clients, &fenced.reports, epoch)?;
         #[cfg(test)]
         {
             recovery_stats.archive_geometry = archives.plans.first().map(|plan| plan.geometry);

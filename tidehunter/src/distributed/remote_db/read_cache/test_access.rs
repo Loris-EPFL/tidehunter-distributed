@@ -63,7 +63,7 @@ impl ReadCache {
     /// Takes each shard's lock in turn; never holds two.
     pub(in crate::distributed::remote_db) fn probe(&self) -> CacheProbe {
         let mut probe = CacheProbe {
-            budget_bytes: self.budget_bytes,
+            budget_bytes: self.shard_budget_bytes * self.shards.len(),
             ..CacheProbe::default()
         };
         for shard in self.shards.iter() {

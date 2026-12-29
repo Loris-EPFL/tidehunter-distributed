@@ -181,11 +181,8 @@ impl ValueReader {
             wanted.push((node, slot, address));
         }
         self.hooks.before_batch_submit(&wanted)?;
-        let mut batch = ReadBatch::new(
-            vec![None; rows],
-            wanted,
-            Instant::now() + self.read_timeout,
-        )?;
+        let mut batch =
+            ReadBatch::new(vec![None; rows], wanted, Instant::now() + self.read_timeout)?;
         self.drain(&mut batch)?;
         batch
             .values

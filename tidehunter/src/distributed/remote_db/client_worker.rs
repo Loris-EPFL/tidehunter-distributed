@@ -194,6 +194,7 @@ pub(super) struct ClientWorker {
     pub(super) worker_wake: Arc<std::os::fd::OwnedFd>,
     pub(super) thread: Mutex<Option<JoinHandle<()>>>,
     pub(super) queue: Arc<OwnerQueue>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
     pub(super) accounting: Arc<WorkerAccounting>,
     #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
     pub(super) hooks: WorkerHooks,

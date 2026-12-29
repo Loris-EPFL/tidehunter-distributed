@@ -2,7 +2,6 @@
 //! service over the prepared read sessions.
 
 use super::*;
-use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::tcp::live_archive::ArchiveOpenPlan;
 
 /// The write workers and what the engine shares with them.
