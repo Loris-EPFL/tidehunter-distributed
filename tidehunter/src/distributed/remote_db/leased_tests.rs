@@ -142,7 +142,7 @@ fn a_late_ready_group_joins_the_frame_about_to_be_submitted() {
         thread::yield_now();
     }
     let mut guard = worker.client.lock();
-    // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
+    // The next turn drains batch 1 and stops at reserved batch 2. The seam
     // then makes batch 2 READY before that turn forms its frame, so only the
     // re-drain can carry it into the frame.
     let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
@@ -213,7 +213,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
         observations.try_recv(),
         Err(mpsc::TryRecvError::Empty)
     ));
-    // The earlier ALLOCATED entry held the local control; the later control
+    // The earlier reserved entry held the local control; the later control
     // fills the bounded channel. READY must wake without a channel permit.
     worker
         .queue
@@ -236,7 +236,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
 }
 
 /// A pending adoption with no leased flight, and full local
-/// controls behind an earlier ALLOCATED owner entry. After the owner replies,
+/// controls behind an earlier reserved owner entry. After the owner replies,
 /// no sender, READY entry or eventfd signal wakes the worker: the reply on the
 /// session socket alone must, and the worker harvests the adoption.
 #[test]
@@ -260,7 +260,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let (parked_entered, parked) = mpsc::sync_channel(1);
     let sender = &worker.sender;
     sender.observe_full_park(parked_entered);
-    // The earlier allocation stays ALLOCATED, so the control behind its
+    // The earlier allocation stays reserved, so the control behind its
     // owner-sequence fence fills the one-entry local control metadata.
     let (fence, _) = worker.queue.reserve(|| 1);
     let (reply, control) = mpsc::sync_channel(1);
