@@ -16,7 +16,8 @@ use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
-pub use crate::wal::WalMemberReadPolicy;
+#[cfg(test)]
+pub(crate) use crate::wal::WalMemberReadPolicy;
 use crate::wal::{Wal, WalError, WalWriter};
 use crate::{WalKind, WalLayout, WalPosition};
 use arc_swap::ArcSwap;

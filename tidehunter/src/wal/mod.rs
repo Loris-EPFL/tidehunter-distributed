@@ -4,8 +4,8 @@ pub(crate) mod allocator;
 mod distributed;
 #[cfg(feature = "experimental-distributed")]
 mod external;
-#[cfg(feature = "experimental-distributed")]
-pub use distributed::WalMemberReadPolicy;
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) use distributed::WalMemberReadPolicy;
 #[cfg(feature = "experimental-distributed")]
 pub(crate) use distributed::{ExternalWalAllocation, WalMemberReadPlan};
 #[cfg(all(test, feature = "experimental-distributed", target_os = "linux"))]

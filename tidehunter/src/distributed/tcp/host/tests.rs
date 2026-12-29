@@ -39,7 +39,6 @@ fn host_config(root: &Path, max_databases: usize) -> OwnerHostConfig {
         max_databases,
         live_target_pool: pool(),
         trusted_coordinator_id: Some(COORDINATOR),
-        wal_member_read_policy: Default::default(),
         wal_prewrite: false,
     }
 }

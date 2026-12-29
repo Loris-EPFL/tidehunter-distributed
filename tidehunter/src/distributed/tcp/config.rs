@@ -11,10 +11,6 @@ pub struct NodeConfig {
     /// not by a configured count.
     pub partition: PartitionConfig,
     pub shape_yaml: String,
-    /// Accepted in configuration files; the owner does not use it.
-    /// Live record resolution uses the negotiated `TcpLimits::max_reads`.
-    #[serde(default = "default_async_read_policy")]
-    pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,
     /// Preallocate (`fallocate`) WAL files early: the first file when the owner
     /// creates a stream, later files with the lookahead maps. When false, a
     /// file is allocated when it is first prepared for a lease. No setting
@@ -54,10 +50,6 @@ impl NodeConfig {
 
 pub(super) fn default_wal_prewrite() -> bool {
     true
-}
-
-pub(super) fn default_async_read_policy() -> crate::distributed::storage::WalMemberReadPolicy {
-    crate::distributed::storage::WalMemberReadPolicy::Async
 }
 
 /// TLS credentials and transport selection. Trusted TCP requires empty

@@ -67,9 +67,6 @@ pub struct OwnerHostConfig {
     /// trusted (no-TLS) transports, where no client CA defines the principal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_coordinator_id: Option<[u8; 32]>,
-    /// Accepted in configuration files; the owner does not use it.
-    #[serde(default = "super::default_async_read_policy")]
-    pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,
     #[serde(default = "super::default_wal_prewrite")]
     pub wal_prewrite: bool,
 }
@@ -232,7 +229,6 @@ impl HostCore {
             root,
             partition: entry.spec.partition.clone(),
             shape_yaml: entry.spec.shape_yaml.clone(),
-            wal_member_read_policy: self.config.wal_member_read_policy,
             wal_prewrite: self.config.wal_prewrite,
             live_target: Some(live_target),
         })

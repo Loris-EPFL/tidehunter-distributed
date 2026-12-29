@@ -93,7 +93,6 @@ pub(super) fn config(root: &Path) -> NodeConfig {
             max_batches: 64,
             max_reference_metadata_bytes: 1024 * 1024,
         },
-        wal_member_read_policy: Default::default(),
         // Shared fixture allocates WAL extents lazily in the background
         // preparer; `wal_prewrite` opts into early file allocation at open.
         wal_prewrite: false,

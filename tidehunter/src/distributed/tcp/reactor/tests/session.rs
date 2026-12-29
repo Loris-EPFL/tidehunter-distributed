@@ -1,6 +1,5 @@
 use super::super::serve::merge_adoption_lane;
 use super::super::*;
-use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::tests::multiplexed::Running;
 
 /// A session waits for the replies of its accepted requests before it ends. A
@@ -8,7 +7,7 @@ use crate::distributed::tcp::tests::multiplexed::Running;
 /// session, and so the server's shutdown, waiting.
 #[test]
 fn a_session_ends_when_a_control_worker_dies_with_its_request() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     server.node.control.panic_next_stream_request();
     let mut client = server.client();
     client
@@ -32,7 +31,6 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
     let io_timeout = Duration::from_millis(300);
     let server = Running::with_limits(
         Transport::Tcp,
-        WalMemberReadPolicy::Positional,
         crate::distributed::tcp::TcpLimits {
             io_timeout,
             max_frame_bytes: 2 * 1024 * 1024,
@@ -162,7 +160,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
 
 #[test]
 fn control_admission_keeps_the_existing_session_bound() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     let mut client = server.client();
     for _ in 0..SESSION_REQUESTS {
         let id = client.reactor.allocate_id().unwrap();

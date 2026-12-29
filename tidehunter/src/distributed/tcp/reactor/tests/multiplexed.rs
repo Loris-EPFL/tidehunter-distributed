@@ -1,5 +1,4 @@
 use super::*;
-use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::reactor::Envelope;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::mpsc;
@@ -16,13 +15,9 @@ pub(in crate::distributed::tcp) struct Running {
     _temp: tempdir::TempDir,
 }
 impl Running {
-    pub(in crate::distributed::tcp) fn new(
-        transport: Transport,
-        policy: WalMemberReadPolicy,
-    ) -> Self {
+    pub(in crate::distributed::tcp) fn new(transport: Transport) -> Self {
         Self::with_limits(
             transport,
-            policy,
             TcpLimits {
                 io_timeout: Duration::from_secs(3),
                 max_frame_bytes: 2 * 1024 * 1024,
@@ -30,16 +25,11 @@ impl Running {
             },
         )
     }
-    pub(in crate::distributed::tcp) fn with_limits(
-        transport: Transport,
-        policy: WalMemberReadPolicy,
-        limits: TcpLimits,
-    ) -> Self {
-        Self::with_config(transport, policy, limits, |_| {})
+    pub(in crate::distributed::tcp) fn with_limits(transport: Transport, limits: TcpLimits) -> Self {
+        Self::with_config(transport, limits, |_| {})
     }
     fn with_config(
         transport: Transport,
-        policy: WalMemberReadPolicy,
         limits: TcpLimits,
         configure: impl FnOnce(&mut NodeConfig),
     ) -> Self {
@@ -58,7 +48,6 @@ impl Running {
             tls
         };
         let mut config = config(&temp.path().join("node"));
-        config.wal_member_read_policy = policy;
         configure(&mut config);
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -104,7 +93,7 @@ impl Drop for Running {
 }
 #[test]
 fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     let mut client = server.client();
     client.timeout = Duration::from_secs(5);
     let request = Request::Fence {
@@ -154,7 +143,6 @@ fn owner_session_deadlines_extend_fence() {
     let io_timeout = Duration::from_millis(300);
     let server = Running::with_limits(
         Transport::TcpTrusted,
-        WalMemberReadPolicy::Positional,
         TcpLimits {
             io_timeout,
             ..TcpLimits::default()
@@ -210,7 +198,7 @@ fn owner_session_deadlines_extend_fence() {
 
 #[test]
 fn status_shape_mismatch_names_request_and_both_sha256_values() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     let different = KeyShape::new_single(4, 1024, KeyType::uniform(1));
     let error = match Client::connect(
         &server.endpoint,
@@ -237,7 +225,7 @@ fn status_shape_mismatch_names_request_and_both_sha256_values() {
 
 #[test]
 fn invalid_status_bounds_and_wrong_variants_name_the_failure() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     let mut client = server.client();
     let mut status = client.status().unwrap();
     status.max_reads = 0;
@@ -275,7 +263,7 @@ fn observe_idle_readiness_wait(server: &Running, client: &mut Client) {
 
 #[test]
 fn owner_sleeps_while_its_worker_runs_a_request() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     let mut client = server.client();
     client.fence_to(1, Vec::new()).unwrap();
     let before = server.node.paused_sweeps.load(Ordering::Relaxed);
@@ -301,7 +289,7 @@ fn owner_sleeps_while_its_worker_runs_a_request() {
 }
 
 fn adaptive_idle_controls_and_shutdown(transport: Transport) {
-    let server = Running::new(transport, WalMemberReadPolicy::Positional);
+    let server = Running::new(transport);
     let mut client = server.client();
     client.fence_to(1, Vec::new()).unwrap();
     for _ in 0..3 {
@@ -324,7 +312,7 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
         max_frame_bytes: 2 * 1024 * 1024,
         ..TcpLimits::default()
     };
-    let server = Running::with_limits(transport, WalMemberReadPolicy::Positional, limits);
+    let server = Running::with_limits(transport, limits);
     // Fencing persists the fixture. Do that before opening the timed session:
     // this regression tests idle reuse, not an fsync deadline under
     // contention from other tests on the same disk.
@@ -511,7 +499,7 @@ fn tls_records_and_frame_header_can_arrive_one_byte_at_a_time() {
 #[test]
 fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
     use std::sync::mpsc::sync_channel;
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     // Both sessions connect before the fence holds the owner: a Status
     // handshake is a queued control too.
     let mut fencer = server.client();
@@ -554,7 +542,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
 /// exchange expires with its kind in the error text.
 #[test]
 fn correlated_deadline_error_names_the_fence_request() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let server = Running::new(Transport::TcpTrusted);
     let mut client = server.client();
     client.timeout = Duration::from_secs(5);
     let request = Request::Fence {

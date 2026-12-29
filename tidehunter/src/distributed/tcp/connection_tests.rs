@@ -5,7 +5,6 @@
 
 use super::*;
 
-use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::connect_shared::{self, SessionSetup};
 use crate::distributed::tcp::leased_tests::Fixture;
 use crate::distributed::tcp::tests::multiplexed::Running;
@@ -76,7 +75,7 @@ fn a_read_archive_snapshot_survives_session_replacement() {
 /// the aborted session stays unusable and nothing is installed.
 #[test]
 fn a_replacement_at_the_read_deadline_is_a_typed_timeout() {
-    let server = Running::new(Transport::Tcp, WalMemberReadPolicy::Async);
+    let server = Running::new(Transport::Tcp);
     let mut client = server.client();
     client.fail_connection_for_test();
     let error = client
@@ -99,7 +98,7 @@ fn a_replacement_at_the_read_deadline_is_a_typed_timeout() {
 /// against the exchange deadline, not a 34.5 s lifecycle wait.
 #[test]
 fn the_control_cap_bounds_the_status_handshake() {
-    let server = Running::new(Transport::Tcp, WalMemberReadPolicy::Async);
+    let server = Running::new(Transport::Tcp);
     let mut client = server.client();
     client.reactor.control_cap = Some(Duration::ZERO);
     let error = client
@@ -134,7 +133,7 @@ fn the_blocking_stage_carries_the_absolute_deadline() {
 /// outcome; the test needs no sleep.
 #[test]
 fn a_stalled_tls_handshake_ends_at_the_replacement_deadline() {
-    let server = Running::new(Transport::Tcp, WalMemberReadPolicy::Async);
+    let server = Running::new(Transport::Tcp);
     let mut client = server.client();
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     client.rebind_endpoint_for_test(&silent.local_addr().unwrap().to_string());
@@ -166,7 +165,7 @@ fn a_setup_at_its_deadline_returns_timed_out_before_connecting() {
         server_name: "trusted-test-cluster".to_owned(),
     };
     let client_config = tls.client_config_with_identity().unwrap();
-    let server = Running::new(Transport::Tcp, WalMemberReadPolicy::Async);
+    let server = Running::new(Transport::Tcp);
     let shape = KeyShape::from_yaml(&server.config.shape_yaml).unwrap();
     let error = match connect_shared::connect(
         "127.0.0.1:1",
@@ -196,7 +195,7 @@ fn a_setup_at_its_deadline_returns_timed_out_before_connecting() {
 /// read client, so the state is built with the test hook.
 #[test]
 fn a_parked_exchange_refuses_the_replacement_until_it_clears() {
-    let server = Running::new(Transport::Tcp, WalMemberReadPolicy::Async);
+    let server = Running::new(Transport::Tcp);
     let mut client = server.client();
     client.park_control_for_test();
     let deadline = Instant::now() + Duration::from_secs(10);

@@ -24,16 +24,11 @@ pub(crate) struct WalMemberReadPlan {
 }
 
 /// Explicit member-only read policy; native whole-record reads are unchanged.
-#[cfg(feature = "experimental-distributed")]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WalMemberReadPolicy {
-    #[default]
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WalMemberReadPolicy {
     Mapped,
     Positional,
-    /// Kernel-submitted positional reads; only the asynchronous executor may
-    /// execute this policy. Synchronous member APIs reject it explicitly.
-    Async,
 }
 
 impl Wal {
@@ -397,12 +392,6 @@ impl Wal {
                 .get_checked(self.layout.locate_file(parent.offset()))
                 .cloned()
                 .map(FrameSource::File),
-            WalMemberReadPolicy::Async => {
-                return Err(WalError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "async WAL reads require the read executor",
-                )));
-            }
         };
         match source {
             Some(FrameSource::Mapped(map, offset)) => {

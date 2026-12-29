@@ -7,7 +7,6 @@ use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
-use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::Transport;
 use crate::distributed::tcp::live_client::LiveClientConfig;
 use crate::distributed::tcp::tests::multiplexed::Running;
@@ -21,7 +20,7 @@ struct DirectFixture {
 }
 
 fn fixture() -> DirectFixture {
-    let running = Running::new(Transport::Tcp, WalMemberReadPolicy::Async);
+    let running = Running::new(Transport::Tcp);
     let dir = tempdir::TempDir::new("live-read-direct").unwrap();
     for name in ["wal-0", "wal-1"] {
         let file = std::fs::File::create(dir.path().join(name)).unwrap();

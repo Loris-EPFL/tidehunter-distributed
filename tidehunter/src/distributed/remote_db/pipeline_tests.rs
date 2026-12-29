@@ -138,7 +138,6 @@ pub(super) fn owner_host_config(root: PathBuf) -> OwnerHostConfig {
             commissioning_service_base: 5420,
         },
         trusted_coordinator_id: None,
-        wal_member_read_policy: Default::default(),
         wal_prewrite: false,
     }
 }
@@ -305,13 +304,11 @@ impl Fixture {
                 root: temp.path().join(format!("node-{index}")),
                 partition: config.partition_config(1, index as u32),
                 shape_yaml: shape.to_yaml().unwrap(),
-                wal_member_read_policy: Default::default(),
                 wal_prewrite: false,
                 live_target: None,
             };
             configure_node(&mut node_config);
             let mut host_config = owner_host_config(node_config.root);
-            host_config.wal_member_read_policy = node_config.wal_member_read_policy;
             host_config.wal_prewrite = node_config.wal_prewrite;
             let host = open_live_fixture_host(host_config.clone()).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
