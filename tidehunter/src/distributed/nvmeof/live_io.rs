@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 #[path = "live_io/tests/access.rs"]
 mod access;
 mod buffers;
+mod complete;
 mod enter;
 #[cfg_attr(test, path = "live_io/tests/hooks.rs")]
 mod hooks;
