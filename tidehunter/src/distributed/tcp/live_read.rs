@@ -154,7 +154,7 @@ impl LiveReadCache {
             grant_lookup: HashMap::new(),
             archive_lookup: HashMap::new(),
             wal_file_bytes: 0,
-            owner_pins: Arc::new(OwnerPins::new_without_client(OWNER_PIN_CAPACITY)),
+            owner_pins: Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, None)),
             lost_pins: 0,
             read_counters: None,
             connect_timeout_ms: 0,

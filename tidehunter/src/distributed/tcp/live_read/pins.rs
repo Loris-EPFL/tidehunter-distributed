@@ -129,14 +129,6 @@ impl OwnerPins {
     /// session owns every shared token). Without one, pins are resolved through
     /// the caller's client.
     pub(crate) fn new(capacity: usize, client: Option<Client>) -> Self {
-        Self::build(capacity, client)
-    }
-
-    pub(super) fn new_without_client(capacity: usize) -> Self {
-        Self::build(capacity, None)
-    }
-
-    fn build(capacity: usize, client: Option<Client>) -> Self {
         let active_session = client.as_ref().map_or(0, Client::read_session);
         let shards = (0..PIN_SHARDS)
             .map(|_| Mutex::new(HashMap::new()))

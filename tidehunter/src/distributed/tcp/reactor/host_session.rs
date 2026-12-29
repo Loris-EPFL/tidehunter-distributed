@@ -38,10 +38,6 @@ fn wait_host_io(
     Ok(())
 }
 
-fn kind_error(kind: io::ErrorKind, message: String) -> TcpError {
-    TcpError::with_kind(kind, message)
-}
-
 /// Receive one complete request frame. `idle_deadline` bounds the wait for
 /// the first request only; established sessions may idle. `None` means the
 /// peer closed at a frame boundary or the host is shutting down.
@@ -180,7 +176,7 @@ pub(in super::super) fn serve_host_session(
     };
     let Some((node, lease)) = core.route_for_session(&database) else {
         // Typed absence for the coordinator, then close the session.
-        let error = kind_error(
+        let error = TcpError::with_kind(
             io::ErrorKind::NotFound,
             format!(
                 "database {} is not provisioned",
@@ -263,9 +259,9 @@ fn serve_host_scope(
         last_id = envelope.id;
         let deadline = Instant::now() + envelope.body.timeout(limits.io_timeout);
         let Some(response) = host_request(core, actor, envelope.body, deadline, shutdown) else {
-            let error = kind_error(
+            let error = TcpError::with_kind(
                 io::ErrorKind::InvalidInput,
-                "host session accepts only provision, drop and status".into(),
+                "host session accepts only provision, drop and status",
             );
             return refuse(stream, envelope.id, error, limits, shutdown);
         };
@@ -342,9 +338,9 @@ fn wait_reply<T>(
     shutdown: &ServeShutdown,
 ) -> Result<T, TcpError> {
     let timed_out = || {
-        kind_error(
+        TcpError::with_kind(
             io::ErrorKind::TimedOut,
-            "owner lifecycle request did not finish in time; outcome unknown".into(),
+            "owner lifecycle request did not finish in time; outcome unknown",
         )
     };
     let disconnected = || TcpError::new("owner lifecycle actor stopped; outcome unknown");
@@ -426,7 +422,7 @@ impl HostClient {
                 client.status = Some(status);
                 Ok(client)
             }
-            response => Err(kind_error(
+            response => Err(TcpError::with_kind(
                 io::ErrorKind::InvalidData,
                 format!(
                     "owner {endpoint} answered host Status with {}",
@@ -459,14 +455,14 @@ impl HostClient {
                 database: echoed,
                 partition,
             } if echoed == database && partition == spec.partition.partition => Ok(()),
-            Response::ProvisionDatabase { .. } => Err(kind_error(
+            Response::ProvisionDatabase { .. } => Err(TcpError::with_kind(
                 io::ErrorKind::InvalidData,
                 format!(
                     "owner {} echoed a different provision identity",
                     self.endpoint
                 ),
             )),
-            response => Err(kind_error(
+            response => Err(TcpError::with_kind(
                 io::ErrorKind::InvalidData,
                 format!(
                     "owner {} answered ProvisionDatabase with {}",
@@ -493,7 +489,7 @@ impl HostClient {
                 database: echoed,
                 generation: echoed_generation,
             } if echoed == database && echoed_generation == generation => Ok(()),
-            response => Err(kind_error(
+            response => Err(TcpError::with_kind(
                 io::ErrorKind::InvalidData,
                 format!(
                     "owner {} answered DropDatabase with {} or a different identity",
@@ -513,7 +509,7 @@ impl HostClient {
         self.stream.queue(id, request, self.frame_limit)?;
         loop {
             if Instant::now() >= deadline {
-                return Err(kind_error(
+                return Err(TcpError::with_kind(
                     io::ErrorKind::TimedOut,
                     format!(
                         "owner {} {} timed out; outcome unknown",

@@ -209,11 +209,6 @@ impl Client {
         self.exchange_correlated(&request)
     }
 
-    /// Drain the reply of an accepted asynchronous control request before
-    /// closing the control session, bounded by `deadline`.
-    pub(crate) fn drain_pending_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        self.drain_control(deadline)
-    }
     pub(super) fn wrong_response<T>(
         &mut self,
         request: &str,

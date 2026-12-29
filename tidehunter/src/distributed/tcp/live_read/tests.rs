@@ -371,7 +371,7 @@ fn resolve_direct_reopens_a_live_file_while_a_prior_slot_retires() {
 fn evict_retirement_releases_a_cached_unreferenced_pin() {
     let mut fixture = fixture();
     fixture.client.expected.wal_file_bytes = 8192;
-    let pins = Arc::new(OwnerPins::new_without_client(4));
+    let pins = Arc::new(OwnerPins::new(4, None));
     let key: PinKey = (1, 2, 1, 0);
     let lease = pins.acquire_synthetic(
         key,
