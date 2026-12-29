@@ -12,6 +12,8 @@ mod coordinator;
 use cluster::{
     Coordinator, Node, assert_no_subsystem_is_published, database_config, scratch_directory,
 };
+use std::thread;
+use std::time::Duration;
 
 /// The subprocess entry point of [`Coordinator`].
 #[test]
@@ -107,6 +109,56 @@ fn a_lost_read_controller_is_reconnected_and_a_lost_write_controller_stops_write
     reopened.run("check 400 500");
     reopened.close();
     node.stop();
+    assert_no_subsystem_is_published();
+}
+
+/// The restarted owner revoked its exports before the coordinator ran again, so
+/// writes the coordinator holds cannot be written out. The next open either has
+/// every confirmed write or is refused, naming what it would drop, until the
+/// configuration names exactly that.
+#[test]
+#[ignore = "needs root and nvmet-tcp"]
+fn a_restart_behind_a_paused_coordinator_drops_no_confirmed_write_unnoticed() {
+    let directory = scratch_directory();
+    let mut nodes = [
+        Node::start(directory.path(), "node-0", 0),
+        Node::start(directory.path(), "node-1", 1),
+    ];
+    let database = database_config(directory.path(), 1, &[&nodes[0], &nodes[1]]);
+    let confirmed = directory.path().join("confirmed");
+    let missing = format!("missing {}", confirmed.display());
+
+    let mut writer = Coordinator::open(&database);
+    writer.send(&format!("load 3 32 {}", confirmed.display()));
+    thread::sleep(Duration::from_secs(1));
+    writer.signal(libc::SIGSTOP);
+    nodes[1].kill();
+    nodes[1].restart();
+    writer.signal(libc::SIGCONT);
+    writer.reply().expect("the load ends");
+    writer.kill();
+
+    let (mut reopened, opened) = Coordinator::start(&database);
+    if let Err(cause) = opened {
+        let start = cause.find("accept_lost_writes: {").expect("a refusal");
+        let end = start + cause[start..].find('}').expect("the named loss") + 1;
+        let setting = &cause[start..end];
+        let (_, again) = Coordinator::start(&database);
+        assert!(again.expect_err("refused again").contains(setting));
+        let mut document = std::fs::read_to_string(&database).expect("the configuration");
+        document.push_str(setting);
+        document.push('\n');
+        std::fs::write(&database, document).expect("accept the loss");
+        reopened = Coordinator::open(&database);
+        assert_ne!(reopened.run(&missing), "0", "a refusal without a loss");
+    } else {
+        assert_eq!(reopened.run(&missing), "0", "writes dropped unnoticed");
+    }
+    reopened.close();
+    Coordinator::open(&database).close();
+    for node in &mut nodes {
+        node.stop();
+    }
     assert_no_subsystem_is_published();
 }
 

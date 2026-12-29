@@ -28,7 +28,7 @@ use super::storage::{
     WAL_REPLAY_WINDOW_BATCHES, check_frame_capacity, decode_metadata, encode_metadata,
     install_metadata, read_metadata_payload,
 };
-use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
+use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig, LostWrites};
 use super::tcp::{
     Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
     Receipts, TlsFiles,

@@ -593,6 +593,7 @@ impl WriteCore {
         let record = !self.confirmed_marked.swap(true, Ordering::Relaxed);
         let floor = self.sequencer.reuse_next();
         let mut confirmed = floor.checked_sub(1);
+        let mut unfinished = None;
         for sequence in (floor..next).take(self.sequencer.capacity()) {
             let slot = self.sequencer.slot(sequence);
             let mut data = slot.data.lock();
@@ -601,6 +602,8 @@ impl WriteCore {
             };
             if resolution == Resolution::Published {
                 confirmed = Some(sequence);
+            } else {
+                unfinished.get_or_insert(sequence);
             }
             if matches!(
                 resolution,
@@ -639,6 +642,13 @@ impl WriteCore {
         }
         if record && let Some(sequence) = confirmed {
             self.mark_confirmed(sequence);
+            if unfinished.is_some_and(|unfinished| unfinished < sequence) {
+                eprintln!(
+                    "the database stopped with confirmed writes above unfinished ones: unless \
+                     those are still written out, the next open is refused, since it would drop \
+                     confirmed writes"
+                );
+            }
         }
         // Every floor shard is gated and notified, so a caller that registered
         // in the failure window cannot park: it re-checks its health under the

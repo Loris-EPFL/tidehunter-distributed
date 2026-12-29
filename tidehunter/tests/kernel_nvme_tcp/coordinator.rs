@@ -1,12 +1,15 @@
 //! The coordinator process: opens the database of the configuration named by
 //! [`COORDINATOR_ENV`] and runs one command per input line.
 //!
-//! `put FROM TO`, `check FROM TO`, `flush` and `exit`. Every command answers
-//! with one line, `@reply ok <value>` or `@reply error <cause>`.
+//! `put FROM TO`, `check FROM TO`, `flush`, `load SECONDS THREADS FILE`,
+//! `missing FILE` and `exit`. Every command answers with one line,
+//! `@reply ok <value>` or `@reply error <cause>`.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tidehunter::distributed::db::Db;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::key_shape::{KeyShape, KeySpace, KeyType};
@@ -45,6 +48,51 @@ fn value(index: u64) -> Vec<u8> {
     index.to_be_bytes().repeat(VALUE_BYTES / 8)
 }
 
+/// `load SECONDS THREADS FILE`: threads write new keys until the time is over
+/// and note in `FILE` every index whose write was confirmed. Failed writes are
+/// not noted.
+fn load(db: &Arc<Db>, ks: KeySpace, words: &[&str]) -> Result<String, String> {
+    let seconds = words[1].parse().expect("seconds");
+    let threads: usize = words[2].parse().expect("a thread count");
+    let noted = std::fs::File::create(words[3]).map_err(|error| error.to_string())?;
+    let noted = Mutex::new(noted);
+    let next = AtomicU64::new(0);
+    let until = Instant::now() + Duration::from_secs(seconds);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while Instant::now() < until {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if db.insert(ks, key(index).to_vec(), value(index)).is_ok() {
+                        let mut noted = noted.lock().expect("no writer panicked");
+                        writeln!(noted, "{index}").expect("note a confirmed write");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+    });
+    Ok(String::new())
+}
+
+/// `missing FILE`: how many indexes noted in `FILE` read nothing.
+fn missing(db: &Arc<Db>, ks: KeySpace, path: &str) -> Result<String, String> {
+    let noted = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let mut missing = 0;
+    for line in noted.lines() {
+        let index: u64 = line.parse().expect("a key index");
+        match db
+            .get(ks, &key(index))
+            .map_err(|error| format!("get {index}: {error:?}"))?
+        {
+            None => missing += 1,
+            Some(found) if found.as_ref() == value(index).as_slice() => {}
+            Some(_) => return Err(format!("key {index}: a wrong value")),
+        }
+    }
+    Ok(missing.to_string())
+}
+
 fn run(db: &Arc<Db>, ks: KeySpace, words: &[&str]) -> Result<String, String> {
     let range = || -> std::ops::Range<u64> {
         let number = |word: &str| word.parse().expect("a key index");
@@ -71,6 +119,8 @@ fn run(db: &Arc<Db>, ks: KeySpace, words: &[&str]) -> Result<String, String> {
             }
         }
         "flush" => db.flush().map_err(|error| format!("{error:?}"))?,
+        "load" => return load(db, ks, words),
+        "missing" => return missing(db, ks, words[1]),
         other => return Err(format!("unknown command {other}")),
     }
     Ok(String::new())

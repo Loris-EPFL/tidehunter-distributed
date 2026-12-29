@@ -85,6 +85,30 @@ generation before the first version that no log holds, and records the ends it d
 a dropped batch never returns. A log that lost data it had reported as synced makes the open
 fail.
 
+### An open refused because it would drop confirmed writes
+
+A database that stops itself first writes out the writes it still holds. When it cannot, for
+example because an owner restarted and revoked its exports before the coordinator ran again,
+writes that were reported as successful can sit above one that never reached its log. Recovery
+would drop them although the application did not crash, so the next open is refused:
+
+```
+open refused: recovery would drop 4192 batches, versions 60497 to 64688 of generation 1, ...
+set accept_lost_writes: {epoch: 1, first: 60497, last: 64688}
+```
+
+Nothing is stored by a refused open, and every further open is refused with the same numbers.
+The versions are an upper bound on what was confirmed: the last one was, the first is the
+missing write.
+
+The writes cannot be recovered. To open without them, add the line of the error to the
+configuration and open once; the loss is then recorded and later opens are normal. The setting
+matches that loss only, since a generation is never used again, so a forgotten line accepts
+nothing else. Find out first what the application must redo.
+
+A coordinator that crashed, or was killed, records nothing and is not refused: it drops what is
+above the first missing write, as described below.
+
 ## Fencing and leases
 
 Every open reserves a new generation that is never used again. An owner refuses requests of a
@@ -151,6 +175,7 @@ The goal is the single-node contract.
 | A flush makes every earlier write survive a power failure | Same |
 | Values are checked against their CRC and key on every read | Same |
 | What a crash can lose | **Weaker.** Recovery stops at the first missing write and drops the returned writes after it. Single-node has the same kind of window, but only for as long as a write is being copied into its own memory. Here it lasts as long as the slowest write in flight to any owner, so even a crash of the coordinator alone can lose a returned write. A returned flush protects everything before it |
+| What the failure of an owner can lose | **Weaker.** While the coordinator runs, an owner's failure can leave returned writes above one that cannot be written out. The next open is refused until the configuration accepts that loss |
 | An error from a write | **Weaker.** A write that timed out can still be applied |
 | Availability | **Weaker.** A failed owner stops the database until it returns; there are no replicas |
 | Loss of power on the coordinator host | **Stronger.** Returned writes are on other machines, subject to the crash row |

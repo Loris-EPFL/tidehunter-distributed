@@ -22,6 +22,12 @@ impl WriteCore {
         version.sequence < self.sequencer.reuse_next() && version.sequence < self.floor.value()
     }
 
+    /// A fail-stop from here on records no confirmed version, as a crashed
+    /// coordinator records none.
+    pub(in crate::distributed::remote_db) fn forget_confirmed_for_test(&self) {
+        self.confirmed_marked.store(true, Ordering::Relaxed);
+    }
+
     /// The actor's authoritative frontier. Tests compare it with
     /// [`Self::published_floor`] to prove the two never diverge.
     pub(in crate::distributed::remote_db) fn published_next(&self) -> u64 {

@@ -1174,6 +1174,8 @@ fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
     fixture.stop_owners();
     restore_in_place(&owner_image, fixture.owner_database_root(0));
     restore_in_place(&coordinator_image, &fixture.authority());
+    // The restore leaves what was written later; a cut process records nothing.
+    super::durable_cut::clear_confirmed_mark(&fixture.authority());
     fixture.restart_owners().unwrap();
     let db = open(&fixture);
     let ks = db.ks("a");
@@ -1263,6 +1265,8 @@ fn crash(
         restore_in_place(owner_image, fixture.owner_database_root(node));
     }
     restore_in_place(&coordinator_image, &fixture.authority());
+    // The restore leaves what was written later; a cut process records nothing.
+    super::durable_cut::clear_confirmed_mark(&fixture.authority());
     fixture.restart_owners().unwrap();
     (open(fixture), lost_bytes)
 }

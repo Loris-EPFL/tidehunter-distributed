@@ -242,7 +242,16 @@ impl Coordinator {
         coordinator
     }
 
-    fn reply(&self) -> Result<String, String> {
+    pub fn signal(&self, signal: libc::c_int) {
+        self.process.signal(signal);
+    }
+
+    /// Sends a command without waiting for its [`Self::reply`].
+    pub fn send(&mut self, command: &str) {
+        writeln!(self.stdin, "{command}").expect("send a command");
+    }
+
+    pub fn reply(&self) -> Result<String, String> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -259,7 +268,7 @@ impl Coordinator {
     }
 
     pub fn command(&mut self, command: &str) -> Result<String, String> {
-        writeln!(self.stdin, "{command}").expect("send a command");
+        self.send(command);
         self.reply()
     }
 

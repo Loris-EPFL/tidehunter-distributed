@@ -102,6 +102,7 @@ pub(super) fn coordinator_config(
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
         resume_transient_writes: true,
+        accept_lost_writes: None,
         live_nvme: live_config(),
         index: Default::default(),
     }

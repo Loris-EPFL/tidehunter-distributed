@@ -30,6 +30,17 @@ pub struct LocalDbStats {
     pub published_batches: u64,
 }
 
+/// Writes an open would drop: the batches `first..=last` of generation `epoch`.
+/// The batch `last` had been reported as successful before the database
+/// stopped, and recovery ends below `first`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LostWrites {
+    pub epoch: u64,
+    pub first: u64,
+    pub last: u64,
+}
+
 #[derive(Debug)]
 pub struct LocalDbError {
     message: String,
@@ -47,6 +58,8 @@ pub struct LocalDbError {
     defers_relocation: bool,
     /// The owner nodes a read deadline was waiting for; empty otherwise.
     late_owners: Vec<usize>,
+    /// Set only by [`LocalDbError::refuse_lost_writes`].
+    lost_writes: Option<LostWrites>,
 }
 
 impl LocalDbError {
@@ -63,7 +76,31 @@ impl LocalDbError {
             cut_failed: false,
             defers_relocation: false,
             late_owners: Vec::new(),
+            lost_writes: None,
         }
+    }
+
+    /// An open that would drop `lost`, which its configuration does not accept.
+    pub(crate) fn refuse_lost_writes(lost: LostWrites) -> Self {
+        let LostWrites { epoch, first, last } = lost;
+        Self {
+            lost_writes: Some(lost),
+            ..Self::with_kind(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "open refused: recovery would drop {} batches, versions {first} to {last} of \
+                     generation {epoch}, among them writes that were reported as successful before \
+                     the database stopped. Nothing was dropped. To open without them, set \
+                     accept_lost_writes: {{epoch: {epoch}, first: {first}, last: {last}}}",
+                    last - first + 1
+                ),
+            )
+        }
+    }
+
+    /// The writes this open refused to drop.
+    pub fn lost_writes(&self) -> Option<LostWrites> {
+        self.lost_writes
     }
 
     /// Mark a relocation filter read that failed without a device or checksum
@@ -143,6 +180,7 @@ impl LocalDbError {
             cut_failed: false,
             defers_relocation: false,
             late_owners: Vec::new(),
+            lost_writes: None,
         }
     }
 

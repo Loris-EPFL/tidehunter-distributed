@@ -103,7 +103,7 @@ mod file_inventory_page;
 #[cfg(test)]
 pub(crate) mod live_append;
 mod local_types;
-pub use local_types::{LocalDbError, LocalDbStats, LocalInventoryConfig};
+pub use local_types::{LocalDbError, LocalDbStats, LocalInventoryConfig, LostWrites};
 mod retired_files;
 pub use retired_files::{FileSeal, PendingRetirement};
 use retired_files::{RetiredFiles, validate_root_sets};

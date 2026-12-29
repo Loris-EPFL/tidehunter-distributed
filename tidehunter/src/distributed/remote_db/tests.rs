@@ -28,8 +28,9 @@ pub(super) fn recovery_metrics() -> Arc<Metrics> {
 }
 
 /// From here on a fail-stop of `core` stands for a crash of the coordinator:
-/// its owner writers write nothing more.
+/// its owner writers write nothing more and nothing is recorded.
 pub(super) fn crash_on_fail_stop(core: &super::write_core::core::WriteCore) {
+    core.forget_confirmed_for_test();
     for worker in &core.clients {
         worker.client.lock().leased_test_crash();
     }

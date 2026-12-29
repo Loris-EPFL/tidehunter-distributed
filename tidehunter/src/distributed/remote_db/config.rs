@@ -129,6 +129,12 @@ pub struct RemoteDatabaseConfig {
     /// break.
     #[serde(default = "default_resume_transient_writes")]
     pub resume_transient_writes: bool,
+    /// Opens although recovery drops these writes. A writer that fail-stopped
+    /// could not write out a batch below a confirmed one, so the next open is
+    /// refused with [`LocalDbError::lost_writes`]; set exactly what that error
+    /// names. It matches only that loss: a generation is never reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_lost_writes: Option<LostWrites>,
     /// The leased live owner-WAL NVMe-oF route; required. Remote databases have
     /// no other data path.
     pub live_nvme: crate::distributed::tcp::LiveClientConfig,

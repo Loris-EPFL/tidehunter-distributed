@@ -164,7 +164,9 @@ pub(super) fn recover(
     hooks.during_replay()?;
     stats.cut_discarded_batches = cut_plan.discarded;
     let recovery = cut_plan.finish(epoch, &fenced.served_retained);
-    report_cut(path, &recovery, stats);
+    // Before anything of this recovery is stored, so that a refused open leaves
+    // the next one the same choice.
+    report_cut(path, &recovery, config.accept_lost_writes, stats)?;
     let stored_head = table.opened_stored_head();
     let recovered_state_cut = recovery.recovered_state_cut;
     if stored_head > recovered_state_cut {
@@ -253,10 +255,16 @@ fn pending_replay(
     (pending_fronts, pending_streams)
 }
 
-/// Counts what the durable cut decided, and reports the loss it cannot return
-/// as an error: an epoch that ends below its persisted cut, or below a write
-/// that was confirmed before the last fail-stop.
-fn report_cut(path: &Path, recovery: &durable_cut::RecoveryResult, stats: &mut RecoveryStats) {
+/// Counts what the durable cut decided. A cut below a write that was confirmed
+/// before the last fail-stop refuses the open unless `accepted` names exactly
+/// that loss: the application did not crash, so it must not lose a write
+/// unnoticed. A cut below the persisted one is only reported.
+fn report_cut(
+    path: &Path,
+    recovery: &durable_cut::RecoveryResult,
+    accepted: Option<LostWrites>,
+    stats: &mut RecoveryStats,
+) -> Result<(), LocalDbError> {
     if let Some(confirmed) = durable_cut::confirmed_mark(path)
         && let Some(cut) = recovery
             .recovered
@@ -264,9 +272,18 @@ fn report_cut(path: &Path, recovery: &durable_cut::RecoveryResult, stats: &mut R
             .find(|cut| cut.epoch == confirmed.epoch)
         && cut.recovered_end <= confirmed.sequence
     {
+        let lost = LostWrites {
+            epoch: confirmed.epoch,
+            first: cut.recovered_end,
+            last: confirmed.sequence,
+        };
+        if accepted != Some(lost) {
+            return Err(LocalDbError::refuse_lost_writes(lost));
+        }
         stats.cut_below_confirmed = confirmed.sequence - cut.recovered_end + 1;
         eprintln!(
-            "DURABLE CUT BELOW CONFIRMED WRITES: epoch={} recovered_end={} confirmed_through={}",
+            "DURABLE CUT BELOW CONFIRMED WRITES, ACCEPTED: epoch={} recovered_end={} \
+             confirmed_through={}",
             confirmed.epoch, cut.recovered_end, confirmed.sequence
         );
     }
@@ -291,4 +308,5 @@ fn report_cut(path: &Path, recovery: &durable_cut::RecoveryResult, stats: &mut R
         .iter()
         .filter(|recovered| recovered.reason == RecoveryReason::OlderEpoch)
         .count() as u64;
+    Ok(())
 }
