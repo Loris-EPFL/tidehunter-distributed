@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(test, feature = "test-utils"))]
 mod local_fixture;
+pub(super) mod passthru;
 #[cfg(test)]
 mod tests;
 
@@ -220,28 +221,11 @@ fn verify_transport_at(
     Ok(())
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct NvmeAdminCommand {
-    opcode: u8,
-    flags: u8,
-    reserved: u16,
-    nsid: u32,
-    cdw2: u32,
-    cdw3: u32,
-    metadata: u64,
-    addr: u64,
-    metadata_len: u32,
-    data_len: u32,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-    timeout_ms: u32,
-    result: u32,
-}
+/// The block ioctls of `linux/fs.h`.
+pub(super) const BLKROSET: libc::c_ulong = 0x125d;
+const BLKROGET: libc::c_ulong = 0x125e;
+const BLKSSZGET: libc::c_ulong = 0x1268;
+const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
 
 fn verify_access_policy(
     access: LiveNamespaceAccess,
@@ -355,43 +339,29 @@ impl LiveNamespace {
         let mut block_size: libc::c_int = 0;
         let mut bytes: u64 = 0;
         // SAFETY: BLKROGET writes an int to readonly; fd and the output stay live.
-        if unsafe { libc::ioctl(fd, 0x125e, &mut readonly) } < 0 {
+        if unsafe { libc::ioctl(fd, BLKROGET, &mut readonly) } < 0 {
             return Err(lost_if_vanished(io::Error::last_os_error()));
         }
         // SAFETY: BLKSSZGET writes an int to the valid pointer.
-        if unsafe { libc::ioctl(fd, 0x1268, &mut block_size) } < 0 {
+        if unsafe { libc::ioctl(fd, BLKSSZGET, &mut block_size) } < 0 {
             return Err(lost_if_vanished(io::Error::last_os_error()));
         }
         // SAFETY: BLKGETSIZE64 writes a u64 to the valid pointer.
-        if unsafe { libc::ioctl(fd, 0x80081272, &mut bytes) } < 0 {
+        if unsafe { libc::ioctl(fd, BLKGETSIZE64, &mut bytes) } < 0 {
             return Err(lost_if_vanished(io::Error::last_os_error()));
         }
-        // SAFETY: NVME_IOCTL_ID uses the open descriptor without a pointer.
-        let nsid = unsafe { libc::ioctl(fd, 0x4e40) };
-        if nsid < 0 {
-            return Err(lost_if_vanished(io::Error::last_os_error()));
-        }
-        if block_size != binding.block_size as i32
-            || bytes != binding.bytes
-            || nsid as u32 != binding.nsid
+        let nsid = passthru::namespace_id(&file).map_err(lost_if_vanished)?;
+        if block_size != binding.block_size as i32 || bytes != binding.bytes || nsid != binding.nsid
         {
             return Err(identity_error("namespace geometry or access mismatch"));
         }
         let mut identify = [0u8; 4096];
-        let mut cmd = NvmeAdminCommand {
+        let mut cmd = passthru::Command {
             opcode: 6,
             nsid: binding.nsid,
-            addr: identify.as_mut_ptr() as u64,
-            data_len: 4096,
             ..Default::default()
         };
-        // SAFETY: cmd has the Linux NVMe passthrough layout. Its data_len
-        // matches the live 4096-byte identify buffer; ioctl is synchronous.
-        let result = unsafe { libc::ioctl(fd, 0xc0484e41, &mut cmd) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if result != 0 {
+        if passthru::admin_data(&file, &mut cmd, &mut identify)? != 0 {
             return Err(identity_error("target identify failed"));
         }
         verify_access_policy(binding.access, readonly != 0, identify[99] & 1 != 0)?;

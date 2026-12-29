@@ -32,8 +32,6 @@ const CAPPED_KIB: u32 = 4;
 /// completion (the rest are retry flags).
 const CAPACITY_EXCEEDED: u32 = 0x81;
 const STATUS_CODE: u32 = 0x7ff;
-/// `_IOWR('N', 0x43, struct nvme_passthru_cmd)`.
-const NVME_IOCTL_IO_CMD: libc::c_ulong = 0xc048_4e43;
 /// Byte offset of IOCCSZ, the command capsule size in 16-byte units, in the
 /// Identify Controller data.
 const IOCCSZ_OFFSET: usize = 1792;
@@ -259,11 +257,9 @@ impl ProbeTarget for KernelProbe<'_> {
         let ms = remaining(self.deadline)?
             .as_millis()
             .clamp(1, u128::from(u32::MAX)) as u32;
-        let mut command = NvmeAdminCommand {
+        let mut command = passthru::Command {
             opcode: 0x01,
             nsid: self.nsid,
-            addr: data.0.as_ptr() as u64,
-            data_len: bytes.min(INLINE_BYTES),
             cdw10: start as u32,
             cdw11: (start >> 32) as u32,
             // Zero-based block count.
@@ -271,12 +267,11 @@ impl ProbeTarget for KernelProbe<'_> {
             timeout_ms: ms,
             ..Default::default()
         };
-        // SAFETY: `command` has the layout of `struct nvme_passthru_cmd`. A
-        // write makes the kernel only read `data_len` bytes at `addr`;
-        // `data_len` is at most the size of `data`, and `data` lives until the
-        // synchronous ioctl has returned, when the kernel holds no page of it.
-        let status = unsafe { libc::ioctl(self.file.as_raw_fd(), NVME_IOCTL_IO_CMD, &mut command) };
-        u32::try_from(status).map_err(|_| io::Error::last_os_error())
+        passthru::io_write(
+            self.file,
+            &mut command,
+            &data.0[..bytes.min(INLINE_BYTES) as usize],
+        )
     }
 
     fn lost(&self) -> bool {

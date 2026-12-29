@@ -174,10 +174,7 @@ impl LiveConnectionRegistry {
             .truncate(false)
             .mode(0o600)
             .open(directory.join("lock"))?;
-        // SAFETY: flock operates on the live lock file descriptor.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        lock.try_lock()?;
         let registry = Self {
             inner: Arc::new(RegistryInner {
                 directory: directory.to_owned(),

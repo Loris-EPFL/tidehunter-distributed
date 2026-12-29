@@ -108,26 +108,15 @@ impl LiveIo {
             }
             return;
         }
-        if let Some(fd) = self.wake_fd {
-            let mut value = 0u64;
-            // SAFETY: value is writable for eight bytes and fd is the worker's
-            // open eventfd.
-            let read = unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
-            if read < 0 {
-                let error = io::Error::last_os_error();
-                if !matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) {
-                    // A descriptor that cannot be drained would make the
-                    // level-triggered poll fire forever; stop watching it and
-                    // leave the clamp (and the completion-eventfd poll) as the
-                    // bounds.
-                    self.wake_poll_enabled = false;
-                    if !self.closed {
-                        let _ = self.ring.register_eventfd(fd);
-                    }
-                }
+        if let Some(fd) = self.wake_fd
+            && sys::consume_eventfd(fd).is_err()
+        {
+            // A descriptor that cannot be drained would make the
+            // level-triggered poll fire forever; stop watching it and leave the
+            // clamp (and the completion-eventfd poll) as the bounds.
+            self.wake_poll_enabled = false;
+            if !self.closed {
+                let _ = self.ring.register_eventfd(fd);
             }
         }
     }

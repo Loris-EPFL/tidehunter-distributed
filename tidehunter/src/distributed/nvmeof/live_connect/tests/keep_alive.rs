@@ -135,17 +135,18 @@ fn live_eviction_raises_and_extends_but_lost_does_neither() {
 /// the kernel UAPI, because the ioctl reads it as that C layout.
 #[test]
 fn nvme_admin_command_matches_kernel_passthru_layout() {
+    use super::passthru::Command;
     use std::mem::{offset_of, size_of};
     assert_eq!(
-        size_of::<super::NvmeAdminCommand>(),
+        size_of::<Command>(),
         72,
         "nvme_passthru_cmd is 72 bytes on Linux"
     );
-    assert_eq!(offset_of!(super::NvmeAdminCommand, opcode), 0);
-    assert_eq!(offset_of!(super::NvmeAdminCommand, nsid), 4);
-    assert_eq!(offset_of!(super::NvmeAdminCommand, addr), 24);
-    assert_eq!(offset_of!(super::NvmeAdminCommand, cdw10), 40);
-    assert_eq!(offset_of!(super::NvmeAdminCommand, cdw11), 44);
-    assert_eq!(offset_of!(super::NvmeAdminCommand, timeout_ms), 64);
-    assert_eq!(offset_of!(super::NvmeAdminCommand, result), 68);
+    assert_eq!(offset_of!(Command, opcode), 0);
+    assert_eq!(offset_of!(Command, nsid), 4);
+    assert_eq!(offset_of!(Command, addr), 24);
+    assert_eq!(offset_of!(Command, cdw10), 40);
+    assert_eq!(offset_of!(Command, cdw11), 44);
+    assert_eq!(offset_of!(Command, timeout_ms), 64);
+    assert_eq!(offset_of!(Command, result), 68);
 }

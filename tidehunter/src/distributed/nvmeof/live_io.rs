@@ -3,7 +3,7 @@
 //! caller. Cancellation and deadlines report only after all operations retire.
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
-use crate::distributed::sys::{Ring, Sqe, timed_wait_supported};
+use crate::distributed::sys::{self, Ring, Sqe, timed_wait_supported};
 use minibytes::Bytes;
 use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};

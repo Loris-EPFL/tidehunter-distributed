@@ -4,8 +4,9 @@
 pub use super::LiveQueueGeometry;
 use super::NvmeofTransport;
 use super::live_metrics::LiveControllerEvidence;
+use super::live_namespace::passthru;
 use super::live_namespace::{
-    LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, controller_lost_error,
+    BLKROSET, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, controller_lost_error,
     identity_error, lost_if_vanished,
 };
 use crate::distributed::sys;
@@ -194,27 +195,4 @@ struct DiskIndex {
     /// Disk name and sysfs path by namespace id. An entry is a hint: a hit is
     /// checked against the disk's attributes.
     by_nsid: HashMap<u32, (String, PathBuf)>,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct NvmeAdminCommand {
-    opcode: u8,
-    flags: u8,
-    reserved: u16,
-    nsid: u32,
-    cdw2: u32,
-    cdw3: u32,
-    metadata: u64,
-    addr: u64,
-    metadata_len: u32,
-    data_len: u32,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-    timeout_ms: u32,
-    result: u32,
 }
