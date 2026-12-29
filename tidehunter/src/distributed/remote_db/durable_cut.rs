@@ -112,7 +112,6 @@ struct OwnerShared {
 
 #[derive(Default)]
 struct Counters {
-    persisted_next: AtomicU64,
     reports: AtomicU64,
     nudges: AtomicU64,
     persists: AtomicU64,
@@ -503,17 +502,24 @@ impl DurableCut {
         self.shared.owners.get(owner).map(|state| &state.synced_end)
     }
 
-    pub(super) fn stats(&self) -> DurableCutStats {
-        // Without a waiter a floor advance alone does not wake the actor:
-        // retirement reads `persisted_next` here, so its next read sees the cut
-        // at today's floor.
+    /// The consistent prefix (exclusive): every batch of this epoch below it is
+    /// synced on its owner.
+    pub(super) fn covered_next(&self) -> u64 {
+        // Without a waiter a floor advance alone does not wake the actor: this
+        // wake lets the next read see the cut at today's floor.
         self.shared.wake_actor();
+        // Acquire pairs with the actor's Release store of the cut.
+        self.shared.consistent.load(Ordering::Acquire)
+    }
+
+    pub(super) fn stats(&self) -> DurableCutStats {
+        let persisted_next = self.covered_next();
         let counters = &self.shared.counters;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         DurableCutStats {
             enabled: true,
             epoch: self.shared.epoch,
-            persisted_next: load(&counters.persisted_next),
+            persisted_next,
             reports: load(&counters.reports),
             nudges: load(&counters.nudges),
             persists: load(&counters.persists),
@@ -705,13 +711,9 @@ fn run_actor(shared: &Shared, mut tracker: Tracker) {
         let target = tracker.evaluate(published, &receipted);
         if target > persisted {
             persisted = target;
-            shared
-                .counters
-                .persisted_next
-                .store(persisted, Ordering::Relaxed);
             // Consistent prefix for `wait_through`. Every batch below it is
             // owner-synced and published; monotone, and Release pairs with the
-            // Acquire load in `wait_through`.
+            // Acquire load in `wait_through` and `covered_next`.
             shared.consistent.store(persisted, Ordering::Release);
             // Wake `wait_through` callers: the store above happens before the
             // lock is taken, so a waiter that checked the cut under the lock

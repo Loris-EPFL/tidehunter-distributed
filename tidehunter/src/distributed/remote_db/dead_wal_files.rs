@@ -76,13 +76,8 @@ struct Snapshot {
     /// Contiguous durable end per stream, from the publisher positions: the
     /// end of a sealed stream.
     durable_end: BTreeMap<(u32, u64), u64>,
-    /// In-memory durable cut of the serving generation.
-    ///
-    /// `None` means one of exactly two states, never "unknown": no durable cut
-    /// is attached, so the term is redundant; or the cut belongs to another
-    /// generation, which defers the pass entirely. A change that runs without a
-    /// durable cut must keep that invariant or make this `None` impossible for a
-    /// serving stream.
+    /// The durable cut of the serving generation. `None` without one (during
+    /// open), where the term is redundant.
     persisted_cut_next: Option<u64>,
     /// Retained generations per owner, read once with the watermark.
     retained: Vec<Vec<u64>>,
@@ -253,14 +248,7 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
             },
         );
     }
-    let persisted_cut_next = match core.durable_cut.get() {
-        None => None,
-        Some(cut) => {
-            let stats = cut.stats();
-            // Disabled, or owned by another generation: no cut term.
-            (stats.enabled && stats.epoch == core.epoch).then_some(stats.persisted_next)
-        }
-    };
+    let persisted_cut_next = core.durable_cut.get().map(|cut| cut.covered_next());
     // A start without a control-region row is legitimate until THIS process
     // stores a region: a generation that wrote and closed before any store has
     // a start seeded at open and no row, even when an older region was loaded
