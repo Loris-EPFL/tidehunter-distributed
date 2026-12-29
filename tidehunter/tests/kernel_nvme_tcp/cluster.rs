@@ -300,8 +300,9 @@ pub fn assert_no_subsystem_is_published() {
     }
 }
 
-/// A directory on a disk file system: the targets open their WAL files with
-/// direct I/O.
+/// A directory on a disk file system, because the targets open their WAL files
+/// with direct I/O, and below directories that only root can write, because an
+/// owner publishes no other path.
 pub fn scratch_directory() -> tempdir::TempDir {
-    tempdir::TempDir::new_in("/var/tmp", "tidehunter-kernel").expect("scratch directory")
+    tempdir::TempDir::new_in("/var/lib", "tidehunter-kernel").expect("scratch directory")
 }
