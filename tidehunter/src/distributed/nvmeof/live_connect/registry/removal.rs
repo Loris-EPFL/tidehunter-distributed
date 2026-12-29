@@ -33,18 +33,25 @@ impl LiveConnectionRegistry {
         if intents.is_empty() {
             return Ok(());
         }
-        // One wait for udev for the whole batch: a wait per controller would
-        // also wait for the events of the other removals.
-        let settle_deadline = Instant::now() + Duration::from_secs(DELETE_MAX_DEADLINE_SECS);
-        wait_for_udev_idle_at(&self.inner.udev_queue, settle_deadline)
-            .map_err(|error| with_context("wait for udev queue", &self.inner.udev_queue, error))?;
-        intents.sort_unstable_by(|(_, left), (_, right)| identity(left).cmp(&identity(right)));
+        // Stable: the intents of one controller stay in path order.
+        intents.sort_by(|(_, left), (_, right)| identity(left).cmp(&identity(right)));
         // Every controller is looked up before the first delete: a lookup reads
         // all of sysfs, where the deletes of other threads take entries away.
         let lookups = intents
             .chunk_by(|(_, left), (_, right)| identity(left) == identity(right))
             .map(|same| Ok((same, self.matching_controllers(&same[0].1)?)))
             .collect::<io::Result<Vec<_>>>()?;
+        // One wait for udev for the whole batch: a wait per controller would
+        // also wait for the events of the other removals.
+        if lookups
+            .iter()
+            .any(|(_, controllers)| !controllers.is_empty())
+        {
+            let deadline = Instant::now() + Duration::from_secs(DELETE_MAX_DEADLINE_SECS);
+            wait_for_udev_idle_at(&self.inner.udev_queue, deadline).map_err(|error| {
+                with_context("wait for udev queue", &self.inner.udev_queue, error)
+            })?;
+        }
         run_side_by_side(
             "nvme-controller-removal",
             REMOVAL_THREADS,
