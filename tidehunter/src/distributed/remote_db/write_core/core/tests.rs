@@ -1,6 +1,7 @@
 use super::*;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
 use crate::distributed::remote_db::write_core::write::owner_pin::on_owner;
+use std::sync::mpsc;
 
 /// Observable-progress guard. No test waits on a clock premise: the condition
 /// is a counter or flag another thread sets, and this bound only turns a hang

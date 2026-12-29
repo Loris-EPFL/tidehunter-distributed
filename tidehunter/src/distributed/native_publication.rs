@@ -7,8 +7,6 @@
 //! `(batch, operation_index)` and addresses the member frame in its owner's
 //! value WAL, which the remote read path fetches.
 //!
-//! The Exact-index bridge that this design replaced is deleted.
-//!
 //! Call inside the enclosing engine's ordered publication critical section. Any
 //! failure after durable authority requires recovery, even when the index
 //! transaction drops every staged entry; it cannot abort that durable batch.

@@ -16,7 +16,7 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub window: usize,
     pub append_occupancy: usize,
     pub append_bytes: AppendByteBudget,
-    /// Adaptive seal policy of the leased write path (S6).
+    /// Seal policy of the leased write path.
     pub seal: LeasedSealPolicy,
 }
 

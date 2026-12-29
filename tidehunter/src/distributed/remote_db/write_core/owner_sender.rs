@@ -1,4 +1,5 @@
 use super::super::{Command, LocalDbError};
+use super::hooks::Probe;
 use super::owner_queue::OwnerQueue;
 use parking_lot::{Condvar, Mutex};
 use std::os::fd::OwnedFd;
@@ -29,8 +30,8 @@ struct Capacity {
     /// Controls sent and not yet received, never fewer: the worker polls the
     /// channel, under owner.order, only while it is not zero.
     pending: AtomicUsize,
-    #[cfg(test)]
-    full_park: Mutex<Option<mpsc::SyncSender<()>>>,
+    /// A receiver with full local metadata stopped receiving.
+    full_park: Probe,
 }
 
 /// One owner's worker receives this bounded control channel. Full controls wait
@@ -48,8 +49,8 @@ pub(in crate::distributed::remote_db) struct OwnerSender {
     timeout: Duration,
     worker: OnceLock<Thread>,
     wake: OnceLock<Weak<OwnedFd>>,
-    #[cfg(test)]
-    waiting: Mutex<Option<mpsc::SyncSender<()>>>,
+    /// A sender is about to wait for capacity.
+    waiting: Probe,
 }
 
 pub(in crate::distributed::remote_db) struct OwnerReceiver {
@@ -73,8 +74,7 @@ impl OwnerSender {
                 timeout,
                 worker: OnceLock::new(),
                 wake: OnceLock::new(),
-                #[cfg(test)]
-                waiting: Mutex::new(None),
+                waiting: Probe::default(),
             },
             OwnerReceiver { receiver, capacity },
         )
@@ -116,11 +116,6 @@ impl OwnerSender {
         if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
             let _ = super::super::signal_worker_wake(&wake);
         }
-    }
-
-    #[cfg(test)]
-    pub fn observe_full_park(&self, entered: mpsc::SyncSender<()>) {
-        *self.capacity.full_park.lock() = Some(entered);
     }
 
     pub fn try_send(&self, command: Command) -> Result<(), mpsc::TrySendError<Command>> {
@@ -177,10 +172,7 @@ impl OwnerSender {
                 }
                 Err(mpsc::TrySendError::Full(returned)) => command = returned,
             }
-            #[cfg(test)]
-            if let Some(waiting) = self.waiting.lock().take() {
-                let _ = waiting.try_send(());
-            }
+            self.waiting.fire();
             let mut state = self.capacity.state.lock();
             if state.closed {
                 return Err(LocalDbError::new("TCP worker stopped"));
@@ -212,10 +204,7 @@ impl OwnerReceiver {
 
     /// Reports a wait with full local metadata to a test.
     pub fn note_full_park(&self) {
-        #[cfg(test)]
-        if let Some(entered) = self.capacity.full_park.lock().take() {
-            let _ = entered.try_send(());
-        }
+        self.capacity.full_park.fire();
     }
 
     /// Accounts for one received control.
@@ -296,15 +285,6 @@ impl OwnerReceiver {
         )
         .unwrap_or(Err(mpsc::TryRecvError::Empty))
     }
-
-    #[cfg(test)]
-    pub fn recv(&self) -> Result<OrderedCommand, mpsc::RecvError> {
-        let result = self.receiver.recv();
-        if result.is_ok() {
-            self.notify_capacity();
-        }
-        result
-    }
 }
 
 impl Drop for OwnerReceiver {
@@ -320,5 +300,7 @@ impl Drop for OwnerReceiver {
     }
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;

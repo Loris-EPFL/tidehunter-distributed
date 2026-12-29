@@ -1,3 +1,4 @@
+use super::hooks::FormedGroups;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::tcp::Receipts;
 use smallvec::SmallVec;
@@ -59,13 +60,12 @@ pub(crate) struct WorkerAccounting {
     /// A cap hit is not a loss: the queue merges the extent into its newest
     /// entry, so recovery may re-read more. The counter exists to
     /// tell "the index is a whole snapshot interval behind the owners" (sustained
-    /// growth) apart from a single wide burst, and S12 reads it through
+    /// growth) apart from a single wide burst; it is read through
     /// `PipelineStats::allocation_cap_hits`.
     pub(crate) cap_hits: AtomicU64,
-    /// Test-only exact membership of every formed group, in formation order.
-    /// Pushed by the forming worker only; tests read it after durability.
-    #[cfg(test)]
-    pub(crate) formed_groups: parking_lot::Mutex<Vec<Vec<u64>>>,
+    /// Empty outside tests. Pushed by the forming worker only; tests read it
+    /// after durability.
+    pub(crate) formed_groups: FormedGroups,
 }
 
 impl WorkerAccounting {
@@ -119,8 +119,7 @@ impl GroupCompletion {
         let groups = accounting.groups.fetch_add(1, Ordering::Relaxed) + 1;
         accounting.formed.fetch_add(1, Ordering::Relaxed);
         accounting.peak_groups.fetch_max(groups, Ordering::Relaxed);
-        #[cfg(test)]
-        accounting.formed_groups.lock().push(sequences.to_vec());
+        accounting.formed_groups.record(&sequences);
         Self {
             owner,
             sequences,

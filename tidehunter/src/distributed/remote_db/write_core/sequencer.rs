@@ -22,11 +22,10 @@ pub(super) enum Resolution {
     Durable = 3,
     Published = 4,
     Unknown = 5,
-    /// Parallel publication only: a harvester has claimed this durable
+    /// A publisher has claimed this durable
     /// generation (`Durable -> Inserting` bounded CAS) and is inserting its
     /// index row. Not a resolved state: the tracker cursor and `resolved()`
-    /// skip it until the `Inserting -> Published` Release CAS lands. Absent
-    /// from default-mode publication, which never claims.
+    /// skip it until the `Inserting -> Published` Release CAS lands.
     Inserting = 6,
 }
 
@@ -41,14 +40,12 @@ pub(super) struct SlotPublication {
 
 pub(super) struct SlotData {
     pub(super) id: BatchId,
-    /// Parallel publication only: the extent this generation recorded at its
+    /// The extent this generation recorded at its
     /// insert, written by the harvester under the slot guard before its
     /// `Inserting -> Published` Release CAS and consumed by the tracker's
     /// cursor crossing. The crossing is the only reader: the slot cannot be
     /// reused before the tracker's `complete_resolve` sets FINALIZED at the
-    /// crossing, so the payload cannot be reset under the tracker. `None` in
-    /// default mode, which keeps pending extents in the publication state's
-    /// map.
+    /// crossing, so the payload cannot be reset under the tracker.
     pub(super) pending: Option<PendingExtent>,
     pub(super) receipt: Option<DurableBatch>,
     pub(super) publication: Option<SlotPublication>,
@@ -143,14 +140,6 @@ impl Sequencer {
                 .collect(),
             reuse_next: CacheLine(AtomicU64::new(next)),
         }
-    }
-
-    /// [`Self::draw`] and [`Self::initialise`] in one.
-    #[cfg(test)]
-    pub(super) fn allocate(&self, database: [u8; 16], epoch: u64, charge: WriteGrant) -> u64 {
-        let sequence = self.draw();
-        self.initialise(sequence, database, epoch, charge);
-        sequence
     }
 
     /// Draws the next sequence. Its drawer must [initialise](Self::initialise)
@@ -267,14 +256,6 @@ impl Sequencer {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn resolved(&self, sequence: u64) -> bool {
-        // Acquire pairs with the publisher's resolution transition. A newer
-        // generation proves this sequence resolved before returning its credit.
-        let state = self.slot(sequence).state.load(Ordering::Acquire);
-        state >> SHIFT > sequence || (state >> SHIFT == sequence && resolved(state))
-    }
-
     pub(super) fn transition(
         &self,
         sequence: u64,
@@ -308,7 +289,7 @@ impl Sequencer {
         ))
     }
 
-    /// Parallel publication: a bounded claim of one durable generation.
+    /// A bounded claim of one durable generation.
     /// CAS `Durable -> Inserting`. `Ok(true)` is the winner, which owns the
     /// index insert and the `Inserting -> Published` release; `Ok(false)`
     /// means this generation is no longer `Durable` (already claimed,
@@ -432,5 +413,7 @@ fn resolved(state: u64) -> bool {
     matches!(state & RESOLUTION, n if n == Resolution::Published as u64)
 }
 
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;

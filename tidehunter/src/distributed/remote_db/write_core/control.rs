@@ -13,37 +13,8 @@ impl WriteCore {
         self.ensure_healthy()
             .map_err(|error| self.with_first_failure_version(error))?;
         let next = self.sequencer.next();
-        #[cfg(test)]
-        if !self.floor.covers(next) {
-            let entered = self.test_hooks.lock().drain_wait_entered.take();
-            if let Some(entered) = entered {
-                let _ = entered.try_send(());
-            }
-        }
+        self.test_hooks.drain_waits(self, next);
         self.wait_published_before(next)
-    }
-
-    /// Native `flush`: waits for the published prefix, then runs one native
-    /// snapshot pass, which stores only what the owners synced. A wait that
-    /// ends first is returned to the caller; any other failed pass is
-    /// fail-stop, as native's snapshot thread is.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn flush_index(
-        self: &Arc<Self>,
-    ) -> Result<StoredSnapshot, LocalDbError> {
-        let next = self.sequencer.next();
-        self.wait_published_before(next)?;
-        let never = AtomicBool::new(false);
-        let mut deferral = None;
-        let result = self.snapshot_with_gate(&never, &mut deferral);
-        match (result, deferral) {
-            (_, Some(deferral)) => Err(deferral),
-            (Err(error), None) => {
-                self.fail(LocalDbError::new(error.message()));
-                Err(error)
-            }
-            (result, None) => result,
-        }
     }
 
     /// One cadence snapshot pass over the index, with the retained older
@@ -210,9 +181,8 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn capture_publisher(
         &self,
     ) -> Result<CaptureView, LocalDbError> {
-        // Parallel publication: register as a cold waiter, so harvesters
-        // publishing during the round trip wake the tracker; the guard is a
-        // no-op in default mode.
+        // Registered as a cold waiter, so harvesters publishing during the
+        // round trip wake the tracker.
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         self.publisher
             .request(|reply| ControlMsg::Capture { reply })
@@ -251,43 +221,12 @@ impl WriteCore {
         self.ensure_healthy()
     }
 
-    /// Test hook: how many times the poller of `owner` has entered its idle
-    /// park (a `DurableCut` is open only on the Native tier).
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn durable_cut_park_samples(&self, owner: usize) -> u64 {
-        self.durable_cut
-            .get()
-            .map_or(0, |cut| cut.park_samples(owner))
-    }
-
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn lose_next_durable_poll_wait(&self, owner: usize) {
-        if let Some(cut) = self.durable_cut.get() {
-            cut.lose_next_wait(owner);
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn durable_cut_park_entries(&self, owner: usize) -> u64 {
-        self.durable_cut
-            .get()
-            .map_or(0, |cut| cut.park_entries(owner))
-    }
-
     pub(in crate::distributed::remote_db) fn durable_cut_stats(
         &self,
     ) -> super::super::DurableCutStats {
         self.durable_cut
             .get()
             .map_or_else(super::super::DurableCutStats::default, |cut| cut.stats())
-    }
-
-    /// Test hook: how many nudge requests `wait_through` issued to `owner`.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn durable_cut_owner_nudges(&self, owner: usize) -> u64 {
-        self.durable_cut
-            .get()
-            .map_or(0, |cut| cut.owner_nudges(owner))
     }
 
     pub(in crate::distributed::remote_db) fn pipeline_stats(&self) -> PipelineStats {
@@ -312,14 +251,6 @@ impl WriteCore {
             stats.allocation_cap_hits += accounting.cap_hits.load(Ordering::Relaxed);
         }
         stats
-    }
-
-    #[cfg(test)]
-    pub(super) fn report_progress(&self) {
-        let sender = self.test_hooks.lock().concurrent_progress.clone();
-        if let Some(sender) = sender {
-            let _ = sender.try_send(self.pipeline_stats());
-        }
     }
 
     pub(in crate::distributed::remote_db) fn shutdown(
@@ -371,11 +302,9 @@ impl WriteCore {
         self: &Arc<Self>,
         after_seal: impl FnOnce(&Self) -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
-        // A repeated shutdown returns Ok after a successful one, exactly as the
-        // pre-cutover authority did. After a failed one it reports the failure
-        // again: the old engine returned early without stopping, so its retry
-        // failed too. Every failed teardown fail-stops the core (or poisoned
-        // reads), which shutdown_result reports.
+        // A repeated shutdown returns Ok after a successful one. After a failed
+        // one it reports the failure again: every failed teardown fail-stops
+        // the core (or poisons reads), which shutdown_result reports.
         if self.stopped.load(Ordering::Acquire) {
             return self.shutdown_result();
         }
@@ -425,41 +354,18 @@ impl WriteCore {
                 }
             }
         }
-        #[cfg(test)]
-        let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
-        #[cfg(not(test))]
-        let skip_checkpoint = false;
+        let skip_checkpoint = self.test_hooks.skip_shutdown_checkpoint();
         let mut deferred_store = None;
         if result.is_ok() && !skip_checkpoint {
-            // Test hooks at the shutdown snapshot: park here (so a test can
-            // observe the closed allocation state), or fail before it stores
-            // anything (a crash between the drain and the region).
-            #[cfg(test)]
-            let (pause, interruption) = {
-                let mut hooks = self.test_hooks.lock();
-                (
-                    hooks.checkpoint_pause.take(),
-                    hooks.checkpoint_interruption.take(),
-                )
-            };
-            #[cfg(test)]
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                let _ = resume.recv();
-            }
-            #[cfg(test)]
-            let interrupted = interruption.is_some();
-            #[cfg(not(test))]
-            let interrupted = false;
-            result = if interrupted {
-                Err(LocalDbError::new("injected shutdown snapshot interruption"))
-            } else {
-                self.snapshot_with_gate(&AtomicBool::new(false), &mut deferred_store)
+            result = match self.test_hooks.shutdown_checkpoint() {
+                Some(error) => Err(error),
+                None => self
+                    .snapshot_with_gate(&AtomicBool::new(false), &mut deferred_store)
                     .map(|_| {
                         if deferred_store.is_none() {
                             self.retire_left_files();
                         }
-                    })
+                    }),
             };
         }
         // Stop the publication actor after the checkpoint captured its
@@ -482,14 +388,7 @@ impl WriteCore {
                 "asynchronous read failed before shutdown",
             ));
         }
-        #[cfg(test)]
-        {
-            let pause = self.test_hooks.lock().writer_close_pause.take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                let _ = resume.recv();
-            }
-        }
+        self.test_hooks.before_writer_close();
         let mut drain_failed = false;
         let shutdown_deadline = Instant::now() + self.config.timeout;
         // One thread per owner: a writer close waits for that owner's last
@@ -640,3 +539,6 @@ fn combine_error(result: &mut Result<(), LocalDbError>, error: LocalDbError) {
         Err(primary) => LocalDbError::new(format!("{primary}; shutdown also failed: {error}")),
     });
 }
+
+#[cfg(test)]
+mod test_access;

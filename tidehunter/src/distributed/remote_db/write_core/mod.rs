@@ -20,6 +20,7 @@ mod control;
 pub(super) mod core;
 mod drop_cells;
 mod floor;
+pub(crate) mod hooks;
 #[cfg(test)]
 mod outcome_deadline_tests;
 pub(super) mod owner_queue;

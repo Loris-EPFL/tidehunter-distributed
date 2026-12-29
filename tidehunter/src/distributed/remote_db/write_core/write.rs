@@ -153,39 +153,17 @@ impl WriteCore {
         // transport still owns the I/O, so the caller must not call the outcome
         // unknown.
         let deadline = queued.submitted + self.outcome_timeout;
-        // Already expired: the resolution wait below fails at its first
-        // predicate check, which is how a real deadline behaves once it passes.
-        // Tests use this to time a caller out without a delay.
-        #[cfg(test)]
-        let deadline = if std::mem::take(&mut self.test_hooks.lock().expire_next_write_deadline) {
-            queued.submitted
-        } else {
-            deadline
-        };
+        let deadline = self
+            .test_hooks
+            .expire_write_deadline(deadline, queued.submitted);
         let version = queued.version()?;
-        #[cfg(test)]
-        {
-            let hook = self.test_hooks.lock().before_wait.take();
-            if let Some((entered, resume)) = hook {
-                let _ = entered.try_send(());
-                let _ = resume.recv();
-            }
-        }
+        self.test_hooks.before_wait();
         let result = self
             .publisher
             .wait_owning_caller(self, version, &mutations, deadline);
         // An error may leave the claim behind, so drop still looks.
         queued.abandon &= result.is_err();
-        #[cfg(test)]
-        {
-            // One-shot: the outcome is resolved but this caller has not yet
-            // released its slot. A dropped resume sender also unblocks.
-            let pause = self.test_hooks.lock().before_release.take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.try_send(());
-                let _ = resume.recv();
-            }
-        }
+        self.test_hooks.before_release();
         // The slot and credit are released. A native acknowledgement means the
         // batch's own outcome is installed after its index insert.
         drop(queued);
@@ -270,19 +248,6 @@ impl WriteCore {
             .take()
             .ok_or_else(|| LocalDbError::unknown(version, "relocation copy lost its batch"))?;
         Ok((version, address, batch))
-    }
-
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn submit(
-        self: &Arc<Self>,
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        if mutations.is_empty() {
-            self.ensure_writable()?;
-            return Ok(BatchVersion::NONE);
-        }
-        self.enqueue_window(&mutations, false, false, WindowKind::Point)?
-            .version()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -381,15 +346,13 @@ impl WriteCore {
             // Preparation ended: the admission budget starts here.
             Instant::now(),
         )?;
-        #[cfg(test)]
-        self.report_progress();
+        self.test_hooks.progress(self);
         Ok(queued)
     }
 
     /// The candidate owners of the next batch this thread plans.
     fn owner_candidates(&self) -> (usize, usize) {
-        #[cfg(test)]
-        if let Some(pinned) = owner_pin::next_pinned() {
+        if let Some(pinned) = self.test_hooks.pinned_owners() {
             return pinned;
         }
         candidate_owners(next_owner_draw(), self.clients.len())
@@ -480,16 +443,7 @@ impl WriteCore {
             };
             // The plan needs no work here: the sparse-view budget is a standing
             // reservation held by the publisher since open.
-            #[cfg(test)]
-            {
-                let pause = self.test_hooks.lock().after_grant.take();
-                if let Some((entered, resume)) = pause {
-                    let _ = entered.try_send(());
-                    resume.recv_timeout(self.config.timeout).map_err(|_| {
-                        LocalDbError::new("write allocation test pause disconnected")
-                    })?;
-                }
-            }
+            self.test_hooks.after_grant(self.config.timeout)?;
             // The owner was chosen before the wait for this grant, and the
             // writers granted since may have filled its stream. Look again
             // before a version names it: a refused extent fails the database.
@@ -500,8 +454,8 @@ impl WriteCore {
                 continue;
             }
             let owners = [(plan.owner, self.clients[plan.owner].queue.as_ref())];
-            // Option D: the owner-ordering stage is the caller's own allocation
-            // in the owner-order critical section.
+            // The owner-ordering stage is the caller's own allocation in the
+            // owner-order critical section.
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
             // releases, so no higher batch with a row in the dropped cells can
@@ -562,14 +516,7 @@ impl WriteCore {
                 Ok(AllocationResult::Allocated)
             });
             drop(range_allocation);
-            #[cfg(test)]
-            {
-                let pause = self.test_hooks.lock().before_initialise.take();
-                if let Some((drawn, resume)) = pause {
-                    let _ = drawn.try_send(());
-                    let _ = resume.recv();
-                }
-            }
+            self.test_hooks.before_initialise();
             // Outside the owner order: a drawn sequence owns its slot and its
             // queue entry. Run whatever `allocated` says, so no drawn sequence
             // stays without a slot.
@@ -589,11 +536,7 @@ impl WriteCore {
                     .queue
                     .announce(allocation.owner_sequence);
             }
-            #[cfg(test)]
-            assert!(
-                !std::mem::take(&mut self.test_hooks.lock().panic_in_allocation),
-                "injected allocation panic"
-            );
+            self.test_hooks.after_initialise();
             match allocated {
                 Ok(AllocationResult::RangeBusy) => {
                     drop(queued);
@@ -617,29 +560,11 @@ impl WriteCore {
                 allocation.ok_or_else(|| LocalDbError::new("write window lost its version"))?;
             let version = queued.version()?;
             self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            self.report_progress();
-            #[cfg(test)]
-            {
-                let (pause, panic_after) = {
-                    let mut hooks = self.test_hooks.lock();
-                    (
-                        hooks.before_preparation.take(),
-                        hooks.panic_after_concurrent_admissions,
-                    )
-                };
-                if let Some((entered, resume)) = pause {
-                    let _ = entered.try_send(());
-                    resume
-                        .recv_timeout(self.config.timeout)
-                        .map_err(|_| LocalDbError::new("write encoding test pause disconnected"))?;
-                }
-                if panic_after.is_some_and(|limit| {
-                    self.stats.admitted_batches.load(Ordering::Relaxed) >= limit
-                }) {
-                    panic!("injected caller allocation panic");
-                }
-            }
+            self.test_hooks.progress(self);
+            self.test_hooks
+                .before_preparation(self.config.timeout, || {
+                    self.stats.admitted_batches.load(Ordering::Relaxed)
+                })?;
             let encoding = (|| {
                 // Every caller-caused encoding rejection (operation count,
                 // encoded size, unknown or destroyed keyspace, key length,
@@ -648,16 +573,7 @@ impl WriteCore {
                 // above. Remaining encode errors are internal contract
                 // violations on an already-validated batch and fail-stop rather
                 // than leaving an allocated hole.
-                #[cfg(test)]
-                if self
-                    .test_hooks
-                    .lock()
-                    .fail_prepared_sequence
-                    .take_if(|sequence| *sequence == allocation.sequence)
-                    .is_some()
-                {
-                    return Err(LocalDbError::new("injected caller encoding failure"));
-                }
+                self.test_hooks.encoding(allocation.sequence)?;
                 // One batch per put, shared by the slot, the owner queue and
                 // the frame that carries it.
                 let batch = Arc::new(
@@ -742,3 +658,5 @@ pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> Loc
 /// Test-only owner choice for the batches the current thread plans.
 #[cfg(test)]
 pub(in crate::distributed::remote_db) mod owner_pin;
+#[cfg(test)]
+mod test_access;
