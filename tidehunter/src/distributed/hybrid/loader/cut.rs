@@ -2,17 +2,21 @@
 //! snapshot pass: lock-free cut cells, held latches and the value-byte counter.
 
 use crate::distributed::types::BatchVersion;
-use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use parking_lot::{Mutex, MutexGuard};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Reads a [`CutCell::get`] attempts before it waits for the writer.
+const READ_SPINS: u32 = 64;
 
 /// A cut cell with lock-free reads.
 ///
-/// The cut is the `(epoch, sequence)` pair; the marker and writer flag are
-/// control state. The marker is `u64`, so ABA needs 2^63 updates. `get` has no
-/// backoff beyond `spin_loop`: the writer owns the cell for exactly two field
-/// stores, so yielding would only add put-path latency.
+/// The cut is the `(epoch, sequence)` pair; the marker is control state. It is
+/// `u64`, so ABA needs 2^63 updates. A writer owns the cell for two field
+/// stores, so a reader spins; one that still finds the cell busy after
+/// `READ_SPINS` attempts takes the writer lock, because the writer was then
+/// preempted and spinning would only burn its core.
 #[derive(Debug)]
 pub(super) struct CutCell {
     /// Even when stable, odd while a writer is publishing. Bumped by two on
@@ -20,18 +24,8 @@ pub(super) struct CutCell {
     pub(super) sequence_marker: AtomicU64,
     epoch: AtomicU64,
     sequence: AtomicU64,
-    /// Writer exclusion. Readers never take it.
-    writer: AtomicBool,
-}
-
-/// Releases the writer lock even if the critical section panics.
-pub(super) struct WriterGuard<'a>(&'a CutCell);
-
-impl Drop for WriterGuard<'_> {
-    fn drop(&mut self) {
-        // Release: the published fields are visible before the lock is free.
-        self.0.writer.store(false, Ordering::Release);
-    }
+    /// Writer exclusion.
+    writer: Mutex<()>,
 }
 
 impl CutCell {
@@ -40,33 +34,51 @@ impl CutCell {
             sequence_marker: AtomicU64::new(0),
             epoch: AtomicU64::new(initial.epoch),
             sequence: AtomicU64::new(initial.sequence),
-            writer: AtomicBool::new(false),
+            writer: Mutex::new(()),
         }
     }
 
     pub(super) fn get(&self) -> BatchVersion {
-        loop {
-            let before = self.sequence_marker.load(Ordering::Acquire);
-            if before & 1 == 0 {
-                // Order the field loads after the marker load (seqlock
-                // reader barrier); pairs with the writer's releasing fence
-                // before its field stores.
-                std::sync::atomic::fence(Ordering::Acquire);
-                let epoch = self.epoch.load(Ordering::Relaxed);
-                let sequence = self.sequence.load(Ordering::Relaxed);
-                std::sync::atomic::fence(Ordering::Acquire);
-                // `Acquire` pairs with the writer's releasing store: a stable
-                // marker means both fields were loaded from one publication.
-                if self.sequence_marker.load(Ordering::Acquire) == before {
-                    return BatchVersion { epoch, sequence };
-                }
+        for _ in 0..READ_SPINS {
+            if let Some(cut) = self.try_get() {
+                return cut;
             }
             std::hint::spin_loop();
         }
+        // No writer is mid-store while this lock is held, and taking it
+        // synchronizes with the last writer's unlock.
+        let _writer = self.lock_writer();
+        self.fields()
     }
 
-    /// Publishes `cut`. The caller must hold the writer lock.
-    fn write_locked(&self, cut: BatchVersion) {
+    /// The cut, or `None` while a writer publishes.
+    fn try_get(&self) -> Option<BatchVersion> {
+        let before = self.sequence_marker.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        // Order the field loads after the marker load (seqlock reader
+        // barrier); pairs with the writer's releasing fence before its field
+        // stores.
+        std::sync::atomic::fence(Ordering::Acquire);
+        let cut = self.fields();
+        std::sync::atomic::fence(Ordering::Acquire);
+        // `Acquire` pairs with the writer's releasing store: a stable marker
+        // means both fields were loaded from one publication.
+        (self.sequence_marker.load(Ordering::Acquire) == before).then_some(cut)
+    }
+
+    /// The two fields, consistent only between a marker check or under the
+    /// writer lock.
+    fn fields(&self) -> BatchVersion {
+        BatchVersion {
+            epoch: self.epoch.load(Ordering::Relaxed),
+            sequence: self.sequence.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Publishes `cut`; the guard proves the writer lock is held.
+    fn write_locked(&self, _writer: &MutexGuard<'_, ()>, cut: BatchVersion) {
         self.write_with_marker(cut, || {});
     }
 
@@ -83,11 +95,8 @@ impl CutCell {
         self.sequence_marker.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn lock_writer(&self) -> WriterGuard<'_> {
-        while self.writer.swap(true, Ordering::Acquire) {
-            std::hint::spin_loop();
-        }
-        WriterGuard(self)
+    pub(super) fn lock_writer(&self) -> MutexGuard<'_, ()> {
+        self.writer.lock()
     }
 
     /// Monotone max update; returns whether the cut advanced.
@@ -95,14 +104,10 @@ impl CutCell {
         if cut <= self.get() {
             return false;
         }
-        let _guard = self.lock_writer();
-        let current = BatchVersion {
-            epoch: self.epoch.load(Ordering::Relaxed),
-            sequence: self.sequence.load(Ordering::Relaxed),
-        };
-        let advanced = cut > current;
+        let writer = self.lock_writer();
+        let advanced = cut > self.fields();
         if advanced {
-            self.write_locked(cut);
+            self.write_locked(&writer, cut);
         }
         advanced
     }
@@ -110,8 +115,8 @@ impl CutCell {
     /// Non-monotone replacement, used only by the latch mirror where releasing
     /// a checkpoint raises the effective minimum.
     pub(super) fn store(&self, cut: BatchVersion) {
-        let _guard = self.lock_writer();
-        self.write_locked(cut);
+        let writer = self.lock_writer();
+        self.write_locked(&writer, cut);
     }
 }
 
@@ -162,8 +167,8 @@ cut_front! {
 #[derive(Debug)]
 pub(super) struct CutLatches {
     state: Mutex<LatchState>,
-    /// Mirror of `state.held.values().min()`, or `NO_LATCH` when nothing is
-    /// held; read lock-free through the seqlock (`CutCell::get`).
+    /// Mirror of the lowest held cut, or `NO_LATCH` when nothing is held; read
+    /// lock-free through the seqlock (`CutCell::get`).
     min: CutCell,
 }
 
@@ -174,14 +179,17 @@ const NO_LATCH: BatchVersion = BatchVersion {
     sequence: u64::MAX,
 };
 
+/// A held cut, the published value-byte position when it was pinned and a
+/// unique id. The byte position is what a flush cut clamped to this latch
+/// stamps; the live counter instead would make a cell flushed under a long held
+/// latch look freshly flushed for a whole extra unload window.
+type LatchKey = (BatchVersion, u64, u64);
+
 #[derive(Debug, Default)]
 struct LatchState {
     next_id: u64,
-    /// Held cut and the published value-byte position when it was pinned.
-    /// The byte position is what a flush cut clamped to this latch stamps;
-    /// using the live counter instead would make a cell flushed under a long
-    /// held latch look freshly flushed for a whole extra unload window.
-    held: BTreeMap<u64, (BatchVersion, u64)>,
+    /// Ordered, so that the first key is the lowest cut.
+    held: BTreeSet<LatchKey>,
 }
 
 impl CutLatches {
@@ -196,12 +204,12 @@ impl CutLatches {
     /// returned latch is dropped.
     pub(crate) fn pin(self: &Arc<Self>, cut: BatchVersion, bytes: u64) -> CutLatch {
         let mut state = self.state.lock();
-        let id = state.next_id;
+        let key = (cut, bytes, state.next_id);
         state.next_id = state.next_id.wrapping_add(1);
-        state.held.insert(id, (cut, bytes));
+        state.held.insert(key);
         self.publish_min(&state);
         CutLatch {
-            id,
+            key,
             latches: Arc::clone(self),
         }
     }
@@ -223,16 +231,12 @@ impl CutLatches {
         // when the pin's sample is at or above the caller's frontier loads.
         self.min_held()?;
         let state = self.state.lock();
-        state
-            .held
-            .values()
-            .min_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)))
-            .copied()
+        state.held.first().map(|&(cut, bytes, _)| (cut, bytes))
     }
 
-    fn release(&self, id: u64) {
+    fn release(&self, key: &LatchKey) {
         let mut state = self.state.lock();
-        state.held.remove(&id);
+        state.held.remove(key);
         self.publish_min(&state);
     }
 
@@ -242,12 +246,7 @@ impl CutLatches {
         // so a reader's single consistent read can never pair a stale count with
         // a new minimum (two separate loads could, in either store order). A
         // latch at NONE stays representable: NONE != NO_LATCH.
-        let min = state
-            .held
-            .values()
-            .map(|(cut, _)| *cut)
-            .min()
-            .unwrap_or(NO_LATCH);
+        let min = state.held.first().map_or(NO_LATCH, |&(cut, ..)| cut);
         self.min.store(min);
         // SeqCst fence, the writer half of a store-then-load pair (Dekker): a
         // pin stores its latch here and then samples the publication watermark,
@@ -264,13 +263,13 @@ impl CutLatches {
 /// A held cut. Dropping it releases the clamp.
 #[derive(Debug)]
 pub(crate) struct CutLatch {
-    id: u64,
+    key: LatchKey,
     latches: Arc<CutLatches>,
 }
 
 impl Drop for CutLatch {
     fn drop(&mut self) {
-        self.latches.release(self.id);
+        self.latches.release(&self.key);
     }
 }
 
