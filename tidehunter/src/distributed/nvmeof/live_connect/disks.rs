@@ -20,7 +20,7 @@ pub(super) fn lock_disk(
     }
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new()
-        .name("live-nvme-disk-lock".into())
+        .name("nvme-disk-lock".into())
         .spawn(move || {
             let result = disk.lock().map(|()| disk);
             // Fails only after the caller's deadline; dropping the result unlocks.

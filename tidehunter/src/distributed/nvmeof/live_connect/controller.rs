@@ -10,7 +10,7 @@ pub(super) fn connect_options(
     format!(
         "nqn={},transport={},traddr={},trsvcid={},hostnqn={},hostid={},ctrl_loss_tmo=0,keep_alive_tmo={},nr_io_queues={},queue_size={}",
         target.nqn,
-        transport(target.transport),
+        transport_name(target.transport),
         target.address,
         target.service,
         host_nqn,
@@ -238,37 +238,44 @@ impl LiveController {
         let late = LateConnect::default();
         let late_slot = Arc::clone(&late);
         let (tx, rx) = mpsc::sync_channel(0);
-        std::thread::Builder::new()
-            .name("live-nvme-connect".into())
-            .spawn(move || {
-                let hooked = worker_registry.inner.hooks.connect_worker(
-                    &worker_registry,
-                    &intent_path,
-                    &target_copy,
-                );
-                let result = hooked.unwrap_or_else(|| {
-                    Self::create(
-                        target_copy,
-                        worker_host_nqn,
-                        host_id,
-                        worker_registry,
-                        intent_path,
-                    )
-                });
-                if let Err(mpsc::SendError(result)) = tx.send(result) {
-                    // The caller stopped waiting. Remove what this connect
-                    // left and report it, which ends the pool's block.
-                    let returned = Self::settle_late_connect(
-                        result,
-                        &late_registry,
-                        &late_target,
-                        &late_host_nqn,
-                        host_id,
+        let spawned = registry.inner.hooks.spawn_worker().and_then(|()| {
+            std::thread::Builder::new()
+                .name("nvme-connect".into())
+                .spawn(move || {
+                    let hooked = worker_registry.inner.hooks.connect_worker(
+                        &worker_registry,
+                        &intent_path,
+                        &target_copy,
                     );
-                    // The only writer of this slot.
-                    let _ = late_slot.set(returned);
-                }
-            })?;
+                    let result = hooked.unwrap_or_else(|| {
+                        Self::create(
+                            target_copy,
+                            worker_host_nqn,
+                            host_id,
+                            worker_registry,
+                            intent_path,
+                        )
+                    });
+                    if let Err(mpsc::SendError(result)) = tx.send(result) {
+                        // The caller stopped waiting. Remove what this connect
+                        // left and report it, which ends the pool's block.
+                        let returned = Self::settle_late_connect(
+                            result,
+                            &late_registry,
+                            &late_target,
+                            &late_host_nqn,
+                            host_id,
+                        );
+                        // The only writer of this slot.
+                        let _ = late_slot.set(returned);
+                    }
+                })
+        });
+        // No worker ran, so no controller can exist.
+        if let Err(error) = spawned {
+            registry.remove_intent(&intent_cleanup)?;
+            return Err(error);
+        }
         // The worker exists from here on: a timeout is a worker whose outcome
         // is unknown, not a connect that completed without effect. Recompute
         // the wait after spawn, so thread startup time is charged to the

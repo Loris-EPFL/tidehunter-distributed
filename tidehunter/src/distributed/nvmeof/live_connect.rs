@@ -4,9 +4,11 @@
 pub use super::LiveQueueGeometry;
 use super::NvmeofTransport;
 use super::live_metrics::LiveControllerEvidence;
+use super::live_namespace::passthru;
 use super::live_namespace::{
-    LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, controller_lost_error,
-    identity_error, lost_if_vanished,
+    BLKROSET, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, attr,
+    controller_lost_error, controller_name, identity_error, lost_if_vanished, transport_name,
+    uuid_string, vanished,
 };
 use crate::distributed::sys;
 use std::collections::HashMap;
@@ -110,39 +112,12 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     remaining_at(deadline, Instant::now())
 }
 
-fn uuid_string(u: [u8; 16]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        u[0],
-        u[1],
-        u[2],
-        u[3],
-        u[4],
-        u[5],
-        u[6],
-        u[7],
-        u[8],
-        u[9],
-        u[10],
-        u[11],
-        u[12],
-        u[13],
-        u[14],
-        u[15]
-    )
-}
 pub(super) fn valid_nqn(nqn: &str) -> bool {
     nqn.starts_with("nqn.")
         && nqn.len() <= 223
         && nqn
             .bytes()
             .all(|b| b.is_ascii_graphic() && b != b',' && b != b'=')
-}
-fn transport(t: NvmeofTransport) -> &'static str {
-    match t {
-        NvmeofTransport::Tcp => "tcp",
-        NvmeofTransport::Rdma => "rdma",
-    }
 }
 
 /// Holds the exact controller returned by the fabrics control device. The
@@ -194,27 +169,4 @@ struct DiskIndex {
     /// Disk name and sysfs path by namespace id. An entry is a hint: a hit is
     /// checked against the disk's attributes.
     by_nsid: HashMap<u32, (String, PathBuf)>,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct NvmeAdminCommand {
-    opcode: u8,
-    flags: u8,
-    reserved: u16,
-    nsid: u32,
-    cdw2: u32,
-    cdw3: u32,
-    metadata: u64,
-    addr: u64,
-    metadata_len: u32,
-    data_len: u32,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-    timeout_ms: u32,
-    result: u32,
 }

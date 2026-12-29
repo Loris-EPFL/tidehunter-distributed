@@ -205,6 +205,14 @@ impl LiveConnectionRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The next connect cannot spawn its worker.
+    pub(crate) fn fail_next_connect_spawn(&self) {
+        self.inner
+            .hooks
+            .spawn_refused
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Holds the next connect worker before it creates a controller. Returns the
     /// entry signal and the release sender; the released worker reports a typed
     /// worker-uncertain error and never opens a fabrics device.
@@ -266,24 +274,19 @@ pub(crate) fn get_keep_alive_timer(controller_name: &str) -> io::Result<u32> {
         .write(true)
         .open(&controller_path)
         .map_err(|error| with_context("open controller admin device", &controller_path, error))?;
-    let mut cmd = NvmeAdminCommand {
+    let mut cmd = passthru::Command {
         opcode: NVME_ADMIN_GET_FEATURES,
-        nsid: 0,
         cdw10: NVME_FEAT_KEEP_ALIVE_TIMER,
         timeout_ms: 5_000,
         ..Default::default()
     };
-    // SAFETY: `cmd` is a `#[repr(C)]` `nvme_passthru_cmd` with the exact
-    // layout the kernel expects; `file` is the open controller admin char
-    // device; the ioctl is synchronous and reads/writes only `cmd`.
-    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
-    if status < 0 {
-        return Err(with_context(
+    let status = passthru::admin(&file, &mut cmd).map_err(|error| {
+        with_context(
             "controller keep-alive Get Features admin command",
             &controller_path,
-            io::Error::last_os_error(),
-        ));
-    }
+            error,
+        )
+    })?;
     if status != 0 {
         return Err(invalid("controller keep-alive Get Features failed"));
     }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(test, feature = "test-utils"))]
 mod local_fixture;
+pub(super) mod passthru;
 #[cfg(test)]
 mod tests;
 
@@ -44,12 +45,46 @@ pub struct LiveNamespace {
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn attribute(path: &Path) -> io::Result<String> {
+/// A sysfs attribute without its trailing newline.
+pub(super) fn attr(path: &Path) -> io::Result<String> {
     Ok(std::fs::read_to_string(path)?.trim().to_owned())
 }
-fn controller_name(name: &str) -> bool {
+
+/// Whether `name` is a controller: `nvme<instance>`.
+pub(super) fn controller_name(name: &str) -> bool {
     name.strip_prefix("nvme")
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The canonical text of a namespace UUID or host id, as sysfs prints it.
+pub(super) fn uuid_string(u: [u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0],
+        u[1],
+        u[2],
+        u[3],
+        u[4],
+        u[5],
+        u[6],
+        u[7],
+        u[8],
+        u[9],
+        u[10],
+        u[11],
+        u[12],
+        u[13],
+        u[14],
+        u[15]
+    )
+}
+
+/// The transport as the kernel names it.
+pub(super) fn transport_name(transport: NvmeofTransport) -> &'static str {
+    match transport {
+        NvmeofTransport::Tcp => "tcp",
+        NvmeofTransport::Rdma => "rdma",
+    }
 }
 
 /// Why a pinned namespace failed verification.
@@ -86,7 +121,10 @@ pub(crate) fn controller_lost_error() -> io::Error {
 pub(crate) fn identity_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, VerifyError::Identity(message))
 }
-fn vanished(error: &io::Error) -> bool {
+/// A sysfs attribute read during controller teardown can return ENODEV, which
+/// Rust does not map to NotFound. ENODEV proves no more absence than NotFound
+/// does, so callers treat both the same.
+pub(super) fn vanished(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV)
 }
 /// A sysfs read that failed because the entry vanished means the controller is
@@ -99,7 +137,7 @@ pub(crate) fn lost_if_vanished(error: io::Error) -> io::Error {
     }
 }
 fn read_attribute(path: &Path) -> io::Result<String> {
-    attribute(path).map_err(lost_if_vanished)
+    attr(path).map_err(lost_if_vanished)
 }
 
 /// Whether `error` reports a controller the write or read path may reconnect.
@@ -167,10 +205,7 @@ fn verify_transport_at(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| identity_error("invalid namespace parent"))?;
-    let expected = match transport {
-        NvmeofTransport::Tcp => "tcp",
-        NvmeofTransport::Rdma => "rdma",
-    };
+    let expected = transport_name(transport);
     let verify = |p: &Path| -> io::Result<()> {
         if read_attribute(&p.join("subsysnqn"))? != nqn
             || read_attribute(&p.join("transport"))? != expected
@@ -220,28 +255,11 @@ fn verify_transport_at(
     Ok(())
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct NvmeAdminCommand {
-    opcode: u8,
-    flags: u8,
-    reserved: u16,
-    nsid: u32,
-    cdw2: u32,
-    cdw3: u32,
-    metadata: u64,
-    addr: u64,
-    metadata_len: u32,
-    data_len: u32,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-    timeout_ms: u32,
-    result: u32,
-}
+/// The block ioctls of `linux/fs.h`.
+pub(super) const BLKROSET: libc::c_ulong = 0x125d;
+const BLKROGET: libc::c_ulong = 0x125e;
+const BLKSSZGET: libc::c_ulong = 0x1268;
+const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
 
 fn verify_access_policy(
     access: LiveNamespaceAccess,
@@ -310,26 +328,7 @@ impl LiveNamespace {
             "/sys/dev/block/{}",
             sys::device_number(meta.rdev())
         ));
-        let u = binding.uuid;
-        let uuid = format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            u[0],
-            u[1],
-            u[2],
-            u[3],
-            u[4],
-            u[5],
-            u[6],
-            u[7],
-            u[8],
-            u[9],
-            u[10],
-            u[11],
-            u[12],
-            u[13],
-            u[14],
-            u[15]
-        );
+        let uuid = uuid_string(binding.uuid);
         if read_attribute(&sysfs.join("wwid"))? != format!("uuid.{uuid}")
             || read_attribute(&sysfs.join("uuid"))? != uuid
             || read_attribute(&sysfs.join("nsid"))? != binding.nsid.to_string()
@@ -355,43 +354,29 @@ impl LiveNamespace {
         let mut block_size: libc::c_int = 0;
         let mut bytes: u64 = 0;
         // SAFETY: BLKROGET writes an int to readonly; fd and the output stay live.
-        if unsafe { libc::ioctl(fd, 0x125e, &mut readonly) } < 0 {
+        if unsafe { libc::ioctl(fd, BLKROGET, &mut readonly) } < 0 {
             return Err(lost_if_vanished(io::Error::last_os_error()));
         }
         // SAFETY: BLKSSZGET writes an int to the valid pointer.
-        if unsafe { libc::ioctl(fd, 0x1268, &mut block_size) } < 0 {
+        if unsafe { libc::ioctl(fd, BLKSSZGET, &mut block_size) } < 0 {
             return Err(lost_if_vanished(io::Error::last_os_error()));
         }
         // SAFETY: BLKGETSIZE64 writes a u64 to the valid pointer.
-        if unsafe { libc::ioctl(fd, 0x80081272, &mut bytes) } < 0 {
+        if unsafe { libc::ioctl(fd, BLKGETSIZE64, &mut bytes) } < 0 {
             return Err(lost_if_vanished(io::Error::last_os_error()));
         }
-        // SAFETY: NVME_IOCTL_ID uses the open descriptor without a pointer.
-        let nsid = unsafe { libc::ioctl(fd, 0x4e40) };
-        if nsid < 0 {
-            return Err(lost_if_vanished(io::Error::last_os_error()));
-        }
-        if block_size != binding.block_size as i32
-            || bytes != binding.bytes
-            || nsid as u32 != binding.nsid
+        let nsid = passthru::namespace_id(&file).map_err(lost_if_vanished)?;
+        if block_size != binding.block_size as i32 || bytes != binding.bytes || nsid != binding.nsid
         {
             return Err(identity_error("namespace geometry or access mismatch"));
         }
         let mut identify = [0u8; 4096];
-        let mut cmd = NvmeAdminCommand {
+        let mut cmd = passthru::Command {
             opcode: 6,
             nsid: binding.nsid,
-            addr: identify.as_mut_ptr() as u64,
-            data_len: 4096,
             ..Default::default()
         };
-        // SAFETY: cmd has the Linux NVMe passthrough layout. Its data_len
-        // matches the live 4096-byte identify buffer; ioctl is synchronous.
-        let result = unsafe { libc::ioctl(fd, 0xc0484e41, &mut cmd) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if result != 0 {
+        if passthru::admin_data(&file, &mut cmd, &mut identify)? != 0 {
             return Err(identity_error("target identify failed"));
         }
         verify_access_policy(binding.access, readonly != 0, identify[99] & 1 != 0)?;

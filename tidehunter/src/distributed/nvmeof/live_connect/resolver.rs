@@ -66,7 +66,7 @@ impl LiveNamespaceResolver {
             return Err(controller_lost_error());
         }
         if read(&p.join("subsysnqn"))? != self.target.nqn
-            || read(&p.join("transport"))? != transport(self.target.transport)
+            || read(&p.join("transport"))? != transport_name(self.target.transport)
         {
             return Err(identity_error("controller identity changed"));
         }
@@ -160,7 +160,7 @@ impl LiveNamespaceResolver {
         if access == LiveNamespaceAccess::ReadOnly {
             let readonly: libc::c_int = 1;
             // SAFETY: BLKROSET reads an initialized integer while fd is live.
-            if unsafe { libc::ioctl(file.as_raw_fd(), 0x125d, &readonly) } < 0 {
+            if unsafe { libc::ioctl(file.as_raw_fd(), BLKROSET, &readonly) } < 0 {
                 return Err(with_context(
                     "set namespace read-only",
                     &path,

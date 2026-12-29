@@ -65,13 +65,7 @@ pub(super) fn worker_uncertain_error(kind: io::ErrorKind, late: &LateConnect) ->
 /// Walks the source chain, so a context wrapper still classifies; never
 /// matches a message.
 pub(crate) fn connect_worker_uncertain(error: &io::Error) -> Option<LateConnect> {
-    let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
-    loop {
-        if let Some(uncertain) = current.downcast_ref::<ConnectWorkerUncertain>() {
-            return Some(Arc::clone(&uncertain.0));
-        }
-        current = current.source()?;
-    }
+    error_chain_find::<ConnectWorkerUncertain>(error).map(|uncertain| Arc::clone(&uncertain.0))
 }
 
 /// A connect failure with its cleanup verdict. The primary error stays the

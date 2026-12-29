@@ -84,9 +84,6 @@ impl LiveController {
     }
 }
 
-/// NVMe admin passthrough ioctl request number (`NVME_IOCTL_ADMIN_CMD`).
-pub(super) const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xc048_4e41;
-
 /// NVMe admin Set Features opcode.
 const NVME_ADMIN_SET_FEATURES: u8 = 0x09;
 
@@ -106,25 +103,20 @@ pub(super) fn set_keep_alive_timer(
         .min(Duration::from_secs(5))
         .as_millis()
         .clamp(1, u32::MAX as u128) as u32;
-    let mut cmd = NvmeAdminCommand {
+    let mut cmd = passthru::Command {
         opcode: NVME_ADMIN_SET_FEATURES,
-        nsid: 0,
         cdw10: NVME_FEAT_KEEP_ALIVE_TIMER,
         cdw11: keep_alive_secs.saturating_mul(1_000),
         timeout_ms: ms,
         ..Default::default()
     };
-    // SAFETY: `cmd` is a `#[repr(C)]` `nvme_passthru_cmd` with the exact
-    // layout the kernel expects; `file` is the open controller admin char
-    // device; the ioctl is synchronous and reads/writes only `cmd`.
-    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
-    if status < 0 {
-        return Err(with_context(
+    let status = passthru::admin(file, &mut cmd).map_err(|error| {
+        with_context(
             "controller keep-alive Set Features admin command",
             controller_path,
-            io::Error::last_os_error(),
-        ));
-    }
+            error,
+        )
+    })?;
     if status != 0 {
         return Err(invalid("controller keep-alive Set Features failed"));
     }
@@ -144,25 +136,16 @@ pub(super) fn identify_namespace(
 ) -> io::Result<[u8; 4096]> {
     let mut identify = [0u8; 4096];
     let ms = remaining(deadline)?.as_millis().clamp(1, u32::MAX as u128) as u32;
-    let mut cmd = NvmeAdminCommand {
+    let mut cmd = passthru::Command {
         opcode: 0x06,
         nsid,
-        addr: identify.as_mut_ptr() as u64,
-        data_len: 4096,
         cdw10: cns,
         timeout_ms: ms,
         ..Default::default()
     };
-    // SAFETY: the command matches nvme_passthru_cmd, its data_len matches the
-    // live 4096-byte identify buffer, and the ioctl is synchronous.
-    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
-    if status < 0 {
-        return Err(with_context(
-            "namespace identify admin command",
-            controller_path,
-            io::Error::last_os_error(),
-        ));
-    }
+    let status = passthru::admin_data(file, &mut cmd, &mut identify).map_err(|error| {
+        with_context("namespace identify admin command", controller_path, error)
+    })?;
     if status != 0 {
         return Err(invalid("namespace identify failed"));
     }
@@ -225,23 +208,21 @@ impl WriteProtectAdmin for KernelWriteProtectAdmin<'_> {
         deadline: Instant,
     ) -> io::Result<()> {
         let ms = remaining(deadline)?.as_millis().clamp(1, u32::MAX as u128) as u32;
-        let mut cmd = NvmeAdminCommand {
-            opcode: 0x09,
+        let mut cmd = passthru::Command {
+            opcode: NVME_ADMIN_SET_FEATURES,
             nsid,
             cdw10: fid,
             cdw11: value,
             timeout_ms: ms,
             ..Default::default()
         };
-        // SAFETY: the command matches nvme_passthru_cmd and remains valid for the synchronous ioctl.
-        let status = unsafe { libc::ioctl(self.file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
-        if status < 0 {
-            return Err(with_context(
+        let status = passthru::admin(self.file, &mut cmd).map_err(|error| {
+            with_context(
                 "namespace write-protection admin command",
                 self.controller_path,
-                io::Error::last_os_error(),
-            ));
-        }
+                error,
+            )
+        })?;
         if status != 0 {
             return Err(invalid("namespace write protection failed"));
         }

@@ -68,6 +68,13 @@ impl RegistryHooks {
         Ok(())
     }
 
+    /// Runs before the connect worker is spawned; an error stands in for the
+    /// spawn's.
+    #[inline]
+    pub(super) fn spawn_worker(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// What the connect worker returns instead of creating a controller.
     #[inline]
     pub(super) fn connect_worker(

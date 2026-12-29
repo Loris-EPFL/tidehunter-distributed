@@ -4,6 +4,7 @@ use super::*;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
 mod enter;
+mod lanes;
 mod merge;
 mod read;
 mod read_ring;
