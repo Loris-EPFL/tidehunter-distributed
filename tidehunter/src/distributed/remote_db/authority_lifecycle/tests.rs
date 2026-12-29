@@ -125,7 +125,7 @@ fn open_under_a_dropping_ancestor_is_refused_before_any_state() {
 #[test]
 fn drop_of_a_missing_path_is_not_found() {
     let temp = tempdir::TempDir::new("namespace-missing").unwrap();
-    let error = drop_remote(&temp.path().join("absent")).unwrap_err();
+    let error = drop_tx::drop_remote(&temp.path().join("absent")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 }
 

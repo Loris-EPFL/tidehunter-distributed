@@ -24,6 +24,11 @@ use super::super::storage::LocalDbError;
 use super::super::tcp::{Client, TcpError, WakeFd};
 use super::write_core::core::WriteCore;
 
+mod hooks;
+#[cfg(test)]
+pub(super) use hooks::SendHook;
+use hooks::{RenewHooks, StampHooks};
+
 /// The holder's right is valid until this owner's deadline.
 const VALID: u8 = 0;
 /// The last renewal failed; a write may still land inside the stamped deadline.
@@ -37,12 +42,6 @@ const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
 /// the end of the lease can still renew: the owner's grant outlasts the
 /// holder's right by [`DEADLINE_MARGIN`].
 const MIN_RENEW_EXCHANGE: Duration = Duration::from_millis(50);
-/// One test-only decision per renewal attempt: `true` sends the request,
-/// `false` drops it, so a test can stop one owner's renewals without a clock
-/// or a stopped owner.
-#[cfg(test)]
-pub(super) type SendHook = Arc<dyn Fn(usize) -> bool + Send + Sync>;
-
 /// The renewer's validity stamp for one owner. Every field is read lock-free
 /// by the write worker of that owner, so a submission never waits for the
 /// renewer.
@@ -52,11 +51,7 @@ pub(crate) struct LeaseValidity {
     /// `base`-relative nanoseconds at which the holder's right ends.
     valid_until_ns: AtomicU64,
     state: AtomicU8,
-    /// Set by [`Self::lapse_for_test`]: a later renewal cannot repair the
-    /// lapse, so a test that injects one never races the renewer thread for
-    /// the failure it asserts.
-    #[cfg(test)]
-    terminal: AtomicBool,
+    hooks: StampHooks,
 }
 
 impl LeaseValidity {
@@ -65,62 +60,8 @@ impl LeaseValidity {
             base,
             valid_until_ns: AtomicU64::new(0),
             state: AtomicU8::new(VALID),
-            #[cfg(test)]
-            terminal: AtomicBool::new(false),
+            hooks: Default::default(),
         }
-    }
-
-    /// A stamp that is already expired, for the submission-gate tests.
-    #[cfg(test)]
-    pub(crate) fn expired_for_test() -> Self {
-        Self {
-            base: Instant::now(),
-            valid_until_ns: AtomicU64::new(0),
-            state: AtomicU8::new(VALID),
-            terminal: AtomicBool::new(false),
-        }
-    }
-
-    /// A stamp that is valid for an hour, so a test can lapse it at a chosen
-    /// step boundary instead of before the resume.
-    #[cfg(test)]
-    pub(crate) fn fresh_for_test() -> Self {
-        let stamp = Self::new(Instant::now());
-        // One hour, far beyond any test's own wait bounds.
-        stamp
-            .valid_until_ns
-            .store(3_600_000_000_000, Ordering::Release);
-        stamp
-    }
-
-    /// Re-arm this stamp as a grant measured from now, for a test that renews
-    /// mid-episode. The deadline keeps the real margin (`DEADLINE_MARGIN`), and
-    /// the stamp stays non-terminal, so a later `lapse_for_test` still refuses
-    /// the next check. `Duration::ZERO` acts as an expired stamp.
-    #[cfg(test)]
-    pub(crate) fn renew_for_test(&self, granted: Duration) {
-        // `valid_until_ns` is measured from `base`, not from now: add the time
-        // already elapsed, as `store_grant` does, so the grant starts here.
-        self.valid_until_ns.store(
-            nanos(self.base.elapsed())
-                .saturating_add(nanos(granted))
-                .saturating_sub(nanos(DEADLINE_MARGIN)),
-            Ordering::Release,
-        );
-        self.state.store(VALID, Ordering::Release);
-    }
-
-    /// Lapse this owner's lease from a test and keep it lapsed.
-    ///
-    /// A resume step runs on the worker thread while the renewer of the same
-    /// owner runs on its own, so a lapse that a renewal could repair would make
-    /// the assertion time-dependent. `terminal` is `Release`-stored first and
-    /// `Acquire`-loaded by every lease check, so the lapse is visible to the
-    /// worker at its next step boundary.
-    #[cfg(test)]
-    pub(crate) fn lapse_for_test(&self) {
-        self.terminal.store(true, Ordering::Release);
-        self.state.store(FAILED, Ordering::Release);
     }
 
     /// The submission-time gate of a leased frame. A lapsed lease refuses the
@@ -139,8 +80,7 @@ impl LeaseValidity {
     /// stamped deadline, and one of the terminal state, in that order: a grant
     /// that lands between the two loads only makes the check more permissive.
     fn lapsed(&self) -> bool {
-        #[cfg(test)]
-        if self.terminal.load(Ordering::Acquire) {
+        if self.hooks.lapsed() {
             return true;
         }
         if self.state.load(Ordering::Acquire) == FAILED {
@@ -341,6 +281,10 @@ impl CoordinatorLease {
             .collect();
         let stop = Arc::new(Stop::default());
         let closing = Arc::new(AtomicBool::new(false));
+        let renew_hooks = RenewHooks::new(
+            #[cfg(test)]
+            send_hook,
+        );
         let mut threads = Vec::with_capacity(targets.len());
         for (index, (target, (_, client, granted, _))) in
             targets.into_iter().zip(grants).enumerate()
@@ -352,8 +296,7 @@ impl CoordinatorLease {
             let closing = closing.clone();
             let cadence =
                 Duration::from_millis(u64::from(granted) / 5).max(Duration::from_millis(1));
-            #[cfg(test)]
-            let hook = send_hook.clone();
+            let hooks = renew_hooks.clone();
             let spawned = thread::Builder::new()
                 .name(format!("coordinator-lease-{}", target.partition))
                 .spawn(move || {
@@ -371,8 +314,7 @@ impl CoordinatorLease {
                         cadence,
                         core,
                         closing,
-                        #[cfg(test)]
-                        hook,
+                        hooks,
                     );
                 });
             match spawned {
@@ -437,7 +379,7 @@ impl Drop for CoordinatorLease {
     reason = "the loop's state is one renewer: session, authority, stamp, stop and clock"
 )]
 fn renew_loop(
-    _index: usize,
+    index: usize,
     target: RenewTarget,
     mut client: Client,
     epoch: u64,
@@ -450,7 +392,7 @@ fn renew_loop(
     mut cadence: Duration,
     core: Arc<WriteCore>,
     closing: Arc<AtomicBool>,
-    #[cfg(test)] send_hook: Option<SendHook>,
+    hooks: RenewHooks,
 ) {
     let RenewTarget { partition, connect } = target;
     let mut pause = cadence;
@@ -459,13 +401,7 @@ fn renew_loop(
             return;
         }
         let mut renewed = false;
-        // A renewal attempt whose request never reaches the owner. The test
-        // hook uses it to stop one owner's renewals; production never does.
-        #[cfg(test)]
-        let dropped = send_hook.as_ref().is_some_and(|hook| !hook(_index));
-        #[cfg(not(test))]
-        let dropped = false;
-        if !dropped {
+        if hooks.send(index) {
             let sent = base.elapsed();
             let within = validity.exchange_budget(cadence);
             match client.renew_coordinator_lease_within(epoch, holder, duration_ms, within) {
@@ -523,8 +459,7 @@ fn renew_loop(
 }
 
 #[cfg(test)]
-#[path = "coordinator_lease_tests.rs"]
-mod coordinator_lease_tests;
+mod tests;
 
 impl super::RemoteDatabase {
     /// Close the engine with the renewers alive: they run through the owners'
@@ -553,29 +488,4 @@ impl super::RemoteDatabase {
 /// Default coordinator lease duration of a configuration that omits it.
 pub(super) fn default_ms() -> u32 {
     5_000
-}
-
-#[cfg(test)]
-impl super::RemoteDatabase {
-    /// `open_local_live_fixture` with a renewal send hook: `hook(owner)`
-    /// returns `false` to drop that owner's next renewal request, so a test can
-    /// stop one owner's renewals without stopping the owner.
-    pub(crate) fn open_local_live_fixture_with_lease_hook(
-        path: &std::path::Path,
-        shape: &crate::key_shape::KeyShape,
-        config: super::RemoteDatabaseConfig,
-        lease_hook: SendHook,
-    ) -> Result<Self, super::super::storage::LocalDbError> {
-        Self::open_inner_with(
-            path,
-            shape,
-            config,
-            crate::metrics::Metrics::new(),
-            None,
-            None,
-            Some(lease_hook),
-            None,
-            Some(false),
-        )
-    }
 }

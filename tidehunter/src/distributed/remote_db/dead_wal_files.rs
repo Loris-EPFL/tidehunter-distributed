@@ -327,9 +327,7 @@ fn retire_serving_stream(
 ) -> Result<u64, LocalDbError> {
     // An owner whose allocator, lease or root moved during paging yields no
     // trustworthy proof: a later retirement takes its files.
-    // Test hook: every page is unstable, as during an owner file roll.
-    #[cfg(test)]
-    if core.test_hooks.lock().retirement_unstable_inventory {
+    if core.inventory_forced_unstable() {
         return Ok(1);
     }
     let Some(rows) = page_serving_stream(client, core.epoch)? else {
@@ -597,6 +595,8 @@ fn victims(
     }
     Ok(proofs)
 }
+
+mod hooks;
 
 #[cfg(test)]
 mod tests;

@@ -702,8 +702,12 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
             1,
         ));
     }
-    super::archive_retirement::retire_archived_generation(&db.core, 1, None)
-        .expect("the NotFound fallback retires the accepted victims");
+    super::archive_retirement::retire_archived_generation(
+        &db.core,
+        1,
+        super::fencing_generations::TrimHooks::new(None),
+    )
+    .expect("the NotFound fallback retires the accepted victims");
     let requests = db.core.clients[0].client.lock().take_test_request_summary();
     let acked: Vec<(u64, u64)> = requests
         .iter()

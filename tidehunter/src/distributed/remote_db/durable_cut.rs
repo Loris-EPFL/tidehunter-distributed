@@ -40,6 +40,7 @@ use super::super::tcp::{
 };
 use super::super::types::BatchVersion;
 use super::write_core::publisher_actor::{ColdWaiterGuard, PublisherShared};
+use hooks::PollHooks;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -616,12 +617,6 @@ pub(super) fn reject_commit_ledgers(authority: &Path) -> Result<(), LocalDbError
     )))
 }
 
-/// Test hook: persisted truncation entries (zero when no record exists).
-#[cfg(test)]
-pub(super) fn truncation_count_for_test(path: &Path) -> usize {
-    read_metadata::<CutRecord>(&path.join(RECORD)).map_or(0, |record| record.truncations.len())
-}
-
 /// Pure cut state of one epoch. Owned by the actor.
 pub(super) struct Tracker {
     /// One above each owner's reported synced sequence.
@@ -673,9 +668,7 @@ struct OwnerShared {
     synced_end: AtomicU64,
     /// Set by a waiter, consumed by the poller's next poll.
     nudge: AtomicBool,
-    /// Test hook: the poller's next poll reports a lost wait.
-    #[cfg(test)]
-    lose_wait: AtomicBool,
+    hooks: PollHooks,
 }
 
 #[derive(Default)]
@@ -738,15 +731,6 @@ struct Shared {
     /// Running [`DurableCut::wait_through`] calls. While one waits, the
     /// publisher wakes the actor after it advanced the floor.
     waiters: AtomicUsize,
-    /// Test hook: one count per completed owner-poller park, in endpoint order.
-    #[cfg(test)]
-    park_samples: Box<[AtomicU64]>,
-    /// Test hook: one count per entered owner-poller park, in endpoint order.
-    #[cfg(test)]
-    park_entries: Box<[AtomicU64]>,
-    /// Test hook: how many nudge requests `wait_through` issued per owner.
-    #[cfg(test)]
-    owner_nudges: Box<[AtomicU64]>,
 }
 
 impl Shared {
@@ -912,12 +896,6 @@ impl DurableCut {
             events: Mutex::new(Events::default()),
             events_cv: Condvar::new(),
             waiters: AtomicUsize::new(0),
-            #[cfg(test)]
-            park_samples: (0..owners).map(|_| AtomicU64::new(0)).collect(),
-            #[cfg(test)]
-            park_entries: (0..owners).map(|_| AtomicU64::new(0)).collect(),
-            #[cfg(test)]
-            owner_nudges: (0..owners).map(|_| AtomicU64::new(0)).collect(),
         });
         let actor_shared = shared.clone();
         let actor = thread::Builder::new()
@@ -1049,8 +1027,7 @@ impl DurableCut {
                     if receipted <= synced {
                         continue;
                     }
-                    #[cfg(test)]
-                    Shared::bump(&shared.owner_nudges[owner]);
+                    state.hooks.nudged();
                     // AcqRel pairs with the poller's swap. Counted only when the
                     // flag was clear.
                     if !state.nudge.swap(true, Ordering::AcqRel) {
@@ -1079,44 +1056,6 @@ impl DurableCut {
     pub(super) fn wake_waiters(&self) {
         let _advanced = self.shared.advanced.lock();
         self.shared.advanced_cv.notify_all();
-    }
-
-    /// Test hook: how many times the poller of `owner` completed its idle
-    /// park. Relaxed: the caller polls it until it moves, and the park is what
-    /// it waits for, not the value.
-    #[cfg(test)]
-    pub(super) fn park_samples(&self, owner: usize) -> u64 {
-        self.shared
-            .park_samples
-            .get(owner)
-            .map_or(0, |samples| samples.load(Ordering::Relaxed))
-    }
-
-    /// Test hook: the next poll of `owner` reports a lost wait.
-    #[cfg(test)]
-    pub(super) fn lose_next_wait(&self, owner: usize) {
-        if let Some(state) = self.shared.owners.get(owner) {
-            // Relaxed: the test arms it before the nudge that makes the poll.
-            state.lose_wait.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Test hook: how many times the poller of `owner` entered its idle park.
-    #[cfg(test)]
-    pub(super) fn park_entries(&self, owner: usize) -> u64 {
-        self.shared
-            .park_entries
-            .get(owner)
-            .map_or(0, |entries| entries.load(Ordering::Relaxed))
-    }
-
-    /// Test hook: how many nudge requests `wait_through` issued to `owner`.
-    #[cfg(test)]
-    pub(super) fn owner_nudges(&self, owner: usize) -> u64 {
-        self.shared
-            .owner_nudges
-            .get(owner)
-            .map_or(0, |nudges| nudges.load(Ordering::Relaxed))
     }
 
     /// The last synced byte end `owner` reported for its serving stream; zero
@@ -1227,11 +1166,9 @@ fn poll_owner(
         // left a wake in the control channel; the waiter's renudge is the
         // backstop for one dropped on a full channel.
         if !state.nudge.load(Ordering::Acquire) {
-            #[cfg(test)]
-            Shared::bump(&shared.park_entries[owner]);
+            state.hooks.parking();
             let stopped = shared.park(control, None);
-            #[cfg(test)]
-            Shared::bump(&shared.park_samples[owner]);
+            state.hooks.parked();
             if stopped {
                 return;
             }
@@ -1260,12 +1197,7 @@ fn poll_owner(
         state.nudge.swap(false, Ordering::AcqRel);
         let polled =
             connection.durable_progress(epoch, epoch, generation, DURABLE_PROGRESS_MAX_WAIT, true);
-        #[cfg(test)]
-        let polled = if state.lose_wait.swap(false, Ordering::Relaxed) {
-            Err(TcpError::wait_unavailable("injected lost wait"))
-        } else {
-            polled
-        };
+        let polled = state.hooks.polled(polled);
         let report = match polled {
             Ok(report) => Some(report).filter(|report| valid_report(report, epoch)),
             // The stop wake ended the wait; not a failed poll.
@@ -1354,6 +1286,10 @@ fn run_actor(shared: &Shared, mut tracker: Tracker) {
         }
     }
 }
+
+mod hooks;
+#[cfg(test)]
+pub(super) use hooks::truncation_count_for_test;
 
 #[cfg(test)]
 mod tests;

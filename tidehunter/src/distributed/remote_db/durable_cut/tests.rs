@@ -458,9 +458,6 @@ fn a_floor_advance_with_a_waiter_wakes_the_actor() {
         events: Mutex::new(Events::default()),
         events_cv: Condvar::new(),
         waiters: AtomicUsize::new(0),
-        park_samples: Box::default(),
-        park_entries: Box::default(),
-        owner_nudges: Box::default(),
         failure: Mutex::new(None),
     });
     let cut = DurableCut {

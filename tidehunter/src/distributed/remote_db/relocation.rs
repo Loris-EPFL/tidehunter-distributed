@@ -750,14 +750,7 @@ impl ConcurrentRemoteDatabase {
             // stripe and never retires a file the start does not cover.
             core.adopt_callback_starts(&callback_starts)?;
             last_store = Some((cut, forced, promotion_cut));
-            // Test hook: the crash boundary after the durable capture (the
-            // region store above and the adopted starts) and before any
-            // pruning. The pass fails with every side effect up to it in
-            // place, the way a process crash there leaves the files.
-            #[cfg(test)]
-            if std::mem::take(&mut core.test_hooks.lock().relocation_prune_interruption) {
-                return Err(LocalDbError::new("injected relocation prune interruption"));
-            }
+            core.relocation_stored()?;
             // Retirement under the advanced watermark. Like native, a held
             // checkpoint does not keep owner WAL files: the watermark is the
             // two stored terms alone (`dead_wal_files::take_snapshot`), and
@@ -786,12 +779,7 @@ impl ConcurrentRemoteDatabase {
                 pending_cutoff.remove(&(partition, generation));
             }
             spans.retain(|span| span.start < span.target);
-            // Test hook: the crash boundary after a completed stripe's store,
-            // adoption and retirement, before the next stripe copies.
-            #[cfg(test)]
-            if std::mem::take(&mut core.test_hooks.lock().relocation_stripe_interruption) {
-                return Err(LocalDbError::new("injected relocation stripe interruption"));
-            }
+            core.relocation_stripe_done()?;
         }
         let Some((cut, forced, promotion_cut)) = last_store else {
             return Err(LocalDbError::new("relocation stripe loop made no progress"));
@@ -1103,20 +1091,7 @@ impl ConcurrentRemoteDatabase {
         &self,
         chunk: &mut [RelocatedValue],
     ) -> Result<Vec<RelocatedMember>, LocalDbError> {
-        #[cfg(test)]
-        {
-            let bytes = chunk.iter().map(|(_, _, value, _)| value.len()).sum();
-            let mut hooks = self.write_core().test_hooks.lock();
-            hooks.relocation_largest_chunk = hooks.relocation_largest_chunk.max(bytes);
-        }
-        #[cfg(test)]
-        if std::mem::take(&mut self.write_core().test_hooks.lock().relocation_damage_copy)
-            && let Some((_, _, value, _)) = chunk.first_mut()
-        {
-            let mut damaged = value.to_vec();
-            damaged[0] ^= 0xFF;
-            *value = damaged.into();
-        }
+        self.write_core().before_relocation_write(chunk);
         // A failed write leaves its copies unreferenced, and a write core that
         // cannot continue has stopped itself: the pass can be retried.
         let (members, copied_through) = self
@@ -1138,20 +1113,7 @@ impl ConcurrentRemoteDatabase {
         self.write_core()
             .table
             .raise_relocation_floor(copied_through);
-        #[cfg(test)]
-        {
-            let pause = self
-                .write_core()
-                .test_hooks
-                .lock()
-                .relocation_copy_pause
-                .take();
-            if let Some((entered, resume)) = pause {
-                let first = chunk.first().map(|(_, key, ..)| key.clone());
-                let _ = entered.try_send((chunk.first().map_or(KeySpace(0), |row| row.0), first));
-                let _ = resume.recv();
-            }
-        }
+        self.write_core().after_relocation_write(chunk);
         if members.len() != chunk.len() {
             return Err(LocalDbError::new(
                 "relocation copy returned a different member count",
@@ -1508,12 +1470,11 @@ fn stream_reports(
     Ok(reports)
 }
 
+mod hooks;
 mod log_order;
 
 #[cfg(test)]
-#[path = "relocation_unit_tests.rs"]
 mod unit_tests;
 
 #[cfg(test)]
-#[path = "relocation_promoted_l1_tests.rs"]
 mod promoted_l1_tests;

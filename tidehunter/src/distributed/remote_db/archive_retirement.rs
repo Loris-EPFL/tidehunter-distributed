@@ -5,6 +5,7 @@
 //! owner to revoke the namespace, unlink the file and clear the cleanup root.
 //! An empty archive shard is deleted after its controller is disconnected.
 
+use super::fencing_generations::TrimHooks;
 use super::write_core::core::WriteCore;
 use crate::distributed::storage::{LocalDbError, RetireProof};
 use crate::distributed::tcp::{
@@ -32,7 +33,7 @@ fn next_request_id() -> u64 {
     NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn transport_error(error: TcpError) -> LocalDbError {
+pub(super) fn transport_error(error: TcpError) -> LocalDbError {
     LocalDbError::with_kind(error.kind(), error.to_string())
 }
 
@@ -61,7 +62,7 @@ pub(super) enum ArchiveRetirement {
 pub(super) fn retire_archived_generation(
     core: &WriteCore,
     generation: u64,
-    #[cfg(test)] crash: Option<super::fencing_generations::TrimCrash>,
+    hooks: TrimHooks,
 ) -> Result<ArchiveRetirement, LocalDbError> {
     let epoch = core.epoch;
     let bytes = core.config.storage.wal_file_bytes;
@@ -82,15 +83,7 @@ pub(super) fn retire_archived_generation(
     }
     // One thread per owner: each waits for its own owner's roots and revokes.
     let reached = super::endpoint_map(&mut owners, |_, (node, files)| {
-        retire_owner_generation(
-            core,
-            *node,
-            generation,
-            files,
-            bytes,
-            #[cfg(test)]
-            crash,
-        )
+        retire_owner_generation(core, *node, generation, files, bytes, hooks)
     })?;
     Ok(if reached.contains(&ArchiveRetirement::Deferred) {
         ArchiveRetirement::Deferred
@@ -105,7 +98,7 @@ fn retire_owner_generation(
     generation: u64,
     files: &[u64],
     bytes: u64,
-    #[cfg(test)] crash: Option<super::fencing_generations::TrimCrash>,
+    hooks: TrimHooks,
 ) -> Result<ArchiveRetirement, LocalDbError> {
     let epoch = core.epoch;
     let deadline = Instant::now() + core.config.timeout;
@@ -235,13 +228,7 @@ fn retire_owner_generation(
             chunks.push((request_id, accepted_victims));
         }
     }
-    #[cfg(test)]
-    if crash == Some(super::fencing_generations::TrimCrash::AfterArchiveRetireRequest) {
-        return Err(super::fencing_generations::injected(
-            core,
-            "after archive retire request",
-        ));
-    }
+    hooks.after_retire_request(core)?;
     let offsets =
         super::super::tcp::live_read::WalFileOffsets::from_file_indices(&archived_files, bytes);
     if !core
@@ -254,44 +241,8 @@ fn retire_owner_generation(
     }
     // A budget of its own: a slow durable root must not leave the owner
     // without its acknowledgement.
-    let deadline = Instant::now() + core.config.timeout;
-    #[cfg(test)]
-    let deadline = match crash {
-        Some(super::fencing_generations::TrimCrash::ArchiveAckTimeout) => Instant::now(),
-        _ => deadline,
-    };
-    #[cfg(test)]
-    match crash {
-        Some(super::fencing_generations::TrimCrash::StallBeforeArchiveAck) => {
-            let stall = super::fencing_generations::ACK_STALL.lock().unwrap().take();
-            if let Some((entered, resume)) = stall {
-                entered.send(()).unwrap();
-                resume.recv().unwrap();
-            }
-        }
-        Some(super::fencing_generations::TrimCrash::AfterPartialArchiveAck) => {
-            if node == 0
-                && let Some((request_id, victims)) = chunks.first()
-            {
-                assert!(victims.len() > 1, "premise: a file stays unacknowledged");
-                let first = (victims[0].generation, victims[0].file_index);
-                let acked = client
-                    .lock()
-                    .ack_archive_retirement(epoch, *request_id, vec![first], map_revision)
-                    .map_err(transport_error)?;
-                assert_eq!(
-                    acked.identities,
-                    [first],
-                    "premise: one file is acknowledged"
-                );
-            }
-            return Err(super::fencing_generations::injected(
-                core,
-                "after a partial archive acknowledgement",
-            ));
-        }
-        _ => {}
-    }
+    let deadline = hooks.ack_deadline(Instant::now() + core.config.timeout);
+    hooks.before_ack(core, node, &client, &chunks, map_revision)?;
     for (request_id, victims) in &chunks {
         let mut pending: Vec<(u64, u64)> = victims
             .iter()
@@ -381,13 +332,7 @@ fn retire_owner_generation(
     // budget must not fail the confirmation before it is asked for.
     let deadline = Instant::now() + core.config.timeout;
     let (states, shards, _) = wait_removed(&client, epoch, generation, &archived_files, deadline)?;
-    #[cfg(test)]
-    if crash == Some(super::fencing_generations::TrimCrash::BeforeArchiveShardDelete) {
-        return Err(super::fencing_generations::injected(
-            core,
-            "before the archive shard delete",
-        ));
-    }
+    hooks.before_shard_delete(core)?;
     for shard in &shards {
         if shard.live_namespaces != 0 {
             continue;

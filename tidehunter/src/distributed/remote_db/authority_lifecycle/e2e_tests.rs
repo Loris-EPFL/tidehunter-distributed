@@ -12,10 +12,8 @@
 use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
 use super::super::*;
-use super::{
-    AuthorityLifecycle, AuthorityStep, drop_tx, read_authority_manifest, read_lifecycle,
-    set_step_hook,
-};
+use super::hooks::set_step_hook;
+use super::{AuthorityLifecycle, AuthorityStep, drop_tx, read_authority_manifest, read_lifecycle};
 use crate::distributed::tcp::host_identity;
 use crate::key_shape::KeyType;
 use std::fs;

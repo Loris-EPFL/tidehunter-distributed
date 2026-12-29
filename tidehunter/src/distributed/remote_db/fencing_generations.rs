@@ -31,6 +31,11 @@ use crate::distributed::tcp::{
     InventoryGeneration, NodeStatus, OwnerGenerationState, TrimReadiness,
 };
 
+mod hooks;
+pub(super) use hooks::TrimHooks;
+#[cfg(test)]
+pub(super) use hooks::{ACK_STALL, TrimCrash};
+
 /// L2 requires a provisioned identity and owner lifecycle metadata.
 ///
 /// Format 11 is the native-index hybrid (I9) with log frames; format 10 wrote
@@ -287,34 +292,6 @@ pub(super) fn owner_history(
     Ok((history, unused))
 }
 
-/// Test-only coordinator crash points inside the trim transaction.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TrimCrash {
-    /// The archive retirement helper returned; the trim intent is not committed.
-    AfterArchiveRetire,
-    /// The archive retirement request was accepted; the coordinator has not
-    /// acknowledged it yet.
-    AfterArchiveRetireRequest,
-    /// No crash: the budget of the archive retirement acknowledgement is
-    /// already spent.
-    ArchiveAckTimeout,
-    /// The first owner acknowledged one file; nothing else is acknowledged.
-    AfterPartialArchiveAck,
-    /// Every file is acknowledged and removed; no archive shard is deleted.
-    BeforeArchiveShardDelete,
-    /// No crash: wait on [`ACK_STALL`] before the first acknowledgement.
-    StallBeforeArchiveAck,
-    /// Every owner reported readiness; nothing was committed.
-    BeforeCommit,
-    /// The manifest excludes the generation and names it in `trim_pending`.
-    AfterCommit,
-    /// This many owners acknowledged the trim.
-    AfterOwnerAcks(usize),
-    /// The cut truncation was forgotten; `trim_pending` is still set.
-    BeforeClear,
-}
-
 /// Offline maintenance of step 4. `record` is the open-time durable-cut record
 /// that the actor will own once this returns.
 pub(super) fn maintain(
@@ -322,18 +299,16 @@ pub(super) fn maintain(
     record: &mut Option<CutRecord>,
     #[cfg(test)] crash: Option<TrimCrash>,
 ) -> Result<(), LocalDbError> {
+    let hooks = TrimHooks::new(
+        #[cfg(test)]
+        crash,
+    );
     let pending = core
         .publisher
         .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?
         .trim_pending;
     if let Some(generation) = pending {
-        finish_trim(
-            core,
-            record,
-            generation,
-            #[cfg(test)]
-            crash,
-        )?;
+        finish_trim(core, record, generation, hooks)?;
     }
     let candidates = {
         let manifest = core
@@ -352,31 +327,14 @@ pub(super) fn maintain(
         // protocol before the trim intent is committed: the owner revokes the
         // archive namespace, unlinks the file and clears the cleanup root.
         // The helper is idempotent, so a crash-cut retry repeats it safely.
-        let retirement = super::archive_retirement::retire_archived_generation(
-            core,
-            generation,
-            #[cfg(test)]
-            crash,
-        )?;
+        let retirement =
+            super::archive_retirement::retire_archived_generation(core, generation, hooks)?;
         if retirement == super::archive_retirement::ArchiveRetirement::Deferred {
             continue;
         }
-        #[cfg(test)]
-        if crash == Some(TrimCrash::AfterArchiveRetire) {
-            return Err(injected(core, "after archive retire"));
-        }
-        #[cfg(test)]
-        if crash == Some(TrimCrash::BeforeCommit) {
-            return Err(injected(core, "before trim commit"));
-        }
+        hooks.before_commit(core)?;
         commit_trim(core, generation)?;
-        finish_trim(
-            core,
-            record,
-            generation,
-            #[cfg(test)]
-            crash,
-        )?;
+        finish_trim(core, record, generation, hooks)?;
     }
     Ok(())
 }
@@ -525,20 +483,11 @@ fn finish_trim(
     core: &WriteCore,
     record: &mut Option<CutRecord>,
     generation: u64,
-    #[cfg(test)] crash: Option<TrimCrash>,
+    hooks: TrimHooks,
 ) -> Result<(), LocalDbError> {
-    #[cfg(test)]
-    if crash == Some(TrimCrash::AfterCommit) {
-        return Err(injected(core, "after trim commit"));
-    }
+    hooks.after_commit(core)?;
     let authority = core.epoch;
-    let owners = core.config.endpoints.len();
-    // The injected crash after `acks` owners asks no owner beyond them.
-    #[cfg(test)]
-    let owners = match crash {
-        Some(TrimCrash::AfterOwnerAcks(acks)) => owners.min(acks),
-        _ => owners,
-    };
+    let owners = hooks.owners_to_trim(core.config.endpoints.len());
     // Every owner gets its request before the first reply is awaited, and
     // every reply is awaited before an error returns.
     let trims = (0..owners)
@@ -552,42 +501,17 @@ fn finish_trim(
         .into_iter()
         .map(|trim| super::receive(trim).map(drop))
         .fold(Ok(()), Result::and)?;
-    #[cfg(test)]
-    if matches!(crash, Some(TrimCrash::AfterOwnerAcks(_))) {
-        return Err(injected(core, "after owner trim acknowledgements"));
-    }
+    hooks.after_owner_acks(core)?;
     if let Some(record) = record.as_mut()
         && record.forget_retired_generation(generation)
     {
         durable_cut::persist_open_record(&core.path, record)?;
     }
-    #[cfg(test)]
-    if crash == Some(TrimCrash::BeforeClear) {
-        return Err(injected(core, "before trim intent clear"));
-    }
+    hooks.before_clear(core)?;
     let manifest = core.publisher.request(|reply| {
         super::write_core::publisher_actor::ControlMsg::ClearTrimIntent { generation, reply }
     })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
-}
-
-/// The channels of the one test that uses [`TrimCrash::StallBeforeArchiveAck`]:
-/// the coordinator reports on the first and waits on the second.
-#[cfg(test)]
-pub(crate) static ACK_STALL: std::sync::Mutex<
-    Option<(
-        std::sync::mpsc::SyncSender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
-> = std::sync::Mutex::new(None);
-
-/// A simulated power cut: every earlier step was installed with a synced
-/// rename, and the graceful shutdown checkpoint is suppressed so the next open
-/// sees exactly the durable state at this boundary.
-#[cfg(test)]
-pub(super) fn injected(core: &WriteCore, point: &str) -> LocalDbError {
-    core.test_hooks.lock().skip_shutdown_checkpoint = true;
-    LocalDbError::new(format!("injected coordinator crash {point}"))
 }
 
 fn disagrees(partition: u32, reason: impl std::fmt::Display) -> LocalDbError {
@@ -601,5 +525,4 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-#[path = "fencing_generations_tests.rs"]
 mod tests;

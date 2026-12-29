@@ -1,6 +1,7 @@
 use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
-use super::{AuthorityStep, drop_tx, read_authority_manifest, set_step_hook};
+use super::hooks::set_step_hook;
+use super::{AuthorityStep, drop_tx, read_authority_manifest};
 use crate::Decision;
 use crate::db::DbError;
 use crate::distributed::codec::Mutation;

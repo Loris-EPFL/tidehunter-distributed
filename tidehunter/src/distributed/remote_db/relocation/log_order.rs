@@ -168,7 +168,6 @@ fn page_run(
 }
 
 #[cfg(test)]
-#[path = "log_order_page_tests.rs"]
 mod page_tests;
 
 impl ConcurrentRemoteDatabase {
@@ -224,14 +223,9 @@ impl ConcurrentRemoteDatabase {
     ) -> Result<Option<Listed>, LocalDbError> {
         let table = &self.write_core().table;
         let resolved = RelocationTargets::resolve(table.locations(), targets);
-        let limit = MAX_LISTED_SURVIVORS;
-        #[cfg(test)]
         let limit = self
             .write_core()
-            .test_hooks
-            .lock()
-            .relocation_list_limit
-            .unwrap_or(limit);
+            .relocation_list_limit(MAX_LISTED_SURVIVORS);
         let mut listed = Listed::default();
         let mut parts: BTreeMap<u64, Vec<Survivor>> = BTreeMap::new();
         let mut count = 0usize;
@@ -285,18 +279,7 @@ impl ConcurrentRemoteDatabase {
         for (_, rows) in &mut listed.parts {
             rows.sort_unstable_by_key(|row| row.old);
         }
-        #[cfg(test)]
-        if let Some((_, rows)) = listed.parts.last_mut()
-            && std::mem::take(
-                &mut self
-                    .write_core()
-                    .test_hooks
-                    .lock()
-                    .relocation_forget_survivor,
-            )
-        {
-            rows.pop();
-        }
+        self.write_core().relocation_listed(&mut listed.parts);
         Ok(Some(listed))
     }
 
