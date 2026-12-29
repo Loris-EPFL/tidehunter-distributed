@@ -149,6 +149,8 @@ run_arm () { # <arm>
   R=$OUT/$arm
   mkdir -p "$R"
   make_disk || return 1
+  # Attribute C: no copy-on-write and no compression below the image.
+  { lsattr "$IMG"; cat "/sys/block/${LOOP##*/}/loop/dio"; } >"$R/image.txt" 2>&1
   configure "$arm" || return 1
   : >"$MNT/acks"
   log "$arm write: $EPOCHS epochs of $BLOBS blobs"
@@ -193,7 +195,6 @@ trap report EXIT
   uname -r; grep PRETTY /etc/os-release
   sysctl vm.dirty_bytes vm.dirty_background_bytes vm.dirty_expire_centisecs
   echo "memory cap of node and storage process: ${MEMORY_CAP:-none}"
-  echo "image attributes: $(lsattr "$IMAGES" 2>/dev/null | head -1)"
   findmnt -no SOURCE,FSTYPE,OPTIONS -T "$IMAGES"
   echo "EPOCHS=$EPOCHS BLOBS=$BLOBS UPLOADERS=$UPLOADERS tuned=$TUNED_INTERVAL/$TUNED_PERCENT"
 } >"$OUT/host.txt"

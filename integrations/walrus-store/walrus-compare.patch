@@ -1,0 +1,595 @@
+Measurement harness of lab/compare.sh, to apply after walrus-mainnet-v1.62.0.patch.
+Build: cargo test --release -p walrus-service --features tidehunter --lib --no-run
+
+From 7f723635e0631525344d88c324ebbbf562dfd30e Mon Sep 17 00:00:00 2001
+From: Loris-EPFL <tran.loris@gmail.com>
+Date: Tue, 29 Dec 2026 22:48:31 +0100
+Subject: [PATCH] test(storage): measurement harness comparing the RocksDB and
+ TideHunter stores
+
+compare_bench drives Storage as the node does and records disk writes and space; not part of the integration.
+Adds a single-node TideHunter option and two typed-store accessors it needs.
+---
+ crates/typed-store/src/rocks.rs               |  16 +
+ crates/walrus-service/src/node/storage.rs     |   3 +
+ .../src/node/storage/compare_bench.rs         | 483 ++++++++++++++++++
+ .../src/node/storage/database_config.rs       |   3 +
+ .../src/node/storage/tidehunter_tables.rs     |  10 +-
+ 5 files changed, 514 insertions(+), 1 deletion(-)
+ create mode 100644 crates/walrus-service/src/node/storage/compare_bench.rs
+
+diff --git a/crates/typed-store/src/rocks.rs b/crates/typed-store/src/rocks.rs
+index bf27782..1bfd578 100644
+--- a/crates/typed-store/src/rocks.rs
++++ b/crates/typed-store/src/rocks.rs
+@@ -567,6 +567,22 @@ impl RocksDB {
+         delegate_call!(self.flush()).map_err(|e| TypedStoreError::RocksDBError(e.into_string()))
+     }
+ 
++    /// Writes the WAL out and, with `sync`, waits for the disk; for
++    /// measurement runs.
++    pub fn flush_wal(&self, sync: bool) -> Result<(), TypedStoreError> {
++        delegate_call!(self.flush_wal(sync))
++            .map_err(|e| TypedStoreError::RocksDBError(e.into_string()))
++    }
++
++    /// A property of one column family, for measurement runs.
++    pub fn property_of(&self, cf_name: &str, property: &str) -> Option<String> {
++        let cf = self.cf_handle(cf_name)?;
++        let cf = &cf;
++        delegate_call!(self.property_value_cf(cf, property))
++            .ok()
++            .flatten()
++    }
++
+     /// Create a checkpoint of the database.
+     pub fn checkpoint(&self, path: &Path) -> Result<(), TypedStoreError> {
+         let checkpoint = self.new_checkpoint()?;
+diff --git a/crates/walrus-service/src/node/storage.rs b/crates/walrus-service/src/node/storage.rs
+index 1ed7b9f..bb6df1d 100644
+--- a/crates/walrus-service/src/node/storage.rs
++++ b/crates/walrus-service/src/node/storage.rs
+@@ -78,6 +78,9 @@ pub use database_config::{DatabaseConfig, DatabaseTableOptionsFactory};
+ 
+ #[cfg(feature = "tidehunter")]
+ mod tidehunter_tables;
++
++#[cfg(all(test, feature = "tidehunter"))]
++mod compare_bench;
+ #[cfg(feature = "tidehunter")]
+ use tidehunter_tables::TideHunterTables;
+ 
+diff --git a/crates/walrus-service/src/node/storage/compare_bench.rs b/crates/walrus-service/src/node/storage/compare_bench.rs
+new file mode 100644
+index 0000000..39493a1
+--- /dev/null
++++ b/crates/walrus-service/src/node/storage/compare_bench.rs
+@@ -0,0 +1,483 @@
++// Copyright (c) Walrus Foundation
++// SPDX-License-Identifier: Apache-2.0
++
++//! A measurement harness, not part of the integration: it drives one storage
++//! node's [`Storage`] as the node does (blob events, metadata and sliver puts,
++//! garbage collection at each epoch start, reads by blob ID) with slivers on
++//! RocksDB or TideHunter, and records what reaches the disk.
++//!
++//! Environment: `BENCH_ARM` = `rocksdb` | `remote` | `native`, `BENCH_STORE`
++//! (the TideHunter config file of the last two), `BENCH_DIR`, `BENCH_PHASE` =
++//! `write` | `verify`, `BENCH_ACKS`, `BENCH_LOOP` (`loopN`), `BENCH_MOUNT`,
++//! `BENCH_EPOCHS`, `BENCH_BLOBS_PER_EPOCH`, `BENCH_UPLOADERS`.
++//! `BENCH_SYNC_VALUES=1` (RocksDB arm) syncs the RocksDB WAL after each
++//! metadata and sliver put, the point where the TideHunter store syncs.
++
++use std::{
++    io::Write as _,
++    num::NonZeroU16,
++    path::PathBuf,
++    sync::{
++        Arc,
++        Mutex,
++        atomic::{AtomicU64, Ordering},
++    },
++    time::Instant,
++};
++
++use sui_types::base_types::ObjectID;
++use tokio::task::JoinSet;
++use typed_store::rocks::MetricConf;
++use walrus_core::{
++    BlobId,
++    DEFAULT_ENCODING,
++    Epoch,
++    ShardIndex,
++    Sliver,
++    SliverIndex,
++    SliverType,
++    encoding::SliverData,
++    merkle::Node,
++    metadata::{BlobMetadata, SliverPairMetadata, VerifiedBlobMetadataWithId},
++};
++use walrus_sui::{
++    test_utils::EventForTesting,
++    types::{BlobCertified, BlobRegistered},
++};
++use walrus_utils::metrics::Registry;
++
++use super::{DatabaseConfig, NodeStatus, Storage, TideHunterConfig};
++use crate::node::metrics::NodeMetricSet;
++
++/// The shards this node holds: eight slivers per blob, as the Walrus paper's
++/// joining node (79.5 million slivers for 9.9 million blobs).
++const SHARDS: [ShardIndex; 4] = [ShardIndex(0), ShardIndex(1), ShardIndex(2), ShardIndex(3)];
++/// Pairs of hashes in a blob's metadata: the network's 1,000 shards.
++const N_SHARDS: usize = 1000;
++/// Encoded size of one metadata value.
++const METADATA_BYTES: u64 = 66_012;
++
++fn mix(mut x: u64) -> u64 {
++    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
++    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
++    x ^ (x >> 31)
++}
++
++/// Incompressible bytes that only this seed gives.
++fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
++    let mut state = mix(seed) | 1;
++    let mut out = vec![0; len.next_multiple_of(8)];
++    for word in out.chunks_exact_mut(8) {
++        state ^= state << 13;
++        state ^= state >> 7;
++        state ^= state << 17;
++        word.copy_from_slice(&state.to_le_bytes());
++    }
++    out.truncate(len);
++    out
++}
++
++fn blob_id(index: u64) -> BlobId {
++    let mut id = [0; 32];
++    for (part, chunk) in id.chunks_exact_mut(8).enumerate() {
++        chunk.copy_from_slice(&mix(index * 4 + part as u64 + 1).to_le_bytes());
++    }
++    BlobId(id)
++}
++
++/// The symbol size: 90 % of the blobs have the smallest, 9 % a middle one, 1 %
++/// a large one. The mean sliver is about 11 kB.
++fn symbol_size(index: u64) -> u16 {
++    match mix(index ^ 0x5151) % 100 {
++        0..90 => 2,
++        90..99 => 44,
++        _ => 1600,
++    }
++}
++
++/// Epochs the blob is paid for.
++fn lifetime(index: u64) -> Epoch {
++    match mix(index ^ 0xA7A7) % 10 {
++        0..5 => 1,
++        5..8 => 4,
++        _ => 8,
++    }
++}
++
++/// Payload bytes of one blob on this node.
++fn blob_bytes(index: u64) -> u64 {
++    METADATA_BYTES + SHARDS.len() as u64 * 1001 * u64::from(symbol_size(index))
++}
++
++fn metadata(index: u64) -> VerifiedBlobMetadataWithId {
++    let hashes = random_bytes(index ^ 0x3333, N_SHARDS * 64)
++        .chunks_exact(64)
++        .map(|pair| SliverPairMetadata {
++            primary_hash: Node::Digest(pair[..32].try_into().expect("32 bytes")),
++            secondary_hash: Node::Digest(pair[32..].try_into().expect("32 bytes")),
++        })
++        .collect();
++    let metadata = BlobMetadata::new(DEFAULT_ENCODING, mix(index) % (1 << 30), hashes);
++    VerifiedBlobMetadataWithId::new_verified_unchecked(blob_id(index), metadata)
++}
++
++fn sliver(index: u64, shard: ShardIndex, sliver_type: SliverType) -> Sliver {
++    let s = symbol_size(index);
++    let size = NonZeroU16::new(s).expect("not zero");
++    let seed = index * 64 + u64::from(shard.0) * 2 + u64::from(sliver_type == SliverType::Primary);
++    match sliver_type {
++        SliverType::Primary => Sliver::Primary(SliverData::new(
++            random_bytes(seed, 667 * usize::from(s)),
++            size,
++            SliverIndex(shard.0),
++        )),
++        SliverType::Secondary => Sliver::Secondary(SliverData::new(
++            random_bytes(seed, 334 * usize::from(s)),
++            size,
++            SliverIndex(shard.0),
++        )),
++    }
++}
++
++fn env(name: &str) -> String {
++    std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
++}
++
++fn env_number(name: &str) -> u64 {
++    env(name).parse().expect("a number")
++}
++
++struct Bench {
++    storage: Storage,
++    sync_values: bool,
++    /// Value puts that returned, and how many of them a sync has covered.
++    put: AtomicU64,
++    synced: tokio::sync::Mutex<u64>,
++    /// Serialises event processing, as the node does: indexes only rise. Held
++    /// across the write on a blocking thread, never across an `.await`.
++    next_event: Mutex<u64>,
++}
++
++impl Bench {
++    fn open() -> anyhow::Result<Self> {
++        let mut config = DatabaseConfig::default_mainnet();
++        config.tidehunter_slivers = match env("BENCH_ARM").as_str() {
++            "rocksdb" => None,
++            "remote" => Some(TideHunterConfig::ConfigFile(env("BENCH_STORE").into())),
++            "native" => Some(TideHunterConfig::SingleNodeFile(env("BENCH_STORE").into())),
++            arm => panic!("unknown arm {arm}"),
++        };
++        typed_store::metrics::DBMetrics::init(&prometheus::Registry::default());
++        let storage = Storage::open(
++            &PathBuf::from(env("BENCH_DIR")),
++            config,
++            MetricConf::default(),
++            Registry::default(),
++        )?;
++        Ok(Self {
++            storage,
++            sync_values: std::env::var_os("BENCH_SYNC_VALUES").is_some_and(|value| value == "1"),
++            put: AtomicU64::new(0),
++            synced: tokio::sync::Mutex::new(0),
++            next_event: Mutex::new(0),
++        })
++    }
++
++    /// Returns once the put that just returned is synced. One sync covers every
++    /// put that returned before it started, as a group commit does.
++    async fn sync_value(&self) -> anyhow::Result<()> {
++        if !self.sync_values {
++            return Ok(());
++        }
++        // AcqRel pairs with the Acquire load below: the sync that reads this
++        // count starts after this put returned.
++        let ticket = self.put.fetch_add(1, Ordering::AcqRel) + 1;
++        let mut synced = self.synced.lock().await;
++        if *synced < ticket {
++            let covered = self.put.load(Ordering::Acquire);
++            let database = Arc::clone(&self.storage.database);
++            tokio::task::spawn_blocking(move || database.flush_wal(true)).await??;
++            *synced = covered;
++        }
++        Ok(())
++    }
++
++    /// RocksDB's own counters of the column families that exist.
++    fn print_engine_stats(&self) {
++        let mut names = vec![
++            "metadata".to_string(),
++            "aggregate_blob_info".into(),
++            "per_object_blob_info".into(),
++        ];
++        for shard in SHARDS {
++            names.push(format!("shard-{}/primary-slivers", shard.0));
++            names.push(format!("shard-{}/secondary-slivers", shard.0));
++        }
++        for name in names {
++            if let Some(stats) = self.storage.database.property_of(&name, "rocksdb.cfstats") {
++                println!("\nCFSTATS {name}\n{stats}");
++            }
++        }
++        if let Some(stats) = self
++            .storage
++            .database
++            .property_of("default", "rocksdb.dbstats")
++        {
++            println!("\nDBSTATS\n{stats}");
++        }
++    }
++
++    fn event(&self, event: walrus_sui::types::BlobEvent) -> anyhow::Result<()> {
++        let mut next = self.next_event.lock().expect("event lock");
++        self.storage.update_blob_info(*next, &event)?;
++        *next += 1;
++        Ok(())
++    }
++
++    /// One blob as the node receives it: registered, metadata, slivers,
++    /// certified.
++    async fn upload(self: &Arc<Self>, index: u64, epoch: Epoch) -> anyhow::Result<()> {
++        let id = blob_id(index);
++        let object = ObjectID::new(
++            mix(index ^ 0x0B1E)
++                .to_le_bytes()
++                .repeat(4)
++                .try_into()
++                .expect("32"),
++        );
++        let end_epoch = epoch + lifetime(index);
++        let registered = BlobRegistered {
++            epoch,
++            end_epoch,
++            ..BlobRegistered::for_testing_with_object_id(id, object)
++        };
++        let node = Arc::clone(self);
++        tokio::task::spawn_blocking(move || node.event(registered.into())).await??;
++        let metadata = tokio::task::spawn_blocking(move || metadata(index)).await?;
++        self.storage.put_verified_metadata(&metadata).await?;
++        self.sync_value().await?;
++        for shard in SHARDS {
++            let storage = self.storage.shard_storage(shard).await.expect("shard");
++            for sliver_type in [SliverType::Primary, SliverType::Secondary] {
++                let value =
++                    tokio::task::spawn_blocking(move || sliver(index, shard, sliver_type)).await?;
++                storage.put_sliver(id, value).await?;
++                self.sync_value().await?;
++            }
++        }
++        let certified = BlobCertified {
++            epoch,
++            end_epoch,
++            ..BlobCertified::for_testing_with_object_id(id, object)
++        };
++        let node = Arc::clone(self);
++        tokio::task::spawn_blocking(move || node.event(certified.into())).await??;
++        Ok(())
++    }
++
++    /// Both slivers of one shard and the metadata, or their absence.
++    async fn check(&self, index: u64, shard: ShardIndex, present: bool) -> anyhow::Result<()> {
++        let id = blob_id(index);
++        let storage = self.storage.shard_storage(shard).await.expect("shard");
++        for sliver_type in [SliverType::Primary, SliverType::Secondary] {
++            let found = storage.get_sliver(&id, sliver_type)?;
++            let right = match &found {
++                Some(found) => present && *found == sliver(index, shard, sliver_type),
++                None => !present,
++            };
++            anyhow::ensure!(
++                right,
++                "blob {index} shard {shard} {sliver_type:?}: present={present}, found={}",
++                found.is_some()
++            );
++        }
++        let found = self.storage.get_metadata(&id)?;
++        let right = match &found {
++            Some(found) => present && found.metadata() == metadata(index).metadata(),
++            None => !present,
++        };
++        anyhow::ensure!(right, "metadata of blob {index}: present={present}");
++        Ok(())
++    }
++
++    /// Garbage collection as the node runs it at the start of `epoch`.
++    async fn collect_garbage(&self, epoch: Epoch) -> anyhow::Result<()> {
++        let metrics = NodeMetricSet::new(&Registry::default());
++        self.storage
++            .process_expired_blob_objects(epoch, &metrics, 1000)
++            .await?;
++        let _compactions_off = self.storage.temporarily_disable_auto_compactions()?;
++        anyhow::ensure!(
++            self.storage
++                .delete_expired_blob_data(epoch, &metrics, 1000)
++                .await?,
++            "data deletion was skipped"
++        );
++        Ok(())
++    }
++}
++
++/// Bytes written to the disk under the file system since the loop device was
++/// made, and its flushes. It first writes back every dirty page.
++fn disk_counters() -> anyhow::Result<(u64, u64, u64)> {
++    let status = std::process::Command::new("sync")
++        .args(["-f", &env("BENCH_MOUNT")])
++        .status()?;
++    anyhow::ensure!(status.success(), "sync failed");
++    let stat = std::fs::read_to_string(format!("/sys/block/{}/stat", env("BENCH_LOOP")))?;
++    let fields: Vec<u64> = stat
++        .split_whitespace()
++        .map(|field| field.parse())
++        .collect::<Result<_, _>>()?;
++    let used = std::process::Command::new("df")
++        .args(["-B1", "--output=used", &env("BENCH_MOUNT")])
++        .output()?;
++    let used = String::from_utf8(used.stdout)?
++        .lines()
++        .nth(1)
++        .and_then(|line| line.trim().parse().ok())
++        .ok_or_else(|| anyhow::anyhow!("no df output"))?;
++    Ok((fields[6] * 512, fields.get(15).copied().unwrap_or(0), used))
++}
++
++/// The last epoch whose blob `index` is live at the start of `epoch`.
++fn live_at(index: u64, per_epoch: u64, epoch: Epoch) -> bool {
++    let written = Epoch::try_from(index / per_epoch).expect("epoch") + 1;
++    written + lifetime(index) > epoch
++}
++
++async fn write_phase(node: Arc<Bench>) -> anyhow::Result<()> {
++    let epochs = Epoch::try_from(env_number("BENCH_EPOCHS"))?;
++    let per_epoch = env_number("BENCH_BLOBS_PER_EPOCH");
++    let uploaders = env_number("BENCH_UPLOADERS");
++    node.storage.set_node_status(NodeStatus::Active)?;
++    node.storage
++        .create_storage_for_shards_for_testing(&SHARDS)
++        .await?;
++    let start = disk_counters()?;
++    println!("\nBASE used {}", start.2);
++    let began = Instant::now();
++    let mut written = 0;
++    for epoch in 1..=epochs {
++        let first = u64::from(epoch - 1) * per_epoch;
++        let next = Arc::new(AtomicU64::new(first));
++        let mut tasks = JoinSet::new();
++        for _ in 0..uploaders {
++            let (node, next) = (Arc::clone(&node), Arc::clone(&next));
++            tasks.spawn(async move {
++                loop {
++                    // Relaxed: it only hands out indexes.
++                    let index = next.fetch_add(1, Ordering::Relaxed);
++                    if index >= first + per_epoch {
++                        return anyhow::Ok(());
++                    }
++                    node.upload(index, epoch).await?;
++                    // One read by blob ID of an earlier, still live blob.
++                    let other = mix(index ^ 0x1234) % (index + 1);
++                    if other < first && live_at(other, per_epoch, epoch) {
++                        let shard = SHARDS[usize::try_from(other % 4)?];
++                        node.check(other, shard, true).await?;
++                    }
++                }
++            });
++        }
++        // The node collects garbage while uploads go on.
++        tokio::try_join!(node.collect_garbage(epoch), async {
++            while let Some(task) = tasks.join_next().await {
++                task??;
++            }
++            anyhow::Ok(())
++        })?;
++        written += (first..first + per_epoch).map(blob_bytes).sum::<u64>();
++        let live: u64 = (0..first + per_epoch)
++            .filter(|&index| live_at(index, per_epoch, epoch))
++            .map(blob_bytes)
++            .sum();
++        let (disk, flushes, used) = disk_counters()?;
++        println!(
++            "\nEPOCH {epoch} blobs {} written {written} live {live} disk {} flushes {} used {used} seconds {:.1}",
++            first + per_epoch,
++            disk - start.0,
++            flushes - start.1,
++            began.elapsed().as_secs_f64()
++        );
++    }
++    node.print_engine_stats();
++    println!("\nMEASURED");
++    std::io::stdout().flush()?;
++    // More writes until the kill, each acknowledged one logged.
++    let mut acks = std::fs::File::options()
++        .append(true)
++        .create(true)
++        .open(env("BENCH_ACKS"))?;
++    for index in u64::from(epochs) * per_epoch.. {
++        if let Err(error) = node.upload(index, epochs).await {
++            println!("write of blob {index} failed after the kill: {error:#}");
++            return Ok(());
++        }
++        writeln!(acks, "{index}")?;
++    }
++    Ok(())
++}
++
++async fn verify_phase(node: Arc<Bench>) -> anyhow::Result<()> {
++    let epochs = Epoch::try_from(env_number("BENCH_EPOCHS"))?;
++    let per_epoch = env_number("BENCH_BLOBS_PER_EPOCH");
++    let total = u64::from(epochs) * per_epoch;
++    let acked: Vec<u64> = std::fs::read_to_string(env("BENCH_ACKS"))?
++        .lines()
++        .map(str::parse)
++        .collect::<Result<_, _>>()?;
++    let mut live = 0;
++    let mut gone = 0;
++    let next = Arc::new(AtomicU64::new(0));
++    let mut tasks = JoinSet::new();
++    for _ in 0..env_number("BENCH_UPLOADERS") {
++        let (node, next) = (Arc::clone(&node), Arc::clone(&next));
++        tasks.spawn(async move {
++            loop {
++                // Relaxed: it only hands out indexes.
++                let index = next.fetch_add(1, Ordering::Relaxed);
++                if index >= total {
++                    return anyhow::Ok(());
++                }
++                let present = live_at(index, per_epoch, epochs);
++                for shard in SHARDS {
++                    node.check(index, shard, present).await?;
++                }
++            }
++        });
++    }
++    while let Some(task) = tasks.join_next().await {
++        task??;
++    }
++    for index in 0..total {
++        if live_at(index, per_epoch, epochs) {
++            live += 1;
++        } else {
++            gone += 1;
++        }
++    }
++    for &index in &acked {
++        for shard in SHARDS {
++            node.check(index, shard, true).await?;
++        }
++    }
++    println!(
++        "\nVERIFIED live {live} deleted {gone} acknowledged-after-measurement {}",
++        acked.len()
++    );
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
++#[ignore = "a measurement; see integrations/walrus-store/lab/compare.sh"]
++async fn compare_stores() -> anyhow::Result<()> {
++    let node = Arc::new(Bench::open()?);
++    match env("BENCH_PHASE").as_str() {
++        "write" => write_phase(node).await,
++        "verify" => verify_phase(node).await,
++        phase => anyhow::bail!("unknown phase {phase}"),
++    }
++}
+diff --git a/crates/walrus-service/src/node/storage/database_config.rs b/crates/walrus-service/src/node/storage/database_config.rs
+index b354459..16b237e 100644
+--- a/crates/walrus-service/src/node/storage/database_config.rs
++++ b/crates/walrus-service/src/node/storage/database_config.rs
+@@ -405,6 +405,9 @@ pub struct DatabaseConfig {
+ pub enum TideHunterConfig {
+     /// The storage servers and settings in this `walrus_store::StoreConfig` JSON file.
+     ConfigFile(std::path::PathBuf),
++    /// Single-node TideHunter beside the RocksDB database, from this
++    /// `walrus_store::NativeStoreConfig` JSON file; for comparison runs.
++    SingleNodeFile(std::path::PathBuf),
+     /// In-process storage servers below the database directory, for tests.
+     #[cfg(feature = "tidehunter-test")]
+     LocalFixture {
+diff --git a/crates/walrus-service/src/node/storage/tidehunter_tables.rs b/crates/walrus-service/src/node/storage/tidehunter_tables.rs
+index e28e1cb..dfdf520 100644
+--- a/crates/walrus-service/src/node/storage/tidehunter_tables.rs
++++ b/crates/walrus-service/src/node/storage/tidehunter_tables.rs
+@@ -17,7 +17,7 @@ use std::{path::Path, sync::Arc};
+ use serde::{Serialize, de::DeserializeOwned};
+ use typed_store::TypedStoreError;
+ use walrus_core::{BlobId, ShardIndex, SliverType};
+-use walrus_store::{Axis, SliverKey, Store, StoreConfig};
++use walrus_store::{Axis, NativeStoreConfig, SliverKey, Store, StoreConfig};
+ 
+ use super::database_config::{DatabaseConfig, TideHunterConfig};
+ 
+@@ -121,6 +121,14 @@ impl TideHunterTables {
+                     _cluster: None,
+                 }
+             }
++            TideHunterConfig::SingleNodeFile(file) => {
++                let config: NativeStoreConfig = serde_json::from_slice(&std::fs::read(&file)?)?;
++                Inner {
++                    store: Some(Store::open_native(&coordinator, config)?),
++                    #[cfg(feature = "tidehunter-test")]
++                    _cluster: None,
++                }
++            }
+             #[cfg(feature = "tidehunter-test")]
+             TideHunterConfig::LocalFixture { owners } => {
+                 let cluster = walrus_store::testing::LocalCluster::start(
+-- 
+2.43.0
+

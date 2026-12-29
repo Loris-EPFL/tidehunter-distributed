@@ -2,7 +2,7 @@
 # Desktop wrapper of compare.sh (run it through the measurement slot): builds
 # walrus-store-lab, then runs the arms as root in the host namespaces under a
 # memory cap, killed first under memory pressure.
-# usage: WALRUS_BIN=<test binary> [MEMORY=6g EPOCHS=.. BLOBS=..] desktop-compare.sh <tag> <arm>...
+# usage: WALRUS_BIN=<test binary> [NOBUILD=1 MEMORY=6g EPOCHS=.. BLOBS=..] desktop-compare.sh <tag> <arm>...
 set -u
 R=$(cd "$(dirname "$0")" && pwd)
 TAG=$1
@@ -21,7 +21,11 @@ for _ in $(seq 240); do
   sleep 30
 done
 [ "$avail" -ge 32 ] || { echo "only $avail GB available, need 32"; exit 9; }
-(cd "$R/.." && CARGO_TARGET_DIR=$T cargo +1.90 build --locked --release -p walrus-store --features lab --bin walrus-store-lab 2>&1 | grep -E '^(error|warning: unused)|-->|Finished') || exit 1
+# NOBUILD=1 uses the program built before; the desktop's cargo builds only in
+# the build slot.
+[ "${NOBUILD:-0}" = 1 ] ||
+  (cd "$R/.." && CARGO_TARGET_DIR=$T cargo +1.90 build -q --locked --release -p walrus-store --features lab --bin walrus-store-lab) ||
+  exit 1
 mkdir -p "$OUT"
 docker run --rm --name th-walrus-cmp --privileged --pid=host --cgroup-parent th-lab.slice \
   --memory "$MEMORY" --memory-swap "$MEMORY" --oom-score-adj 1000 tidehunter-rehearsal:latest \
