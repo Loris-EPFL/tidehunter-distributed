@@ -12,7 +12,7 @@ use super::progress_wait;
 use super::reactor;
 use super::{
     Client, ClientConnectProfile, ClientTlsConfig, HARD_FRAME_LIMIT, KeyShape, PartitionConfig,
-    PollingPolicy, TcpError, TlsFiles, WakeFd, elapsed_ns, live_client,
+    TcpError, TlsFiles, WakeFd, elapsed_ns, live_client,
 };
 use std::io;
 use std::sync::Arc;
@@ -144,7 +144,6 @@ fn connect_session(
         frame_limit: HARD_FRAME_LIMIT,
         max_reads: 256,
         page_limit: 1024,
-        diagnostics: None,
         reactor: reactor::ClientState::default(),
         connected_status: None,
         connect_profile: ClientConnectProfile {
@@ -152,7 +151,6 @@ fn connect_session(
             tls_ns,
             status_ns: 0,
         },
-        polling: PollingPolicy::Adaptive,
         route,
         live_config: None,
         live_exports: None,

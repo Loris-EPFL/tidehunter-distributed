@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// Bound on every step: startup, one command, shutdown.
 const DEADLINE: Duration = Duration::from_secs(120);
 /// Prefix of every subsystem the engine publishes.
-const SUBSYSTEM_PREFIX: &str = "nqn.2026-01.local.tidehunter:";
+pub const SUBSYSTEM_PREFIX: &str = "nqn.2026-01.local.tidehunter:";
 
 /// A child process that is stopped when the test ends.
 struct Process(Child);

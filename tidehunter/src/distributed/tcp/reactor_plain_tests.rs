@@ -54,8 +54,6 @@ fn plain_session_writes_the_codec_frame_bytes_unencrypted() {
     let frame: Envelope<Vec<u8>> = session.decode(&received[4..], 1 << 20).unwrap();
     assert_eq!((frame.protocol, frame.id), (PROTOCOL, 7));
     assert_eq!(frame.body, body);
-    let stats = session.transport_stats();
-    assert_eq!(stats.frames_submitted, 1);
     assert_eq!(session.output_bytes, 0);
 }
 

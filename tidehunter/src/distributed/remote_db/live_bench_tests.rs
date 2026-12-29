@@ -13,7 +13,6 @@ use std::fs::File;
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::Command as Process;
-use std::sync::atomic::Ordering;
 use std::sync::{Barrier, OnceLock};
 
 const OUTPUT: &str = "/home/hybr1d/Desktop/PDM/TideHunter/checkpoint-work/p11-local-bench";
@@ -197,29 +196,6 @@ impl Drop for Fixture {
             );
         }
     }
-}
-
-#[test]
-fn leased_submit_redrain_defaults_on_and_round_trips_off() {
-    let base = tempdir::TempDir::new("leased-submit-redrain").unwrap();
-    let mut fixture = Fixture::new(base.path(), "config");
-    // Absent means on, and on is not serialized: documents are unchanged.
-    let serialized = serde_json::to_value(&fixture.config).unwrap();
-    assert!(serialized.get("leased_submit_redrain").is_none());
-    let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized.clone()).unwrap();
-    assert!(legacy.leased_submit_redrain);
-    let mut off = serialized;
-    off["leased_submit_redrain"] = false.into();
-    let off: RemoteDatabaseConfig = serde_json::from_value(off).unwrap();
-    assert!(!off.leased_submit_redrain);
-    assert_eq!(
-        serde_json::to_value(&off).unwrap()["leased_submit_redrain"],
-        false
-    );
-    fixture.config.leased_submit_redrain = false;
-    fixture.config.validate().unwrap();
-    fixture.config.leased_submit_redrain = true;
-    fixture.config.validate().unwrap();
 }
 
 #[test]
@@ -832,8 +808,6 @@ fn live_bench_closed_loop() {
 #[test]
 #[ignore = "explicit four-owner small-put contention diagnosis; not hardware evidence"]
 fn small_put_multiowner_workstation() {
-    // The report carries the authority times.
-    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     let calls = std::env::var("TH_SMALL_PUT_CALLS")
         .map(|value| value.parse::<usize>().unwrap())
         .unwrap_or(8192);
@@ -1130,18 +1104,6 @@ fn owner_sample(nodes: &[Arc<StorageNode>]) -> Vec<(PartitionStats, u64, u64)> {
         })
         .collect()
 }
-fn pipeline_delta(after: PipelineStats, before: PipelineStats) -> Value {
-    json!({
-        "owner_drains": after.owner_drains - before.owner_drains,
-        "owner_drain_batches": after.owner_drain_batches - before.owner_drain_batches,
-        "owner_drain_stop_empty": after.owner_drain_stop_empty - before.owner_drain_stop_empty,
-        "owner_drain_stop_allocated": after.owner_drain_stop_allocated - before.owner_drain_stop_allocated,
-        "owner_drain_stop_fence": after.owner_drain_stop_fence - before.owner_drain_stop_fence,
-        "owner_drain_stop_limit": after.owner_drain_stop_limit - before.owner_drain_stop_limit,
-        "owner_drain_stop_credit": after.owner_drain_stop_credit - before.owner_drain_stop_credit,
-    })
-}
-
 /// One attribution case: two owners like the G35 fleet shape, leased writes to
 /// buffered local WAL files (`C-buf`).
 #[allow(clippy::too_many_lines)]
@@ -1154,12 +1116,8 @@ fn overhead_case(
     idle: Duration,
 ) -> Value {
     // `C-buf-pre` sets `wal_prewrite`, which only changes when a fresh owner
-    // stream fallocates its files; the tier decides fragment fill. A `-base`
-    // suffix selects the pre-change write path in this process.
-    let base = arm.ends_with("-base");
-    let arm_kind = arm.trim_end_matches("-base");
-    crate::distributed::storage::BASELINE_WRITE_PATH.store(base, Ordering::Relaxed);
-    let prewrite = arm_kind == "C-buf-pre";
+    // stream fallocates its files; the tier decides fragment fill.
+    let prewrite = arm == "C-buf-pre";
     let fixture = super::pipeline_tests::Fixture::new_with_root(
         tempdir::TempDir::new_in(CACHE, "write-overhead").unwrap(),
         2,
@@ -1201,7 +1159,6 @@ fn overhead_case(
     let idle_after = probe.sample();
     let live_before = live.snapshot().counts;
     let owners_before = owner_sample(&fixture.nodes);
-    let pipeline_before = db.pipeline_stats();
     let threads_before = thread_writes();
     let prewrite_bytes = || -> u64 {
         fixture
@@ -1220,7 +1177,6 @@ fn overhead_case(
     let disk_end = probe.sample();
     let live_end = live.snapshot().counts;
     let owners_end = owner_sample(&fixture.nodes);
-    let pipeline_end = db.pipeline_stats();
     // Deferred background persistence and journal work after the API window.
     thread::sleep(idle);
     let disk_tail = probe.sample();
@@ -1285,7 +1241,6 @@ fn overhead_case(
         "disk_window": window, "disk_with_tail": total,
         "owner_window": owner_delta(&owners_end, &owners_before),
         "owner_with_tail": owner_delta(&owners_tail, &owners_before),
-        "pipeline": pipeline_delta(pipeline_end, pipeline_before),
         "live": live_delta,
         "prewrite_bytes_with_tail": prewrite_in_window,
         "thread_write_bytes_with_tail": thread_delta(&threads_tail, &threads_before),
@@ -1313,7 +1268,7 @@ fn write_overhead_attribution() {
     let arms = selection(
         "TH_OVERHEAD_ARMS",
         "C-buf-base,C-buf,C-buf-pre-base,C-buf-pre",
-        &["C-buf", "C-buf-pre", "C-buf-base", "C-buf-pre-base"],
+        &["C-buf", "C-buf-pre"],
     );
     let setting = |name: &str, default: usize| {
         std::env::var(name)

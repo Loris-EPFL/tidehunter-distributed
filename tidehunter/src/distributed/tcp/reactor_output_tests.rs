@@ -63,44 +63,6 @@ fn pair() -> Pair {
     panic!("TLS handshake did not finish");
 }
 
-#[test]
-fn work_profiles_disable_reset_and_preserve_live_frames() {
-    let mut pair = pair();
-    pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
-    assert_eq!(pair.session.transport_stats().frame_encode.calls, 0);
-    pair.session.configure_transport_stats(true, true);
-    pair.session.queue(2, &vec![8_u8; 32], 1024).unwrap();
-    let frame = pair.session.output.back().unwrap().flatten()[4..].to_vec();
-    let decoded: Envelope<Vec<u8>> = pair.session.decode(&frame, 1024).unwrap();
-    assert_eq!(decoded.body, vec![8; 32]);
-    assert!(
-        pair.session
-            .decode::<Envelope<Vec<u8>>>(&[0], 1024)
-            .is_err()
-    );
-    assert!(pair.session.queue(3, &vec![9_u8; 2048], 1024).is_err());
-    let stats = pair.session.transport_stats();
-    assert_eq!(stats.frame_encode.calls, 2);
-    assert_eq!(stats.frame_encode.errors, 1);
-    assert_eq!(stats.frame_encode.bytes, frame.len() as u64 + 4);
-    assert_eq!(stats.frame_decode.calls, 2);
-    assert_eq!(stats.frame_decode.errors, 1);
-    assert_eq!(stats.frame_decode.bytes, frame.len() as u64);
-    assert!(pair.session.write_plaintext(PROGRESS_BYTES).unwrap() != 0);
-    assert!(pair.session.transport_stats().plaintext_write.bytes > 0);
-    let owned = pair.session.output_bytes;
-    pair.session.configure_transport_stats(false, true);
-    let stats = pair.session.transport_stats();
-    assert_eq!(stats.frame_encode.calls, 0);
-    assert_eq!(stats.plaintext_write.calls, 0);
-    assert_eq!(stats.output_frames, 2);
-    assert_eq!(stats.output_bytes, owned as u64);
-    assert!(pair.session.output_pending(1));
-    assert!(pair.session.output_pending(2));
-    let _: Envelope<Vec<u8>> = pair.session.decode(&frame, 1024).unwrap();
-    assert_eq!(pair.session.transport_stats().frame_decode.calls, 0);
-}
-
 fn send_tls_plaintext(pair: &mut Pair, bytes: &[u8]) {
     pair.peer.writer().write_all(bytes).unwrap();
     deliver_peer_tls(pair);
@@ -250,15 +212,12 @@ fn output_budget_is_shared_across_the_two_turns_of_one_sweep() {
     for id in 1..=8 {
         pair.session.queue(id, &id, 1024).unwrap();
     }
-    let submitted_before = pair.session.stats.frames_submitted;
+    let queued_before = pair.session.output.len();
     pair.session.progress().unwrap();
-    let submitted_after = pair.session.stats.frames_submitted;
-    assert_eq!(
-        submitted_after - submitted_before,
-        OUTPUT_FRAME_BUDGET as u64
-    );
+    let queued_after = pair.session.output.len();
+    assert_eq!(queued_before - queued_after, OUTPUT_FRAME_BUDGET);
     pair.session.progress_output().unwrap();
-    assert_eq!(pair.session.stats.frames_submitted, submitted_after);
+    assert_eq!(pair.session.output.len(), queued_after);
 }
 
 #[test]
@@ -372,7 +331,6 @@ fn drain_frames(session: &mut Session, wire: &mut Wire) {
 #[test]
 fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
     let mut pair = pair();
-    pair.session.configure_transport_stats(true, true);
     pair.session.queue(1, &vec![11u8; 8192], 16 * 1024).unwrap();
     pair.session.queue(2, &vec![22u8; 2048], 16 * 1024).unwrap();
     let expected: Vec<_> = pair
@@ -391,17 +349,12 @@ fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
     assert!(pair.session.output_pending(1));
     assert_eq!(pair.session.output[1].offset, 0);
     assert_eq!(pair.session.output_bytes, retained);
-    assert!(pair.session.transport_stats().frame_gate_stalls > 0);
     // The next sweep cannot advance the second frame while ciphertext is blocked.
     step(&mut pair.session, &mut wire);
     assert_eq!(pair.session.output[1].offset, 0);
     wire.allowance = usize::MAX;
     drain_frames(&mut pair.session, &mut wire);
     assert_eq!(pair.session.output_bytes, 0);
-    let stats = pair.session.transport_stats();
-    assert_eq!(stats.frames_submitted, 2);
-    assert_eq!(stats.output_queue_samples, 2);
-    assert_eq!(stats.output_submit_samples, 2);
 
     let mut ciphertext = Cursor::new(wire.bytes);
     let mut plaintext = Vec::new();
@@ -433,9 +386,6 @@ fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> Ser
         charge,
         response_queued,
         ready_response: None,
-        measured: false,
-        output_started: None,
-        control_queued: None,
         is_append: false,
     }
 }
@@ -453,7 +403,6 @@ fn unsent_replies_bound_output_and_keep_their_reply_leases() {
             pending_reply(charge, true, Instant::now() + Duration::from_secs(2)),
         );
         retained += charge;
-        pair.session.stats.retained_reply_credit_bytes += charge as u64;
     }
     let owned = pair.session.output_bytes;
     let mut wire = Wire::default();
@@ -463,7 +412,6 @@ fn unsent_replies_bound_output_and_keep_their_reply_leases() {
             &mut pair.session,
             &mut pending,
             &mut retained,
-            None,
             &mut ReplayStages::new(),
         );
     }
@@ -472,22 +420,13 @@ fn unsent_replies_bound_output_and_keep_their_reply_leases() {
     assert_eq!(pair.session.output_bytes, owned);
     assert!(owned <= SESSION_BYTES);
     assert!(pair.session.queue(33, &0u8, 1024).is_err());
-    assert_eq!(
-        pair.session.transport_stats().peak_output_frames,
-        SESSION_REQUESTS as u64
-    );
-    pair.session.configure_transport_stats(true, true);
-    assert_eq!(
-        pair.session.transport_stats().retained_reply_credit_bytes,
-        retained as u64
-    );
+    assert_eq!(pair.session.output.len(), SESSION_REQUESTS);
     wire.allowance = usize::MAX;
     step(&mut pair.session, &mut wire);
     retire_responses(
         &mut pair.session,
         &mut pending,
         &mut retained,
-        None,
         &mut ReplayStages::new(),
     );
     assert_eq!(pending.len(), SESSION_REQUESTS - 1);
@@ -497,15 +436,10 @@ fn unsent_replies_bound_output_and_keep_their_reply_leases() {
         &mut pair.session,
         &mut pending,
         &mut retained,
-        None,
         &mut ReplayStages::new(),
     );
     assert!(pending.is_empty());
     assert_eq!(retained, 0);
-    assert_eq!(
-        pair.session.transport_stats().retained_reply_credit_bytes,
-        0
-    );
 }
 
 #[test]
@@ -514,7 +448,6 @@ fn abort_discards_unsent_output() {
     pair.session.queue(1, &vec![42u8; 4096], 8192).unwrap();
     pair.session.abort();
     assert!(pair.session.output.is_empty());
-    assert_eq!(pair.session.transport_stats().frames_submitted, 0);
     assert!(pair.session.progress().is_err());
     assert!(pair.session.queue(2, &0u8, 1024).is_err());
 }
@@ -554,19 +487,6 @@ fn idle_wait_has_no_shutdown_poll_cap_for_established_tcp() {
             "workers, io_uring and deferred requests must keep making progress",
         );
     }
-    assert_eq!(
-        pair.session.idle_wait(
-            TcpLimits {
-                polling: PollingPolicy::Busy,
-                ..limits
-            },
-            false,
-            false,
-            false,
-            idle_since,
-        ),
-        IdleWait::Skip,
-    );
     assert_eq!(
         pair.session
             .idle_wait(limits, false, false, true, idle_since),
@@ -627,11 +547,7 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
         peer.write_all(b"wake").unwrap();
     });
     start.send(()).unwrap();
-    assert!(
-        pair.session
-            .wait_idle(None, &shutdown, &close, None)
-            .unwrap()
-    );
+    assert!(pair.session.wait_idle(None, &shutdown, &close).unwrap());
     sender.join().unwrap();
     let mut bytes = [0; 4];
     let available = pair.session.sock.socket.peek(&mut bytes).unwrap();
@@ -641,7 +557,7 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
     let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
     assert!(
         pair.session
-            .wait_idle(Some(deadline), &shutdown, &close, None)
+            .wait_idle(Some(deadline), &shutdown, &close)
             .unwrap()
     );
     assert!(
@@ -656,11 +572,7 @@ fn idle_socket_wait_observes_peer_close() {
     let shutdown = ServeShutdown::new().unwrap();
     let close = WakeFd::for_progress("idle close wake").unwrap();
     pair._control_peer.shutdown(Shutdown::Both).unwrap();
-    assert!(
-        pair.session
-            .wait_idle(None, &shutdown, &close, None)
-            .unwrap()
-    );
+    assert!(pair.session.wait_idle(None, &shutdown, &close).unwrap());
     assert_eq!(pair.session.sock.socket.peek(&mut [0]).unwrap(), 0);
 }
 
@@ -672,7 +584,7 @@ fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
     let stop = Arc::clone(&shutdown);
     let (done, result) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let waited = pair.session.wait_idle(None, &stop, &close, None);
+        let waited = pair.session.wait_idle(None, &stop, &close);
         let _ = done.send(waited);
     });
     shutdown.stop();
@@ -685,55 +597,17 @@ fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
 }
 
 #[test]
-fn an_idle_sweep_yields_only_under_adaptive_polling() {
-    for progressed in [false, true] {
-        assert_eq!(
-            poll_pause(PollingPolicy::Busy, progressed),
-            (false, !progressed)
-        );
-        assert_eq!(
-            poll_pause(PollingPolicy::Adaptive, progressed),
-            (!progressed, false)
-        );
-    }
-}
-
-#[test]
 fn ready_output_turn_does_not_poll_receive() {
     let mut pair = pair();
-    pair.session.configure_transport_stats(true, true);
     pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
+    // Unread peer bytes stay in the socket: an output turn must not read them.
+    pair.peer.writer().write_all(b"unread").unwrap();
+    pair.peer.write_tls(&mut pair._control_peer).unwrap();
     assert!(pair.session.progress_output().unwrap());
-    let stats = pair.session.transport_stats();
-    assert_eq!(stats.frames_submitted, 1);
-    assert_eq!(stats.output_queue_samples, 1);
-    assert_eq!(stats.output_submit_samples, 1);
-    assert_eq!(stats.tls_read.calls, 0);
+    assert!(pair.session.output.is_empty());
+    assert!(pair.session.sock.socket.peek(&mut [0_u8; 1]).unwrap() != 0);
     pair.session.abort();
     assert!(pair.session.progress_output().is_err());
-}
-
-#[test]
-fn reset_drops_timing_not_live_output_ownership() {
-    let mut pair = pair();
-    pair.session.configure_transport_stats(true, true);
-    pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
-    let mut wire = Wire {
-        allowance: 17,
-        ..Wire::default()
-    };
-    step(&mut pair.session, &mut wire);
-    pair.session.configure_transport_stats(true, true);
-    assert!(pair.session.output_pending(1));
-    wire.allowance = usize::MAX;
-    drain_frames(&mut pair.session, &mut wire);
-    assert_eq!(pair.session.transport_stats().frames_submitted, 1);
-    assert_eq!(pair.session.transport_stats().output_submit_samples, 0);
-    pair.session.configure_transport_stats(false, false);
-    pair.session.queue(2, &vec![8_u8; 32], 1024).unwrap();
-    assert!(pair.session.progress_output().unwrap());
-    assert_eq!(pair.session.transport_stats().output_queue_samples, 0);
-    assert_eq!(pair.session.transport_stats().output_submit_samples, 0);
 }
 
 /// Ported from the owner-RPC read-completion test (removed route): a ready
@@ -756,21 +630,15 @@ fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
             &mut pair.session,
             &mut pending,
             TcpLimits::default(),
-            None,
             &replay_page::ReplayStages::new(),
             None,
         );
         if expired {
             assert!(queued.is_err());
             assert!(pair.session.output.is_empty());
-            assert_eq!(pair.session.stats.retained_reply_credit_bytes, 0);
             continue;
         }
         assert!(queued.unwrap());
-        assert_eq!(
-            pair.session.stats.retained_reply_credit_bytes,
-            charge as u64
-        );
         let frame = pair.session.output.front().unwrap().flatten()[4..].to_vec();
         let reply: Envelope<Response> = pair.session.decode(&frame, 4096).unwrap();
         assert!(matches!(reply.body, Response::Error(message) if message.message == "ready reply"));
@@ -779,7 +647,6 @@ fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
             &mut pair.session,
             &mut pending,
             &mut retained,
-            None,
             &mut ReplayStages::new(),
         );
         assert_eq!(pending.len(), 1, "a queued reply keeps its charge");
@@ -792,12 +659,10 @@ fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
             &mut pair.session,
             &mut pending,
             &mut retained,
-            None,
             &mut ReplayStages::new(),
         );
         assert!(pending.is_empty());
         assert_eq!(retained, 0);
-        assert_eq!(pair.session.stats.retained_reply_credit_bytes, 0);
     }
 }
 

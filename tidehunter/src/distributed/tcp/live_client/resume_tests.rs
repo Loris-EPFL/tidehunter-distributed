@@ -2710,14 +2710,12 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
             (
                 probed.max_frame_bytes,
                 probed.max_reads,
-                probed.recovery_page_batches,
-                probed.polling
+                probed.recovery_page_batches
             ),
             (
                 status.max_frame_bytes,
                 status.max_reads,
-                status.recovery_page_batches,
-                status.polling
+                status.recovery_page_batches
             ),
             "the probe reports the same negotiated limits"
         );

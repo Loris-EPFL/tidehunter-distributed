@@ -82,16 +82,16 @@ fn a_lost_read_controller_is_reconnected_and_a_lost_write_controller_stops_write
     // open, so the read loss comes before the first write of this process.
     let mut database_process = Coordinator::open(&database);
     database_process.run("check 0 300");
-    controllers::delete(&database_process.run("stats"), controllers::Role::Read);
+    controllers::delete_all();
     database_process.run("check 0 300");
     assert!(
-        controllers::read_resumes(&database_process.run("stats")) >= 1,
+        !controllers::connected().is_empty(),
         "the reads went on without a new controller"
     );
 
     database_process.run("put 300 400");
     database_process.run("flush");
-    controllers::delete(&database_process.run("stats"), controllers::Role::Write);
+    controllers::delete_all();
     database_process
         .command("put 400 500")
         .expect_err("a write after the loss of its controller");
