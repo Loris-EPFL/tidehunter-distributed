@@ -144,12 +144,16 @@ fn only_the_distributed_index_mappings_are_advised_random() {
             ReadType::Mapped,
             "lookups read the mapping either way"
         );
-        // `rr` in `VmFlags` is the kernel's random-read advice.
+        // `rr` in `VmFlags` is the kernel's random-read advice. Only the mapping
+        // of the first fragment, which holds the record, is checked: the mapper
+        // thread may still be advising the next fragment's.
         let name = dir.path().file_name().unwrap().to_str().unwrap();
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let flags: Vec<&str> = smaps
             .split_inclusive('\n')
-            .skip_while(|line| !line.contains(name))
+            .skip_while(|line| {
+                !(line.contains(name) && line.split_whitespace().nth(2) == Some("00000000"))
+            })
             .find(|line| line.starts_with("VmFlags:"))
             .into_iter()
             .collect();
