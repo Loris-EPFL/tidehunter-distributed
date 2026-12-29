@@ -95,15 +95,15 @@ fn remote_open_off_linux_fails_with_named_error() {
     );
 }
 
-/// The Sui entry point refuses with the same named error and creates nothing.
+/// The adapter entry point refuses with the same named error and creates nothing.
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn sui_open_remote_off_linux_creates_nothing() {
-    let root = tempdir::TempDir::new("sui-open-off-linux").unwrap();
+fn db_open_remote_off_linux_creates_nothing() {
+    let root = tempdir::TempDir::new("db-open-off-linux").unwrap();
     let (config, shape, expected) = off_linux_open();
     let path = root.path().join("coordinator");
-    let Err(error) = crate::distributed::sui::Db::open_remote(&path, shape, config) else {
-        panic!("Sui remote open succeeded off Linux");
+    let Err(error) = crate::distributed::db::Db::open_remote(&path, shape, config) else {
+        panic!("remote open succeeded off Linux");
     };
     let error = format!("{error:?}");
     assert!(error.contains(&expected), "{error}");

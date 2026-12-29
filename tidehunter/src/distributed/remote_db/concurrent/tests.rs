@@ -319,8 +319,8 @@ fn writer_panic_resolves_all_admitted_acknowledgements_and_fences_reads() {
 }
 
 #[test]
-fn sui_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
-    use crate::distributed::sui::Db;
+fn db_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 64 * 1024;
     fixture.config.max_pending_reads = 1;
@@ -825,8 +825,8 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
 }
 
 #[test]
-fn sui_timing_visitors_export_authority_counters() {
-    use crate::distributed::sui::Db;
+fn db_timing_visitors_export_authority_counters() {
+    use crate::distributed::db::Db;
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),

@@ -6,7 +6,7 @@ use super::*;
 /// behaviour and counters.
 #[test]
 fn an_empty_batch_page_is_not_a_read_call() {
-    let temp = tempdir::TempDir::new("sui-empty-batch").expect("scratch directory");
+    let temp = tempdir::TempDir::new("db-empty-batch").expect("scratch directory");
     let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
     let mut config = Config::small();
     config.snapshot_written_bytes = u64::MAX;

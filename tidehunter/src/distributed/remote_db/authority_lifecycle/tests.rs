@@ -211,7 +211,7 @@ fn public_drop_refuses_an_unmarked_parent_with_remote_descendants() {
     let child = parent.join("epoch_3").join("recovery_log");
     fs::create_dir_all(&child).unwrap();
     write_lifecycle(&child, AuthorityLifecycle::Ready, [3; 16]);
-    let error = crate::distributed::sui::Db::drop_db(&parent).unwrap_err();
+    let error = crate::distributed::db::Db::drop_db(&parent).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     assert!(child.join(MANIFEST).exists());
 }
@@ -225,7 +225,7 @@ fn public_drop_never_classifies_while_an_open_holds_the_namespace() {
     let temp = tempdir::TempDir::new("public-drop-race").unwrap();
     let path = temp.path().join("epoch_4");
     let opening = NamespaceGuard::acquire(&path, NamespaceMode::Open).unwrap();
-    let error = crate::distributed::sui::Db::drop_db(&path).unwrap_err();
+    let error = crate::distributed::db::Db::drop_db(&path).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     assert!(path.exists());
     // The open finishes its marker, releases the namespace and serves.
@@ -233,7 +233,7 @@ fn public_drop_never_classifies_while_an_open_holds_the_namespace() {
     let serving = DbLock::acquire(&path, Duration::ZERO).unwrap();
     drop(opening);
     // Now classified remote: busy, not natively removed.
-    let error = crate::distributed::sui::Db::drop_db(&path).unwrap_err();
+    let error = crate::distributed::db::Db::drop_db(&path).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     assert!(path.join(MANIFEST).exists());
     drop(serving);
@@ -244,13 +244,13 @@ fn public_drop_never_classifies_while_an_open_holds_the_namespace() {
     fs::create_dir(&plain).unwrap();
     let child = NamespaceGuard::acquire(&plain.join("child"), NamespaceMode::Open).unwrap();
     assert_eq!(
-        crate::distributed::sui::Db::drop_db(&plain)
+        crate::distributed::db::Db::drop_db(&plain)
             .unwrap_err()
             .kind(),
         io::ErrorKind::AlreadyExists
     );
     drop(child);
-    crate::distributed::sui::Db::drop_db(&plain).unwrap();
+    crate::distributed::db::Db::drop_db(&plain).unwrap();
     assert!(!plain.exists());
 }
 

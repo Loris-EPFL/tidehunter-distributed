@@ -236,7 +236,7 @@ impl MemoryStats {
         }
     }
 
-    /// Publish the aggregate under the names the Sui adapter visitor uses.
+    /// Publish the aggregate under the names the adapter visitor uses.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn visit(&self, set: &mut impl FnMut(&'static str, u64)) {
         set("index_flat_bytes", self.flat_bytes);
@@ -287,7 +287,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// Refresh the cold memory snapshot when the configured interval elapsed.
     ///
-    /// This is the single reporter contract: the Sui adapter calls it from
+    /// This is the single reporter contract: the adapter calls it from
     /// its periodic scrape. Between walks it returns the last snapshot so the
     /// published gauge names and values stay stable. Disabled metrics or a
     /// zero interval return `None` without walking or calling `mallinfo2`.
@@ -312,7 +312,7 @@ impl<P: IndexPosition> LargeTable<P> {
     /// and the Bloom filter bit length. Each row lock copies those raw
     /// counters into a reusable sample buffer and is released before any
     /// aggregation, so the hold is minimal. The caller is a cold periodic
-    /// reporter (the Sui adapter sampler) or a test.
+    /// reporter (the adapter sampler) or a test.
     #[cfg(test)]
     pub(crate) fn report_memory_stats(&self) -> MemoryStats {
         self.report_memory_stats_with_allocator().0

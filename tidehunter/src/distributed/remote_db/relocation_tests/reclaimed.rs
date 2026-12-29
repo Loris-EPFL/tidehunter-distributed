@@ -3,8 +3,8 @@
 //! position, while a record missing above the retired start stays an error.
 
 use super::*;
+use crate::distributed::db::DbIterator;
 use crate::distributed::hybrid::table::ResolvedValue;
-use crate::distributed::sui::DbIterator;
 use std::ops::Range;
 
 const WRITES: u64 = 130;

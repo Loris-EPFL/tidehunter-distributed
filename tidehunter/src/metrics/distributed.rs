@@ -194,7 +194,7 @@ impl Metrics {
 /// cloning it per call. The scalar read path records one observation per
 /// call, so the two `Arc` bumps of [`TimerExt::mcs_timer`] are avoidable
 /// there; the clock is still taken only when the series is enabled. Only the
-/// distributed Sui adapter uses it.
+/// distributed adapter uses it.
 #[cfg(feature = "experimental-distributed")]
 pub(crate) struct McsHistogramRefTimer<'a> {
     histogram: &'a MetricHistogram,

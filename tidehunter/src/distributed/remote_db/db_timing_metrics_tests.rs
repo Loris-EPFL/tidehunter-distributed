@@ -1,12 +1,12 @@
 //! The Sui scrape path may take the fallible timing visitor when a counter
 //! guard is unavailable. It must still export every counter the infallible
 //! visitor exports, so a scrape never silently loses gauges between attempts.
-//! The same module pins the engine `db_op` observations of the remote Sui
+//! The same module pins the engine `db_op` observations of the remote
 //! adapter to the counts native `Db` records for the same calls.
 
 use super::pipeline_tests::Fixture;
 use crate::config::Config;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpaceConfig, KeyType};
 use crate::metrics::{Metrics, get_histogram_sum_count};
 use std::collections::BTreeMap;
@@ -240,7 +240,7 @@ fn remote_engine_op_counts_match_native_db() {
     .expect("open the fixture database");
     let native_metrics = Metrics::new();
     let native_dir =
-        tempdir::TempDir::new("sui-engine-op-native").expect("create the native fixture directory");
+        tempdir::TempDir::new("db-engine-op-native").expect("create the native fixture directory");
     let native = Db::open_native(
         native_dir.path(),
         shape,
@@ -258,7 +258,7 @@ fn remote_engine_op_counts_match_native_db() {
     let native_counts = engine_op_counts(&native_metrics, "root");
     assert_eq!(
         remote_counts, native_counts,
-        "the remote Sui adapter must record the engine ops native Db records: \
+        "the remote adapter must record the engine ops native Db records: \
          remote={remote_counts:?} native={native_counts:?}"
     );
     assert_eq!(
@@ -290,7 +290,7 @@ fn remote_engine_op_counts_match_native_db() {
 
 #[test]
 fn memory_stats_scrape_walks_once_per_interval_and_emits_cached_values() {
-    let temp = tempdir::TempDir::new("sui-memory-interval").expect("create the test directory");
+    let temp = tempdir::TempDir::new("db-memory-interval").expect("create the test directory");
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let mut config = Config::small();
     config.memory_gauge_interval_secs = 30;
@@ -363,7 +363,7 @@ fn memory_stats_scrape_walks_once_per_interval_and_emits_cached_values() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn memory_stats_disabled_emits_no_allocator_gauges_and_skips_mallinfo2() {
-    let temp = tempdir::TempDir::new("sui-memory-disabled").expect("create the test directory");
+    let temp = tempdir::TempDir::new("db-memory-disabled").expect("create the test directory");
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let mut config = Config::small();
     config.memory_gauge_interval_secs = 0;
@@ -404,7 +404,7 @@ fn memory_stats_disabled_emits_no_allocator_gauges_and_skips_mallinfo2() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn memory_stats_opt_in_refreshes_allocator_gauges_once_per_interval() {
-    let temp = tempdir::TempDir::new("sui-memory-opt-in").expect("create the test directory");
+    let temp = tempdir::TempDir::new("db-memory-opt-in").expect("create the test directory");
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let mut config = Config::small();
     config.memory_gauge_interval_secs = 30;

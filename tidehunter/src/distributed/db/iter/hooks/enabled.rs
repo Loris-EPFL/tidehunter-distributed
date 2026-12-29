@@ -12,18 +12,18 @@ pub(crate) enum ScalarTestFault {
 
 #[derive(Default)]
 pub(crate) struct ScanHooks {
-    pub(in crate::distributed::sui) scalar_fault: Option<ScalarTestFault>,
+    pub(in crate::distributed::db) scalar_fault: Option<ScalarTestFault>,
 }
 
 impl RemoteCheckpoint {
-    pub(in crate::distributed::sui) fn set_scalar_fault(&mut self, fault: ScalarTestFault) {
+    pub(in crate::distributed::db) fn set_scalar_fault(&mut self, fault: ScalarTestFault) {
         self.source.hooks.scalar_fault = Some(fault);
     }
 }
 
 impl ScanHooks {
     /// `Some(re_resolved)` answers the next scalar read with a missing row.
-    pub(in crate::distributed::sui) fn missing_row(&self) -> Option<bool> {
+    pub(in crate::distributed::db) fn missing_row(&self) -> Option<bool> {
         self.scalar_fault
             .map(|fault| matches!(fault, ScalarTestFault::RetiredGone))
     }

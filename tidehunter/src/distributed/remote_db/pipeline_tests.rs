@@ -516,7 +516,7 @@ pub(super) fn newest_cut() -> BatchVersion {
 /// Every row of `ks` visible at the publication cut, as `(full key, value)`:
 /// a native-style index walk whose entries are resolved through the value
 /// path, with tombstones (and entries the owner no longer holds) skipped, as
-/// the Sui iterator's `next_entry` does.
+/// the adapter iterator's `next_entry` does.
 pub(super) fn live_rows(db: &RemoteDatabase, ks: KeySpace) -> Vec<(Bytes, Bytes)> {
     let table = &db.core.table;
     let cut = table.current();
@@ -552,7 +552,7 @@ pub(super) fn live_rows(db: &RemoteDatabase, ks: KeySpace) -> Vec<(Bytes, Bytes)
 }
 
 /// Every index entry of `ks` at `cut` in walk order: `(reduced key, position)`,
-/// the index level of the Sui iterator without any value fetch.
+/// the index level of the adapter iterator without any value fetch.
 pub(super) fn index_entries(
     table: &HybridTable,
     ks: KeySpace,
