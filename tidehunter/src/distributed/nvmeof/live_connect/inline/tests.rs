@@ -1,5 +1,19 @@
 use super::*;
 
+impl InlineGate {
+    /// The gate of a fixture controller, which has no block device.
+    pub(in crate::distributed::nvmeof::live_connect) fn admit_double(
+        &self,
+        nqn: &str,
+    ) -> io::Result<()> {
+        let mut double = self.double.lock().map_err(poisoned)?;
+        match double.as_mut() {
+            Some(target) => self.admit_writer(nqn, target.as_mut()),
+            None => Ok(()),
+        }
+    }
+}
+
 const NQN: &str = "nqn.2026-01.test:wal";
 /// Blocks of the fixture namespace.
 const BLOCKS: u64 = 1024;
