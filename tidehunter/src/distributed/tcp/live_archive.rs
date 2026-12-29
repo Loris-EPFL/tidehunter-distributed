@@ -242,8 +242,6 @@ fn owners_fit(
             let owner = ArchiveBudget {
                 max_mr: report.max_mr,
                 max_qp: report.max_qp,
-                reserve_mr: 0,
-                reserve_qp: 0,
             };
             owner
                 .validate_archive(

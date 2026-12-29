@@ -13,9 +13,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket}
 use std::path::Path;
 use std::process::Command;
 
-/// The capability is the MR limit used by the controller queues; no extra MR
-/// reserve is subtracted.
-pub(crate) const RDMA_MR_RESERVE: u64 = 0;
 /// One QP is left outside the pool for the device/port base state.
 pub(crate) const RDMA_QP_RESERVE: u64 = 1;
 
@@ -28,7 +25,7 @@ pub(crate) struct ControllerResourceBudget {
 impl ControllerResourceBudget {
     pub(crate) fn from_device(max_mr: u64, max_qp: u64) -> Self {
         Self {
-            max_mr: max_mr.saturating_sub(RDMA_MR_RESERVE),
+            max_mr,
             max_qp: max_qp.saturating_sub(RDMA_QP_RESERVE),
         }
     }
