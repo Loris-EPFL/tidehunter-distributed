@@ -9,7 +9,7 @@ const HOLDER_B: [u8; 16] = [2; 16];
 
 fn cell_at_epoch(epoch: u64) -> CoordinatorLeaseCell {
     let cell = CoordinatorLeaseCell::new();
-    cell.activate(epoch);
+    cell.activate(epoch, HOLDER_A);
     cell
 }
 
@@ -57,22 +57,46 @@ fn second_holder_is_refused_while_the_lease_is_valid() {
 }
 
 #[test]
-fn second_holder_is_granted_after_the_owner_margin() {
+fn another_holder_is_refused_before_the_first_grant_and_after_expiry() {
     let cell = cell_at_epoch(1);
     let now = Instant::now();
-    cell.renew_at(now, 1, HOLDER_A, 5_000)
-        .expect("the first grant succeeds");
-    let expires = now + Duration::from_secs(5);
-    let before = cell.renew_at(expires, 1, HOLDER_B, 5_000);
     assert!(
-        before.is_err(),
-        "the margin still covers the old holder at its expiry"
+        cell.renew_at(now, 1, HOLDER_B, 5_000).is_err(),
+        "only the holder that fenced the epoch takes its first grant"
     );
-    assert_eq!(
-        cell.renew_at(expires + OWNER_MARGIN, 1, HOLDER_B, 5_000)
-            .expect("the old holder is past its grace period"),
-        5_000,
-        "the new holder receives the requested duration"
+    cell.renew_at(now, 1, HOLDER_A, 5_000)
+        .expect("the fencing holder is granted");
+    let long_after = now + Duration::from_secs(3_600);
+    assert!(
+        cell.renew_at(long_after, 1, HOLDER_B, 5_000).is_err(),
+        "an epoch never changes its holder"
+    );
+}
+
+#[test]
+fn a_fence_by_another_holder_is_refused_and_a_repeated_one_changes_nothing() {
+    let cell = cell_at_epoch(3);
+    cell.renew_at(Instant::now(), 3, HOLDER_A, 5_000)
+        .expect("the holder is granted");
+    let error = cell
+        .check_holder(3, HOLDER_B)
+        .expect_err("a copy of the directory must not fence the same epoch");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        error
+            .to_string()
+            .contains("this database is open elsewhere, from a copy of its directory"),
+        "{error}"
+    );
+    cell.check_holder(3, HOLDER_A)
+        .expect("the holder repeats its own fence");
+    cell.check_holder(4, HOLDER_B)
+        .expect("a newer generation is a takeover, judged by the inventory");
+    cell.state.lock().lapsed = true;
+    cell.activate(3, HOLDER_A);
+    assert!(
+        cell.is_lapsed() && cell.state.lock().expires.is_some(),
+        "a repeated fence keeps the grant and the lapse"
     );
 }
 
@@ -182,11 +206,11 @@ fn stop_between_the_check_and_the_park_still_wakes_the_watchdog() {
 fn a_stale_seal_leaves_the_newer_epoch_lease_alone() {
     let cell = CoordinatorLeaseCell::new();
     let now = Instant::now();
-    cell.activate(1);
+    cell.activate(1, HOLDER_A);
     cell.renew_at(now, 1, HOLDER_A, 5_000)
         .expect("epoch 1 grants");
     // A new authority fences; the old Seal arrives afterwards.
-    cell.activate(2);
+    cell.activate(2, HOLDER_A);
     cell.renew_at(now, 2, HOLDER_A, 5_000)
         .expect("epoch 2 grants");
     cell.deactivate(1);

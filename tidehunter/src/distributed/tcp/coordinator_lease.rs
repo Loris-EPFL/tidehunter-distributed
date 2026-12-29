@@ -1,6 +1,8 @@
 //! The owner side of the coordinator lease: the time-bounded right to write
 //! this database, renewed by the one coordinator that fenced the current
-//! authority epoch.
+//! authority epoch. The fence binds the epoch to its holder, one open of the
+//! database: another open, from a copy of the database directory, can neither
+//! fence the same epoch nor renew its lease.
 //!
 //! A lease grant is memory work: the cell takes no I/O and never holds its
 //! lock across a configfs, file or controller call. The reactor decodes a
@@ -40,6 +42,7 @@ pub(super) struct CoordinatorLeaseCell {
 struct LeaseState {
     /// The authority epoch whose coordinator holds the lease; 0 while sealed.
     active_epoch: u64,
+    /// The holder that fenced `active_epoch`; `None` while sealed.
     holder: Option<[u8; 16]>,
     /// `None` until the first grant of `active_epoch`.
     expires: Option<Instant>,
@@ -62,10 +65,8 @@ impl CoordinatorLeaseCell {
 
     /// Grant or extend the lease of `holder` for `authority_epoch`.
     ///
-    /// The duration is clamped to [`MIN_LEASE_MS`]..=[`MAX_LEASE_MS`]. A grant
-    /// to another holder is refused while the current holder's grace period
-    /// has not passed, so a stale coordinator that wakes up can never write
-    /// beside a live one.
+    /// The duration is clamped to [`MIN_LEASE_MS`]..=[`MAX_LEASE_MS`]. Only the
+    /// holder that fenced the epoch is granted.
     pub(super) fn renew(
         &self,
         authority_epoch: u64,
@@ -98,18 +99,12 @@ impl CoordinatorLeaseCell {
                 "coordinator lease lapsed",
             ));
         }
-        if let Some(other) = state.holder
-            && other != holder
-            && state
-                .expires
-                .is_some_and(|expires| now < expires + OWNER_MARGIN)
-        {
+        if state.holder != Some(holder) {
             return Err(TcpError::with_kind(
                 std::io::ErrorKind::PermissionDenied,
                 "coordinator lease held by another incarnation",
             ));
         }
-        state.holder = Some(holder);
         state.expires = Some(now + Duration::from_millis(u64::from(duration_ms)));
         self.hooks.granted();
         // The watchdog recomputes its deadline from the granted expiry.
@@ -117,13 +112,36 @@ impl CoordinatorLeaseCell {
         Ok(duration_ms)
     }
 
-    /// Install the lease authority of a freshly fenced epoch. Called at the
-    /// end of a successful fence install, so the epoch is active before its
-    /// coordinator renews.
-    pub(super) fn activate(&self, epoch: u64) {
+    /// Refuse a fence of the active `epoch` by another holder than the one
+    /// that fenced it. A fence of any other epoch is judged by the inventory.
+    ///
+    /// The caller holds the gates that serialize fences until it has activated
+    /// the epoch.
+    pub(super) fn check_holder(&self, epoch: u64, holder: [u8; 16]) -> Result<(), TcpError> {
+        let state = self.state.lock();
+        if epoch == state.active_epoch && state.holder.is_some_and(|other| other != holder) {
+            return Err(TcpError::with_kind(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "this database is open elsewhere, from a copy of its directory \
+                     (fencing generation {epoch} is held by another open)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Install the lease authority of a freshly fenced epoch and bind it to
+    /// `holder`. Called at the end of a successful fence install, so the epoch
+    /// is active before its holder renews. A repeated fence of the active epoch
+    /// keeps its grant and its lapse.
+    pub(super) fn activate(&self, epoch: u64, holder: [u8; 16]) {
         let mut state = self.state.lock();
+        if state.active_epoch == epoch {
+            return;
+        }
         state.active_epoch = epoch;
-        state.holder = None;
+        state.holder = Some(holder);
         state.expires = None;
         state.lapsed = false;
         self.changed.notify_all();

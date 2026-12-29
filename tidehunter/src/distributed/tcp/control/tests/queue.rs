@@ -18,6 +18,7 @@ fn reply_follows_admission_release_on_every_completion_path() {
             (
                 Request::Fence {
                     epoch: 2,
+                    holder: Default::default(),
                     starts: Vec::new(),
                     unsynced_bytes: 0,
                 },
@@ -27,6 +28,7 @@ fn reply_follows_admission_release_on_every_completion_path() {
             (
                 Request::Fence {
                     epoch: 1,
+                    holder: Default::default(),
                     starts: Vec::new(),
                     unsynced_bytes: 0,
                 },
@@ -140,6 +142,7 @@ fn a_retirement_holds_back_only_exports_replay_pages_and_lifecycle_controls() {
         replay(),
         Request::Fence {
             epoch: 4,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -281,6 +284,7 @@ fn active_commands_retain_both_queue_bounds() {
                 &node,
                 1,
                 Request::Fence {
+                    holder: Default::default(),
                     epoch: 2,
                     starts: Vec::new(),
                     unsynced_bytes: 0,

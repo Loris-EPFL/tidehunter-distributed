@@ -249,6 +249,7 @@ pub(in crate::distributed::tcp::control) fn fence(
             node,
             1,
             Request::Fence {
+                holder: Default::default(),
                 epoch,
                 starts: Vec::new(),
                 unsynced_bytes: 0,

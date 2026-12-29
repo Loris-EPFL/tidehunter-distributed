@@ -176,6 +176,7 @@ fn archive_retirement_status_wait_released_on_fence() {
             &node,
             2,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 3,
                 starts: Vec::new(),
                 unsynced_bytes: 0,

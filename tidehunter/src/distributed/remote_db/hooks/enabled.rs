@@ -6,6 +6,7 @@ use crate::distributed::remote_db::failure::FirstFailure;
 use crate::distributed::remote_db::fencing_generations::TrimCrash;
 use crate::distributed::remote_db::write_core::test_completion::TestCompletion;
 use crate::distributed::storage::LocalDbError;
+use crate::distributed::tcp::Client;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
@@ -37,6 +38,12 @@ pub(in crate::distributed::remote_db) struct OpenHooks {
     pub(in crate::distributed::remote_db) lease_hook: Option<SendHook>,
     /// The initiator device budget the archive open uses.
     pub(in crate::distributed::remote_db) pool_budget: Option<ControllerResourceBudget>,
+    /// Runs once the generation is reserved, before any owner is fenced, so a
+    /// test can let another open run between the two.
+    pub(in crate::distributed::remote_db) on_reservation: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Every owner applies this open's fence, then its session breaks before
+    /// the open sees the reply.
+    pub(in crate::distributed::remote_db) lose_fence_replies: bool,
 }
 
 impl OpenHooks {
@@ -76,10 +83,28 @@ impl OpenHooks {
 
     /// The new fencing generation is durable; no owner is fenced.
     pub(in crate::distributed::remote_db) fn after_reservation(&self) -> Result<(), LocalDbError> {
+        if let Some(run) = &self.on_reservation {
+            run();
+        }
         self.interrupt(
             matches!(self.interruption, Some(OpenInterruption::AfterReservation)),
             "injected interruption after reservation",
         )
+    }
+
+    /// The fence of one owner is about to be sent on `client`.
+    pub(in crate::distributed::remote_db) fn before_fence(
+        &self,
+        client: &mut Client,
+        epoch: u64,
+        holder: [u8; 16],
+    ) {
+        if self.lose_fence_replies {
+            client
+                .fence_to(epoch, holder, Vec::new())
+                .expect("the owner applies the fence whose reply is lost");
+            client.break_session_for_test();
+        }
     }
 
     /// How many of `owners` this open fences.

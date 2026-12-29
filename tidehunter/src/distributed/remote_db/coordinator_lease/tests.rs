@@ -6,9 +6,10 @@
 //! write-protect attribute) under a bounded cap; nothing here is a sleep or a
 //! latency premise.
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,8 @@ use crate::distributed::codec::Mutation;
 use crate::distributed::tcp::Client;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
+
+mod holder;
 
 fn put(key: u32, value: u8) -> Mutation {
     Mutation::Put {
@@ -207,11 +210,17 @@ fn a_shutdown_slower_than_the_lease_keeps_the_owner_leased_until_the_seal() {
     assert!(epoch > 0, "the fixture opened a fenced epoch");
 }
 
+/// The connections a [`Proxy`] holds back, by their order of arrival, and the
+/// wake of their release.
+type Held = Arc<(Mutex<Range<usize>>, Condvar)>;
+
 /// Forwards each connection to `owner` and counts what the client sends. The
 /// first connection after `stall` is set is accepted and never answered.
+/// Nothing a client sends on a held connection reaches the owner.
 struct Proxy {
     address: String,
     stall: Arc<AtomicBool>,
+    held: Held,
     links: Arc<Mutex<Vec<Link>>>,
 }
 
@@ -226,8 +235,10 @@ impl Proxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a proxy port");
         let address = listener.local_addr().expect("a bound proxy").to_string();
         let stall = Arc::new(AtomicBool::new(false));
+        let held: Held = Arc::new((Mutex::new(0..0), Condvar::new()));
         let links = Arc::new(Mutex::new(Vec::new()));
         let (stalled, forwarded) = (Arc::clone(&stall), Arc::clone(&links));
+        let gate = Arc::clone(&held);
         std::thread::spawn(move || {
             let mut unanswered = Vec::new();
             for client in listener.incoming() {
@@ -238,17 +249,24 @@ impl Proxy {
                 }
                 let server = TcpStream::connect(&owner).expect("the owner listens");
                 let sent = Arc::new(AtomicU64::new(0));
-                forwarded.lock().push(Link {
-                    client: client.try_clone().expect("a socket handle"),
-                    server: server.try_clone().expect("a socket handle"),
-                    sent: Arc::clone(&sent),
-                });
+                let link = {
+                    let mut links = forwarded.lock();
+                    links.push(Link {
+                        client: client.try_clone().expect("a socket handle"),
+                        server: server.try_clone().expect("a socket handle"),
+                        sent: Arc::clone(&sent),
+                    });
+                    links.len() - 1
+                };
                 let mut from = client.try_clone().expect("a socket handle");
                 let mut to = server.try_clone().expect("a socket handle");
+                let gate = Arc::clone(&gate);
                 std::thread::spawn(move || {
                     let mut bytes = [0; 4096];
                     while let Ok(read @ 1..) = from.read(&mut bytes) {
                         sent.fetch_add(read as u64, Ordering::SeqCst);
+                        let (held, released) = &*gate;
+                        released.wait_while(&mut held.lock(), |held| held.contains(&link));
                         if to.write_all(&bytes[..read]).is_err() {
                             break;
                         }
@@ -265,8 +283,21 @@ impl Proxy {
         Self {
             address,
             stall,
+            held,
             links,
         }
+    }
+
+    /// How many connections arrived so far.
+    fn arrived(&self) -> usize {
+        self.links.lock().len()
+    }
+
+    /// Hold exactly `links`; an empty range releases every connection.
+    fn hold(&self, links: Range<usize>) {
+        let (held, released) = &*self.held;
+        *held.lock() = links;
+        released.notify_all();
     }
 
     /// Cuts every connection that sends while `during` runs, and leaves the

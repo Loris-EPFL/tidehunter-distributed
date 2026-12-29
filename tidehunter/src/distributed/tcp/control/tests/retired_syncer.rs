@@ -101,6 +101,7 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
                 &node,
                 Request::Fence {
                     epoch: 2,
+                    holder: Default::default(),
                     starts: Vec::new(),
                     unsynced_bytes: 0,
                 },

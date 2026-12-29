@@ -12,6 +12,7 @@ fn fence_on_a_non_live_owner_reports_zero_controllers() {
         &node,
         Request::Fence {
             epoch: 1,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -42,6 +43,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -89,6 +91,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         &node,
         Request::Fence {
             epoch: 3,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -171,6 +174,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -235,6 +239,7 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -318,6 +323,7 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -387,6 +393,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             &node,
             Request::Fence {
                 epoch: 2,
+                holder: Default::default(),
                 starts: Vec::new(),
                 unsynced_bytes: 0,
             },
@@ -467,6 +474,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             &node,
             Request::Fence {
                 epoch: 2,
+                holder: Default::default(),
                 starts: Vec::new(),
                 unsynced_bytes: 0,
             },
@@ -526,6 +534,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             &reopened,
             Request::Fence {
                 epoch: 3,
+                holder: Default::default(),
                 starts: Vec::new(),
                 unsynced_bytes: 0,
             },
@@ -590,6 +599,7 @@ fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -642,6 +652,7 @@ fn a_retirement_after_the_fence_drops_its_listing() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -706,6 +717,7 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },

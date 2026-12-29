@@ -163,6 +163,8 @@ pub(in crate::distributed::tcp) struct OwnerHooks {
     pub(in crate::distributed::tcp) before_target_shutdown:
         Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     pub(in crate::distributed::tcp) control_log_sink: Mutex<Option<ControlLogSink>>,
+    /// Kind names of the requests the workers ran since a test armed this.
+    pub(in crate::distributed::tcp) request_record: Mutex<Option<Vec<&'static str>>>,
 }
 
 impl Default for OwnerHooks {
@@ -179,12 +181,16 @@ impl Default for OwnerHooks {
             grant_profiles: Mutex::new((Vec::new(), 0)),
             before_target_shutdown: Mutex::new(None),
             control_log_sink: Mutex::new(None),
+            request_record: Mutex::new(None),
         }
     }
 }
 
 impl OwnerHooks {
     pub(in crate::distributed::tcp) fn before_request(&self, request: &Request) {
+        if let Some(record) = self.request_record.lock().as_mut() {
+            record.push(request_kind_name(request));
+        }
         if is_stream_request(request) {
             // The guard drops before the pause: the test resumes from another
             // thread.

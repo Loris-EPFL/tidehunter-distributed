@@ -228,6 +228,7 @@ fn stale_authority_and_unknown_epoch_fail_and_a_sealed_stream_reports_its_seal()
         &node,
         4,
         Request::Fence {
+            holder: Default::default(),
             epoch: 2,
             starts: Vec::new(),
             unsynced_bytes: 0,
@@ -268,6 +269,7 @@ fn parked_poll_wakes_on_a_sync_and_a_fence_answers_parked_polls() {
         &node,
         5,
         Request::Fence {
+            holder: Default::default(),
             epoch: 2,
             starts: Vec::new(),
             unsynced_bytes: 0,
@@ -299,6 +301,7 @@ fn hub_answers_polls_beyond_its_waiter_bound_at_once() {
         &node,
         polls + 1,
         Request::Fence {
+            holder: Default::default(),
             epoch: 2,
             starts: Vec::new(),
             unsynced_bytes: 0,
@@ -334,6 +337,7 @@ fn status_and_fence_report_the_owner_state() {
         &node,
         2,
         Request::Fence {
+            holder: Default::default(),
             epoch: 1,
             starts: Vec::new(),
             unsynced_bytes: 0,
@@ -416,6 +420,7 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
         &node,
         4,
         Request::Fence {
+            holder: Default::default(),
             epoch: 2,
             starts: Vec::new(),
             unsynced_bytes: 0,
@@ -459,7 +464,7 @@ fn client_polls_over_a_dedicated_connection() {
     let shape = KeyShape::from_yaml(&config.shape_yaml).unwrap();
     let mut writer =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape).unwrap();
-    let status = writer.fence_to(1, Vec::new()).unwrap();
+    let status = writer.fence_to(1, Default::default(), Vec::new()).unwrap();
     append(&node, &config, 0);
     // The nudge syncs the appended batch itself: it raises the barrier demand,
     // the serving round publishes it, and the reply covers the append.

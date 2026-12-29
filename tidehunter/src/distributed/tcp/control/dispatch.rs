@@ -152,7 +152,12 @@ impl ControlContext {
             Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
                 self.session_status(protocol, database, limits)?,
             ))),
-            Request::Fence { epoch, starts, .. } => self.fence(epoch, starts, limits, drain_log),
+            Request::Fence {
+                epoch,
+                holder,
+                starts,
+                ..
+            } => self.fence(epoch, holder, starts, limits, drain_log),
             Request::Seal { epoch } => self.seal(epoch, drain_log),
             Request::PartitionStats => self.partition_stats(),
             Request::InventoryPage(page) => self

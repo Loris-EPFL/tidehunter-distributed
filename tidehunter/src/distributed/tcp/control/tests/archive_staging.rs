@@ -15,6 +15,7 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -114,6 +115,7 @@ fn consecutive_archive_opens_replace_previous_archive() {
             live_fencing::extent_exchange(
                 &node,
                 Request::Fence {
+                    holder: Default::default(),
                     epoch,
                     starts: Vec::new(),
                     unsynced_bytes: 0,
@@ -243,6 +245,7 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -297,6 +300,7 @@ fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 3,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -375,6 +379,7 @@ fn staged_archive_set_mismatch_falls_back_to_full_build() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -434,6 +439,7 @@ fn staging_failure_does_not_quarantine_the_owner() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -473,6 +479,7 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -501,6 +508,7 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 3,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -570,6 +578,7 @@ fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
             live_fencing::extent_exchange(
                 &open_node,
                 Request::Fence {
+                    holder: Default::default(),
                     epoch: 2,
                     starts: Vec::new(),
                     unsynced_bytes: 0,
@@ -640,6 +649,7 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
             live_fencing::extent_exchange(
                 &node,
                 Request::Fence {
+                    holder: Default::default(),
                     epoch: 2,
                     starts: Vec::new(),
                     unsynced_bytes: 0,
@@ -751,6 +761,7 @@ fn a_failed_deferred_teardown_is_retried_and_counted() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,

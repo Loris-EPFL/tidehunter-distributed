@@ -11,7 +11,7 @@ impl Client {
     /// deadline, so that a connect that gets no answer leaves the retry its
     /// share. The lease's `ensure_writable` checks stay at the steps that own
     /// them.
-    pub(super) fn rebuild_session(
+    pub(in crate::distributed::tcp) fn rebuild_session(
         &mut self,
         ceiling: Instant,
         attempts_left: u32,

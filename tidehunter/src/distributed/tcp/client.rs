@@ -350,9 +350,35 @@ impl Client {
             response => self.wrong_variant("SessionProbe", &response, "Status(Database)"),
         }
     }
+    /// [`Self::fence_to`], sent once more on a new session when this one broke
+    /// before the reply arrived. The owner answers the repeated fence of the
+    /// same holder; a refusal is returned as it is.
+    pub(crate) fn fence_or_repeat(
+        &mut self,
+        epoch: u64,
+        holder: [u8; 16],
+        starts: Vec<(u64, ScanStart)>,
+    ) -> Result<NodeStatus, TcpError> {
+        match self.fence_to(epoch, holder, starts.clone()) {
+            Err(error) if self.broken => {
+                // An owner that cannot be reached, restarted or is still
+                // fencing refuses the new session: the first error stands.
+                if self
+                    .rebuild_session(Instant::now() + self.timeout, 1)
+                    .is_err()
+                {
+                    return Err(error);
+                }
+                self.fence_to(epoch, holder, starts)
+            }
+            result => result,
+        }
+    }
+
     pub fn fence_to(
         &mut self,
         epoch: u64,
+        holder: [u8; 16],
         starts: Vec<(u64, ScanStart)>,
     ) -> Result<NodeStatus, TcpError> {
         let unsynced_bytes = self
@@ -361,6 +387,7 @@ impl Client {
             .map_or(0, |status| status.unsynced_wal_bytes);
         match self.request(Request::Fence {
             epoch,
+            holder,
             starts,
             unsynced_bytes,
         })? {

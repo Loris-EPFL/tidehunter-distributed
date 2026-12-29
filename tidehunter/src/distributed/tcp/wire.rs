@@ -5,7 +5,7 @@ use super::*;
 /// Version of the wire protocol, sent in the connection preface. Both sides of
 /// a connection must have the same version, so every change of a request, of a
 /// reply or of their meaning raises it.
-pub(super) const PROTOCOL: u32 = 65;
+pub(super) const PROTOCOL: u32 = 66;
 
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -172,9 +172,12 @@ pub(super) enum Request {
         database: Option<[u8; 16]>,
     },
     /// `starts` says, per generation, where the scan of an unsealed
-    /// stream may start and what it must reach.
+    /// stream may start and what it must reach. `holder` names one open of
+    /// the database: the generation is bound to it, so a repeated fence of
+    /// the same holder is answered and one of another holder is refused.
     Fence {
         epoch: u64,
+        holder: [u8; 16],
         starts: Vec<(u64, ScanStart)>,
         /// The owner's reported `unsynced_wal_bytes`: the deadline of both
         /// ends grows with it.

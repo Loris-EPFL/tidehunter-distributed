@@ -39,7 +39,7 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
     );
     let mut client = server.client();
     client.timeout = Duration::from_secs(60);
-    client.fence_to(1, Vec::new()).unwrap();
+    client.fence_to(1, Default::default(), Vec::new()).unwrap();
     let inventory = server.node.inventory.lock();
 
     let error = client.stats().err().unwrap();
@@ -220,7 +220,10 @@ fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
         assert_eq!(fixture.node.control.preparer_count(), 1);
         drop(log); // Fence recovery requires no test-owned log handles.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let fence = thread::spawn(move || tx.send(client.fence_to(2, Vec::new())).unwrap());
+        let fence = thread::spawn(move || {
+            tx.send(client.fence_to(2, Default::default(), Vec::new()))
+                .unwrap()
+        });
         if let Some((_, release)) = pause {
             let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
             while fixture.node.control.preparer_count() != 0 {

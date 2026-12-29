@@ -41,6 +41,7 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
             node.handle(
                 Request::Fence {
                     epoch,
+                    holder: Default::default(),
                     starts: Vec::new(),
                     unsynced_bytes: 0,
                 },
@@ -85,6 +86,7 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
         node.handle(
             Request::Fence {
                 epoch: 4,
+                holder: Default::default(),
                 starts: Vec::new(),
                 unsynced_bytes: 0,
             },

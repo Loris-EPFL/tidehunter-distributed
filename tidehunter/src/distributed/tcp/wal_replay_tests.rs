@@ -59,7 +59,7 @@ fn replay_live_wal_page_carries_every_batch_without_values() {
     let last = receipts.last().unwrap().appended().address();
     let through = last.offset + u64::from(last.len);
     client.close_leased_extent(&mut Vec::new()).unwrap();
-    client.fence_to(2, Vec::new()).unwrap();
+    client.fence_to(2, Default::default(), Vec::new()).unwrap();
     let page = client.replay_live_wal_page(2, 1, 0, 1, through).unwrap();
     assert_eq!(page.batches.len(), 3);
     for ((actual, receipt), (expected, expected_receipt)) in
@@ -111,7 +111,7 @@ fn replay_splits_a_page_that_exceeds_the_tcp_frame() {
     let last = receipts.last().unwrap().appended().address();
     let through = last.offset + u64::from(last.len);
     client.close_leased_extent(&mut Vec::new()).unwrap();
-    client.fence_to(2, Vec::new()).unwrap();
+    client.fence_to(2, Default::default(), Vec::new()).unwrap();
 
     let before = fixture.metrics.snapshot().counts.metadata_requests;
     let (mut replayed, mut from, mut pages) = (Vec::new(), 0, 0);
@@ -190,7 +190,7 @@ impl PageSource {
                 last.offset + u64::from(last.len)
             };
             writer.close_leased_extent(&mut Vec::new()).unwrap();
-            writer.fence_to(2, Vec::new()).unwrap();
+            writer.fence_to(2, Default::default(), Vec::new()).unwrap();
             let live_config = writer
                 .live_config
                 .clone()
@@ -264,7 +264,7 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));
-    let fence = std::thread::spawn(move || fencer.fence_to(3, Vec::new()));
+    let fence = std::thread::spawn(move || fencer.fence_to(3, Default::default(), Vec::new()));
     assert!(
         entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
@@ -704,7 +704,10 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
     // Seal generation 2 as well, with its two batches.
     source.append_serving_batch(4);
     source.writer.close_leased_extent(&mut Vec::new()).unwrap();
-    source.writer.fence_to(3, Vec::new()).unwrap();
+    source
+        .writer
+        .fence_to(3, Default::default(), Vec::new())
+        .unwrap();
     let client = source.client();
     let mut clients = [client];
     let partitions = [PARTITION_SPILL];

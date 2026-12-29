@@ -53,10 +53,12 @@ impl ControlContext {
         )
         .map(Response::Retired)
     }
-    /// Install the authority of `epoch` and end every older one.
+    /// Install the authority of `epoch`, held by `holder`, and end every older
+    /// one.
     pub(super) fn fence(
         &self,
         epoch: u64,
+        holder: [u8; 16],
         starts: Vec<(u64, ScanStart)>,
         limits: TcpLimits,
         drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
@@ -69,6 +71,9 @@ impl ControlContext {
         if self.closed.load(Ordering::Acquire) {
             return Err(TcpError::new("database closed for drop"));
         }
+        // Under the gates, so no other fence binds the generation between
+        // this check and the activation below.
+        self.coordinator_lease.check_holder(epoch, holder)?;
         let mut status = if self.recoverable_live_failure.load(Ordering::Acquire) {
             let mut status = NodeInventory::fence_recoverable_live(
                 &mut self.inventory.lock(),
@@ -107,9 +112,8 @@ impl ControlContext {
             ));
             status
         };
-        // The epoch is active and installed: from here its coordinator
-        // may renew. A new epoch starts with no holder and not lapsed.
-        self.coordinator_lease.activate(epoch);
+        // The epoch is active and installed: from here its holder may renew.
+        self.coordinator_lease.activate(epoch, holder);
         status.max_frame_bytes = limits.max_frame_bytes;
         status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;

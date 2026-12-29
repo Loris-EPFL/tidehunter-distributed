@@ -101,6 +101,7 @@ fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
     client.timeout = Duration::from_secs(5);
     let request = Request::Fence {
         epoch: 1,
+        holder: Default::default(),
         starts: Vec::new(),
         unsynced_bytes: 0,
     };
@@ -114,6 +115,7 @@ fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
     // 10 GiB at the budgeted 100 MiB/s.
     let busy = Request::Fence {
         epoch: 1,
+        holder: Default::default(),
         starts: Vec::new(),
         unsynced_bytes: 10 << 30,
     };
@@ -163,6 +165,7 @@ fn owner_session_deadlines_extend_fence() {
     let inventory = server.node.inventory.lock();
     let request = Request::Fence {
         epoch: 1,
+        holder: Default::default(),
         starts: Vec::new(),
         unsynced_bytes: 0,
     };
@@ -268,7 +271,7 @@ fn observe_idle_readiness_wait(server: &Running, client: &mut Client) {
 fn owner_sleeps_while_its_worker_runs_a_request() {
     let server = Running::new(Transport::TcpTrusted);
     let mut client = server.client();
-    client.fence_to(1, Vec::new()).unwrap();
+    client.fence_to(1, Default::default(), Vec::new()).unwrap();
     let before = server.node.paused_sweeps.load(Ordering::Relaxed);
     let (entered, release) = server.node.control.pause_next_stream_request();
     let request = thread::spawn(move || {
@@ -294,7 +297,7 @@ fn owner_sleeps_while_its_worker_runs_a_request() {
 fn adaptive_idle_controls_and_shutdown(transport: Transport) {
     let server = Running::new(transport);
     let mut client = server.client();
-    client.fence_to(1, Vec::new()).unwrap();
+    client.fence_to(1, Default::default(), Vec::new()).unwrap();
     for _ in 0..3 {
         observe_idle_readiness_wait(&server, &mut client);
         assert_eq!(client.status().unwrap().active_epoch, Some(1));
@@ -324,6 +327,7 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
         .handle(
             Request::Fence {
                 epoch: 1,
+                holder: Default::default(),
                 starts: Vec::new(),
                 unsynced_bytes: 0,
             },
@@ -372,6 +376,7 @@ fn faulty_peer(fault: Fault) {
         .handle(
             Request::Fence {
                 epoch: 1,
+                holder: Default::default(),
                 starts: Vec::new(),
                 unsynced_bytes: 0,
             },
@@ -443,6 +448,7 @@ fn faulty_peer(fault: Fault) {
     };
     let request = Request::Fence {
         epoch: 1,
+        holder: Default::default(),
         starts: Vec::new(),
         unsynced_bytes: 0,
     };
@@ -508,7 +514,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
     let mut fencer = server.client();
     let mut renewer = server.client();
     fencer
-        .fence_to(1, Vec::new())
+        .fence_to(1, [9; 16], Vec::new())
         .expect("the first fence activates epoch 1");
     let (entered_tx, entered_rx) = sync_channel(1);
     let (resume_tx, resume_rx) = sync_channel(1);
@@ -516,7 +522,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));
-    let fence = std::thread::spawn(move || fencer.fence_to(2, Vec::new()));
+    let fence = std::thread::spawn(move || fencer.fence_to(2, Default::default(), Vec::new()));
     assert!(
         entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
@@ -550,6 +556,7 @@ fn correlated_deadline_error_names_the_fence_request() {
     client.timeout = Duration::from_secs(5);
     let request = Request::Fence {
         epoch: 1,
+        holder: Default::default(),
         starts: Vec::new(),
         unsynced_bytes: 0,
     };

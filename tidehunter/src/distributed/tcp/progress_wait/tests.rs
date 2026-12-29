@@ -94,6 +94,7 @@ fn fence(node: &StorageNode, epoch: u64) {
         u64::MAX - 1,
         Request::Fence {
             epoch,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },

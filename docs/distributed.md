@@ -92,6 +92,11 @@ generation whose log it sealed. Before recovery reads, the fence write-protects 
 files that are still open for the previous generation, so that every write the target had
 accepted has ended. Sealed files are exported for reading only.
 
+A generation has one holder, the open that fenced it. Two copies of a database directory opened
+at the same time reserve the same generation; each owner accepts it from one of them only, and
+the other open fails with `this database is open elsewhere, from a copy of its directory`. When
+each copy wins some of the owners, both fail, and the next open succeeds with a new generation.
+
 Each owner also grants the coordinator a lease (`coordinator_lease_ms`, 5 seconds by default).
 The coordinator renews it several times per period and stops writing 500 ms before it ends; the
 owner waits 1 s beyond the end before it write-protects the files.

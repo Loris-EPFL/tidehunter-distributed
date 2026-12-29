@@ -281,6 +281,7 @@ fn generation_with_accepted_data_is_blocked() {
     node.handle(
         Request::Fence {
             epoch: 1,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -299,6 +300,7 @@ fn generation_with_accepted_data_is_blocked() {
     node.handle(
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },

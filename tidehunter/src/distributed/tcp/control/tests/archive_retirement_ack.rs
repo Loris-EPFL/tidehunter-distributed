@@ -80,6 +80,7 @@ fn archive_retirement_tears_down_multiple_shards() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -220,6 +221,7 @@ fn archive_retirement_ack_deduplicates_identities() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -381,6 +383,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -445,6 +448,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         &reopened,
         Request::Fence {
             epoch: 3,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },

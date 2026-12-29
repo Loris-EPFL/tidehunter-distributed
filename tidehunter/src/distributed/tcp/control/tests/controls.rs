@@ -24,6 +24,7 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
             &node,
             2,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -289,6 +290,7 @@ fn a_fence_barrier_waits_for_the_write_back_of_its_unsynced_bytes() {
         .set_flush_barrier_cap_for_test(Duration::from_millis(100));
     let fence = |unsynced_bytes| Request::Fence {
         epoch: 2,
+        holder: Default::default(),
         starts: Vec::new(),
         unsynced_bytes,
     };
@@ -441,7 +443,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 65);
+    assert_eq!(PROTOCOL, 66);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -565,6 +567,7 @@ fn status_reports_the_unsynced_bytes_of_the_active_stream() {
         live_fencing::extent_exchange(
             &node,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: leased.extent.end,

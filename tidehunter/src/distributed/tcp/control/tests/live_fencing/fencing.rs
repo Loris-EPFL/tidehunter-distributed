@@ -90,6 +90,7 @@ fn recoverable_live_fence_releases_used_wal_after_an_incomplete_leased_frame() {
             &node,
             2,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -342,6 +343,7 @@ fn queued_live_fence_waits_for_unlocked_adoption_then_rejects_old_authority() {
                 &node,
                 2,
                 Request::Fence {
+                    holder: Default::default(),
                     epoch: 2,
                     starts: Vec::new(),
                     unsynced_bytes: 0,

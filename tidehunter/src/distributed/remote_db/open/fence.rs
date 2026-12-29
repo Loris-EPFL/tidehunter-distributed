@@ -29,6 +29,7 @@ pub(super) fn reserve_and_fence(
     config: &RemoteDatabaseConfig,
     manifest: &mut AuthorityManifest,
     clients: &mut [Client],
+    holder: [u8; 16],
     metrics: &LiveNvmeMetrics,
     hooks: &OpenHooks,
 ) -> Result<Fenced, LocalDbError> {
@@ -74,8 +75,9 @@ pub(super) fn reserve_and_fence(
                 (front.generation, start)
             })
             .collect();
+        hooks.before_fence(client, epoch, holder);
         let status = client
-            .fence_to(epoch, starts)
+            .fence_or_repeat(epoch, holder, starts)
             .map_err(|error| LocalDbError::with_kind(error.kind(), format!("fence: {error}")))?;
         if !status.healthy
             || status.active_epoch != Some(epoch)

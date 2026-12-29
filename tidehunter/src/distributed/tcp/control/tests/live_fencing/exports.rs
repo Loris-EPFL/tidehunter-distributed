@@ -337,6 +337,7 @@ fn a_fence_or_seal_waits_for_an_in_flight_live_export() {
         } else {
             Request::Fence {
                 epoch: 2,
+                holder: Default::default(),
                 starts: Vec::new(),
                 unsynced_bytes: 0,
             }

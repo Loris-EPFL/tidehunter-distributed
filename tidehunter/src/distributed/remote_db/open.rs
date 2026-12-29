@@ -112,11 +112,15 @@ impl RemoteDatabase {
             &mut recovery_stats,
         )?;
         let fencing_started = Instant::now();
+        // Names this open to the owners: the fence binds the new generation to
+        // it, and only it may renew that generation's lease.
+        let holder = rand::random::<[u8; 16]>();
         let mut fenced = fence::reserve_and_fence(
             &path,
             &config,
             &mut manifest,
             &mut clients,
+            holder,
             &live_metrics,
             &hooks,
         )?;
@@ -232,7 +236,6 @@ impl RemoteDatabase {
         // owner registered with), and its handshake is interruptible by the
         // renewer's stop wake.
         let lease_duration_ms = config.coordinator_lease_ms;
-        let lease_holder = rand::random::<[u8; 16]>();
         let lease_targets = coordinator_lease::targets(&config, &tls_config, &shape);
         let core = write_core::core::WriteCore::new(write_core::core::OpenState {
             clients: workers,
@@ -277,7 +280,7 @@ impl RemoteDatabase {
         let lease = coordinator_lease::CoordinatorLease::start(
             lease_targets,
             epoch,
-            lease_holder,
+            holder,
             lease_duration_ms,
             core.clone(),
             #[cfg(test)]

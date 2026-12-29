@@ -466,7 +466,9 @@ impl Fixture {
             &self.shape,
         )
         .unwrap();
-        client.fence_to(epoch, Vec::new()).unwrap();
+        client
+            .fence_to(epoch, Default::default(), Vec::new())
+            .unwrap();
     }
 }
 

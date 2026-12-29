@@ -13,6 +13,7 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -188,6 +189,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -248,6 +250,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         &node,
         Request::Fence {
             epoch: 3,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -339,6 +342,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -407,6 +411,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         &reopened,
         Request::Fence {
             epoch: 3,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -481,6 +486,7 @@ pub(super) fn archive_retirement_fixture(
         &node,
         Request::Fence {
             epoch: 2,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },
@@ -598,6 +604,7 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
         &reopened,
         Request::Fence {
             epoch: 3,
+            holder: Default::default(),
             starts: Vec::new(),
             unsynced_bytes: 0,
         },

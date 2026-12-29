@@ -2417,7 +2417,9 @@ fn a_write_whose_connects_stay_refused_fails_and_keeps_acknowledged_writes() {
     );
     // A new authority recovers the stream of the failed one.
     let mut recovery = fixture.client();
-    recovery.fence_to(2, Vec::new()).unwrap();
+    recovery
+        .fence_to(2, Default::default(), Vec::new())
+        .unwrap();
     let log = fixture
         .node
         .inventory

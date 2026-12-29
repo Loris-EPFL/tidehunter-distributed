@@ -601,6 +601,7 @@ fn ready_owner_refuses_missing_inventory_or_target_marker() {
                 .unwrap()
                 .handle(
                     Request::Fence {
+                        holder: Default::default(),
                         epoch: 1,
                         starts: Vec::new(),
                         unsynced_bytes: 0,
@@ -707,6 +708,7 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
                 id: epoch,
                 session: 0,
                 request: Request::Fence {
+                    holder: Default::default(),
                     epoch,
                     starts: Vec::new(),
                     unsynced_bytes: 0,

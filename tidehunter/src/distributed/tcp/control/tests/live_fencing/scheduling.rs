@@ -36,6 +36,7 @@ fn a_slow_stream_request_names_its_head_of_line_blocker() {
             &node,
             1,
             Request::Fence {
+                holder: Default::default(),
                 epoch: 2,
                 starts: Vec::new(),
                 unsynced_bytes: 0,
@@ -344,6 +345,7 @@ fn a_fence_behind_set_aside_requests_replies_after_them() {
     let (resume, done, completions) = set_aside_behind_an_older_retirement(&config, &node);
     let fence = Request::Fence {
         epoch: 4,
+        holder: Default::default(),
         starts: Vec::new(),
         unsynced_bytes: 0,
     };

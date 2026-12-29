@@ -3,6 +3,7 @@ use crate::distributed::hybrid::loader::AllocationView;
 use crate::distributed::nvmeof::live_pool::ControllerResourceBudget;
 use crate::distributed::remote_db::failure::FirstFailure;
 use crate::distributed::storage::LocalDbError;
+use crate::distributed::tcp::Client;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
@@ -48,6 +49,16 @@ impl OpenHooks {
     #[inline]
     pub(in crate::distributed::remote_db) fn after_reservation(&self) -> Result<(), LocalDbError> {
         Ok(())
+    }
+
+    /// The fence of one owner is about to be sent on `client`.
+    #[inline]
+    pub(in crate::distributed::remote_db) fn before_fence(
+        &self,
+        _client: &mut Client,
+        _epoch: u64,
+        _holder: [u8; 16],
+    ) {
     }
 
     /// How many of `owners` this open fences.

@@ -120,7 +120,10 @@ fn trusted_tcp_serves_status_and_is_not_interchangeable_with_mtls() {
     );
     let mut client = trusted.connect(&trusted_files()).unwrap();
     assert_eq!(
-        client.fence_to(1, Vec::new()).unwrap().active_epoch,
+        client
+            .fence_to(1, Default::default(), Vec::new())
+            .unwrap()
+            .active_epoch,
         Some(1)
     );
     assert!(client.status().is_ok());

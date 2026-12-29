@@ -106,6 +106,18 @@ impl StorageNode {
         }
     }
 
+    /// The kind names of the requests the control workers ran since the last
+    /// call; the first call starts the record.
+    pub(crate) fn take_recorded_requests_for_test(&self) -> Vec<&'static str> {
+        self.control
+            .shared
+            .hooks
+            .request_record
+            .lock()
+            .replace(Vec::new())
+            .unwrap_or_default()
+    }
+
     /// (grants, lapsed) of this database's coordinator lease.
     pub(crate) fn coordinator_lease_state_for_test(&self) -> (u64, bool) {
         let lease = &self.control_context.coordinator_lease;
