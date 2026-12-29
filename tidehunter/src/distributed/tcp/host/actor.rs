@@ -307,9 +307,6 @@ impl Actor {
         }
         let entry = match self.catalog.entry(&request.database).cloned() {
             Some(entry) => {
-                if entry.legacy_synchronous() {
-                    return Err(catalog::synchronous_tier_removed(&entry.database));
-                }
                 if entry.principal != principal {
                     return Err(TcpError::with_kind(
                         io::ErrorKind::PermissionDenied,
@@ -401,7 +398,6 @@ impl Actor {
                     slot,
                     spec: request.spec,
                     state: HostState::Preparing,
-                    legacy_tier: None,
                 };
                 let mut next = self.catalog.clone();
                 next.insert(entry.clone());
@@ -463,8 +459,6 @@ impl Actor {
             database: request.database,
             generation: request.generation,
         };
-        // Dropping a legacy synchronous database is allowed: it removes the
-        // refused entry, its old live target and its files.
         let Some(entry) = self.catalog.entry(&request.database).cloned() else {
             if let Some(dropped) = tombstone::load(&self.core.root, &request.database)? {
                 if dropped.principal != request.authority {
@@ -658,7 +652,6 @@ impl Actor {
         let mut next = self.catalog.clone();
         next.remove(&entry.database);
         self.persist(next)?;
-        self.core.forget_legacy_synchronous(&entry.database);
         self.core.hooks.step(HostStep::DropAfterCatalogClear)?;
         Ok(DropAck {
             database: entry.database,

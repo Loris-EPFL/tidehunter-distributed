@@ -5,7 +5,7 @@ use super::*;
 /// Version of the wire protocol, sent in the connection preface. Both sides of
 /// a connection must have the same version, so every change of a request, of a
 /// reply or of their meaning raises it.
-pub(super) const PROTOCOL: u32 = 64;
+pub(super) const PROTOCOL: u32 = 65;
 
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -71,7 +71,6 @@ pub struct NodeStatus {
     /// References per live record resolution.
     pub max_reads: usize,
     pub recovery_page_batches: usize,
-    pub polling: PollingPolicy,
     /// The owner is configured for direct live NVMe-oF WAL access.
     pub live_nvmeof: bool,
     /// Owner incarnation: random, created when the owner opened, never persisted.

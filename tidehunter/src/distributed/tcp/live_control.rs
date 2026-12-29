@@ -964,7 +964,6 @@ impl Client {
         fresh.read_session = self.read_session.saturating_add(1);
         fresh.page_limit = self.page_limit;
         fresh.max_reads = self.max_reads;
-        fresh.polling = self.polling;
         #[cfg(test)]
         {
             fresh.synthetic_permanent_pin = self.synthetic_permanent_pin;

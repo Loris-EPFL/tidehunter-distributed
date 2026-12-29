@@ -36,7 +36,7 @@ use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::TcpListener;
@@ -55,51 +55,12 @@ fn default_max_databases() -> usize {
     DEFAULT_MAX_DATABASES
 }
 
-fn reject_removed_host_durability_tier<'de, D>(deserializer: D) -> Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
-    Err(serde::de::Error::custom(
-        "host.durability.tier was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
-    ))
-}
-
-#[derive(serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct HostDurabilityDefaultsInput {
-    max_pending_completions: usize,
-    #[serde(deserialize_with = "reject_removed_host_durability_tier")]
-    tier: (),
-}
-
-impl Default for HostDurabilityDefaultsInput {
-    fn default() -> Self {
-        let native = HostDurabilityDefaults::default();
-        Self {
-            max_pending_completions: native.max_pending_completions,
-            tier: (),
-        }
-    }
-}
-
 /// Durability settings shared by every database of the host. One native
 /// contract applies to every database.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HostDurabilityDefaults {
     pub max_pending_completions: usize,
-}
-
-impl<'de> Deserialize<'de> for HostDurabilityDefaults {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let input = HostDurabilityDefaultsInput::deserialize(deserializer)?;
-        Ok(Self {
-            max_pending_completions: input.max_pending_completions,
-        })
-    }
 }
 
 impl Default for HostDurabilityDefaults {
@@ -185,9 +146,6 @@ pub(super) struct HostCore {
     /// Routed (Ready and open) databases. Short lock: copy or replace one
     /// handle; never held across I/O or a wait.
     routes: RwLock<BTreeMap<[u8; 16], Arc<StorageNode>>>,
-    /// Ready catalogue entries stamped with the removed synchronous tier.
-    /// They are not routed; a session bound to one gets the named refusal.
-    legacy_synchronous: RwLock<BTreeSet<[u8; 16]>>,
     /// Bound database sessions by database. Lock order: `routes` before
     /// `session_counts`; the actor drops the `routes` guard before waiting.
     session_counts: Mutex<HashMap<[u8; 16], usize>>,
@@ -213,19 +171,6 @@ impl Drop for HostSessionLease {
 impl HostCore {
     pub(super) fn route(&self, database: &[u8; 16]) -> Option<Arc<StorageNode>> {
         self.routes.read().get(database).cloned()
-    }
-
-    /// Named refusal for a session whose first request names a legacy
-    /// synchronous catalogue entry that is not routed.
-    pub(super) fn legacy_synchronous_error(&self, database: &[u8; 16]) -> Option<TcpError> {
-        self.legacy_synchronous
-            .read()
-            .contains(database)
-            .then(|| catalog::synchronous_tier_removed(database))
-    }
-
-    pub(super) fn forget_legacy_synchronous(&self, database: &[u8; 16]) {
-        self.legacy_synchronous.write().remove(database);
     }
 
     /// Clone the routed database and count the session under one route read
@@ -315,9 +260,6 @@ impl HostCore {
 
     /// Open one catalogue entry's database under the one native contract.
     fn open_database(&self, entry: &catalog::HostEntry) -> Result<Arc<StorageNode>, TcpError> {
-        if entry.legacy_synchronous() {
-            return Err(catalog::synchronous_tier_removed(&entry.database));
-        }
         let config = self.database_config(entry)?;
         config.validate()?;
         let mode = match entry.state {
@@ -340,7 +282,7 @@ impl HostCore {
     }
 
     /// Reconcile and tear down a database's live target without opening the
-    /// database. A skipped legacy entry uses this so no old export stays.
+    /// database.
     pub(super) fn teardown_target(&self, entry: &catalog::HostEntry) -> Result<(), TcpError> {
         let root = catalog::database_root(&self.root, &entry.database);
         let hex = identity::database_hex(&entry.database);
@@ -445,18 +387,11 @@ impl OwnerHost {
         let lock = DbLock::acquire(&config.root, Duration::ZERO)?;
         let root = config.root.clone();
         let catalog = recover_catalog(&root, &config)?;
-        let legacy_synchronous = catalog
-            .entries
-            .iter()
-            .filter(|entry| entry.legacy_synchronous())
-            .map(|entry| entry.database)
-            .collect();
         let core = Arc::new(HostCore {
             root,
             config,
             metrics,
             routes: RwLock::new(BTreeMap::new()),
-            legacy_synchronous: RwLock::new(legacy_synchronous),
             session_counts: Mutex::new(HashMap::new()),
             sessions_done: Condvar::new(),
             serving: OnceLock::new(),
@@ -464,19 +399,6 @@ impl OwnerHost {
         });
         for entry in &catalog.entries {
             if entry.state == catalog::HostState::Ready {
-                if entry.legacy_synchronous() {
-                    eprintln!("{}", catalog::synchronous_tier_removed(&entry.database));
-                    // A failed teardown leaves only the old export of this
-                    // database, so the other databases still open.
-                    if let Err(error) = core.teardown_target(entry) {
-                        eprintln!(
-                            "owner host: old live target of database {} partition {} not removed: {error}",
-                            identity::database_hex(&entry.database),
-                            entry.spec.partition.partition
-                        );
-                    }
-                    continue;
-                }
                 let node = core.open_database(entry)?;
                 core.routes.write().insert(entry.database, node);
             }

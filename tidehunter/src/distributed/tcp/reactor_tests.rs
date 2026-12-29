@@ -301,14 +301,7 @@ fn owner_sleeps_while_its_worker_runs_a_request() {
 }
 
 fn adaptive_idle_controls_and_shutdown(transport: Transport) {
-    let server = Running::with_limits(
-        transport,
-        WalMemberReadPolicy::Positional,
-        TcpLimits {
-            polling: PollingPolicy::Adaptive,
-            ..TcpLimits::default()
-        },
-    );
+    let server = Running::new(transport, WalMemberReadPolicy::Positional);
     let mut client = server.client();
     client.fence_to(1, Vec::new()).unwrap();
     for _ in 0..3 {

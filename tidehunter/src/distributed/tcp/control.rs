@@ -2235,7 +2235,6 @@ impl ControlContext {
         status.max_frame_bytes = limits.max_frame_bytes;
         status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;
-        status.polling = limits.polling;
         Ok(status)
     }
     fn permits_recovery_control(&self, request: &Request) -> bool {
@@ -3174,7 +3173,6 @@ impl ControlContext {
                 status.max_frame_bytes = limits.max_frame_bytes;
                 status.max_reads = limits.max_reads;
                 status.recovery_page_batches = limits.recovery_page_batches;
-                status.polling = limits.polling;
                 Ok(Response::Status(StatusReply::Database(status)))
             }
             // The long-poll needs the control owner's progress hub.

@@ -171,14 +171,9 @@ impl WriteCore {
                 let _ = resume.recv();
             }
         }
-        let result = self.publisher.wait_owning_caller(
-            self,
-            version,
-            &mutations,
-            deadline,
-            self.config.ack_spin(),
-            self.publication_counters.as_deref(),
-        );
+        let result = self
+            .publisher
+            .wait_owning_caller(self, version, &mutations, deadline);
         // An error may leave the claim behind, so drop still looks.
         queued.abandon &= result.is_err();
         #[cfg(test)]
@@ -258,8 +253,6 @@ impl WriteCore {
             // A relocated batch indexes nothing.
             &[],
             queued.submitted + self.outcome_timeout,
-            self.config.ack_spin(),
-            self.publication_counters.as_deref(),
         )?;
         queued.abandon = false;
         // The slot is owned until `queued` drops, so its durable receipt is

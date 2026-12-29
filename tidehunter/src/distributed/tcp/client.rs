@@ -17,7 +17,6 @@ pub struct Client {
     pub(super) reactor: reactor::ClientState,
     pub(super) connected_status: Option<NodeStatus>,
     pub(super) connect_profile: ClientConnectProfile,
-    pub(super) polling: PollingPolicy,
     /// The authenticated route of this session, kept so the read lane can
     /// rebuild an aborted session on the same owner. It carries no pin state.
     pub(super) route: connect_shared::ReconnectRoute,
@@ -322,7 +321,6 @@ impl Client {
         self.frame_limit = status.max_frame_bytes;
         self.max_reads = status.max_reads;
         self.page_limit = status.recovery_page_batches;
-        self.polling = status.polling;
         // A status or fence reply is the latest authenticated owner state; the
         // live connect records its incarnation in the durable intent.
         self.connected_status = Some(status.clone());

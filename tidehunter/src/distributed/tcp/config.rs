@@ -78,19 +78,6 @@ pub struct TlsFiles {
     pub server_name: String,
 }
 
-/// Network-owner scheduling only, not a whole-system lock-free guarantee.
-/// Adaptive waits for socket readiness only when a TCP owner is fully drained;
-/// arrivals wake it without an idle-sleep floor. Active TCP yields.
-/// Busy keeps bounded sweeps and all shutdown and deadline checks, but never
-/// explicitly sleeps/yields while driving the established connection.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PollingPolicy {
-    #[default]
-    Adaptive,
-    Busy,
-}
-
 /// The owner's refusal of a request whose authority epoch is no longer the
 /// active one: another coordinator fenced it.
 pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
@@ -136,6 +123,7 @@ pub(super) fn fence_write_back(unsynced_bytes: u64) -> Duration {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcpLimits {
     pub max_frame_bytes: usize,
     pub max_connections: usize,
@@ -145,8 +133,6 @@ pub struct TcpLimits {
     /// requests use at least [`LIFECYCLE_TIMEOUT`]. Established authenticated
     /// sessions may remain idle without expiring.
     pub io_timeout: Duration,
-    #[serde(default)]
-    pub polling: PollingPolicy,
 }
 
 impl Default for TcpLimits {
@@ -161,7 +147,6 @@ impl Default for TcpLimits {
             max_reads: 256,
             recovery_page_batches: 128,
             io_timeout: Duration::from_secs(10),
-            polling: PollingPolicy::Adaptive,
         }
     }
 }

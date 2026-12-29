@@ -92,8 +92,6 @@ pub(super) fn coordinator_config(
         max_pending_batches: 64,
         fixed_window: false,
         max_pending_bytes: 1024 * 1024,
-        inbox_spin_us: 0,
-        ack_spin_us: 0,
         owner_append_occupancy: DEFAULT_OWNER_APPEND_OCCUPANCY,
         target_inflight: None,
         max_wait_us: 0,

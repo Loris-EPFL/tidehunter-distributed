@@ -488,19 +488,6 @@ fn idle_wait_has_no_shutdown_poll_cap_for_established_tcp() {
         );
     }
     assert_eq!(
-        pair.session.idle_wait(
-            TcpLimits {
-                polling: PollingPolicy::Busy,
-                ..limits
-            },
-            false,
-            false,
-            false,
-            idle_since,
-        ),
-        IdleWait::Skip,
-    );
-    assert_eq!(
         pair.session
             .idle_wait(limits, false, false, true, idle_since),
         IdleWait::Forever,
@@ -607,20 +594,6 @@ fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
             .is_ok(),
         "owner shutdown must wake an idle socket wait without a timer"
     );
-}
-
-#[test]
-fn an_idle_sweep_yields_only_under_adaptive_polling() {
-    for progressed in [false, true] {
-        assert_eq!(
-            poll_pause(PollingPolicy::Busy, progressed),
-            (false, !progressed)
-        );
-        assert_eq!(
-            poll_pause(PollingPolicy::Adaptive, progressed),
-            (!progressed, false)
-        );
-    }
 }
 
 #[test]

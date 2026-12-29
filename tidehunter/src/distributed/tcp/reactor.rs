@@ -61,18 +61,11 @@ const SPARE_OUTPUT_BYTES: usize = 1024 * 1024;
 /// policy: wait (stop reading input this sweep).
 const ADOPTION_LANE_DEPTH: usize = 4;
 
-/// Pause between two sweeps of one network owner. Scheduling policy affects only
-/// this sweep, not locks in the storage engine, TLS or OS. Returns (scheduler
-/// yield, spin hint) for opt-in diagnostics.
-pub(super) fn poll_pause(policy: PollingPolicy, progressed: bool) -> (bool, bool) {
-    if progressed {
-        (false, false)
-    } else if policy == PollingPolicy::Busy {
-        std::hint::spin_loop();
-        (false, true)
-    } else {
+/// Pause between two sweeps of one network owner: yield after a sweep that made
+/// no progress.
+pub(super) fn poll_pause(progressed: bool) {
+    if !progressed {
         thread::yield_now();
-        (true, false)
     }
 }
 
@@ -704,7 +697,7 @@ impl Client {
         {
             return Ok(());
         }
-        poll_pause(self.polling, self.reactor.progressed);
+        poll_pause(self.reactor.progressed);
         Ok(())
     }
     fn progress_correlated(&mut self) -> Result<(), TcpError> {
@@ -827,7 +820,7 @@ impl Client {
                 return Ok(());
             }
             if !self.park_reply(id)? {
-                poll_pause(self.polling, self.reactor.progressed);
+                poll_pause(self.reactor.progressed);
             }
         }
         Ok(())
@@ -863,7 +856,7 @@ impl Client {
                 self.fail_connection();
                 return Err(error);
             }
-            poll_pause(self.polling, self.reactor.progressed);
+            poll_pause(self.reactor.progressed);
         }
         self.stream
             .queue_sized(id, request, self.frame_limit, queue_size)?;
@@ -886,7 +879,7 @@ impl Client {
                 };
             }
             if !self.park_reply(id)? {
-                poll_pause(self.polling, self.reactor.progressed);
+                poll_pause(self.reactor.progressed);
             }
         }
     }
@@ -1021,7 +1014,7 @@ pub(super) fn serve_session(
     let mut progress = wait::OwnerProgress::new(node, shutdown);
     let result = (|| {
         while !shutdown.is_stopped() && !node.is_closed() {
-            progress.begin_sweep(limits.polling)?;
+            progress.begin_sweep()?;
             let now = Instant::now();
             // io_timeout bounds initial Status, partial frames and accepted work;
             // a healthy established connection may remain idle indefinitely.
@@ -1087,6 +1080,7 @@ pub(super) fn serve_session(
             while let Ok(completion) = completions.try_recv() {
                 progressed = true;
                 workers -= 1;
+                #[cfg(test)]
                 progress.completed(completion.id);
                 if pending
                     .get(&completion.id)
@@ -1250,8 +1244,9 @@ pub(super) fn serve_session(
                     blocked_control = true;
                     continue;
                 }
+                #[cfg(test)]
                 let is_progress = matches!(request, Request::DurableProgress { .. });
-                let notify = progress.notify(limits.polling, &request)?;
+                let notify = progress.notify()?;
                 let work = control::ControlWork {
                     id,
                     session: session_id,
@@ -1260,10 +1255,11 @@ pub(super) fn serve_session(
                     queued: None,
                     charge: pending[&id].charge,
                     completed: completed.clone(),
-                    progress: notify,
+                    progress: Some(notify),
                 };
                 match node.control.try_submit(work) {
                     control::Submit::Accepted => {
+                        #[cfg(test)]
                         if is_progress {
                             progress.submitted(id);
                         }
@@ -1318,15 +1314,8 @@ pub(super) fn serve_session(
             }
             let quiet = held_request.is_none() && controls.is_empty() && adoptions.is_empty();
             // Wait for a worker's reply or the peer; a sweep that cannot wait
-            // pauses as its polling policy says.
-            if !progress.park(
-                &mut stream,
-                progressed,
-                quiet,
-                workers,
-                limits.polling,
-                &pending,
-            )? {
+            // only yields.
+            if !progress.park(&mut stream, progressed, quiet, workers, &pending)? {
                 match stream.idle_wait(
                     limits,
                     progressed,
@@ -1341,7 +1330,7 @@ pub(super) fn serve_session(
                         stream.wait_idle(None, shutdown, &node.close_wake)?;
                     }
                     IdleWait::Skip => {
-                        poll_pause(limits.polling, progressed);
+                        poll_pause(progressed);
                         // Relaxed: a test-only count of sweeps without a wait.
                         #[cfg(test)]
                         node.paused_sweeps.fetch_add(1, Ordering::Relaxed);

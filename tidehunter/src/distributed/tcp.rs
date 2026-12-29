@@ -18,7 +18,7 @@ pub use client::Client;
 use config::*;
 pub(crate) use config::{CONTROLLER_LOSS_REPROBE, STALE_AUTHORITY, controller_teardown_deadline};
 pub use config::{
-    LIFECYCLE_TIMEOUT, NodeConfig, PollingPolicy, ServeShutdown, TcpLimits, TlsFiles,
+    LIFECYCLE_TIMEOUT, NodeConfig, ServeShutdown, TcpLimits, TlsFiles,
 };
 pub use error::TcpError;
 pub(crate) use error::{

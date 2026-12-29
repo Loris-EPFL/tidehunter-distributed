@@ -12,7 +12,9 @@ use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::NvmeofTransport;
-use crate::distributed::storage::{PartitionConfig, StaticInventory};
+use crate::distributed::storage::{
+    PartitionConfig, StaticInventory, encode_metadata, install_metadata, read_metadata,
+};
 use crate::distributed::tcp::{HostClient, ServeShutdown, Transport};
 use crate::key_shape::{KeyShape, KeyType};
 use std::sync::mpsc::sync_channel;
@@ -232,7 +234,6 @@ fn catalogue_slots_and_pool_bounds() {
             slot,
             spec: spec(database(seed)),
             state: HostState::Ready,
-            legacy_tier: None,
         });
     }
     catalog.validate(4).unwrap();
@@ -248,107 +249,46 @@ fn catalogue_slots_and_pool_bounds() {
     );
 }
 
-/// Provision a native database and a second one, then stamp the second as
-/// synchronous in the stopped host's catalogue. Returns the host root and the
-/// public target port of the legacy database.
-fn provision_with_legacy(temp: &Path, native: [u8; 16], legacy: [u8; 16]) -> (PathBuf, PathBuf) {
-    let served = Served::open(temp, 2);
-    let mut client = served.client();
-    client.provision(native, &spec(native)).unwrap();
-    client.provision(legacy, &spec(legacy)).unwrap();
-    drop(client);
-    // The provisioning order gives the legacy database slot 1.
-    let legacy_port = temp
-        .join("configfs")
-        .join("ports")
-        .join((pool().public_port_base + 1).to_string());
-    assert!(legacy_port.is_dir(), "provisioning created no target");
-    let root = served.host.core.root.clone();
-    served.crash();
-    let mut catalog = HostCatalog::load(&root).unwrap().unwrap();
-    catalog.entry_mut(&legacy).unwrap().legacy_tier = Some(PersistedTier::Synchronous);
-    catalog.persist(&root, 2).unwrap();
-    (root, legacy_port)
-}
-
-/// The native database serves and a session bound to the legacy one is
-/// refused by name.
-fn assert_only_legacy_is_refused(served: &Served, native: [u8; 16], legacy: [u8; 16]) {
-    use crate::distributed::tcp::Client;
-
-    let shape = KeyShape::from_yaml(&spec(native).shape_yaml).unwrap();
-    let probe = |id| {
-        Client::connect_probe(
-            &served.address,
-            &trusted(),
-            crate::distributed::test_bounds::PROGRESS_CAP,
-            spec(id).partition,
-            &shape,
-        )
-        .map(drop)
-    };
-    probe(native).expect("the native database of the same host serves");
-    let error = probe(legacy).expect_err("a session bound to the legacy entry is refused");
-    assert!(
-        error.to_string().contains("durability_tier=synchronous"),
-        "{error}"
-    );
-}
-
+/// A catalogue written by the removed synchronous tier names a
+/// `durability_tier` on a live target. The host refuses to open it, instead of
+/// serving that database without its tier.
 #[test]
-fn a_legacy_synchronous_database_is_refused_by_name_and_the_others_serve() {
-    let temp = tempdir::TempDir::new("host-legacy-synchronous").unwrap();
-    let (native, legacy) = (database(1), database(7));
-    let (root, legacy_port) = provision_with_legacy(temp.path(), native, legacy);
-
+fn a_catalogue_with_a_removed_durability_tier_refuses_to_open() {
+    let temp = tempdir::TempDir::new("host-legacy-tier").unwrap();
     let served = Served::open(temp.path(), 2);
-    assert!(
-        !legacy_port.exists(),
-        "the old target must not stay exported"
-    );
-    assert_only_legacy_is_refused(&served, native, legacy);
-    served.crash();
-
-    // The next start finds the target already removed.
-    let served = Served::open(temp.path(), 2);
-    let catalog = HostCatalog::load(&root).unwrap().unwrap();
-    served
-        .host
-        .core
-        .teardown_target(catalog.entry(&legacy).unwrap())
-        .expect("removing an absent target succeeds");
-    assert_only_legacy_is_refused(&served, native, legacy);
     served
         .client()
-        .drop_database(legacy, COORDINATOR, 0)
-        .expect("dropping a legacy synchronous database is allowed");
-    assert!(!catalog::database_root(&root, &legacy).exists());
+        .provision(database(1), &spec(database(1)))
+        .unwrap();
+    let root = served.host.core.root.clone();
     served.crash();
+    let path = root.join(catalog::CATALOG);
+    let mut old: serde_yaml::Value = read_metadata(&path).unwrap();
+    old.get_mut("entries")
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .and_then(|entries| entries.first_mut())
+        .and_then(|entry| entry.get_mut("spec"))
+        .and_then(|spec| spec.get_mut("live_target"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .expect("the live target of the entry")
+        .insert("durability_tier".into(), "synchronous".into());
+    install_metadata(&root, catalog::CATALOG, &encode_metadata(&old).unwrap()).unwrap();
+    let before = fs::read(&path).unwrap();
+
+    let error = HostCatalog::load(&root).expect_err("an old catalogue is refused");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before,
+        "the refusal changes nothing"
+    );
 }
 
 #[test]
-fn a_failed_legacy_target_teardown_refuses_only_that_database() {
-    use super::super::inventory::LIVE_TARGET_CONFIG;
-
-    let temp = tempdir::TempDir::new("host-legacy-teardown-failure").unwrap();
-    let (native, legacy) = (database(1), database(7));
-    let (root, legacy_port) = provision_with_legacy(temp.path(), native, legacy);
-    let marker = catalog::database_root(&root, &legacy).join(LIVE_TARGET_CONFIG);
-    fs::write(&marker, b"not a target marker").unwrap();
-
-    let served = Served::open(temp.path(), 2);
-    assert!(legacy_port.is_dir(), "the teardown was expected to fail");
-    assert_only_legacy_is_refused(&served, native, legacy);
-    served.crash();
-}
-
-#[test]
-fn a_removed_host_durability_tier_is_refused_with_the_removal_reason() {
+fn a_removed_host_durability_tier_key_is_refused() {
     let error = serde_yaml::from_str::<HostDurabilityDefaults>("tier: synchronous").unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("host.durability.tier was removed"),
+        error.to_string().contains("unknown field `tier`"),
         "{error}"
     );
 }
