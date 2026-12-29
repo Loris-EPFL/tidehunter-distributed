@@ -13,7 +13,7 @@ pub(super) const ADOPTION_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl super::Client {
     /// Install the bound of distinct page writes in flight. The caller passes
-    /// `target_inflight` when the configuration sets it, else
+    /// `page_write_window` when the configuration sets it, else
     /// `PACKED_PAGE_INFLIGHT_DEFAULT`; zero is clamped to one.
     pub(crate) fn set_packed_page_inflight(&mut self, limit: usize) {
         self.packed_page_inflight = limit.max(1);

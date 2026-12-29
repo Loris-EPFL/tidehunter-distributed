@@ -94,7 +94,7 @@ pub(super) fn connect(
             fixture.select(&mut client);
             client.set_packed_page_inflight(
                 config
-                    .target_inflight
+                    .page_write_window
                     .unwrap_or(super::PACKED_PAGE_INFLIGHT_DEFAULT),
             );
             client
