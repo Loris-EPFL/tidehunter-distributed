@@ -367,21 +367,6 @@ impl ConcurrentRemoteDatabase {
     pub fn stats(&self) -> LocalDbStats {
         self.database.core.stats.database()
     }
-    pub(super) fn pipeline_stats(&self) -> PipelineStats {
-        self.database.core.pipeline_stats()
-    }
-
-    /// One snapshot of the write counters, the owner pipeline and the value
-    /// cache. It reads local counters only: no owner is asked.
-    pub fn write_metrics(&self) -> WriteMetricsSnapshot {
-        // Each domain is copied on its own: metrics must not introduce a
-        // reverse stats/admission → slot lock order.
-        WriteMetricsSnapshot {
-            authority: self.database.core.stats.write(),
-            pipeline: self.pipeline_stats(),
-            read_cache: self.cache.stats(),
-        }
-    }
     /// Explicit flush: wait until every batch allocated before the call is
     /// published, synced on its owner and covered by the durable cut. It waits
     /// on the cut; it runs no owner control barrier.

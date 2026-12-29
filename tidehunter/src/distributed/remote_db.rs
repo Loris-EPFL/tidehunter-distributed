@@ -64,16 +64,14 @@ use client_worker::*;
 pub(crate) use config::PACKED_PAGE_INFLIGHT_DEFAULT;
 pub use config::{RemoteDatabaseConfig, RemoteEndpoint};
 use manifest::*;
-pub use stats::{AuthorityWriteStats, PipelineStats, RecoveryStats, WriteMetricsSnapshot};
+pub use stats::RecoveryStats;
 mod callback_starts;
 #[cfg(any(test, feature = "test-utils"))]
 mod fixtures;
 mod stream_positions;
 use stream_positions::{OwnerTail, check_stream_bound, seed_positions};
-mod coordinator_io;
 mod failure;
 pub(crate) mod holder_watch;
-use coordinator_io::CoordinatorIoCategory;
 pub(in crate::distributed::remote_db) use failure::{
     FirstFailure, failure_context, record_first_failure,
 };
@@ -90,7 +88,6 @@ pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
 pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
-pub use coordinator_io::{CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot};
 pub use durable_cut::DurableCutStats;
 #[cfg(test)]
 use durable_cut::RecoveredCut;

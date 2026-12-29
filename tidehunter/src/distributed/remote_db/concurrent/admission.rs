@@ -229,12 +229,6 @@ impl Admission {
         })
     }
 
-    /// Peak pending requests and bytes. A request is pending from its grant
-    /// until its version's terminal state.
-    pub(in crate::distributed::remote_db) fn pipeline_peaks(&self) -> (usize, usize) {
-        self.ledger.peaks()
-    }
-
     /// Returns a charge: a caller's unused grant at its drop, or a version's
     /// part at its terminal state. A part copied from a slot under its guard
     /// cannot refer to a reused generation.

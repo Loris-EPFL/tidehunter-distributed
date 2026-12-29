@@ -478,7 +478,7 @@ fn commit_trim(core: &Arc<WriteCore>, generation: u64) -> Result<(), LocalDbErro
     let manifest = core.publisher.request(|reply| {
         super::write_core::publisher_actor::ControlMsg::TrimCommit { generation, reply }
     })??;
-    persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
+    persist_manifest(&core.path, &manifest)
 }
 
 /// Owner trims, then the cut truncation, then the authority intent. Repeatable
@@ -516,7 +516,7 @@ fn finish_trim(
     let manifest = core.publisher.request(|reply| {
         super::write_core::publisher_actor::ControlMsg::ClearTrimIntent { generation, reply }
     })??;
-    persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
+    persist_manifest(&core.path, &manifest)
 }
 
 fn disagrees(partition: u32, reason: impl std::fmt::Display) -> LocalDbError {

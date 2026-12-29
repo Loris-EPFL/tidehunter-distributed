@@ -237,7 +237,7 @@ fn owner_initiator_map_is_pinned_across_authority_reopen() {
     }
     let mut manifest: AuthorityManifest = read_metadata(&root.join(MANIFEST)).unwrap();
     let configured = std::mem::take(&mut manifest.live_nvme_owner_identities);
-    persist_manifest(&root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&root, &manifest).unwrap();
     assert!(
         open(f.config.clone())
             .err()
@@ -246,7 +246,7 @@ fn owner_initiator_map_is_pinned_across_authority_reopen() {
             .contains("authority configuration differs from the recorded authority")
     );
     manifest.live_nvme_owner_identities = configured;
-    persist_manifest(&root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&root, &manifest).unwrap();
     let restored = open(f.config.clone()).unwrap();
     super::tests::fail_stop_without_checkpoint(restored);
 }
@@ -471,7 +471,6 @@ fn run_write(
         assert_eq!(c["leased_skip_markers"], 0);
     }
     save_raw(output, &result.case, &samples);
-    println!("live_bench pipeline={:?}", db.pipeline_stats());
     db.shutdown().unwrap();
     result
 }
@@ -894,12 +893,7 @@ fn small_put_multiowner_workstation() {
         let mut sorted = samples.clone();
         sorted.sort_unstable();
         let quantile = |p: usize, scale: usize| sorted[(p * sorted.len()).div_ceil(scale) - 1];
-        let metrics = db.write_metrics();
-        let counters = json!({
-            "authority_windows": metrics.authority.authority_windows,
-            "authority_batches": metrics.authority.authority_batches,
-            "concurrent_pending_peak": metrics.pipeline.concurrent_pending_peak,
-        });
+        let counters = json!({ "admitted_batches": db.stats().admitted_batches });
         let row = json!({
             "owners": 4, "writers": writers, "calls": calls, "value_bytes": 1024,
             "owner_worker_cpu_ticks": cpu_ticks_after - cpu_ticks_before,

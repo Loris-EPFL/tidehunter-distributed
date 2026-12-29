@@ -324,7 +324,7 @@ fn recorded_live_identity_cannot_reopen_as_tcp() {
         "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         [1; 16],
     ));
-    persist_manifest(&root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&root, &manifest).unwrap();
 
     let error = reopen_result(&fixture).err().unwrap();
     assert!(
@@ -588,7 +588,7 @@ fn failed_parallel_connect_does_not_reserve_or_escape_an_authority() {
     // Match the recorded endpoint so open reaches the parallel mTLS handshakes
     // rather than refusing changed geometry or a supplied ID for a new path.
     manifest.endpoints[2].server_name = config.endpoints[2].server_name.clone();
-    persist_manifest(&root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&root, &manifest).unwrap();
     let before = fs::read(root.join(MANIFEST)).unwrap();
     let error = fixture.try_open_with(config.clone()).err().unwrap();
     assert!(error.to_string().contains("wrong-peer.invalid"), "{error}");

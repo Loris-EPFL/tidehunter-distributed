@@ -730,6 +730,15 @@ fn queue_snapshot(db: &RemoteDatabase, owner: usize) -> (u64, u64, Vec<(u64, u64
     worker.queue.snapshot()
 }
 
+/// Frames the owner workers formed since the open.
+fn frames_formed(db: &RemoteDatabase) -> usize {
+    db.core
+        .clients
+        .iter()
+        .map(|worker| worker.accounting.formed_groups.lock().len())
+        .sum()
+}
+
 fn worker_groups(db: &RemoteDatabase, owner: usize) -> usize {
     db.core.clients[owner]
         .accounting
@@ -808,11 +817,7 @@ fn full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state() {
         .map(|worker| worker.queue.snapshot())
         .collect();
     let before = (
-        db.core
-            .clients
-            .iter()
-            .map(|worker| worker.accounting.formed.load(Ordering::Relaxed))
-            .sum::<u64>(),
+        frames_formed(&db),
         (0..5).map(|owner| worker_groups(&db, owner)).sum::<usize>(),
         (0..5).map(|owner| worker_bytes(&db, owner)).sum::<usize>(),
         db.core.published_next(),
@@ -848,11 +853,8 @@ fn full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state() {
         let expected: Vec<_> = sequences.chunks(2).map(<[u64]>::to_vec).collect();
         assert_eq!(complete_owner(&db, owner, &sequences), expected);
         assert_eq!(
-            db.core.clients[owner]
-                .accounting
-                .formed
-                .load(Ordering::Relaxed),
-            expected.len() as u64
+            db.core.clients[owner].accounting.formed_groups.lock().len(),
+            expected.len()
         );
     }
     db.drain().unwrap();
@@ -1111,7 +1113,7 @@ fn lost_append_response_blocks_cached_reads_and_reopen_recovers_uncertain_group(
     );
     reopened.drain().unwrap();
     assert_eq!(reopened.stats().admitted_batches, 1);
-    assert_eq!(reopened.pipeline_stats().append_requests, 1);
+    assert_eq!(frames_formed(&reopened), 1);
     assert_eq!(value(&mut reopened, 2), Some(vec![33; 32]));
     reopened.shutdown().unwrap();
 }
@@ -1176,7 +1178,7 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
         vec![vec![2, 3], vec![4, 5]]
     );
     assert_eq!(
-        db.core.clients[1].accounting.formed.load(Ordering::Relaxed),
+        db.core.clients[1].accounting.formed_groups.lock().len(),
         2
     );
     assert_eq!(db.core.published_next(), 0);
@@ -1231,7 +1233,7 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
     // A lone batch uses the same worker queue and one-member WorkerItem as
     // every other write; the removed direct authority path has no counter.
     assert_eq!(
-        db.core.clients[0].accounting.formed.load(Ordering::Relaxed),
+        db.core.clients[0].accounting.formed_groups.lock().len(),
         1
     );
     assert_eq!(db.core.clients[0].queue.snapshot(), (2, 2, vec![]));
@@ -1256,13 +1258,13 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
         .leased_test_fail_write(-libc::EIO);
     let uncertain_version = on_owner(1, || db.submit(vec![put(1, 231)])).unwrap();
     assert_eq!(
-        db.core.clients[0].accounting.formed.load(Ordering::Relaxed),
+        db.core.clients[0].accounting.formed_groups.lock().len(),
         1
     );
     let error = db.drain().unwrap_err();
     assert_eq!(error.uncertain_version, Some(uncertain_version));
     assert_eq!(
-        db.core.clients[1].accounting.formed.load(Ordering::Relaxed),
+        db.core.clients[1].accounting.formed_groups.lock().len(),
         1
     );
     assert!(db.core.ensure_healthy().is_err());
@@ -1290,12 +1292,12 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
     let written = on_owner(0, || reopened.submit(vec![put(0, 18)])).unwrap();
     assert!(written.epoch > first_version.epoch, "{written:?}");
     reopened.drain().unwrap();
-    assert_eq!(reopened.pipeline_stats().append_requests, 1);
+    assert_eq!(frames_formed(&reopened), 1);
     let written = on_owner(1, || reopened.submit(vec![put(1, 232)])).unwrap();
     assert!(written.epoch > uncertain_version.epoch, "{written:?}");
     reopened.drain().unwrap();
     assert_eq!(reopened.stats().admitted_batches, 2);
-    assert_eq!(reopened.pipeline_stats().append_requests, 2);
+    assert_eq!(frames_formed(&reopened), 2);
     assert_eq!(value(&mut reopened, 0), Some(vec![18; 32]));
     assert_eq!(value(&mut reopened, 1), Some(vec![232; 32]));
     reopened.shutdown().unwrap();
@@ -1334,7 +1336,7 @@ fn submit_rejects_a_late_malformed_member_without_admitting_the_batch() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     on_owner(0, || db.write_batch(vec![put(0, 21)])).unwrap();
-    let appends = db.pipeline_stats().append_requests;
+    let appends = frames_formed(&db);
     // A later malformed key fails before encoding/admission can allocate.
     assert!(
         on_owner(1, || db.submit(vec![
@@ -1349,7 +1351,7 @@ fn submit_rejects_a_late_malformed_member_without_admitting_the_batch() {
     );
     assert!(db.core.ensure_healthy().is_ok());
     assert_eq!(db.core.next_sequence(), 1);
-    assert_eq!(db.pipeline_stats().append_requests, appends);
+    assert_eq!(frames_formed(&db), appends);
     assert_eq!(db.core.admission.charges().bytes, 0);
     assert_eq!(value(&mut db, 0), Some(vec![21; 32]));
     assert_eq!(value(&mut db, 1), None);
@@ -1861,14 +1863,11 @@ fn large_groups_bypass_small_tail_window_but_respect_admission_cap() {
     drop(held);
     db.drain().unwrap();
     assert_eq!(
-        db.core.clients[0].accounting.formed.load(Ordering::Relaxed),
+        db.core.clients[0].accounting.formed_groups.lock().len(),
         4
     );
     assert!(
-        db.core.clients[0]
-            .accounting
-            .peak_groups
-            .load(Ordering::Relaxed)
+        db.core.clients[0].accounting.formed_groups.peak()
             <= db.core.config.owner_append_occupancy
     );
     settle(&db);
@@ -2004,25 +2003,16 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     assert_eq!(value(&mut db, 300), Some(vec![10; 32]), "the newest write");
     assert_eq!(queue_snapshot(&db, 0), (12, 12, vec![]));
     assert_eq!(
-        db.core.clients[0].accounting.formed.load(Ordering::Relaxed),
+        db.core.clients[0].accounting.formed_groups.lock().len(),
         3
     );
     assert_eq!(
-        db.core.clients[1].accounting.formed.load(Ordering::Relaxed),
+        db.core.clients[1].accounting.formed_groups.lock().len(),
         1
     );
-    assert_eq!(
-        db.core.clients[0]
-            .accounting
-            .peak_groups
-            .load(Ordering::Relaxed),
-        3
-    );
+    assert_eq!(db.core.clients[0].accounting.formed_groups.peak(), 3);
     assert!(
-        db.core.clients[0]
-            .accounting
-            .peak_groups
-            .load(Ordering::Relaxed)
+        db.core.clients[0].accounting.formed_groups.peak()
             <= db.core.config.owner_append_occupancy
     );
     assert!(worker_bytes(&db, 0) <= super::super::tcp::APPEND_SESSION_BYTES - 64 * 1024);

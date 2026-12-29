@@ -37,9 +37,6 @@ impl Drop for FailOnUnwind<'_> {
 /// a reservation is what lets the queue drop an extent the snapshot's stored
 /// cut already covers.
 ///
-/// The queue's cap hits are republished here, the only place the queue grows, so
-/// `PipelineStats::allocation_cap_hits` is readable without touching the worker
-/// thread's state.
 fn record_lease_reservations(
     client: &mut Client,
     queue: &mut ExtentQueue,
@@ -55,7 +52,7 @@ fn record_lease_reservations(
             .next_multiple_of(8);
         queue.reserve(version, address.offset, end);
     });
-    accounting.record_allocation_cap_hits(queue.cap_hits());
+    accounting.extent_merges.record(queue.span());
 }
 
 /// The stage a leased write failure belongs to. A resume that refused or

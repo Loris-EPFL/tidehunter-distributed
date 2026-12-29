@@ -67,7 +67,7 @@ fn crafted(retained: usize, state: GenerationState) -> Fixture {
     }
     manifest.next_generation = first + (retained - 1) as u64;
     fencing_generations::validate(&manifest).expect("a valid crafted history");
-    persist_manifest(&fixture.authority(), &manifest, CoordinatorIoCategory::Open)
+    persist_manifest(&fixture.authority(), &manifest)
         .expect("persist the crafted manifest");
     assert_eq!(read_manifest(&fixture).generations.len(), retained);
     fixture
@@ -234,7 +234,7 @@ fn a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced() {
 
     let mut manifest = read_manifest(&fixture);
     manifest.generations.retain(|entry| entry.generation == 1);
-    persist_manifest(&fixture.authority(), &manifest, CoordinatorIoCategory::Open)
+    persist_manifest(&fixture.authority(), &manifest)
         .expect("manual shrink");
     let mut db = fixture.open();
     assert_eq!(
@@ -267,7 +267,7 @@ fn a_manifest_at_the_production_stream_bound_persists_and_reads_back() {
             from: u64::MAX,
         })
         .collect();
-    persist_manifest(&fixture.authority(), &manifest, CoordinatorIoCategory::Open)
+    persist_manifest(&fixture.authority(), &manifest)
         .expect("persist at the bound");
     let read = read_manifest(&fixture);
     assert_eq!(read.generations.len(), generations as usize);

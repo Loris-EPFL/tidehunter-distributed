@@ -313,26 +313,6 @@ impl Db {
             set("value_cache_hits", reader.cache_hits());
             set("value_cache_misses", reader.cache_misses());
             set("value_decode_failures", reader.decode_failure_count());
-            let snapshot = remote.db.write_metrics();
-            coordinator_evidence::visit_coordinator_io(&mut set);
-            let authority = snapshot.authority;
-            set("write_authority_windows", authority.authority_windows);
-            set("write_authority_batches", authority.authority_batches);
-            let pipeline = snapshot.pipeline;
-            set("write_append_requests", pipeline.append_requests);
-            set("write_concurrent_admitted", pipeline.concurrent_admitted);
-            set(
-                "write_concurrent_pending_peak",
-                pipeline.concurrent_pending_peak as u64,
-            );
-            set(
-                "write_concurrent_queued_peak",
-                pipeline.concurrent_queued_peak as u64,
-            );
-            set(
-                "write_concurrent_queue_bytes_peak",
-                pipeline.concurrent_queue_bytes_peak as u64,
-            );
         }
         Some(())
     }

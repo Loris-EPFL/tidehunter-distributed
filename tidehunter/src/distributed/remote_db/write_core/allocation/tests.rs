@@ -72,7 +72,7 @@ fn a_cap_hit_merges_the_oldest_neighbours() {
     queue.reserve(version(1), 0, 100);
     queue.reserve(version(2), 100, 200);
     queue.reserve(version(3), 200, 300);
-    assert_eq!(queue.cap_hits(), 1);
+    assert_eq!(queue.span(), 2);
     assert_eq!(queue.queued(), 2);
     // Batch 1 is below this cut and batch 2 is not: their run stays whole.
     queue.drain_to(version(2));
@@ -165,16 +165,18 @@ fn the_start_advances_under_continuous_writes_at_the_cap() {
     let mut queue = queue(&view, 8);
     let mut next = 0;
     let mut starts = Vec::new();
+    let mut merged = false;
     for _ in 0..20 {
         for _ in 0..10 {
             queue.reserve(version(next), next * 100, (next + 1) * 100);
             next += 1;
         }
+        merged |= queue.span() > 1;
         // The cut trails the newest write by half a round.
         queue.drain_to(version(next - 5));
         starts.push(replay_from(&view));
     }
-    assert!(queue.cap_hits() > 0);
+    assert!(merged, "premise: the queue was full");
     assert!(
         starts.windows(2).all(|pair| pair[0] <= pair[1]),
         "{starts:?}"

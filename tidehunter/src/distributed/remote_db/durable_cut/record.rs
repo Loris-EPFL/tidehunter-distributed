@@ -123,13 +123,7 @@ impl CutRecord {
                 "durable cut record {}: {error}",
                 path.join(RECORD).display()
             ))
-        })?;
-        // Coordinator device attribution: not Exact output.
-        super::super::coordinator_io::record_installed(
-            bytes.len(),
-            super::super::coordinator_io::CoordinatorIoCategory::DurableCut,
-        );
-        Ok(())
+        })
     }
 
     /// Drop the truncation of a trimmed fencing generation. Offline open only:

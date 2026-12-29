@@ -14,7 +14,7 @@ use super::fencing_generations::GenerationState;
 use super::write_core::core::WriteCore;
 use super::write_core::publisher_actor::ControlMsg;
 use super::{
-    AuthorityManifest, CallbackStart, CoordinatorIoCategory, LocalDbError, persist_manifest,
+    AuthorityManifest, CallbackStart, LocalDbError, persist_manifest,
 };
 use crate::distributed::hybrid::location::LocationTable;
 use std::collections::BTreeMap;
@@ -51,7 +51,7 @@ impl WriteCore {
         let Some((manifest, merged)) = prepared else {
             return Ok(());
         };
-        persist_manifest(&self.path, &manifest, CoordinatorIoCategory::ManifestAdopt)?;
+        persist_manifest(&self.path, &manifest)?;
         self.publisher
             .request(|reply| ControlMsg::InstallCallbackStarts {
                 merged,

@@ -1,4 +1,4 @@
-//! Counters of an open and of the write path.
+//! Counters of an open.
 
 use super::*;
 
@@ -39,33 +39,4 @@ pub struct RecoveryStats {
     /// Number of newer epochs rejected because an older retained epoch ended
     /// below its recorded end.
     pub epochs_stopped_by_older_total: u64,
-}
-
-/// The owner append pipeline since the open.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PipelineStats {
-    pub append_requests: u64,
-    pub concurrent_admitted: u64,
-    pub concurrent_pending_peak: usize,
-    pub concurrent_queued_peak: usize,
-    pub concurrent_queue_bytes_peak: usize,
-    /// Owner-worker extent-queue cap hits: passes that merged the neighbouring
-    /// entries of a full queue, which makes the snapshot's replay table coarser.
-    pub allocation_cap_hits: u64,
-}
-
-/// Cumulative write counts of the concurrent authority.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AuthorityWriteStats {
-    /// Admitted batches; each is one window, so both counts are equal.
-    pub authority_windows: u64,
-    pub authority_batches: u64,
-}
-
-/// The write and cache counters read at one call.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WriteMetricsSnapshot {
-    pub authority: AuthorityWriteStats,
-    pub pipeline: PipelineStats,
-    pub read_cache: ReadCacheStats,
 }

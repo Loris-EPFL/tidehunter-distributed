@@ -3,7 +3,7 @@
 //! publication state. Checkpoint persistence owns no foreground lock.
 
 use super::super::{
-    AuthorityManifest, AuthorityWriteStats, LocalDbError, LocalDbStats,
+    AuthorityManifest, LocalDbError, LocalDbStats,
     ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
     concurrent, failure_context, record_first_failure,
 };
@@ -71,21 +71,6 @@ impl CoreCounters {
         LocalDbStats {
             admitted_batches: self.admitted_batches.load(Ordering::Relaxed),
             published_batches: self.published_batches.load(Ordering::Relaxed),
-        }
-    }
-
-    pub(in crate::distributed::remote_db) fn write(&self) -> AuthorityWriteStats {
-        let admitted = self.admitted_batches.load(Ordering::Relaxed);
-        AuthorityWriteStats {
-            authority_windows: admitted,
-            authority_batches: admitted,
-        }
-    }
-
-    pub(in crate::distributed::remote_db) fn pipeline(&self) -> super::super::PipelineStats {
-        super::super::PipelineStats {
-            concurrent_admitted: self.admitted_batches.load(Ordering::Relaxed),
-            ..super::super::PipelineStats::default()
         }
     }
 }

@@ -344,7 +344,6 @@ impl WriteCore {
             // Preparation ended: the admission budget starts here.
             Instant::now(),
         )?;
-        self.test_hooks.progress(self);
         Ok(queued)
     }
 
@@ -555,7 +554,6 @@ impl WriteCore {
                 allocation.ok_or_else(|| LocalDbError::new("write window lost its version"))?;
             let version = queued.version()?;
             self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
-            self.test_hooks.progress(self);
             self.test_hooks
                 .before_preparation(self.config.timeout, || {
                     self.stats.admitted_batches.load(Ordering::Relaxed)

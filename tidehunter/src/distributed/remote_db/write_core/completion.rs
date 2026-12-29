@@ -1,9 +1,9 @@
-use super::hooks::FormedGroups;
+use super::hooks::{ExtentMerges, FormedGroups};
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::tcp::Receipts;
 use smallvec::SmallVec;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::core::WriteCore;
 use std::sync::{OnceLock, Weak};
@@ -44,41 +44,18 @@ impl AppendCompletion for CoreCompletion {
         }
     }
 }
-/// One worker forms/releases groups. Visitors sample diagnostics only; relaxed
-/// counters carry no payload, generation, publication or wakeup ordering.
+/// What one worker's queued and in-flight groups hold. Relaxed counters: they
+/// carry no payload, generation, publication or wakeup ordering.
 #[derive(Default)]
 #[repr(align(64))]
 pub(crate) struct WorkerAccounting {
     pub(crate) bytes: AtomicUsize,
     pub(crate) groups: AtomicUsize,
-    pub(crate) formed: AtomicU64,
-    pub(crate) peak_groups: AtomicUsize,
-    /// Allocations the per-stream extent queue could not hold at its cap.
-    ///
-    /// A cap hit is not a loss: the queue merges the extent into its newest
-    /// entry, so recovery may re-read more. The counter exists to
-    /// tell "the index is a whole snapshot interval behind the owners" (sustained
-    /// growth) apart from a single wide burst; it is read through
-    /// `PipelineStats::allocation_cap_hits`.
-    pub(crate) cap_hits: AtomicU64,
     /// Empty outside tests. Pushed by the forming worker only; tests read it
     /// after durability.
     pub(crate) formed_groups: FormedGroups,
-}
-
-impl WorkerAccounting {
-    /// Mirrors the extent queue's own cap-hit count for readers outside the
-    /// worker thread.
-    ///
-    /// The queue is the authority (it counts per `reserve`), so this stores the
-    /// cumulative value rather than adding one: the worker republishes after
-    /// every submission batch, and a repeated call for the same count must not
-    /// double it. A per-hit add would instead need the worker to remember which
-    /// hits it had already reported.
-    pub(crate) fn record_allocation_cap_hits(&self, hits: u64) {
-        // Relaxed: worker-only diagnostics; no payload or ordering depends on them.
-        self.cap_hits.store(hits, Ordering::Relaxed);
-    }
+    /// Empty outside tests.
+    pub(crate) extent_merges: ExtentMerges,
 }
 
 /// One frame's `(sequence, receipt)` pairs, inline for a lone put.
@@ -115,9 +92,7 @@ impl GroupCompletion {
         // Only this worker changes them, including GroupCompletion::drop.
         accounting.bytes.fetch_add(charge, Ordering::Relaxed);
         let groups = accounting.groups.fetch_add(1, Ordering::Relaxed) + 1;
-        accounting.formed.fetch_add(1, Ordering::Relaxed);
-        accounting.peak_groups.fetch_max(groups, Ordering::Relaxed);
-        accounting.formed_groups.record(&sequences);
+        accounting.formed_groups.record(&sequences, groups);
         Self {
             owner,
             sequences,

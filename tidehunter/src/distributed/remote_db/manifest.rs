@@ -149,13 +149,11 @@ pub(super) struct CallbackStart {
 pub(super) fn persist_manifest(
     path: &Path,
     manifest: &AuthorityManifest,
-    category: CoordinatorIoCategory,
-) -> Result<FileIo, LocalDbError> {
-    coordinator_io::install_counted(
+) -> Result<(), LocalDbError> {
+    install_metadata(
         path,
         MANIFEST,
         &encode_metadata(manifest).map_err(LocalDbError::component)?,
-        category,
     )
     .map_err(io_error)
 }

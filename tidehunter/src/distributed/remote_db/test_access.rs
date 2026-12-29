@@ -117,10 +117,6 @@ impl RemoteDatabase {
         self.core.flush_index().map(|_| ())
     }
 
-    pub(crate) fn pipeline_stats(&self) -> PipelineStats {
-        self.core.pipeline_stats()
-    }
-
     /// Durable-cut progress of this epoch; `enabled` is false after shutdown.
     pub(crate) fn durable_cut_stats(&self) -> DurableCutStats {
         self.core.durable_cut_stats()

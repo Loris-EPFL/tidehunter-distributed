@@ -144,7 +144,14 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
             if (0..2).all(|owner| db.database.core.clients[owner].queue.snapshot().2.len() == 1) {
-                break Some(db.pipeline_stats());
+                let formed: usize = db
+                    .database
+                    .core
+                    .clients
+                    .iter()
+                    .map(|worker| worker.accounting.formed_groups.lock().len())
+                    .sum();
+                break Some((formed, db.database.core.admission.charges().requests));
             }
             if Instant::now() >= deadline {
                 break None;
@@ -175,11 +182,11 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
     // tracker advances after the acknowledgements: settle so every completed
     // write is covered before the loop reads.
     db.database.core.wait_settled().unwrap();
-    let stats = dispatched.unwrap();
-    assert_eq!(stats.concurrent_pending_peak, 2);
+    let (formed, pending) = dispatched.unwrap();
+    assert_eq!(pending, 2);
     // Exactly the baseline worker group exists: both new owners are held, so
     // their READY entries cannot form another group yet.
-    assert_eq!(stats.append_requests, 1);
+    assert_eq!(formed, 1);
     assert!(matches!(early_reply, Err(mpsc::TryRecvError::Empty)));
     let (cached, absent, cut) = completed_read.unwrap();
     assert_eq!(cached.unwrap().unwrap().as_ref(), &[9; 32]);
@@ -590,7 +597,15 @@ fn one_put_is_one_coordinator_written_leased_frame() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     on_owner(1, || db.write_batch(vec![put(8, 3)])).unwrap();
-    let before = db.write_metrics();
+    let formed = || -> usize {
+        db.database
+            .core
+            .clients
+            .iter()
+            .map(|worker| worker.accounting.formed_groups.lock().len())
+            .sum()
+    };
+    let (formed_before, admitted_before) = (formed(), db.stats().admitted_batches);
     let leased_frames = || {
         db.live_metrics
             .as_ref()
@@ -601,15 +616,8 @@ fn one_put_is_one_coordinator_written_leased_frame() {
     };
     let frames_before = leased_frames();
     on_owner(1, || db.write_batch(vec![put(10, 5)])).unwrap();
-    let after = db.write_metrics();
-    assert_eq!(
-        after.pipeline.append_requests - before.pipeline.append_requests,
-        1
-    );
-    assert_eq!(
-        after.pipeline.concurrent_admitted - before.pipeline.concurrent_admitted,
-        1
-    );
+    assert_eq!(formed() - formed_before, 1);
+    assert_eq!(db.stats().admitted_batches - admitted_before, 1);
     assert_eq!(leased_frames() - frames_before, 1);
     db.shutdown().unwrap();
 }
@@ -828,47 +836,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
 }
 
 #[test]
-fn db_timing_visitors_export_authority_counters() {
-    use crate::distributed::db::Db;
-    let fixture = Fixture::new();
-    let db = Db::open_remote_local_fixture(
-        &fixture.temp.path().join("authority"),
-        fixture.shape.clone(),
-        fixture.config.clone(),
-    )
-    .unwrap();
-    for key in [1u32, 2] {
-        let mut batch = db.write_batch();
-        batch.write(db.ks("root"), key.to_be_bytes().to_vec(), vec![3u8; 32]);
-        batch.commit().unwrap();
-    }
-    let mut counters = HashMap::new();
-    db.visit_timing_metrics(|name, value| {
-        counters.insert(name, value);
-    });
-    assert_eq!(counters["write_authority_windows"], 2);
-    assert_eq!(counters["write_authority_batches"], 2);
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        counters.clear();
-        if db
-            .try_visit_timing_metrics(|name, value| {
-                counters.insert(name, value);
-            })
-            .is_some()
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
-    assert_eq!(counters["write_authority_windows"], 2);
-    assert_eq!(counters["write_authority_batches"], 2);
-    db.wait_for_background_threads_to_finish().unwrap();
-}
-
-#[test]
-fn authority_counters_count_each_write() {
+fn each_write_is_one_admitted_batch() {
     let fixture = scalar_window_fixture();
     let original = fixture.open();
     for index in 0..4 {
@@ -876,9 +844,7 @@ fn authority_counters_count_each_write() {
     }
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.write_core().flush_index().unwrap();
-    let authority = db.write_metrics().authority;
-    assert_eq!(authority.authority_windows, 4);
-    assert_eq!(authority.authority_batches, 4);
+    assert_eq!(db.stats().admitted_batches, 4);
     db.shutdown().unwrap();
 }
 

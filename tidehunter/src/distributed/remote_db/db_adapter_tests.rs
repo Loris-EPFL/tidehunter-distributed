@@ -76,8 +76,6 @@ fn db_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     db.visit_timing_metrics(|name, value| {
         timing.insert(name, value);
     });
-    assert!(timing.contains_key("write_authority_batches"));
-    assert!(timing.contains_key("coordinator_io_durable_cut_bytes"));
     assert!(timing.contains_key("value_cache_hits"));
     for name in [
         "iterator_next_calls",

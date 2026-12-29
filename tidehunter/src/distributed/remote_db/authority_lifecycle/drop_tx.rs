@@ -22,7 +22,7 @@ use super::{
     AuthorityLifecycle, AuthorityStep, NamespaceGuard, NamespaceMode, connect_owner,
     highest_reservation, read_lifecycle, step,
 };
-use super::{CoordinatorIoCategory, read_authority_manifest};
+use super::read_authority_manifest;
 use crate::distributed::remote_db::{AuthorityManifest, MANIFEST, persist_manifest};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::host_identity;
@@ -161,7 +161,7 @@ pub(super) fn drop_locked(
         Some(_) => {
             let generation = highest_reservation(&manifest);
             manifest.lifecycle = Some(AuthorityLifecycle::Dropping { generation });
-            persist_manifest(path, &manifest, CoordinatorIoCategory::Open).map_err(local_error)?;
+            persist_manifest(path, &manifest).map_err(local_error)?;
             generation
         }
         None => {

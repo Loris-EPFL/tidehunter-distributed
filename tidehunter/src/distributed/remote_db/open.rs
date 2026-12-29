@@ -189,7 +189,7 @@ impl RemoteDatabase {
         // Before serving, gate DropCells and the hybrid index: a binary of an
         // older format refuses this authority.
         manifest.format = fencing_generations::AUTHORITY_FORMAT;
-        persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+        persist_manifest(&path, &manifest)?;
         hooks.after_served()?;
         let partition_indexes: HashMap<u32, usize, PositionHashBuilder> = config
             .endpoints
