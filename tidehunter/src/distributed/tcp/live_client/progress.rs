@@ -1,4 +1,8 @@
+//! Harvest of the write completions and release of the frames they cover.
+
 use super::*;
+use crate::distributed::nvmeof::live_io::{LiveCompletion, LiveIoError, LiveIoResult, WriteStats};
+use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveWriteFailure};
 
 /// EWMA shift of one leased write span: alpha is 1/8.
 ///
@@ -21,6 +25,45 @@ pub(super) fn leased_write_span_ewma(previous: Option<u64>, sample: u64) -> u64 
         previous.saturating_add(delta)
     } else {
         previous.saturating_sub(delta)
+    }
+}
+
+/// Record the span of one completed frame.
+fn record_write_span(
+    ewma: &mut Option<u64>,
+    counters: Option<&Arc<LiveNvmeCounters>>,
+    completed_at: Instant,
+    submitted_at: Instant,
+) {
+    let elapsed = completed_at.saturating_duration_since(submitted_at);
+    let elapsed = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    *ewma = Some(leased_write_span_ewma(*ewma, elapsed));
+    if let Some(counters) = counters {
+        counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
+    }
+}
+
+/// What one harvest pass saw, for the completions it delivered.
+struct Harvest {
+    /// The queue's write statistics before and after the pass.
+    before: WriteStats,
+    after: WriteStats,
+    /// The latest completed write's errno.
+    write_errno: Option<i32>,
+    /// Whether `write_errno` names a lost controller.
+    write_lost: bool,
+}
+
+impl Harvest {
+    /// The counter class of a failed write of this pass.
+    fn failure(&self) -> LiveWriteFailure {
+        if self.after.timeouts > self.before.timeouts {
+            LiveWriteFailure::TimedOut
+        } else if self.after.short_write_ops > self.before.short_write_ops {
+            LiveWriteFailure::Short
+        } else {
+            LiveWriteFailure::Failed
+        }
     }
 }
 
@@ -67,37 +110,24 @@ impl super::Client {
         }
     }
 
-    pub(super) fn progress_leased_flights_once(
+    /// One pass: harvest, apply each completion, release what completed.
+    fn progress_leased_flights_once(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
     ) -> Result<(), super::TcpError> {
-        use crate::distributed::nvmeof::live_io::LiveIoResult;
-        use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         self.ensure_leased_healthy()?;
         if self.live_leased.slots.is_empty() && self.live_leased.packed.inflight.is_empty() {
-            // A wake CQE can remain here: the ring poll fires on producer and
-            // writes even with no frame in flight. It can make one
-            // wait return immediately; the next non-empty pass reaps it. A
-            // page write can outlive every slot it covers, and its own CQE
-            // still has to be harvested.
+            // A wake CQE can remain here: the ring poll fires on producer
+            // writes even with no frame in flight. It can make one wait return
+            // immediately; the next non-empty pass reaps it. A page write can
+            // outlive every slot it covers, and its own CQE still has to be
+            // harvested.
             return Ok(());
         }
-        // The pre-harvest probe and the trailing probes take separate samples:
-        // a flight that expires during the harvest must fail this pass, before
-        // it advances the prefix or replies for another flight.
-        let now = Instant::now();
-        if self
-            .live_leased
-            .slots
-            .iter()
-            .find(|slot| !slot.completed && slot_has_flight(&self.live_leased.packed, slot))
-            .is_some_and(|slot| now >= slot.deadline)
-            || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| now >= at)
-        {
-            if let Some(counters) = &self.live_counters {
-                counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
-                counters.record_unknown_write();
-            }
+        // The check before the harvest and the one after it take separate
+        // samples: a flight that expires during the harvest must fail this
+        // pass, before it advances the prefix or replies for another flight.
+        if self.leased_flight_expired(Instant::now()) {
             // A deadline is a probe, not a verdict: the owner may be overloaded,
             // so the first one keeps the queue and grants one more window. An
             // expiry while `probe_unhealed` is set means that window passed
@@ -115,6 +145,65 @@ impl super::Client {
                 )
             });
         }
+        let harvest = self.harvest_write_completions()?;
+        let harvested = !self.live_leased.completions.is_empty();
+        let packed_completed = self.apply_write_completions(&harvest)?;
+        if self.leased_flight_expired(Instant::now()) {
+            return Err(super::TcpError::with_kind(
+                std::io::ErrorKind::TimedOut,
+                "leased write deadline expired",
+            ));
+        }
+        if harvested && let Some(counters) = &self.live_counters {
+            record_write_timing(counters, &harvest.before, &harvest.after);
+        }
+        self.release_completed_slots(released);
+        self.advance_written_end();
+        // Keep the baseline while the queue still owns a terminal completion:
+        // a late CQE harvested by the drain must publish its completed write.
+        if self.live_leased.slots.is_empty()
+            && let Some(writer) = self.live_writer.as_mut()
+            && writer.io.outstanding() == 0
+        {
+            writer.failed_accounting = None;
+        }
+        if packed_completed && self.live_leased.packed.can_flush(self.packed_page_inflight) {
+            // A completed page write is the event that unblocks the next rewrite
+            // (a frame appended into its last page, or the in-flight bound).
+            // Flush now instead of waiting for another worker turn to reach a
+            // flush site.
+            self.flush_packed_page()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the oldest flight or a page write passed its deadline, counted
+    /// as a timeout of unknown outcome.
+    fn leased_flight_expired(&self, now: Instant) -> bool {
+        let packed = &self.live_leased.packed;
+        let expired = self
+            .live_leased
+            .slots
+            .iter()
+            .find(|slot| !slot.completed && slot_has_flight(packed, slot))
+            .is_some_and(|slot| now >= slot.deadline)
+            || packed_write_deadline(packed).is_some_and(|at| now >= at);
+        if expired {
+            self.record_write_failure(LiveWriteFailure::TimedOut);
+        }
+        expired
+    }
+
+    fn record_write_failure(&self, failure: LiveWriteFailure) {
+        if let Some(counters) = &self.live_counters {
+            counters.record_leased_write_failure(failure);
+            counters.record_unknown_write();
+        }
+    }
+
+    /// Drive the queue once into `completions` and publish the write counts of
+    /// the pass.
+    fn harvest_write_completions(&mut self) -> Result<Harvest, super::TcpError> {
         let writer = self
             .live_writer
             .as_mut()
@@ -130,8 +219,7 @@ impl super::Client {
         // first pass delivers no completion, so a per-pass statistics delta
         // would lose the increment; the queue's own baseline cannot.
         if let Some(counters) = &self.live_counters
-            && (after.write_eio_retries != writer.write_eio_published.0
-                || after.write_eio_exhausted != writer.write_eio_published.1)
+            && (after.write_eio_retries, after.write_eio_exhausted) != writer.write_eio_published
         {
             counters.record_write_eio(
                 after
@@ -144,33 +232,25 @@ impl super::Client {
             writer.write_eio_published = (after.write_eio_retries, after.write_eio_exhausted);
         }
         if let Err(error) = progress {
-            if let Some(counters) = &self.live_counters {
-                counters.record_leased_write_failure(LiveWriteFailure::Failed);
-                counters.record_unknown_write();
-            }
             let errno = writer.io.last_write_errno();
             let lost = writer.pinned_controller_lost(&error);
+            self.record_write_failure(LiveWriteFailure::Failed);
             return Err(resume::classify_io_error(error, errno, lost));
         }
-        // The latest completed write's errno, read once under the queue borrow:
-        // a lost controller is transient, a rejected or short write is not.
+        // Read once under the queue borrow: a lost controller is transient, a
+        // rejected or short write is not. The controller probe is paid only
+        // when the errno is ambiguous.
         let write_errno = writer.io.last_write_errno();
-        // One answer for every unknown-write verdict of this pass, and only
-        // when the errno is ambiguous: a completed write with another errno
-        // never pays for the controller probe.
         let write_lost = write_errno.is_some_and(super::is_lost_io_errno)
-            && writer.pinned_controller_lost(
-                &crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
-            );
-        let harvested = !self.live_leased.completions.is_empty();
-        if harvested {
+            && writer.pinned_controller_lost(&LiveIoError::UnknownWrite);
+        if !self.live_leased.completions.is_empty() {
             // A CQE proves the kept queue still progresses, so a deadline that
             // expires later is a fresh probe, not an escalation.
             self.live_leased.probe_unhealed = false;
-            // Publish counts before the completion loop: an error completion
-            // returns early, and the terminal counters must still account for
-            // the write the kernel retired. Timing stays on the success-only
-            // path below so failed writes add no latency samples.
+            // Publish counts before the completions are applied: an error
+            // completion returns early, and the terminal counters must still
+            // account for the write the kernel retired. Timing stays on the
+            // success path so failed writes add no latency samples.
             let completed_ops = after
                 .completed_write_ops
                 .saturating_sub(before.completed_write_ops);
@@ -181,15 +261,6 @@ impl super::Client {
                 accounting
                     .counters
                     .record_write(completed_ops, completed_bytes);
-                accounting.counters.record_write_eio(
-                    after
-                        .write_eio_retries
-                        .saturating_sub(writer.write_eio_published.0),
-                    after
-                        .write_eio_exhausted
-                        .saturating_sub(writer.write_eio_published.1),
-                );
-                writer.write_eio_published = (after.write_eio_retries, after.write_eio_exhausted);
                 accounting.counters.record_terminal_write_outcomes(
                     after
                         .failed_write_ops
@@ -204,176 +275,146 @@ impl super::Client {
                 counters.record_write(completed_ops, completed_bytes);
             }
         }
-        let mut packed_completed = false;
-        for completion in self.live_leased.completions.drain(..) {
-            if self
-                .live_leased
+        Ok(Harvest {
+            before,
+            after,
+            write_errno,
+            write_lost,
+        })
+    }
+
+    /// Mark the slots the harvested completions cover. Returns whether a page
+    /// write completed. A failed completion stops the pass.
+    fn apply_write_completions(&mut self, harvest: &Harvest) -> Result<bool, super::TcpError> {
+        let mut completions = std::mem::take(&mut self.live_leased.completions);
+        let applied = completions
+            .drain(..)
+            .try_fold(false, |packed_completed, completion| {
+                let is_page = self
+                    .live_leased
+                    .packed
+                    .inflight
+                    .iter()
+                    .any(|write| write.id == completion.id);
+                if is_page {
+                    Ok(self.complete_page_write(completion, harvest)? || packed_completed)
+                } else {
+                    self.complete_frame_write(completion, harvest)?;
+                    Ok(packed_completed)
+                }
+            });
+        self.live_leased.completions = completions;
+        applied
+    }
+
+    fn complete_page_write(
+        &mut self,
+        completion: LiveCompletion,
+        harvest: &Harvest,
+    ) -> Result<bool, super::TcpError> {
+        if !matches!(completion.result, Ok(LiveIoResult::Written)) {
+            self.record_write_failure(harvest.failure());
+            // The page write failed: its bytes are unknown, so no frame it
+            // covers may be released. A page-write retry holds this id until
+            // its last page finishes, so a failed CQE never frees the page
+            // early.
+            self.live_leased.packed.abort(completion.id);
+            return Err(self.failed_completion_error(completion.errno));
+        }
+        let Some(completed) = self.live_leased.packed.complete(completion.id) else {
+            return Ok(false);
+        };
+        // The write's own page range `[start, end)` proves the bytes of its
+        // pages; a frame is complete only when every byte of it is covered, so
+        // a frame that crosses from a page an older write still owes into this
+        // fresh page waits for both. Completions may arrive in any order, so
+        // the sweep marks every slot the completed union now covers, never only
+        // the ones below this write's fill point.
+        let leased = &mut self.live_leased;
+        let frontier = leased.packed.written_end;
+        leased.packed.trim_to(frontier)?;
+        for slot in leased.slots.iter_mut() {
+            // A slot with no frame bytes is a skip marker: it owes its own CQE
+            // and no page write covers it.
+            if !slot.completed && slot.frame_len != 0 && leased.packed.covers(slot.start, slot.end)
+            {
+                slot.completed = true;
+                record_write_span(
+                    &mut leased.leased_write_span_ewma_ns,
+                    self.live_counters.as_ref(),
+                    completion.completed_at,
+                    slot.submitted_at,
+                );
+            }
+        }
+        debug_assert!(
+            leased
                 .packed
                 .inflight
                 .iter()
-                .any(|write| write.id == completion.id)
-            {
-                if !matches!(completion.result, Ok(LiveIoResult::Written)) {
-                    if let Some(counters) = &self.live_counters {
-                        let failure = if after.timeouts > before.timeouts {
-                            LiveWriteFailure::TimedOut
-                        } else if after.short_write_ops > before.short_write_ops {
-                            LiveWriteFailure::Short
-                        } else {
-                            LiveWriteFailure::Failed
-                        };
-                        counters.record_leased_write_failure(failure);
-                        counters.record_unknown_write();
-                    }
-                    // The page write failed: its bytes are unknown, so no
-                    // frame it covers may be released. A page-write retry holds
-                    // this id until its last page finishes, so a failed CQE
-                    // never frees the page early.
-                    self.live_leased.packed.abort(completion.id);
-                    let errno = completion.errno;
-                    let lost = writer.completion_controller_lost(errno);
-                    return Err(resume::classify_io_error(
-                        crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
-                        errno,
-                        lost,
-                    ));
-                }
-                let Some(completed) = self.live_leased.packed.complete(completion.id) else {
-                    continue;
-                };
-                packed_completed = true;
-                // The write's own page range `[start, end)` proves the bytes of
-                // its pages; a frame is complete only when every byte of it is
-                // covered, so a frame that crosses from a page an older write
-                // still owes into this fresh page waits for both.
-                // Completions may arrive in any order, so the sweep
-                // marks every slot the completed union now covers, never only
-                // the ones below this write's fill point.
-                let frontier = self.live_leased.packed.written_end;
-                self.live_leased.packed.trim_to(frontier)?;
-                for slot in self.live_leased.slots.iter_mut() {
-                    // A slot with no frame bytes is a skip marker: it owes its
-                    // own CQE and no page write covers it.
-                    if !slot.completed
-                        && slot.frame_len != 0
-                        && PackedPages::covers(&self.live_leased.packed, slot.start, slot.end)
-                    {
-                        slot.completed = true;
-                        let elapsed = completion
-                            .completed_at
-                            .saturating_duration_since(slot.submitted_at)
-                            .as_nanos()
-                            .min(u64::MAX as u128) as u64;
-                        self.live_leased.leased_write_span_ewma_ns = Some(leased_write_span_ewma(
-                            self.live_leased.leased_write_span_ewma_ns,
-                            elapsed,
-                        ));
-                        if let Some(counters) = &self.live_counters {
-                            counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
-                        }
-                    }
-                }
-                debug_assert!(
-                    self.live_leased.packed.inflight.iter().all(|write| {
-                        completed.end <= write.start || write.end <= completed.start
-                    }),
-                    "two packed page writes of one page overlapped: [{}, {})",
-                    completed.start,
-                    completed.end,
-                );
-                WriterHooks::boundary("leased_frame_completed");
-                continue;
-            }
-            let Some(slot) = self.live_leased.slots.find_mut(completion.id) else {
-                if let Some(counters) = &self.live_counters {
-                    counters.record_leased_write_failure(LiveWriteFailure::Failed);
-                    counters.record_unknown_write();
-                }
-                // The queue lost this frame's completion: a lost controller is
-                // transient, a rejected or short write is not.
-                return Err(resume::classify_io_error(
-                    crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
-                    write_errno,
-                    write_lost,
-                ));
-            };
-            if !matches!(completion.result, Ok(LiveIoResult::Written)) {
-                if let Some(counters) = &self.live_counters {
-                    let failure = if after.timeouts > before.timeouts {
-                        LiveWriteFailure::TimedOut
-                    } else if after.short_write_ops > before.short_write_ops {
-                        LiveWriteFailure::Short
-                    } else {
-                        LiveWriteFailure::Failed
-                    };
-                    counters.record_leased_write_failure(failure);
-                    counters.record_unknown_write();
-                }
-                // Classify with this completion's own errno: a pass that
-                // reaps several writes clears the queue-level record on each
-                // success, so the pass value may belong to a later frame.
-                let errno = completion.errno;
-                let lost = writer.completion_controller_lost(errno);
-                return Err(resume::classify_io_error(
-                    crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
-                    errno,
-                    lost,
-                ));
-            }
-            let elapsed = completion
-                .completed_at
-                .saturating_duration_since(slot.submitted_at)
-                .as_nanos()
-                .min(u64::MAX as u128) as u64;
-            self.live_leased.leased_write_span_ewma_ns = Some(leased_write_span_ewma(
-                self.live_leased.leased_write_span_ewma_ns,
-                elapsed,
+                .all(|write| completed.end <= write.start || write.end <= completed.start),
+            "two packed page writes of one page overlapped: [{}, {})",
+            completed.start,
+            completed.end,
+        );
+        WriterHooks::boundary("leased_frame_completed");
+        Ok(true)
+    }
+
+    /// The completion of a write that is not a page write: a tail marker.
+    fn complete_frame_write(
+        &mut self,
+        completion: LiveCompletion,
+        harvest: &Harvest,
+    ) -> Result<(), super::TcpError> {
+        let leased = &mut self.live_leased;
+        let Some(slot) = leased.slots.find_mut(completion.id) else {
+            self.record_write_failure(LiveWriteFailure::Failed);
+            // The queue lost this frame's completion: a lost controller is
+            // transient, a rejected or short write is not.
+            return Err(resume::classify_io_error(
+                LiveIoError::UnknownWrite,
+                harvest.write_errno,
+                harvest.write_lost,
             ));
-            if let Some(counters) = &self.live_counters {
-                counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
-            }
-            slot.completed = true;
-            WriterHooks::boundary("leased_frame_completed");
+        };
+        if !matches!(completion.result, Ok(LiveIoResult::Written)) {
+            self.record_write_failure(harvest.failure());
+            // Classify with this completion's own errno: a pass that reaps
+            // several writes clears the queue-level record on each success, so
+            // the pass value may belong to a later frame.
+            return Err(self.failed_completion_error(completion.errno));
         }
-        // One post-harvest sample serves the trailing flight and flush probes.
-        // Holding a flush past its deadline never releases a frame, because
-        // only a successful flush advances `flushed_through_seq`.
-        let harvested_at = Instant::now();
-        if self
-            .live_leased
-            .slots
-            .iter()
-            .find(|slot| !slot.completed && slot_has_flight(&self.live_leased.packed, slot))
-            .is_some_and(|slot| harvested_at >= slot.deadline)
-            || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| harvested_at >= at)
-        {
-            if let Some(counters) = &self.live_counters {
-                counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
-                counters.record_unknown_write();
-            }
-            return Err(super::TcpError::with_kind(
-                std::io::ErrorKind::TimedOut,
-                "leased write deadline expired",
-            ));
-        }
-        if harvested && let Some(counters) = &self.live_counters {
-            record_write_timing(counters, &before, &after);
-        }
-        // Release every completed slot when its own completion lands. Native
-        // completion is already durable. The ring keeps the slot until the
-        // contiguous front passes it, so adoption and written_end stay
-        // contiguous.
-        let slots_len = self.live_leased.slots.slots.len();
-        let release_seq = self.live_leased.slots.release_seq;
-        let next_seq = self.live_leased.slots.next_seq;
+        record_write_span(
+            &mut leased.leased_write_span_ewma_ns,
+            self.live_counters.as_ref(),
+            completion.completed_at,
+            slot.submitted_at,
+        );
+        slot.completed = true;
+        WriterHooks::boundary("leased_frame_completed");
+        Ok(())
+    }
+
+    fn failed_completion_error(&self, errno: Option<i32>) -> super::TcpError {
+        let lost = self
+            .live_writer
+            .as_ref()
+            .is_some_and(|writer| writer.completion_controller_lost(errno));
+        resume::classify_io_error(LiveIoError::UnknownWrite, errno, lost)
+    }
+
+    /// Release every completed slot as its own completion lands. A completed
+    /// write is durable under the native contract. The ring keeps the slot
+    /// until the contiguous front passes it, so adoption and `written_end` stay
+    /// contiguous.
+    fn release_completed_slots(&mut self, released: &mut Vec<(u64, Receipts)>) {
         let counters = self.live_counters.as_ref();
-        let slots = &mut self.live_leased.slots;
         let released_members = &mut self.live_leased.released_members;
-        for seq in release_seq..next_seq {
-            let Ok(index) = usize::try_from(seq % slots_len as u64) else {
-                continue;
-            };
-            let Some(slot) = slots.slots.get_mut(index).and_then(Option::as_mut) else {
+        let ring = &mut self.live_leased.slots;
+        let len = ring.slots.len() as u64;
+        for seq in ring.release_seq..ring.next_seq {
+            let Some(slot) = ring.slots[(seq % len) as usize].as_mut() else {
                 continue;
             };
             if slot.released {
@@ -409,10 +450,11 @@ impl super::Client {
             }
             WriterHooks::boundary("leased_receipt_released");
         }
-        loop {
-            let Some(front) = self.live_leased.slots.front() else {
-                break;
-            };
+    }
+
+    /// Move each extent's written end over the released front of the ring.
+    fn advance_written_end(&mut self) {
+        while let Some(front) = self.live_leased.slots.front() {
             if !front.released {
                 break;
             }
@@ -426,25 +468,12 @@ impl super::Client {
             if extent.written_end != front.start {
                 break;
             }
-            // Prefix order within one grant: this loop is the only owner of
-            // written_end, and it stops at the first incomplete front.
+            // Prefix order within one grant: this is the only writer of
+            // `written_end`, and it stops at the first incomplete front.
             extent.written_end = front.end;
             extent.acknowledged = front.prefix;
             self.live_leased.slots.drop_front();
         }
-        // Keep the baseline while the queue still owns a terminal completion:
-        // a late CQE harvested by the drain must publish its completed write.
-        if self.live_leased.slots.is_empty() && writer.io.outstanding() == 0 {
-            writer.failed_accounting = None;
-        }
-        if packed_completed && self.live_leased.packed.can_flush(self.packed_page_inflight) {
-            // A completed page write is the event that unblocks the next rewrite
-            // (a frame appended into its last page, or the in-flight bound).
-            // Flush now instead of waiting for another worker turn to reach a
-            // flush site.
-            self.flush_packed_page()?;
-        }
-        Ok(())
     }
 
     pub(crate) fn drain_leased_flights(
