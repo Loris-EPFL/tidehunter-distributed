@@ -962,10 +962,8 @@ impl Client {
         // A new control session: every pin of the old one is gone on the
         // owner, so grants of the old session must not be reused.
         fresh.read_session = self.read_session.saturating_add(1);
-        fresh.diagnostics = self.diagnostics;
         fresh.page_limit = self.page_limit;
         fresh.max_reads = self.max_reads;
-        fresh.polling = self.polling;
         #[cfg(test)]
         {
             fresh.synthetic_permanent_pin = self.synthetic_permanent_pin;

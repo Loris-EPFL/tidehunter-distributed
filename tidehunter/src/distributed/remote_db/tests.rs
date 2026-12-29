@@ -998,7 +998,7 @@ fn legacy_manifest_modes_fail_open_before_any_mutation() {
 }
 
 #[test]
-fn ready_authority_with_a_legacy_synchronous_entry_fails_open_before_fencing() {
+fn ready_authority_with_a_removed_durability_tier_fails_open_before_fencing() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let fenced = fixture.nodes[0].status().unwrap().highest_fenced_generation;
@@ -1021,9 +1021,7 @@ fn ready_authority_with_a_legacy_synchronous_entry_fails_open_before_fencing() {
     let before = fs::read(root.join(MANIFEST)).unwrap();
     let error = reopen_result(&fixture).err().unwrap();
     assert!(
-        error
-            .to_string()
-            .contains("durability_tier=synchronous; the synchronous tier was removed"),
+        error.to_string().contains("metadata format invalid"),
         "{error}"
     );
     assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);

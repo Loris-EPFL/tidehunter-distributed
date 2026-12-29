@@ -230,9 +230,7 @@ pub(super) struct ControlWork {
     pub(super) session: u64,
     pub(super) request: Request,
     pub(super) limits: TcpLimits,
-    pub(super) measured: bool,
     pub(super) queued: Option<Instant>,
-    pub(super) submitted: Option<Instant>,
     pub(super) charge: usize,
     pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
     /// Wakes the session once the reply is published. Drops after
@@ -878,9 +876,8 @@ impl ControlOwner {
         {
             return Submit::Full(work);
         }
-        // Stamp the enqueue of every admitted request, not only a measured
-        // one: the queue wait is diagnostic evidence for every request, and
-        // the measured admission stamp above stays the earlier of the two.
+        // Stamp the enqueue of every admitted request: the queue wait is
+        // diagnostic evidence.
         if work.queued.is_none() {
             work.queued = Some(Instant::now());
         }
@@ -1476,33 +1473,14 @@ fn run(shared: &Shared) {
             session,
             request,
             limits,
-            measured,
-            queued,
-            submitted,
+            queued: _,
             charge,
             completed,
             progress,
         } = work;
-        let mut profile = ConnectionProfile::default();
-        // Every request is stamped at dequeue, not only a measured one: the
-        // completion diagnostic reports the handling time of all requests.
+        // Stamped at dequeue: the completion diagnostic reports the handling
+        // time of every request.
         let began = Some(Instant::now());
-        if measured && let (Some(queued), Some(began)) = (queued, began) {
-            profile.control_queue_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-            if let Some(submitted) = submitted {
-                profile.session_admission_wait_ns = submitted
-                    .duration_since(queued)
-                    .as_nanos()
-                    .min(u128::from(u64::MAX))
-                    as u64;
-                profile.appender_queue_ns = began
-                    .duration_since(submitted)
-                    .as_nanos()
-                    .min(u128::from(u64::MAX)) as u64;
-            }
-            profile.control_queue_samples = 1;
-            profile.handler_ns = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-        }
         #[cfg(test)]
         if is_stream_request(&request) {
             // Drop the guard before the pause: the test resumes from another thread.
@@ -1522,8 +1500,6 @@ fn run(shared: &Shared) {
                 Err(TcpError::new(
                     "log control authority is poisoned; reopen required",
                 )),
-                profile,
-                measured,
                 began,
                 diag,
             );
@@ -1620,9 +1596,7 @@ fn run(shared: &Shared) {
                         "live extent owner panicked; outcome unknown; reopen authority",
                     ))
                 });
-                complete(
-                    shared, id, charge, completed, response, profile, measured, began, diag,
-                );
+                complete(shared, id, charge, completed, response, began, diag);
                 continue;
             }
             Request::DurableProgress {
@@ -1655,9 +1629,6 @@ fn run(shared: &Shared) {
                         shared.progress.park(Box::new(durable_progress::Waiter {
                             id,
                             completed,
-                            profile,
-                            measured,
-                            began,
                             identity,
                             log,
                             wake,
@@ -1671,22 +1642,10 @@ fn run(shared: &Shared) {
                         charge,
                         completed,
                         Ok(Response::DurableProgress(report)),
-                        profile,
-                        measured,
                         began,
                         diag,
                     ),
-                    Err(error) => complete(
-                        shared,
-                        id,
-                        charge,
-                        completed,
-                        Err(error),
-                        profile,
-                        measured,
-                        began,
-                        diag,
-                    ),
+                    Err(error) => complete(shared, id, charge, completed, Err(error), began, diag),
                 }
                 continue;
             }
@@ -1723,8 +1682,6 @@ fn run(shared: &Shared) {
                         charge,
                         completed,
                         Ok(Response::LiveArchiveRetirementStatus(reply)),
-                        profile,
-                        measured,
                         began,
                         diag,
                     ),
@@ -1736,9 +1693,6 @@ fn run(shared: &Shared) {
                             archive_retirement_wait::Waiter {
                                 id,
                                 completed,
-                                profile,
-                                measured,
-                                began,
                                 context: shared.context.clone(),
                                 epoch,
                                 include_carryover,
@@ -1752,17 +1706,7 @@ fn run(shared: &Shared) {
                             },
                         ));
                     }
-                    Err(error) => complete(
-                        shared,
-                        id,
-                        charge,
-                        completed,
-                        Err(error),
-                        profile,
-                        measured,
-                        began,
-                        diag,
-                    ),
+                    Err(error) => complete(shared, id, charge, completed, Err(error), began, diag),
                 }
                 continue;
             }
@@ -1802,11 +1746,10 @@ fn run(shared: &Shared) {
             | Request::LiveTargetStats => true,
             request => is_maintenance_request(request) && !is_sealed_retirement(request),
         };
-        let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
-            (true, 0, false)
+        let (barrier_ok, barrier_expired) = if read_owned_barrier {
+            (true, false)
         } else {
             let (barrier_done, barrier_result) = mpsc::sync_channel(0);
-            let barrier_started = measured.then(Instant::now);
             // Enqueue without blocking under the queue lock: the channel can
             // hold the abandoned barriers of earlier timed-out controls, and a
             // blocking send here would stop every path that needs that lock.
@@ -1840,8 +1783,6 @@ fn run(shared: &Shared) {
                         std::io::ErrorKind::WouldBlock,
                         "flush barrier: the owner flush queue is full",
                     )),
-                    profile,
-                    measured,
                     began,
                     diag,
                 );
@@ -1866,14 +1807,10 @@ fn run(shared: &Shared) {
                     _ => limit,
                 };
                 let result = barrier_result.recv_timeout(timeout);
-                let wait = barrier_started.map_or(0, elapsed_ns);
-                if measured {
-                    profile.control_queue_ns = profile.control_queue_ns.saturating_add(wait);
-                }
                 let expired = result == Err(mpsc::RecvTimeoutError::Timeout);
-                (result.is_ok(), wait, expired)
+                (result.is_ok(), expired)
             } else {
-                (false, 0, false)
+                (false, false)
             }
         };
         if barrier_expired {
@@ -1893,8 +1830,6 @@ fn run(shared: &Shared) {
                     std::io::ErrorKind::TimedOut,
                     "flush barrier: the owner flusher did not answer a flush barrier in time",
                 )),
-                profile,
-                measured,
                 began,
                 diag,
             );
@@ -1913,8 +1848,6 @@ fn run(shared: &Shared) {
                 charge,
                 completed,
                 Err(TcpError::new("log persistence owner stopped")),
-                profile,
-                measured,
                 began,
                 diag,
             );
@@ -1941,7 +1874,7 @@ fn run(shared: &Shared) {
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared
                 .context
-                .handle_profiled_draining(session, request, limits, |log| shared.retire_syncer(log))
+                .handle_draining(session, request, limits, |log| shared.retire_syncer(log))
         }))
         .unwrap_or_else(|_| {
             shared.context.poison_readers();
@@ -1957,13 +1890,7 @@ fn run(shared: &Shared) {
         if retirement_status_changed {
             shared.archive_retirement_wait.changed();
         }
-        if measured {
-            profile.control_execution_ns =
-                began.map_or(0, elapsed_ns).saturating_sub(barrier_wait_ns);
-        }
-        complete(
-            shared, id, charge, completed, response, profile, measured, began, diag,
-        );
+        complete(shared, id, charge, completed, response, began, diag);
     }
 }
 
@@ -1972,19 +1899,8 @@ pub(super) fn deliver(
     id: u64,
     completed: mpsc::SyncSender<reactor::WorkCompletion>,
     response: Result<Response, TcpError>,
-    mut profile: ConnectionProfile,
-    measured: bool,
-    began: Option<Instant>,
 ) {
-    profile.handler_ns = began.map_or(0, elapsed_ns);
-    if measured {
-        profile.control_execution_samples = 1;
-    }
-    let _ = completed.try_send(reactor::WorkCompletion {
-        id,
-        response,
-        profile,
-    });
+    let _ = completed.try_send(reactor::WorkCompletion { id, response });
 }
 
 impl ControlContext {
@@ -2319,7 +2235,6 @@ impl ControlContext {
         status.max_frame_bytes = limits.max_frame_bytes;
         status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;
-        status.polling = limits.polling;
         Ok(status)
     }
     fn permits_recovery_control(&self, request: &Request) -> bool {
@@ -2701,15 +2616,11 @@ impl ControlContext {
     }
 
     #[cfg(test)]
-    pub(super) fn handle_profiled(
-        &self,
-        request: Request,
-        limits: TcpLimits,
-    ) -> Result<Response, TcpError> {
-        self.handle_profiled_draining(0, request, limits, |_| Ok(()))
+    pub(super) fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
+        self.handle_draining(0, request, limits, |_| Ok(()))
     }
 
-    fn handle_profiled_draining(
+    fn handle_draining(
         &self,
         session: u64,
         request: Request,
@@ -3262,7 +3173,6 @@ impl ControlContext {
                 status.max_frame_bytes = limits.max_frame_bytes;
                 status.max_reads = limits.max_reads;
                 status.recovery_page_batches = limits.recovery_page_batches;
-                status.polling = limits.polling;
                 Ok(Response::Status(StatusReply::Database(status)))
             }
             // The long-poll needs the control owner's progress hub.
@@ -3303,9 +3213,6 @@ impl ControlContext {
                     control: self.control_stats(),
                 })))
             }
-            Request::ConnectionProfile { .. } => Err(TcpError::new(
-                "connection diagnostics require an authenticated session",
-            )),
             Request::InventoryPage(page) => self
                 .inventory
                 .lock()

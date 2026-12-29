@@ -544,7 +544,7 @@ fn failed_shape_adopt_manifest_install_retries() {
 }
 
 #[test]
-fn legacy_synchronous_authority_refuses_before_shape_extension_persists() {
+fn authority_with_a_removed_durability_tier_refuses_before_shape_extension_persists() {
     let initial = shape(&[("alpha", fixed(), 1)]);
     let fixture = fixture(initial.clone());
     let db = open(&fixture, initial);
@@ -575,10 +575,9 @@ fn legacy_synchronous_authority_refuses_before_shape_extension_persists() {
     let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
     let error = Db::open_remote_local_fixture(&root, extended, fixture.config.clone())
         .err()
-        .expect("legacy synchronous authority must be refused");
+        .expect("an authority with a removed tier must be refused");
     assert!(
-        format!("{error:?}")
-            .contains("durability_tier=synchronous; the synchronous tier was removed"),
+        format!("{error:?}").contains("metadata format invalid"),
         "{error:?}"
     );
     assert_eq!(std::fs::read(root.join(MANIFEST)).unwrap(), before);

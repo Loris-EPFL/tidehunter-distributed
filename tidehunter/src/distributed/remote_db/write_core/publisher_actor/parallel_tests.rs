@@ -57,10 +57,11 @@ fn parallel_writes_publish_settle_and_drain() {
         );
     }
     let counts = core
-        .publication_counters
+        .live_metrics
         .as_ref()
-        .expect("the open registers the publication counters")
-        .counts();
+        .expect("the open registers the live metrics")
+        .snapshot()
+        .counts;
     assert!(
         counts.parallel_publish_one_samples >= 1,
         "sequence 0 of {writes} writes samples its publish time: {}",

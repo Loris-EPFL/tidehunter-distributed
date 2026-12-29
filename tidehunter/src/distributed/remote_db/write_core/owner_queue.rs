@@ -1,6 +1,5 @@
 use crate::distributed::codec::CompleteBatch;
-use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,8 +31,8 @@ struct OwnerEntry {
 #[repr(align(64))]
 pub(crate) struct OwnerQueue {
     /// The increasing version of this owner's stream, one acquisition per
-    /// owner per allocation window; charged to `LockClass::OwnerOrder`.
-    order: ProbedMutex<u64>,
+    /// owner per allocation window.
+    order: Mutex<u64>,
     /// `order`'s next sequence, stored (Release) under its lock, for the
     /// worker's poll without it.
     allocated_below: AtomicU64,
@@ -44,7 +43,7 @@ pub(crate) struct OwnerQueue {
 
 pub(super) struct LockedOwnerOrders<'a> {
     /// Inline for the one or two owners a put or small window locks.
-    owners: SmallVec<[(usize, &'a OwnerQueue, MutexProbe<'a, u64>); 2]>,
+    owners: SmallVec<[(usize, &'a OwnerQueue, MutexGuard<'a, u64>); 2]>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -66,7 +65,7 @@ impl OwnerQueue {
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity != 0, "validated nonzero pending capacity");
         Self {
-            order: ProbedMutex::new(1, LockClass::OwnerOrder),
+            order: Mutex::new(1),
             allocated_below: AtomicU64::new(1),
             entries: (0..capacity)
                 .map(|_| OwnerEntry {
@@ -247,37 +246,6 @@ impl OwnerQueue {
     /// READY and then takes the batch observes the payload written before it.
     /// Only this queue's worker moves `head`, so a racing producer can change
     /// the entry at the head, never its order.
-    pub(crate) fn ready_head(&self) -> bool {
-        let head = self.head.load(Ordering::Acquire);
-        let state = self.entry(head).state.load(Ordering::Acquire);
-        state >> 2 == head && state & 3 == READY
-    }
-
-    /// Spin up to `budget` for the head to become READY. Bounded by the clock
-    /// and by a fixed iteration count, so a stalled wake or a slow clock can
-    /// never hold the worker here. `true` means drain instead of parking.
-    ///
-    /// A spin pays off only when a producer publishes in this window; it
-    /// occupies the worker, so the caller's budget is what limits the cost
-    /// (`RemoteDatabaseConfig::inbox_spin_us`, zero by default).
-    pub(crate) fn spin_ready(&self, budget: std::time::Duration) -> bool {
-        const MAX_ITERATIONS: u32 = 100_000;
-        const CLOCK_STRIDE: u32 = 256;
-        let until = std::time::Instant::now() + budget;
-        for iteration in 0..MAX_ITERATIONS {
-            if self.ready_head() {
-                return true;
-            }
-            // The head load is cheap; the clock is not. Sample it every
-            // `CLOCK_STRIDE` spins so the spin is mostly loads and pauses.
-            if iteration.is_multiple_of(CLOCK_STRIDE) && std::time::Instant::now() >= until {
-                return false;
-            }
-            std::hint::spin_loop();
-        }
-        false
-    }
-
     pub(crate) fn unpark(&self) {
         self.parked.clear();
     }
