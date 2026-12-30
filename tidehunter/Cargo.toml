@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+tidehunter-sync-core = { path = "../tidehunter-sync-core", optional = true }
 arc-swap = "1.6.0"
 memmap2 = "0.7.0"
 minibytes = { path = "../third-party/minibytes", default-features = false, features = ["frommmap", "frombytes"] }
@@ -14,19 +15,32 @@ bytes = {workspace = true}
 bincode = "1.3.3"
 serde = { version = "1.0.208", features = ["derive"] }
 serde_yaml = "0.9.21"
+# The existing locked serializer; used only by the distributed build.
+serde_json = { version = "1.0.140", optional = true }
 rand = {workspace = true}
 prometheus = {workspace = true}
 tokio = { version = "1.36.0", features = ["full"], optional = true}
 fastbloom = "0.17"
 lru = "0.12.2"
 blake2 = { version = "0.10.6" }
+blake2b_simd = { version = "1.0.2", optional = true }
+rustls = { version = "=0.23.31", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rayon = "1.5.3"
 libc = {workspace = true}
 typenum = "1.16.0"
 strum = { version = "0.26", features = ["derive"] }
 lz4_flex = { version = "0.12", default-features = false, features = ["std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Reviewed low-level boundary: pinned buffers/files live through CQ retirement.
+# MIT OR Apache-2.0; tokio-rs/io-uring v0.7.14 (ba9149010ccda85bcdf28623d9268b10dd353a93).
+io-uring = { version = "=0.7.14", optional = true }
+
 [dev-dependencies]
+# Test-only observation words of the extracted coordination cores (floor gate
+# and watermark counters). A dev-dependency feature is unified only into test
+# builds; the release build of the normal dependency has the feature off.
+tidehunter-sync-core = { path = "../tidehunter-sync-core", features = ["observation"] }
 tempdir = "0.3.7"
 hex-literal = "1.0.0"
 parking_lot = {workspace = true, features = ["arc_lock"]}
@@ -34,6 +48,9 @@ hex = "0.4.3"
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [features]
+# Always includes the leased live NVMe-oF route. It runs on Linux only: remote
+# and owner opens on other targets fail with a named error.
+experimental-distributed = ["dep:tidehunter-sync-core", "dep:blake2b_simd", "dep:rustls", "dep:io-uring", "dep:serde_json", "serde/rc"]
 tokio = ["dep:tokio"]
 test_methods = []
 test-utils = []
