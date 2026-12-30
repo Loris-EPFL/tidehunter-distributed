@@ -75,6 +75,9 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     let core = Arc::clone(&db.core);
     let warmup = on_owner(0, || core.write(vec![put(90, 0)])).unwrap();
     let base = warmup.sequence + 1;
+    // The tracker crosses a published batch on its own thread, and a failure
+    // freezes the cut where it is: let it cross the warm-up first.
+    core.wait_settled().unwrap();
     let (first_frame, next_frame) = {
         let mut client = core.clients[0].client.lock();
         (
@@ -158,6 +161,8 @@ fn a_publication_failure_below_a_confirmed_successor_keeps_it() {
     let core = Arc::clone(&db.core);
     let warmup = on_owner(0, || core.write(vec![put(90, 0)])).unwrap();
     let base = warmup.sequence + 1;
+    // As above: the cut must have crossed the warm-up before the failure.
+    core.wait_settled().unwrap();
     let (entered_sender, entered) = mpsc::sync_channel(1);
     let (resume, resume_receiver) = mpsc::sync_channel(1);
     {
