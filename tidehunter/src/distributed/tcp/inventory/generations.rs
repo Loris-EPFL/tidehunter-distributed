@@ -750,3 +750,9 @@ impl NodeInventory {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod trim_scheduling_tests;

@@ -516,3 +516,6 @@ impl NodeInventory {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
