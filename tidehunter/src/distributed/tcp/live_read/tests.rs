@@ -506,6 +506,26 @@ fn shutdown_control_keeps_a_deferred_slot_until_its_reader_releases() {
     );
 }
 
+#[test]
+fn retiring_the_last_attached_file_of_a_grant_drops_it() {
+    let mut fixture = fixture();
+    let slot = direct_file_slot(&fixture, (1, 2, 1, 0));
+    let mut cache = direct_control_cache_with_grant(&mut fixture, &slot);
+    // The subsystem of the grant holds files 0 and 1; file 0 is attached.
+    cache.grants[0].scope.files_per_subsystem = 2;
+    let mut retire = |cache: &mut LiveReadCache, file: u64| {
+        let files = WalFileOffsets::from_file_indices(&[file], 8192);
+        cache
+            .evict_direct_retirement(&mut fixture.client, 1, &files)
+            .expect("eviction runs");
+    };
+    retire(&mut cache, 1);
+    assert_eq!(cache.grants.len(), 1, "file 0 is attached");
+    // Also when a later file of the subsystem was retired before.
+    retire(&mut cache, 0);
+    assert!(cache.grants.is_empty(), "nothing of the grant is in use");
+}
+
 /// A dedicated pin session that breaks while a pin is referenced is replaced,
 /// and the loss is counted once so that its slots retire.
 #[test]

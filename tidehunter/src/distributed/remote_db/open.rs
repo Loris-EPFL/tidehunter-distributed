@@ -241,7 +241,7 @@ impl RemoteDatabase {
             clients: workers,
             reads,
             read_cache,
-            controller_end: archives.controller_end,
+            controller_window: archives.controller_window,
             live_pool: Some(live_pool),
             live_metrics: Some(live_metrics),
             config,

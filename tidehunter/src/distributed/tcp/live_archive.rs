@@ -26,8 +26,8 @@ pub(crate) struct ArchiveOpenPlan {
     pub geometry: LiveQueueGeometry,
     pub archive_shards: u32,
     pub write_geometry: LiveQueueGeometry,
-    /// WAL subsystems each owner's writer can connect within the device
-    /// budget; `u64::MAX` without one.
+    /// WAL subsystems whose controllers each owner's writer can hold at once
+    /// within the device budget; `u64::MAX` without one.
     pub writer_subsystems: u64,
 }
 
@@ -366,8 +366,9 @@ fn plan_archive_open_with_geometry(
             budget,
         });
     }
-    // The writer keeps every subsystem controller it connects. Each owner has
-    // its planned current ones and spare, and an even share of the rest.
+    // The subsystems from the oldest unretired file on keep their controllers.
+    // Each owner has its planned current ones and spare, and an even share of
+    // the rest.
     let free = ((budget.max_mr - used_mr) / write_mr).min((budget.max_qp - used_qp) / write_qp);
     let planned = reports
         .iter()

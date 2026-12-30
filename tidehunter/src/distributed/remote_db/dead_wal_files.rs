@@ -330,6 +330,15 @@ fn retire_serving_stream(
     let mut retired = rows.last().map_or(0, |last| {
         (last.file_start / file_bytes + 1).saturating_sub(rows.len() as u64)
     });
+    // The oldest file that stays. Proofs follow the order of the rows, so the
+    // first row without one is the first that no request names.
+    let mut named = proofs.iter().map(|proof| proof.file_start).peekable();
+    let mut first_kept = rows
+        .iter()
+        .map(|row| row.file_start)
+        .find(|&start| named.next_if_eq(&start).is_none())
+        .or_else(|| rows.last().map(|last| last.file_start + file_bytes))
+        .unwrap_or(0);
     for chunk in proofs.chunks(MAX_PROOFS_PER_REQUEST) {
         let taken = retire_files(
             core,
@@ -337,6 +346,7 @@ fn retire_serving_stream(
             core.epoch,
             chunk,
             |proof: &RetireProof| proof.file_start,
+            |start| first_kept = first_kept.min(start),
             |proofs: &[RetireProof]| {
                 client
                     .retire_sealed_files(core.epoch, proofs.to_vec(), witness)
@@ -349,20 +359,22 @@ fn retire_serving_stream(
         left = left.saturating_sub(taken);
         retired += taken as u64;
     }
-    core.room.retired(node, retired);
+    core.room.retired(node, retired, first_kept / file_bytes);
     Ok(u64::try_from(left).unwrap_or(u64::MAX))
 }
 
 /// Retires `files` of `generation` on one owner with `send`, in one request
 /// if that is taken and else one by one: one pinned file refuses a whole
-/// request. Returns how many were retired. A request that the coordinator's own
-/// read grants or the owner refused (`Busy`) made no durable decision.
+/// request. Returns how many were retired; `kept` gets the start of each that
+/// was not. A request that the coordinator's own read grants or the owner
+/// refused (`Busy`) made no durable decision.
 fn retire_files<F>(
     core: &WriteCore,
     node: usize,
     generation: u64,
     files: &[F],
     file_start: impl Fn(&F) -> u64,
+    mut kept: impl FnMut(u64),
     mut send: impl FnMut(&[F]) -> Result<RetirementResult, LocalDbError>,
 ) -> Result<usize, LocalDbError> {
     let mut retire = |files: &[F]| -> Result<bool, LocalDbError> {
@@ -388,11 +400,11 @@ fn retire_files<F>(
         return Ok(files.len());
     }
     let mut retired = 0;
-    if files.len() > 1 {
-        for file in files {
-            if retire(std::slice::from_ref(file))? {
-                retired += 1;
-            }
+    for file in files {
+        if files.len() > 1 && retire(std::slice::from_ref(file))? {
+            retired += 1;
+        } else {
+            kept(file_start(file));
         }
     }
     Ok(retired)
@@ -448,6 +460,7 @@ fn retire_sealed_stream(
             generation,
             &dead,
             |&start| start,
+            |_| {},
             |files: &[u64]| {
                 client
                     .retire_files_if_idle(core.epoch, generation, files.to_vec())

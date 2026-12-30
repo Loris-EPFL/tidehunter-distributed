@@ -40,6 +40,12 @@ impl super::Client {
     /// open the namespace itself.
     pub(super) fn attach_next_file(&mut self) {
         use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+        // The local fixture has no kernel controller to connect ahead, and a
+        // failed connect would remove the controller its writer cached.
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.live_write_local_fixture {
+            return;
+        }
         let Some(next) = &self.live_leased.next else {
             return;
         };
