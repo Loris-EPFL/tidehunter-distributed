@@ -59,9 +59,18 @@ impl ControlContext {
         Ok(Response::NvmeofEpochReleased)
     }
 
-    /// Export every WAL file of the serving stream that has no binding yet.
+    /// Export every WAL file of the serving stream that has no binding yet. The
+    /// first file is exported before anything is written to it: a coordinator
+    /// connects its write controller from that export when it opens.
     pub(super) fn open_live_exports(&self, authority_epoch: u64) -> Result<Response, TcpError> {
         self.hooks.open_live_exports()?;
+        // The first file of a generation is prepared behind the fence and may
+        // not exist yet. No lock is held: preparation waits for the mapper.
+        let log = self.inventory.lock().active(authority_epoch)?;
+        if log.live_file_count().map_err(TcpError::component)? == 0 {
+            // A file that cannot be prepared is left to the grant that needs it.
+            let _ = log.prepare_next_live_file();
+        }
         let mut lifecycle = self.lifecycle.lock();
         let mut inventory = self.inventory.lock();
         let log = inventory.active(authority_epoch)?;
@@ -76,7 +85,7 @@ impl ControlContext {
         // and an export apart; this covers the restart case. Read in
         // place, once per file: no list is materialized.
         let file_bytes = log.config().wal_file_bytes;
-        for file in 0..count {
+        for file in 0..count.max(1) {
             // An exported file needs no new export and no file stat.
             if inventory
                 .live_bindings
@@ -104,13 +113,14 @@ impl ControlContext {
                 )));
             }
         }
+        let first = u64::from(inventory.live_bindings.contains_key(&(authority_epoch, 0)));
         Ok(Response::LiveExports(LiveExportInfo {
             address,
             service,
             transport,
             wal_file_bytes: log.config().wal_file_bytes,
             block_size: 4096,
-            exported_files: count,
+            exported_files: count.max(first),
         }))
     }
 

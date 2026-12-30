@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 
 /// The class of a failed controller acquisition. A first connect can fail while
@@ -85,6 +86,105 @@ impl super::Client {
                 let _ = lease.namespace(target.nsid, target.uuid, access, deadline);
             }
         });
+    }
+
+    /// Connects the write controller of generation `epoch` and opens its first
+    /// namespace. An open does this for every owner before it returns. A
+    /// controller connect takes seconds on RDMA and the kernel runs one at a
+    /// time: an owner connected at its first write would hold its batch while
+    /// the others confirm batches above it, and a process crash in that time
+    /// would lose them. No extent is leased and nothing is written.
+    pub(crate) fn connect_write_queue(&mut self, epoch: u64) -> Result<(), super::TcpError> {
+        use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+        use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
+        if self.live_config.is_none() {
+            return Ok(());
+        }
+        // The owner exports the generation's first file on this request.
+        self.open_live_exports(epoch)?;
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.live_write_local_fixture {
+            return Ok(());
+        }
+        let (Some(config), Some((_, info, exported))) = (&self.live_config, &self.live_exports)
+        else {
+            return Err(super::TcpError::new("live exports unavailable"));
+        };
+        // An owner that could not prepare the file leaves the connect to the
+        // first write.
+        if *exported == 0 {
+            return Ok(());
+        }
+        let name = wal_export_name(
+            FILES_PER_SUBSYSTEM,
+            self.expected.inventory.database,
+            self.expected.partition,
+            epoch,
+            0,
+        );
+        let target = LiveConnectTarget {
+            nqn: name.nqn,
+            uuid: name.uuid,
+            nsid: name.nsid,
+            bytes: self.expected.wal_file_bytes,
+            block_size: info.block_size,
+            address: info.address.clone(),
+            service: info.service,
+            transport: info.transport,
+            geometry: config.queue_geometry,
+        };
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(config.connect_timeout_ms);
+        let lease = self.acquire_write_controller(&target, deadline, deadline)?;
+        lease
+            .namespace(
+                target.nsid,
+                target.uuid,
+                LiveNamespaceAccess::ReadWrite,
+                deadline,
+            )
+            .map_err(super::namespace_open_error)?;
+        Ok(())
+    }
+
+    /// The pooled controller of `target`, opened read-write. A refused connect
+    /// sent nothing: it is retried until `retry_end`, while this open still
+    /// holds the database.
+    fn acquire_write_controller(
+        &self,
+        target: &LiveConnectTarget,
+        deadline: std::time::Instant,
+        retry_end: std::time::Instant,
+    ) -> Result<Arc<crate::distributed::nvmeof::live_pool::LiveControllerLease>, super::TcpError>
+    {
+        use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+        let config = self
+            .live_config
+            .as_ref()
+            .ok_or_else(|| super::TcpError::new("live NVMe is not configured"))?;
+        let pool = self
+            .live_pool
+            .as_ref()
+            .ok_or_else(|| super::TcpError::new("live controller pool unavailable"))?;
+        let incarnation = self.connected_status().incarnation;
+        let acquired = crate::distributed::nvmeof::live_connect::retry_refused_connect(
+            &target.nqn,
+            || self.ensure_held().ok().map(|()| retry_end),
+            || {
+                pool.acquire_shared(
+                    target,
+                    &config.host_nqn,
+                    config.host_id,
+                    LiveNamespaceAccess::ReadWrite,
+                    Some(incarnation),
+                    deadline,
+                )
+            },
+        );
+        match acquired {
+            Ok((lease, _)) => Ok(lease),
+            Err(error) => Err(acquisition_error(pool, &target.nqn, error)),
+        }
     }
 
     pub(super) fn ensure_leased_queue(&mut self) -> Result<(), super::TcpError> {
@@ -294,37 +394,13 @@ impl super::Client {
             }
             return Ok(());
         }
-        let pool = self
-            .live_pool
-            .as_ref()
-            .ok_or_else(|| super::TcpError::new("live controller pool unavailable"))?;
         let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
         // A close retries no longer than its own deadline.
         let retry_end = self
             .live_leased
             .close_deadline
             .map_or(deadline, |close| deadline.min(close));
-        let incarnation = self.connected_status().incarnation;
-        // A refused connect sent nothing: retry it here, while this open still
-        // holds the database.
-        let acquired = crate::distributed::nvmeof::live_connect::retry_refused_connect(
-            &target.nqn,
-            || self.ensure_held().ok().map(|()| retry_end),
-            || {
-                pool.acquire_shared(
-                    &target,
-                    &config.host_nqn,
-                    config.host_id,
-                    LiveNamespaceAccess::ReadWrite,
-                    Some(incarnation),
-                    deadline,
-                )
-            },
-        );
-        let (lease, _) = match acquired {
-            Ok(found) => found,
-            Err(error) => return Err(acquisition_error(pool, &target.nqn, error)),
-        };
+        let lease = self.acquire_write_controller(&target, deadline, retry_end)?;
         // The field is the client's, so the hook cannot take it while the pool
         // and the configuration are borrowed.
         #[cfg(test)]

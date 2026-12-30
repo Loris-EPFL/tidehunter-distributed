@@ -316,6 +316,18 @@ impl RemoteDatabase {
             .map_err(|_| LocalDbError::new("durable cut actor already attached"))?;
         // Before any caller can observe the database.
         serve::write_settings(&database, &owner_statuses)?;
+        // No write is admitted before every owner's write controller is
+        // connected (`Client::connect_write_queue`).
+        let connects = (0..database.core.clients.len())
+            .map(|owner| {
+                database
+                    .core
+                    .start_owner_control(owner, move |client| client.connect_write_queue(epoch))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for connect in connects {
+            receive(connect)?;
+        }
         database.core.table.start_flat_promotion()?;
         fencing_generations::trim_unused(&database.core, &unused_generations);
         live_open_guard.disarm();
