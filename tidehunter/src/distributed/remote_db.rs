@@ -287,6 +287,8 @@ mod dead_wal_files_tests;
 mod large_value_tests;
 #[cfg(test)]
 mod leased_tests;
+#[cfg(test)]
+mod live_bench_tests;
 
 #[cfg(test)]
 mod copy_durable_pass_tests;
@@ -309,7 +311,14 @@ mod drop_cells_tests;
 #[cfg(test)]
 mod durable_cut_tests;
 #[cfg(test)]
+mod format_gate_tests;
+#[cfg(test)]
 mod packing_bytes_tests;
+
+#[cfg(test)]
+mod admission_timeout_tests;
+#[cfg(test)]
+mod config_document_tests;
 
 #[cfg(test)]
 mod retained_generation_counter_tests;
@@ -325,6 +334,12 @@ mod model_check_tests;
 mod wal_replay_tests;
 
 #[cfg(test)]
+mod open_tests;
+
+#[cfg(test)]
+mod metrics_tests;
+
+#[cfg(test)]
 mod stream_bound_tests;
 
 #[cfg(test)]
@@ -338,6 +353,9 @@ mod save_drain_tests;
 
 #[cfg(test)]
 mod stream_room_tests;
+
+#[cfg(test)]
+mod reduced_key_batch_tests;
 
 #[cfg(test)]
 mod sealed_read_pin_tests;

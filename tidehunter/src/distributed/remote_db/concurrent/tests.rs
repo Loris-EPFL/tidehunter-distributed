@@ -1,0 +1,1320 @@
+//! Real five-node mTLS/Value-WAL regressions. Holding the existing authenticated
+//! control stream mutex pauses append actors, not a mock storage implementation.
+use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
+use super::admission::*;
+use super::*;
+use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
+use crate::key_shape::{KeyShape, KeyType};
+use crate::metrics::get_histogram_sum_count;
+use std::time::{Duration, Instant};
+use tidehunter_sync_core::ledger::{Ledger, Limits};
+
+/// Liveness guard for hook handshakes; never a latency bound.
+const WAIT: Duration = Duration::from_secs(30);
+/// Bounds a wait that only a hang can exhaust.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+fn put(key: u32, value: u8) -> Mutation {
+    Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![value; 32].into(),
+    }
+}
+fn get(db: &ConcurrentRemoteDatabase, key: u32) -> Option<Vec<u8>> {
+    db.get(KeySpace(0), &key.to_be_bytes())
+        .unwrap()
+        .map(|value| value.to_vec())
+}
+
+/// Relocation keeps several copy batches in flight. With fewer admission slots
+/// than that, it finishes its oldest copy instead of waiting for a slot that it
+/// holds itself.
+#[test]
+fn relocation_copies_above_the_admission_window_all_publish() {
+    const WINDOW: u32 = 4;
+    let fixture = Fixture::new_with_config(
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.max_pending_batches = WINDOW as usize;
+            config.fixed_window = true;
+            config.storage.batch_limits.max_operations = 1;
+        },
+    );
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    let copies: Vec<_> = (0..4 * WINDOW)
+        .map(|key| {
+            (
+                KeySpace(0),
+                Bytes::copy_from_slice(&key.to_be_bytes()),
+                Bytes::from(vec![7; 32]),
+                BatchVersion {
+                    epoch: 0,
+                    sequence: 0,
+                },
+            )
+        })
+        .collect();
+    let (members, _) = db.write_relocated_batch(&copies).unwrap();
+    assert_eq!(members.len(), copies.len());
+    db.shutdown().unwrap();
+}
+
+/// A terminal read failure is one fail-stop state: it fences reads, cached-read
+/// validation, writes and shutdown. The poison is injected at the read
+/// authority, so this proves the sharing; the trigger is covered by
+/// `live_lane`'s own failure cases.
+#[test]
+fn a_read_failure_fences_reads_writes_and_shutdown() {
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let original = fixture.open();
+    on_owner(0, || original.write_batch(vec![put(0, 3)])).unwrap();
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    db.reads.poison();
+    assert!(db.validate_cached_read().is_err());
+    assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
+    assert!(db.get(KeySpace(0), &99u32.to_be_bytes()).is_err());
+    assert!(
+        on_owner(1, || db.write_batch(vec![put(1, 4)])).is_err(),
+        "a poisoned read authority fences the writer"
+    );
+    assert!(db.shutdown().is_err(), "shutdown reports the read failure");
+}
+
+#[test]
+fn first_failure_is_utf8_bounded_and_not_overwritten() {
+    let slot = std::sync::OnceLock::new();
+    let message = "é".repeat(4096);
+    record_first_failure(&slot, Some(5), None, "failure", &message);
+    record_first_failure(&slot, None, None, "later", &"other");
+    let captured = slot.get().unwrap();
+    assert!(captured.len() <= 4096);
+    assert!(captured.contains("owner=Some(5)"));
+    assert!(!captured.contains("other"));
+}
+
+#[test]
+fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
+    let fixture = Fixture::new();
+    let mut original = fixture.open();
+    on_owner(4, || original.write_batch(vec![put(0, 9)])).unwrap();
+    assert!(
+        original
+            .get(KeySpace(0), &0u32.to_be_bytes())
+            .unwrap()
+            .is_some()
+    );
+    // The cut sample below is the published floor, which a parallel tracker
+    // advances after the acknowledgement: settle so the baseline batch is
+    // covered before capturing it. The held appends stay unpublished, so the
+    // reader equality below still tests that the cut does not advance.
+    original.core.wait_settled().unwrap();
+    let old_cut = original.core.table.current();
+    let connections: Vec<_> = original
+        .core
+        .clients
+        .iter()
+        .take(2)
+        .map(|worker| worker.client.clone())
+        .collect();
+    let held: Vec<_> = connections.iter().map(|client| client.lock()).collect();
+    let db = Arc::new(ConcurrentRemoteDatabase::new(original).unwrap());
+    let (replies, received) = mpsc::channel();
+    let mut writers = Vec::new();
+    for node in 0..2 {
+        let db = db.clone();
+        let replies = replies.clone();
+        writers.push(thread::spawn(move || {
+            let mutations = vec![
+                put(1 + node * 2, 10 + node as u8),
+                put(2 + node * 2, 10 + node as u8),
+            ];
+            replies
+                .send(on_owner(node, || db.write_batch(mutations)))
+                .unwrap();
+        }));
+    }
+    // Both blocked writes are READY in their own owner queues; capture the
+    // pipeline counters at that instant (the owners are still held).
+    let dispatched = {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            if (0..2).all(|owner| db.database.core.clients[owner].queue.snapshot().2.len() == 1) {
+                let formed: usize = db
+                    .database
+                    .core
+                    .clients
+                    .iter()
+                    .map(|worker| worker.accounting.formed_groups.lock().len())
+                    .sum();
+                break Some((formed, db.database.core.admission.charges().requests));
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::yield_now();
+        }
+    };
+    let (read_reply, read_result) = mpsc::sync_channel(1);
+    let reader_db = db.clone();
+    let reader = thread::spawn(move || {
+        let cached = reader_db.get(KeySpace(0), &0u32.to_be_bytes());
+        let absent = reader_db.get(KeySpace(0), &99u32.to_be_bytes());
+        let cut = reader_db.published_cut();
+        read_reply.send((cached, absent, cut)).unwrap();
+    });
+    let completed_read = read_result.recv_timeout(HANG_GUARD);
+    let early_reply = received.try_recv();
+    // Release even when the bounded observation failed, so assertion unwinding
+    // cannot strand the real append workers behind a test-owned stream guard.
+    drop(held);
+    let first = received.recv_timeout(HANG_GUARD).unwrap().unwrap();
+    let second = received.recv_timeout(HANG_GUARD).unwrap().unwrap();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    reader.join().unwrap();
+    // The per-node reads below sample the published floor, which a parallel
+    // tracker advances after the acknowledgements: settle so every completed
+    // write is covered before the loop reads.
+    db.database.core.wait_settled().unwrap();
+    let (formed, pending) = dispatched.unwrap();
+    assert_eq!(pending, 2);
+    // Exactly the baseline worker group exists: both new owners are held, so
+    // their READY entries cannot form another group yet.
+    assert_eq!(formed, 1);
+    assert!(matches!(early_reply, Err(mpsc::TryRecvError::Empty)));
+    let (cached, absent, cut) = completed_read.unwrap();
+    assert_eq!(cached.unwrap().unwrap().as_ref(), &[9; 32]);
+    assert!(absent.unwrap().is_none());
+    assert_eq!(cut.unwrap(), old_cut);
+    assert_ne!(first, second);
+    for node in 0..2 {
+        let cut = db.published_cut().unwrap();
+        let table = db.hybrid_table();
+        let a = table
+            .get(KeySpace(0), &(1 + node * 2u32).to_be_bytes(), cut)
+            .unwrap()
+            .unwrap();
+        let b = table
+            .get(KeySpace(0), &(2 + node * 2u32).to_be_bytes(), cut)
+            .unwrap()
+            .unwrap();
+        // Both members of one batch carry the same batch version.
+        assert_eq!(a.batch(), b.batch());
+        assert!(
+            table
+                .get(KeySpace(0), &(1 + node * 2u32).to_be_bytes(), old_cut)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(get(&db, 1 + node * 2), Some(vec![10 + node as u8; 32]));
+        assert_eq!(get(&db, 2 + node * 2), Some(vec![10 + node as u8; 32]));
+    }
+    db.write_core().flush_index().unwrap();
+    Arc::try_unwrap(db).ok().unwrap().shutdown().unwrap();
+    // A client clone keeps the live connection registry (and its lock) alive.
+    drop(connections);
+    let reopened = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    assert_eq!(get(&reopened, 0), Some(vec![9; 32]));
+    for node in 0..2 {
+        assert_eq!(
+            get(&reopened, 1 + node * 2),
+            Some(vec![10 + node as u8; 32])
+        );
+        assert_eq!(
+            get(&reopened, 2 + node * 2),
+            Some(vec![10 + node as u8; 32])
+        );
+    }
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn unknown_append_fences_cached_absent_reads_until_reopen() {
+    let fixture = Fixture::new();
+    let mut original = fixture.open();
+    on_owner(0, || original.write_batch(vec![put(0, 7)])).unwrap();
+    original.get(KeySpace(0), &0u32.to_be_bytes()).unwrap();
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    assert!(get(&db, 0).is_some());
+    let cache_inserts_before_unknown = db.write_core().read_cache.probe().inserts;
+    // The owner-1 frame reaches its WAL file but its completion reports EIO:
+    // the outcome is unknown to the authority, as for a lost reply.
+    db.database.core.clients[1]
+        .client
+        .lock()
+        .leased_test_fail_write(-libc::EIO);
+    let error = on_owner(1, || db.write_batch(vec![put(1, 8), put(2, 8)])).unwrap_err();
+    assert_eq!(
+        db.write_core().read_cache.probe().inserts,
+        cache_inserts_before_unknown
+    );
+    let uncertain = error
+        .uncertain_version
+        .expect("admitted unknown append keeps its version");
+    let cause = db
+        .database
+        .core
+        .first_failure
+        .get()
+        .expect("worker failure is retained");
+    assert!(cause.contains("owner=Some(1)"));
+    assert!(cause.contains("stage="));
+    assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
+    assert!(db.get(KeySpace(0), &99u32.to_be_bytes()).is_err());
+    let admission_error = on_owner(2, || db.write_batch(vec![put(3, 9)])).unwrap_err();
+    assert!(admission_error.to_string().contains(&**cause));
+    assert!(admission_error.uncertain_version.is_none());
+    assert!(db.shutdown().is_err());
+    let reopened = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    assert_eq!(get(&reopened, 0), Some(vec![7; 32]));
+    assert_eq!(get(&reopened, 1), Some(vec![8; 32]));
+    assert_eq!(get(&reopened, 2), Some(vec![8; 32]));
+    // A repeat of the unknown write is a new write of the new epoch.
+    let repeated = reopened.write_batch(vec![put(1, 8), put(2, 8)]).unwrap();
+    assert!(repeated.epoch > uncertain.epoch);
+    assert_eq!(get(&reopened, 1), Some(vec![8; 32]));
+    reopened.shutdown().unwrap();
+}
+#[test]
+fn writer_panic_resolves_all_admitted_acknowledgements_and_fences_reads() {
+    let fixture = Fixture::new();
+    let original = fixture.open();
+    let connections: Vec<_> = original
+        .core
+        .clients
+        .iter()
+        .take(2)
+        .map(|worker| worker.client.clone())
+        .collect();
+    let held: Vec<_> = connections.iter().map(|client| client.lock()).collect();
+    original
+        .core
+        .test_hooks
+        .lock()
+        .panic_after_concurrent_admissions = Some(2);
+    let db = Arc::new(ConcurrentRemoteDatabase::new(original).unwrap());
+    let (sender, receiver) = mpsc::channel();
+    let mut writers = Vec::new();
+    for node in 0..2 {
+        let db = db.clone();
+        let sender = sender.clone();
+        writers.push(thread::spawn(move || {
+            sender
+                .send(on_owner(node, || db.write_batch(vec![put(node, 9)])))
+                .unwrap();
+        }));
+    }
+    let first = receiver.recv_timeout(HANG_GUARD);
+    let second = receiver.recv_timeout(HANG_GUARD);
+    drop(held);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert!(first.unwrap().unwrap_err().uncertain_version.is_some());
+    assert!(second.unwrap().unwrap_err().uncertain_version.is_some());
+    assert!(db.validate_cached_read().is_err());
+    assert!(Arc::try_unwrap(db).ok().unwrap().shutdown().is_err());
+    // Client clones keep the live connection registry (and its lock) alive.
+    drop(connections);
+    let reopened = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    // Recovery owns any completely appended unknown work; no caller got success.
+    reopened.validate_cached_read().unwrap();
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn db_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
+    use crate::distributed::db::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 64 * 1024;
+    fixture.config.max_pending_reads = 1;
+    fixture.config.max_pending_read_bytes = 16 * 1024;
+    let original = fixture.open();
+    on_owner(0, || original.write_batch(vec![put(0, 1), put(1, 2)])).unwrap();
+    on_owner(1, || original.write_batch(vec![put(2, 3), put(3, 4)])).unwrap();
+    original.shutdown().unwrap();
+    drop(original);
+    let db = Db::open_remote_local_fixture(
+        &fixture.temp.path().join("authority"),
+        fixture.shape.clone(),
+        fixture.config.clone(),
+    )
+    .unwrap();
+    let ks = db.ks("root");
+    let (cut, _pin) = db.remote_for_test().hybrid_table().pin_checkpoint();
+    let mut keys: Vec<_> = [0u32, 3, 1, 2, 0, 99]
+        .into_iter()
+        .map(|key| key.to_be_bytes().to_vec())
+        .collect();
+    keys.push(Vec::new()); // malformed key must not discard other results
+    let before = db.remote_for_test().live_read_submission_count();
+    let values = db.multi_get(ks, &keys);
+    for (slot, expected) in [1u8, 4, 2, 3, 1].into_iter().enumerate() {
+        assert_eq!(
+            values[slot].as_ref().unwrap().as_deref(),
+            Some([expected; 32].as_slice())
+        );
+    }
+    assert!(values[5].as_ref().unwrap().is_none());
+    // Native reads a zero-length key as an absent row: `Db::get` has no
+    // read-side length rule (db.rs:685-711). The length rule is write-side
+    // (key_shape.rs:1227-1240) and in the distributed write codec
+    // (codec.rs:955-967); native's suite states the read contract at
+    // db_tests/db_tests.rs:2977-2978. The hybrid read path has no check.
+    assert!(values[6].as_ref().unwrap().is_none());
+    assert_eq!(
+        db.remote_for_test().live_read_submission_count() - before,
+        2
+    );
+    db.validate_cached_read().unwrap();
+    let before = db.remote_for_test().live_read_submission_count();
+    assert!(db.multi_get(ks, &keys)[6].as_ref().unwrap().is_none());
+    assert_eq!(db.remote_for_test().live_read_submission_count(), before);
+    db.insert(ks, 0u32.to_be_bytes().to_vec(), vec![9; 32])
+        .unwrap();
+    let retained = db
+        .remote_for_test()
+        .database
+        .get_many_at_cut(ks, &keys, cut, false)
+        .unwrap();
+    assert_eq!(
+        retained[0].as_ref().unwrap().as_deref(),
+        Some([1; 32].as_slice())
+    );
+    let latest = db.multi_get(ks, &keys);
+    for slot in [0, 4] {
+        assert_eq!(
+            latest[slot].as_ref().unwrap().as_deref(),
+            Some([9; 32].as_slice())
+        );
+    }
+    assert!(latest[6].as_ref().unwrap().is_none());
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+#[test]
+fn bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cuts() {
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 64 * 1024;
+    let original = fixture.open();
+    on_owner(0, || original.write_batch(vec![put(0, 1), put(1, 2)])).unwrap();
+    original.shutdown().unwrap();
+    drop(original);
+
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    // Leave key 1 cold while key 0 is resident, then retain the old cut.
+    assert_eq!(get(&db, 0), Some(vec![1; 32]));
+    let (old_cut, _pin) = db.hybrid_table().pin_checkpoint();
+    on_owner(1, || {
+        db.write_batch(vec![
+            put(0, 9),
+            Mutation::Delete {
+                keyspace: KeySpace(0),
+                key: 1u32.to_be_bytes().to_vec().into(),
+            },
+        ])
+    })
+    .unwrap();
+    // `latest` samples the published floor, which a parallel tracker advances
+    // after the acknowledgement: settle so the second write is covered.
+    db.database.core.wait_settled().unwrap();
+    let latest = db.published_cut().unwrap();
+    let keys: Vec<Vec<u8>> = (0..70)
+        .map(|slot| match slot % 4 {
+            0 => 0u32.to_be_bytes().to_vec(),
+            1 => 1u32.to_be_bytes().to_vec(),
+            2 => 99u32.to_be_bytes().to_vec(),
+            _ => Vec::new(),
+        })
+        .collect();
+    for (cut, first, second) in [(old_cut, Some(1), Some(2)), (latest, Some(9), None)] {
+        let values = db
+            .database
+            .get_many_at_cut(KeySpace(0), &keys, cut, false)
+            .unwrap();
+        assert_eq!(values.len(), keys.len());
+        for (slot, value) in values.iter().enumerate() {
+            match slot % 4 {
+                0 | 1 => {
+                    let expected = if slot % 4 == 0 { first } else { second };
+                    let expected = expected.map(|byte| [byte; 32]);
+                    assert_eq!(
+                        value.as_ref().unwrap().as_deref(),
+                        expected.as_ref().map(<[u8; 32]>::as_slice)
+                    );
+                }
+                // A zero-length key reads as absent, as native `Db::get` does
+                // (db.rs:685-711; db_tests/db_tests.rs:2977-2978).
+                _ => assert!(value.as_ref().unwrap().is_none()),
+            }
+        }
+    }
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn competing_grouped_readers_share_one_credit_without_losing_members() {
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    fixture.config.max_pending_reads = 1;
+    fixture.config.max_pending_read_bytes = 16 * 1024;
+    let original = fixture.open();
+    on_owner(0, || original.write_batch(vec![put(0, 1), put(1, 2)])).unwrap();
+    on_owner(1, || original.write_batch(vec![put(2, 3), put(3, 4)])).unwrap();
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    let cut = db.published_cut().unwrap();
+    let keys: Vec<_> = [0u32, 3, 1, 2, 0, 99]
+        .into_iter()
+        .map(|key| key.to_be_bytes().to_vec())
+        .collect();
+    let ready = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            let (db, keys, ready, cut) = (&db, &keys, &ready, cut);
+            scope.spawn(move || {
+                ready.wait();
+                for _ in 0..8 {
+                    let values = db
+                        .database
+                        .get_many_at_cut(KeySpace(0), keys, cut, false)
+                        .unwrap();
+                    assert_eq!(values.len(), keys.len());
+                    for (slot, expected) in [1u8, 4, 2, 3, 1].into_iter().enumerate() {
+                        assert_eq!(
+                            values[slot].as_ref().unwrap().as_deref(),
+                            Some([expected; 32].as_slice())
+                        );
+                    }
+                    assert!(values[5].as_ref().unwrap().is_none());
+                }
+            });
+        }
+    });
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 64 * 1024;
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+
+    on_owner(0, || db.write_batch(vec![put(7, 1)])).unwrap();
+    // Settle first: a parallel tracker advances the published floor in batches,
+    // so the acknowledged write below may not be covered by the floor yet. The
+    // pinned checkpoint must see it, exactly as in the single-writer mode where
+    // the actor has already crossed.
+    db.database.core.wait_settled().unwrap();
+    let (old_cut, old_pin) = db.hybrid_table().pin_checkpoint();
+    let old_position = db
+        .hybrid_table()
+        .get(KeySpace(0), &7u32.to_be_bytes(), old_cut)
+        .unwrap()
+        .unwrap();
+    let keys = [7u32.to_be_bytes().to_vec()];
+    let rpc_count = db.live_read_submission_count();
+    assert_eq!(
+        db.database
+            .get_many_at_cut(KeySpace(0), &keys, old_cut, false)
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .as_deref(),
+        Some([1; 32].as_slice())
+    );
+    assert_eq!(
+        db.live_read_submission_count(),
+        rpc_count,
+        "publication primes the cache, so an acknowledged immutable cut needs no owner read"
+    );
+
+    on_owner(1, || db.write_batch(vec![put(7, 2)])).unwrap();
+    // The pinned cut below must cover the acknowledged write: a parallel
+    // tracker advances the floor in batches, so settle before pinning.
+    db.database.core.wait_settled().unwrap();
+    let (updated_cut, updated_pin) = db.hybrid_table().pin_checkpoint();
+    let updated_position = db
+        .hybrid_table()
+        .get(KeySpace(0), &7u32.to_be_bytes(), updated_cut)
+        .unwrap()
+        .unwrap();
+    assert_ne!(old_position, updated_position);
+    on_owner(2, || {
+        db.write_batch(vec![Mutation::Delete {
+            keyspace: KeySpace(0),
+            key: 7u32.to_be_bytes().to_vec().into(),
+        }])
+    })
+    .unwrap();
+    // Same for the delete: settle so the sampled cut covers it.
+    db.database.core.wait_settled().unwrap();
+    let deleted_cut = db.published_cut().unwrap();
+    let before_reads = db.live_read_submission_count();
+    let old = db
+        .database
+        .get_many_at_cut(KeySpace(0), &keys, old_cut, false)
+        .unwrap();
+    let updated = db
+        .database
+        .get_many_at_cut(KeySpace(0), &keys, updated_cut, false)
+        .unwrap();
+    let deleted = db
+        .database
+        .get_many_at_cut(KeySpace(0), &keys, deleted_cut, false)
+        .unwrap();
+    assert_eq!(
+        old[0].as_ref().unwrap().as_deref(),
+        Some([1; 32].as_slice())
+    );
+    assert_eq!(
+        updated[0].as_ref().unwrap().as_deref(),
+        Some([2; 32].as_slice())
+    );
+    assert!(deleted[0].as_ref().unwrap().is_none());
+    assert_eq!(
+        db.live_read_submission_count(),
+        before_reads,
+        "every acknowledged cut stays cache-resident"
+    );
+    let cache = db.write_core().read_cache.probe();
+    // One prime per acknowledged put; the reads above inserted nothing because
+    // every read was a hit.
+    assert!(cache.inserts >= 2);
+    assert!(cache.retained_bytes <= cache.budget_bytes);
+    // The older cuts were held by their pins for every read above.
+    drop((old_pin, updated_pin));
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn one_put_is_one_coordinator_written_leased_frame() {
+    let fixture = Fixture::new();
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    on_owner(1, || db.write_batch(vec![put(8, 3)])).unwrap();
+    let formed = || -> usize {
+        db.database
+            .core
+            .clients
+            .iter()
+            .map(|worker| worker.accounting.formed_groups.lock().len())
+            .sum()
+    };
+    let (formed_before, admitted_before) = (formed(), db.stats().admitted_batches);
+    let leased_frames = || db.live_metrics.as_ref().unwrap().counts().leased_frames;
+    let frames_before = leased_frames();
+    on_owner(1, || db.write_batch(vec![put(10, 5)])).unwrap();
+    assert_eq!(formed() - formed_before, 1);
+    assert_eq!(db.stats().admitted_batches - admitted_before, 1);
+    assert_eq!(leased_frames() - frames_before, 1);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn empty_write_batch_is_ok_without_a_write() {
+    let fixture = Fixture::new();
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    let _empty =
+        on_owner(0, || db.write_batch(Vec::new())).expect("an empty batch is a successful no-op");
+    let written = on_owner(0, || db.write_batch(vec![put(0, 1)])).expect("the next write succeeds");
+    assert_eq!(
+        written.sequence, 0,
+        "an empty batch allocated no version before the next write"
+    );
+    db.shutdown().unwrap();
+}
+
+fn scalar_window_fixture() -> Fixture {
+    Fixture::new_with_config(
+        128,
+        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
+        16,
+        |config| {
+            config.storage.batch_limits.max_encoded_bytes = 128 * 1024;
+            config.storage.group_limits.max_encoded_bytes = 2 * 1024 * 1024 - 8;
+            config.storage.fragment_bytes = 2 * 1024 * 1024;
+            config.storage.wal_file_bytes = 4 * 1024 * 1024;
+            config.max_pending_bytes = 16 * 1024 * 1024;
+        },
+    )
+}
+
+fn large_put(key: u32) -> Mutation {
+    Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![key as u8; 64 * 1024].into(),
+    }
+}
+
+/// The stored replay rows must come from the allocation view after the
+/// snapshot's owner drain, not a copy read before it: the drain is what
+/// advances each owner front past the extents the region now covers.
+#[test]
+fn snapshot_stores_the_post_drain_owner_fronts() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("snapshot-post-drain").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
+        2,
+        |config| config.index.snapshot_unload_threshold = 0,
+        |_| {},
+    );
+    let db = fixture.open();
+    for seed in 1..=3u64 {
+        on_owner(0, || db.write_batch(vec![put(seed as u32, 1)])).unwrap();
+    }
+    db.core.flush_durable().expect("certify the writes");
+    let pre_drain = db.core.table.stream_fronts()[0].replay_from;
+    let tail = db.owner_stream_tail_bytes();
+    assert!(
+        pre_drain < tail,
+        "premise: the owner queue holds extents for the drain: front={pre_drain} tail={tail}"
+    );
+    let pass = db.core.snapshot_table().expect("snapshot pass");
+    assert!(pass.stored, "the pass stores a region");
+    let serving = db.core.table.allocation().streams();
+    let stored: u64 = db
+        .core
+        .table
+        .stored_fronts()
+        .iter()
+        .take(serving)
+        .map(|row| row.replay_from)
+        .sum();
+    assert_eq!(
+        pass.replay_from, stored,
+        "the reported replay_from is the stored rows' sum"
+    );
+    assert_eq!(
+        pass.replay_from, tail,
+        "the stored row is the post-drain front (the tail once every extent is drained), not {pre_drain}"
+    );
+    db.shutdown().unwrap();
+}
+
+/// A lagging cell keeps the stored region's replay_from below the pass start.
+/// Native sets the cadence baseline to the returned replay_from, so a small
+/// write below the byte window can still trigger the next pass; measuring from
+/// the pass start leaves the replay tail to grow past `snapshot_written_bytes`.
+#[test]
+fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
+    let written_bytes = 64 * 1024;
+    let batch_value = 16 * 1024;
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("snapshot-cadence-lagging-cell").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
+        2,
+        |config| {
+            config.index.snapshot_written_bytes = written_bytes;
+            config.index.snapshot_unload_threshold = 1 << 30;
+            config.index.unload_jitter_pct = 0;
+            config.storage.batch_limits.max_encoded_bytes = 64 * 1024;
+            config.storage.group_limits.max_encoded_bytes = 128 * 1024;
+            config.storage.fragment_bytes = 2 * 1024 * 1024;
+            config.storage.wal_file_bytes = 4 * 1024 * 1024;
+            config.max_pending_bytes = 16 * 1024 * 1024;
+        },
+        |_| {},
+    );
+    let db = Arc::new(fixture.open());
+    let metrics = db.core.table.metrics();
+    let samples = || {
+        get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
+            .map_or(0, |(_, count)| count)
+    };
+    let large_put = |seed: u64| Mutation::Put {
+        keyspace: KeySpace(0),
+        key: (seed as u32).to_be_bytes().to_vec().into(),
+        value: vec![7u8; batch_value].into(),
+    };
+    // Establish the lagging cell and a large tail before the thread starts, so
+    // the thread's initial baseline is that tail position (native's initial
+    // `wal_writer.position()`).
+    let mut seed = 1u64;
+    for _ in 0..64 {
+        on_owner(0, || db.write_batch(vec![large_put(seed)])).unwrap();
+        seed += 1;
+    }
+    let before = samples();
+    let handle = spawn_snapshot_thread(
+        Arc::downgrade(&db),
+        SnapshotConfig {
+            written_bytes,
+            interval: Duration::from_secs(3600),
+            poll: Duration::from_millis(1),
+            polls_per_check: 1,
+        },
+    )
+    .expect("spawn the hybrid snapshot thread");
+    // Five 16 KiB batches cross the 64 KiB window once, then stop, so the
+    // pass-start baseline leaves less than one window of distance.
+    for _ in 0..5 {
+        on_owner(0, || db.write_batch(vec![large_put(seed)])).unwrap();
+        seed += 1;
+    }
+    let deadline = Instant::now() + WAIT;
+    while samples() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the first snapshot pass did not run"
+        );
+        std::thread::yield_now();
+    }
+    let deadline = Instant::now() + WAIT;
+    while samples() < before + 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the cadence did not run again after the baseline moved to the \
+             stored region's replay_from (window={written_bytes})"
+        );
+        std::thread::yield_now();
+    }
+    drop(db);
+    handle.join().expect("join the hybrid snapshot thread");
+}
+
+#[test]
+fn each_write_is_one_admitted_batch() {
+    let fixture = scalar_window_fixture();
+    let original = fixture.open();
+    for index in 0..4 {
+        on_owner(0, || original.submit(vec![large_put(index)])).unwrap();
+    }
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    db.write_core().flush_index().unwrap();
+    assert_eq!(db.stats().admitted_batches, 4);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
+    for injected in [false, true] {
+        let fixture = scalar_window_fixture();
+        let original = fixture.open();
+        if injected {
+            // The second write below.
+            let failed = original.core.next_sequence() + 1;
+            original.core.test_hooks.lock().fail_prepared_sequence = Some(failed);
+        }
+        let db = ConcurrentRemoteDatabase::new(original).unwrap();
+        let first = on_owner(0, || db.write_batch(vec![large_put(1)])).unwrap();
+        let bad = if injected {
+            large_put(2)
+        } else {
+            Mutation::Put {
+                keyspace: KeySpace(0),
+                key: vec![0; 3].into(),
+                value: vec![2; 64 * 1024].into(),
+            }
+        };
+        let error = on_owner(0, || db.write_batch(vec![bad])).unwrap_err();
+        if injected {
+            assert!(
+                error.message().contains("injected caller encoding failure"),
+                "{error}"
+            );
+            assert!(db.ensure_healthy().is_err());
+            assert!(db.shutdown().is_err());
+            continue;
+        }
+        let last = on_owner(0, || db.write_batch(vec![large_put(3)])).unwrap();
+        // Validation rejects before allocation: no version hole.
+        assert_eq!(last.epoch, first.epoch);
+        assert_eq!(last.sequence, first.sequence + 1);
+        assert_eq!(get(&db, 1), Some(vec![1; 64 * 1024]));
+        assert_eq!(get(&db, 3), Some(vec![3; 64 * 1024]));
+        db.ensure_healthy().unwrap();
+        db.shutdown().unwrap();
+    }
+}
+
+fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
+    Arc::new(Admission {
+        ledger: Ledger::new(0),
+        queue: parking_lot::Mutex::new(WaitQueues::default()),
+        drained: parking_lot::Condvar::new(),
+        limits: Limits {
+            requests,
+            bytes,
+            slots: requests,
+            share: requests,
+            owner_bytes: bytes,
+        },
+        bounds: WriteBounds {
+            share: requests,
+            unfinished: requests,
+            ring: requests,
+            owner_bytes: bytes,
+        },
+        partition_batches: 1024,
+        reference_bytes: 1024 * 1024,
+        first_failure: Arc::new(std::sync::OnceLock::new()),
+    })
+}
+
+fn await_waiters(admission: &Admission, expected: usize) {
+    let deadline = Instant::now() + HANG_GUARD;
+    while admission.queue.lock().queued() != expected {
+        assert!(Instant::now() < deadline, "admission waiters did not queue");
+        thread::yield_now();
+    }
+}
+
+/// Three owners, each with `share` unfinished batches of `unfinished` overall.
+fn owner_admission(share: usize, unfinished: usize) -> Arc<Admission> {
+    let mut admission = fifo_admission(unfinished, 4096);
+    let fields = Arc::get_mut(&mut admission).expect("a fresh ledger has one owner");
+    fields.bounds.share = share;
+    fields.limits.share = share;
+    fields.ledger = Ledger::new(3);
+    fields.queue.lock().owner_waiters = vec![VecDeque::new(); 3];
+    admission
+}
+
+/// Requests, bytes and live waiters.
+fn held(admission: &Admission) -> (usize, usize, usize) {
+    let live_waiters = admission.queue.lock().live_waiters;
+    let (requests, bytes, _) = admission.ledger.held();
+    (requests, bytes, live_waiters)
+}
+
+/// Queues one request of `bytes` as a caller that raised the gate for it.
+fn enqueue<'a>(
+    admission: &'a Admission,
+    queues: &mut WaitQueues,
+    bytes: usize,
+) -> WaitingReservation<'a> {
+    admission.ledger.raise();
+    admission.enqueue_grant(queues, one_request(bytes))
+}
+
+fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
+    WriteGrant {
+        requests: batches,
+        slots: batches,
+        owner: Some(OwnerCharge {
+            owner,
+            batches,
+            records: batches,
+            bytes: 1,
+        }),
+        ..one_request(1)
+    }
+}
+
+fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit<'_>> {
+    admission
+        .reserve_grant(grant, false, Instant::now(), || Ok(()))
+        .ok()
+}
+
+fn queue<'a>(admission: &'a Admission, grant: WriteGrant) -> WaitingReservation<'a> {
+    let mut queues = admission.queue.lock();
+    admission.ledger.raise();
+    admission.enqueue_grant(&mut queues, grant)
+}
+
+fn state(waiting: &WaitingReservation<'_>) -> u8 {
+    waiting.waiter.state.load(Ordering::Acquire)
+}
+
+#[test]
+fn a_grant_above_the_byte_budget_runs_alone() {
+    let admission = fifo_admission(4, 4096);
+    let small = reserve_now(&admission, one_request(1)).unwrap();
+    let queued = queue(&admission, one_request(3 * 4096));
+    assert_eq!(state(&queued), WAITER_QUEUED, "bytes are held");
+    // Writers that would fit do not pass the queued one, so they cannot keep
+    // the budget from emptying.
+    assert!(reserve_now(&admission, one_request(1)).is_none());
+    drop(small);
+    assert_eq!(state(&queued), WAITER_GRANTED);
+    drop(queued);
+    let oversized = reserve_now(&admission, one_request(3 * 4096)).expect("no byte is held");
+    assert!(
+        reserve_now(&admission, one_request(1)).is_none(),
+        "nothing joins it"
+    );
+    let waiting = queue(&admission, one_request(1));
+    drop(oversized);
+    assert_eq!(state(&waiting), WAITER_GRANTED);
+}
+
+#[test]
+fn a_full_owner_share_does_not_stop_the_other_owners() {
+    let admission = owner_admission(2, 8);
+    let held = reserve_now(&admission, owner_grant(0, 2)).unwrap();
+    let cancelled = queue(&admission, owner_grant(0, 1));
+    let waiting = queue(&admission, owner_grant(0, 1));
+    assert!(
+        reserve_now(&admission, owner_grant(1, 1)).is_some(),
+        "another owner is admitted beside the queued waiters"
+    );
+    assert!(reserve_now(&admission, owner_grant(0, 1)).is_none());
+    drop(cancelled);
+    assert_eq!(state(&waiting), WAITER_QUEUED);
+    drop(held);
+    assert_eq!(state(&waiting), WAITER_GRANTED);
+    let blocked = queue(&admission, owner_grant(0, 2));
+    admission.close();
+    assert_eq!(state(&blocked), WAITER_CLOSED);
+}
+
+#[test]
+fn a_waiter_stopped_by_its_share_leaves_the_queue_of_all_owners() {
+    let admission = owner_admission(2, 3);
+    let released = reserve_now(&admission, owner_grant(2, 2)).unwrap();
+    let held = reserve_now(&admission, owner_grant(1, 1)).unwrap();
+    let first = queue(&admission, owner_grant(0, 1));
+    let over_share = queue(&admission, owner_grant(0, 2));
+    let behind = queue(&admission, owner_grant(1, 1));
+    drop(released);
+    assert_eq!(state(&first), WAITER_GRANTED);
+    assert_eq!(state(&over_share), WAITER_QUEUED);
+    assert_eq!(
+        state(&behind),
+        WAITER_GRANTED,
+        "a share-blocked head does not hold back the next owner"
+    );
+    drop(first);
+    drop(held);
+    drop(behind);
+    assert_eq!(state(&over_share), WAITER_GRANTED);
+}
+
+#[test]
+fn a_full_ring_parks_a_write_until_the_prefix_frees_a_slot() {
+    let mut admission = owner_admission(8, 32);
+    Arc::get_mut(&mut admission).unwrap().limits.slots = 3;
+    let mut versions = reserve_now(&admission, owner_grant(1, 3)).unwrap();
+    versions.hand_to_slot(&owner_grant(1, 3));
+    assert!(reserve_now(&admission, owner_grant(2, 1)).is_none());
+    let waiting = queue(&admission, owner_grant(2, 1));
+    // Their terminal states return the owner charge, not their ring slots.
+    let mut terminal = owner_grant(1, 3);
+    terminal.slots = 0;
+    admission.release(&terminal).unwrap();
+    assert_eq!(state(&waiting), WAITER_QUEUED);
+    admission.return_slots(1).unwrap();
+    assert_eq!(state(&waiting), WAITER_GRANTED);
+}
+
+#[test]
+fn a_waiter_moved_to_its_owner_queue_keeps_its_arrival_order() {
+    let admission = owner_admission(2, 3);
+    let freed = reserve_now(&admission, owner_grant(1, 2)).unwrap();
+    let held = reserve_now(&admission, owner_grant(0, 1)).unwrap();
+    let first = queue(&admission, owner_grant(0, 1));
+    let older = queue(&admission, owner_grant(0, 1));
+    let younger = queue(&admission, owner_grant(0, 2));
+    drop(freed);
+    assert_eq!(state(&first), WAITER_GRANTED);
+    assert_eq!(state(&older), WAITER_QUEUED);
+    drop(held);
+    assert_eq!(state(&older), WAITER_GRANTED);
+    assert_eq!(state(&younger), WAITER_QUEUED);
+}
+
+#[test]
+fn an_owner_leaves_bytes_for_the_others_but_takes_one_grant_when_it_holds_none() {
+    let mut admission = owner_admission(8, 32);
+    Arc::get_mut(&mut admission).unwrap().limits.owner_bytes = 3;
+    let grant = |owner, bytes| {
+        let mut grant = owner_grant(owner, 1);
+        grant.bytes = bytes;
+        grant.owner.as_mut().unwrap().bytes = bytes;
+        grant
+    };
+    let large = reserve_now(&admission, grant(0, 10)).expect("an owner holding none");
+    assert!(reserve_now(&admission, grant(0, 1)).is_none());
+    assert!(reserve_now(&admission, grant(1, 3)).is_some());
+    drop(large);
+    let _held = reserve_now(&admission, grant(0, 2)).unwrap();
+    assert!(reserve_now(&admission, grant(0, 2)).is_none());
+    assert!(reserve_now(&admission, grant(0, 1)).is_some());
+}
+
+#[test]
+fn release_validates_all_dimensions_before_returning_any_credit() {
+    let admission = owner_admission(4, 4);
+    let mut held = reserve_now(&admission, owner_grant(0, 2)).unwrap();
+    let charges = admission.charges();
+    let excess: [fn(&mut WriteGrant); 6] = [
+        |part| part.requests = 3,
+        |part| part.bytes = 2,
+        |part| part.slots = 3,
+        |part| part.owner.as_mut().unwrap().batches = 3,
+        |part| part.owner.as_mut().unwrap().records = 3,
+        |part| part.owner.as_mut().unwrap().owner = 1,
+    ];
+    for change in excess {
+        let mut part = owner_grant(0, 2);
+        change(&mut part);
+        assert!(admission.release(&part).is_err(), "{part:?}");
+        assert_eq!(admission.charges(), charges);
+    }
+    // The version returns everything at its terminal state.
+    held.hand_to_slot(&owner_grant(0, 2));
+    admission.release(&owner_grant(0, 2)).unwrap();
+    assert_eq!(admission.charges(), AdmissionCharges::default());
+}
+
+#[test]
+fn fifo_admission_heterogeneous_head_blocks_smaller_reservations() {
+    let admission = fifo_admission(4, 10);
+    assert!(admission.take(&one_request(8)));
+    let mut queues = admission.queue.lock();
+    let first = enqueue(&admission, &mut queues, 5);
+    let second = enqueue(&admission, &mut queues, 2);
+    let third = enqueue(&admission, &mut queues, 1);
+    assert!(admission.grant_waiters(&mut queues).is_empty());
+    assert_eq!(admission.ledger.held().1, 8);
+    assert_eq!(queues.waiters.len(), 3);
+    // Make the existing credit available, then inspect actual grant order. The
+    // caller guards below cancel the unclaimed grants and return their credits.
+    assert_eq!(admission.ledger.release(&one_request(8)), Ok(true));
+    let granted = admission.grant_waiters(&mut queues);
+    assert_eq!(granted.len(), 3);
+    assert!(Arc::ptr_eq(&granted[0], &first.waiter));
+    assert!(Arc::ptr_eq(&granted[1], &second.waiter));
+    assert!(Arc::ptr_eq(&granted[2], &third.waiter));
+    assert_eq!(admission.ledger.held(), (3, 8, 0));
+    drop(queues);
+    wake_granted(granted);
+    drop((first, second, third));
+    assert_eq!(held(&admission), (0, 0, 0));
+    assert!(admission.ledger.open(), "no waiter left the gate raised");
+}
+
+#[test]
+fn fifo_admission_cancelled_head_does_not_strand_eligible_waiter() {
+    let admission = fifo_admission(4, 10);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let mut queues = admission.queue.lock();
+    let first = enqueue(&admission, &mut queues, 5);
+    let second = enqueue(&admission, &mut queues, 2);
+    drop(queues);
+    drop(first);
+    assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
+    assert_eq!(admission.ledger.held().1, 10);
+    drop(second);
+    drop(credit);
+    assert_eq!(admission.ledger.held().1, 0);
+}
+
+#[test]
+fn fifo_admission_cancelled_grant_hands_exact_credit_to_successor() {
+    let admission = fifo_admission(1, 8);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let mut queues = admission.queue.lock();
+    let first = enqueue(&admission, &mut queues, 7);
+    let second = enqueue(&admission, &mut queues, 3);
+    drop(queues);
+    drop(credit);
+    assert_eq!(first.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
+    assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_QUEUED);
+    // Cancellation between grant and claim (including unwinding) must transfer
+    // the reserved bytes, not merely remove the caller's queue node.
+    drop(first);
+    assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
+    assert_eq!(admission.ledger.held().1, 3);
+    drop(second);
+    assert_eq!(held(&admission), (0, 0, 0));
+}
+
+/// The admission wait ends at its caller's deadline: a write that goes round
+/// again gets no new budget.
+#[test]
+fn fifo_admission_wait_ends_at_the_callers_deadline() {
+    let admission = fifo_admission(1, 8);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let error = admission
+        .reserve_grant(one_request(1), true, Instant::now(), || Ok(()))
+        .err()
+        .expect("no credit is free");
+    assert!(error.message().contains("deadline expired"), "{error}");
+    drop(credit);
+    assert_eq!(held(&admission), (0, 0, 0));
+}
+
+#[test]
+fn fifo_admission_close_wakes_every_blocked_caller() {
+    let admission = fifo_admission(1, 8);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let (finished, received) = mpsc::sync_channel(8);
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let admission = admission.clone();
+            let finished = finished.clone();
+            thread::spawn(move || {
+                finished
+                    .send(admission.reserve(1, || Ok(())).is_err())
+                    .unwrap();
+            })
+        })
+        .collect();
+    await_waiters(&admission, 8);
+    admission.close();
+    for _ in 0..8 {
+        assert!(received.recv_timeout(HANG_GUARD).unwrap());
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    drop(credit);
+    assert!(admission.queue.lock().waiters.is_empty());
+    assert_eq!(held(&admission), (0, 0, 0));
+}
+
+#[test]
+fn fifo_admission_concurrent_reserve_release_has_no_lost_wakeup() {
+    let admission = fifo_admission(2, 7);
+    let start = Arc::new(std::sync::Barrier::new(9));
+    let holding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (finished, received) = mpsc::sync_channel(8);
+    let threads: Vec<_> = (0..8)
+        .map(|writer| {
+            let admission = admission.clone();
+            let holding = holding.clone();
+            let start = start.clone();
+            let finished = finished.clone();
+            thread::spawn(move || {
+                start.wait();
+                for index in 0..256 {
+                    let bytes = (writer + index) % 7 + 1;
+                    let credit = admission.reserve(bytes, || Ok(())).unwrap();
+                    {
+                        // A take that will be taken back can show for a
+                        // moment, so only the held credit bounds the counts.
+                        let queues = admission.queue.lock();
+                        assert!(queues.waiters.len() <= queues.live_waiters);
+                    }
+                    let taken = holding.fetch_add(bytes, Ordering::SeqCst) + bytes;
+                    assert!(taken <= 7, "{taken} bytes granted");
+                    thread::yield_now();
+                    holding.fetch_sub(bytes, Ordering::SeqCst);
+                    drop(credit);
+                }
+                finished.send(()).unwrap();
+            })
+        })
+        .collect();
+    start.wait();
+    for _ in 0..8 {
+        if received.recv_timeout(HANG_GUARD).is_err() {
+            admission.close();
+            panic!("bounded admission stress lost a wakeup");
+        }
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(admission.queue.lock().waiters.is_empty());
+    assert_eq!(held(&admission), (0, 0, 0));
+    assert!(admission.ledger.open(), "no waiter left the gate raised");
+}
+
+#[test]
+fn fifo_admission_serves_blocked_callers_in_order() {
+    let admission = fifo_admission(1, 8);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let (finished, received) = mpsc::sync_channel(3);
+    let mut releases = Vec::new();
+    let mut threads = Vec::new();
+    for (index, bytes) in [7, 3, 1].into_iter().enumerate() {
+        let thread_admission = admission.clone();
+        let finished = finished.clone();
+        let (release, released) = mpsc::sync_channel(1);
+        releases.push(release);
+        threads.push(thread::spawn(move || {
+            let credit = thread_admission.reserve(bytes, || Ok(())).unwrap();
+            finished.send(index).unwrap();
+            released.recv_timeout(HANG_GUARD).unwrap();
+            drop(credit);
+        }));
+        await_waiters(&admission, index + 1);
+    }
+    drop(credit);
+    for (index, release) in releases.into_iter().enumerate() {
+        assert_eq!(received.recv_timeout(HANG_GUARD).unwrap(), index);
+        release.send(()).unwrap();
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(held(&admission), (0, 0, 0));
+}
+
+#[test]
+fn fifo_admission_failed_claim_returns_grant_and_wakes_successor() {
+    let admission = fifo_admission(1, 8);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let (finished, received) = mpsc::sync_channel(2);
+    let first_admission = admission.clone();
+    let first_finished = finished.clone();
+    let first = thread::spawn(move || {
+        let checks = std::sync::atomic::AtomicU64::new(0);
+        let result = first_admission.reserve(7, || {
+            if checks.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(())
+            } else {
+                Err(LocalDbError::new("cancelled before claiming credit"))
+            }
+        });
+        first_finished.send(result.is_err()).unwrap();
+    });
+    await_waiters(&admission, 1);
+    let second_admission = admission.clone();
+    let second = thread::spawn(move || {
+        let credit = second_admission.reserve(3, || Ok(())).unwrap();
+        drop(credit);
+        finished.send(true).unwrap();
+    });
+    await_waiters(&admission, 2);
+    drop(credit);
+    for _ in 0..2 {
+        assert!(received.recv_timeout(HANG_GUARD).unwrap());
+    }
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(held(&admission), (0, 0, 0));
+}
+#[test]
+fn all_invalid_writes_release_budget_and_keep_owner_healthy() {
+    let mut fixture = scalar_window_fixture();
+    fixture.config.max_pending_batches = 4;
+    fixture.config.fixed_window = true;
+    let original = fixture.open();
+    let next = original.core.next_sequence();
+    let invalid = |_| {
+        vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: vec![0; 3].into(),
+            value: vec![1; 32].into(),
+        }]
+    };
+    // Four invalid submits, then four invalid scalar callers.
+    for index in 0..4 {
+        assert!(original.submit(invalid(index)).is_err());
+    }
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    for index in 0..4 {
+        assert!(db.write_batch(invalid(index)).is_err());
+    }
+    let charges = db.core_for_test().admission.charges();
+    assert_eq!((charges.requests, charges.bytes, charges.slots), (0, 0, 0));
+    let version = on_owner(0, || db.write_batch(vec![large_put(5)])).unwrap();
+    assert_eq!(version.sequence, next);
+    assert_eq!(get(&db, 5), Some(vec![5; 64 * 1024]));
+    db.ensure_healthy().unwrap();
+    db.shutdown().unwrap();
+}
