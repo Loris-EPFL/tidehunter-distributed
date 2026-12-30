@@ -301,7 +301,7 @@ impl ConcurrentRemoteDatabase {
                         sequence: version.sequence,
                         // A position holds its epoch in 18 bits.
                         epoch_keyspace: (version.epoch as u32) << 8 | u32::from(keyspace.0),
-                        len: position.len(),
+                        len: position.max_len(),
                         sum: index_key_sum(descriptor, &key),
                     });
                 }
@@ -451,7 +451,7 @@ impl ConcurrentRemoteDatabase {
             let position = listed.survivor(at).position()?;
             let new = self.copy_position(position, &member.address, last_stream)?;
             // As in `flush_relocated`: the copy must be the record read.
-            if member.payload_crc != source_crc || new.len() != position.len() {
+            if member.payload_crc != source_crc || new.max_len() != position.max_len() {
                 listed.rejected += 1;
                 listed.blocked.insert(self.position_stream(position)?);
                 continue;
@@ -523,7 +523,7 @@ impl ConcurrentRemoteDatabase {
                             updates.push((
                                 key,
                                 position,
-                                position.with_address(new, position.len()),
+                                position.with_address(new, position.max_len()),
                             ));
                         }
                     }

@@ -17,11 +17,17 @@
 //! bytes, with no spare bit:
 //!
 //! ```text
-//! [location_id:19 | offset bits 0..45                          : u64 BE]  8 B
-//! [kind:2 | length:30                                          : u32 BE]  4 B
-//! [offset bits 45..57 : 12 | operation_index bits 18..20 : 2 | epoch:18]   4 B, BE
-//! [operation_index bits 0..18 | sequence:46                    : u64 LE]  8 B
+//! [location_id:19 | offset bits 0..45                 : u64 BE]     8 B
+//! [kind:2 | length code:25 | operation_index bits 15..20 : u32 BE]  4 B
+//! [offset bits 45..59 : 14 | epoch:18                 : u32 BE]     4 B
+//! [operation_index bits 0..15 | sequence:49           : u64 LE]     8 B
 //! ```
+//!
+//! The length code is exact below [`LARGE_LEN`] (16 MiB): the flag bit 24 is
+//! clear and the low 24 bits are the length. From there on the flag is set and
+//! the low bits count 64-byte units, rounded up, so such a position holds a
+//! bound of its record's length ([`VersionPosition::max_len`]); the record
+//! header names the exact one.
 //!
 //! A position carries no checksum: a read checks the record CRC in the frame,
 //! the record length against the position and the key, as native. That relies
@@ -52,19 +58,26 @@ use std::hash::{Hash, Hasher};
 
 /// Bits reserved for the entry kind in the length word.
 const KIND_SHIFT: u32 = 30;
-/// Largest member frame length (30 bits).
-const MAX_LEN: u32 = (1u32 << KIND_SHIFT) - 1;
+/// The length word of the sentinel in memory: no row has these bits under the
+/// kind, and its operation bits are zero.
+const SENTINEL_LENGTH: u32 = u32::MAX << OPERATION_HIGH_BITS;
+/// Records of at least this many bytes have their length stored in units of
+/// `1 << LARGE_LEN_SHIFT` bytes, rounded up.
+pub(crate) const LARGE_LEN: u32 = 1 << LARGE_FLAG_BIT;
+const LARGE_FLAG_BIT: u32 = 24;
+const LARGE_LEN_SHIFT: u32 = 6;
+/// Bytes a position's length can be above its record's.
+pub(crate) const LEN_SLACK: u32 = (1 << LARGE_LEN_SHIFT) - 1;
+/// Largest length a position holds; above every record of a frame.
+const MAX_LEN: u32 = (LARGE_LEN - 1) << LARGE_LEN_SHIFT;
 const _: () = assert!(MAX_LEN as usize >= crate::distributed::MAX_FRAME_BYTES);
-/// The length word of the sentinel in memory: no row has its kind bits set
-/// there.
-const SENTINEL_LENGTH: u32 = u32::MAX;
-/// Bits of the epoch, the lowest of its word.
+/// Bits of the epoch in its word; the upper offset bits are above it.
 const EPOCH_BITS: u32 = 18;
 /// Largest valid epoch: 262,143 opens in the life of a database.
 pub(crate) const MAX_EPOCH: u64 = (1u64 << EPOCH_BITS) - 1;
 /// Bits of the sequence in an index row.
-const SEQUENCE_BITS: u32 = 46;
-/// Largest valid sequence (46 bits).
+const SEQUENCE_BITS: u32 = 49;
+/// Largest valid sequence (49 bits).
 pub(crate) const MAX_SEQUENCE: u64 = (1u64 << SEQUENCE_BITS) - 1;
 /// Sequences one open may draw before it admits no new batch. The room above it
 /// takes every batch admitted before that, which the pending bounds keep far
@@ -76,16 +89,40 @@ const OPERATION_BITS: u32 = 20;
 const MAX_OPERATION_INDEX: u32 = (1u32 << OPERATION_BITS) - 1;
 /// Bits of the operation index in the version word, above the sequence.
 const OPERATION_LOW_BITS: u32 = u64::BITS - SEQUENCE_BITS;
-/// Bits of the operation index in the epoch word, above the epoch.
+/// Bits of the operation index in the length word, below the length code.
 const OPERATION_HIGH_BITS: u32 = OPERATION_BITS - OPERATION_LOW_BITS;
-/// Where the upper offset bits start in the epoch word.
-const OFFSET_HIGH_SHIFT: u32 = EPOCH_BITS + OPERATION_HIGH_BITS;
 /// Bits of the offset in the first word of a row.
 const OFFSET_LOW_BITS: u32 = 45;
 const OFFSET_LOW_MASK: u64 = (1u64 << OFFSET_LOW_BITS) - 1;
-// The upper offset bits, the upper operation bits and the epoch fill a word.
-const _: () = assert!(OFFSET_BITS - OFFSET_LOW_BITS + OFFSET_HIGH_SHIFT == u32::BITS);
+// Kind, length code and upper operation bits fill a word, as do the upper
+// offset bits and the epoch.
+const _: () = assert!(OPERATION_HIGH_BITS + LARGE_FLAG_BIT + 1 == KIND_SHIFT);
+const _: () = assert!(OFFSET_BITS - OFFSET_LOW_BITS + EPOCH_BITS == u32::BITS);
 const _: () = assert!(MAX_LOCATION_ID as u64 == u64::MAX >> OFFSET_LOW_BITS);
+
+/// The length a position holds for a record of `len` bytes, at most
+/// [`MAX_LEN`].
+#[inline]
+const fn held_len(len: u32) -> u32 {
+    if len < LARGE_LEN {
+        len
+    } else {
+        (len + LEN_SLACK) & !LEN_SLACK
+    }
+}
+
+/// The length code of a held length.
+#[inline]
+const fn len_code(len: u32) -> u32 {
+    let large = (len >= LARGE_LEN) as u32;
+    (len >> (large * LARGE_LEN_SHIFT)) | (large << LARGE_FLAG_BIT)
+}
+
+/// The held length of a length code, without a branch.
+#[inline]
+const fn len_of_code(code: u32) -> u32 {
+    (code & (LARGE_LEN - 1)) << ((code >> LARGE_FLAG_BIT) * LARGE_LEN_SHIFT)
+}
 
 /// A value position in the hybrid index: logical version plus member address.
 /// Its fields are the words of its row.
@@ -93,17 +130,17 @@ const _: () = assert!(MAX_LOCATION_ID as u64 == u64::MAX >> OFFSET_LOW_BITS);
 pub(crate) struct VersionPosition {
     /// `location_id:19 | offset bits 0..45`.
     address: u64,
-    /// `operation_index bits 0..18 | sequence:46`.
+    /// `operation_index bits 0..15 | sequence:49`.
     version: u64,
-    /// The member frame length under the two kind bits, which are zero here;
-    /// [`SENTINEL_LENGTH`] in the sentinel.
+    /// `length code:25 | operation_index bits 15..20:5` under the two kind
+    /// bits, which are zero here; [`SENTINEL_LENGTH`] in the sentinel.
     length: u32,
-    /// `offset bits 45..57:12 | operation_index bits 18..20:2 | epoch:18`.
+    /// `offset bits 45..59:14 | epoch:18`.
     epoch: u32,
 }
 
 impl VersionPosition {
-    /// A position of checked fields.
+    /// A position of checked fields; `len` is a held length.
     #[inline]
     const fn packed(
         location_id: u32,
@@ -115,12 +152,11 @@ impl VersionPosition {
     ) -> Self {
         Self {
             address: ((location_id as u64) << OFFSET_LOW_BITS) | (offset & OFFSET_LOW_MASK),
-            // The shift drops the upper operation bits, which `epoch` has.
+            // The shift drops the upper operation bits, which `length` has.
             version: ((operation_index as u64) << SEQUENCE_BITS) | sequence,
-            length: len,
-            epoch: (((offset >> OFFSET_LOW_BITS) as u32) << OFFSET_HIGH_SHIFT)
-                | ((operation_index >> OPERATION_LOW_BITS) << EPOCH_BITS)
-                | epoch as u32,
+            length: (len_code(len) << OPERATION_HIGH_BITS)
+                | (operation_index >> OPERATION_LOW_BITS),
+            epoch: (((offset >> OFFSET_LOW_BITS) as u32) << EPOCH_BITS) | epoch as u32,
         }
     }
     /// Fails closed on either cap of an address.
@@ -133,7 +169,7 @@ impl VersionPosition {
         }
         if offset > MAX_OFFSET {
             return Err(LocalDbError::new(format!(
-                "member offset {offset} exceeds the 57-bit position cap"
+                "member offset {offset} exceeds the 59-bit position cap"
             )));
         }
         Ok(())
@@ -170,15 +206,17 @@ impl VersionPosition {
     }
 
     /// This version at another address, one that [`Self::address`] returned,
-    /// with the length of the record there.
+    /// with the [`Self::max_len`] of the record there.
     #[inline]
     pub(crate) fn with_address(self, address: u128, len: u32) -> Self {
         self.moved(Self::location_of(address), address as u64 & MAX_OFFSET, len)
     }
 
-    /// This version at the checked address, with the checked length `len`.
+    /// This version at the checked address, with the held length `len`.
     #[inline]
     fn moved(self, location_id: u32, offset: u64, len: u32) -> Self {
+        // A longer one would reach into the kind bits of the row.
+        debug_assert!(len <= MAX_LEN, "member length {len}");
         Self::packed(
             location_id,
             offset,
@@ -192,20 +230,39 @@ impl VersionPosition {
     /// The member frame's byte offset in its owner stream.
     #[inline]
     pub(crate) fn offset(&self) -> u64 {
-        (self.address & OFFSET_LOW_MASK)
-            | (((self.epoch >> OFFSET_HIGH_SHIFT) as u64) << OFFSET_LOW_BITS)
+        (self.address & OFFSET_LOW_MASK) | (((self.epoch >> EPOCH_BITS) as u64) << OFFSET_LOW_BITS)
     }
 
-    /// The member frame length.
+    /// The member frame's length, if the position holds it exactly: always
+    /// below [`LARGE_LEN`].
     #[inline]
-    pub(crate) fn len(&self) -> u32 {
-        self.length
+    pub(crate) fn exact_len(&self) -> Option<u32> {
+        let len = self.max_len();
+        (len < LARGE_LEN).then_some(len)
+    }
+
+    /// At least the member frame's length and at most [`LEN_SLACK`] bytes
+    /// more; the exact length below [`LARGE_LEN`].
+    #[inline]
+    pub(crate) fn max_len(&self) -> u32 {
+        if self.length == SENTINEL_LENGTH {
+            u32::MAX
+        } else {
+            len_of_code(self.length >> OPERATION_HIGH_BITS)
+        }
+    }
+
+    /// Whether a member frame of `len` bytes is one this position's length
+    /// names.
+    #[inline]
+    pub(crate) fn names_len(&self, len: usize) -> bool {
+        u32::try_from(len).is_ok_and(|len| len <= MAX_LEN && held_len(len) == self.max_len())
     }
 
     /// The member's logical index inside its batch.
     #[inline]
     pub(crate) const fn operation_index(&self) -> u32 {
-        (((self.epoch >> EPOCH_BITS) & ((1 << OPERATION_HIGH_BITS) - 1)) << OPERATION_LOW_BITS)
+        ((self.length & ((1 << OPERATION_HIGH_BITS) - 1)) << OPERATION_LOW_BITS)
             | (self.version >> SEQUENCE_BITS) as u32
     }
 
@@ -238,7 +295,7 @@ impl VersionPosition {
                 partition: entry.partition,
                 segment_generation: entry.generation,
                 offset: self.offset(),
-                len: self.len(),
+                len: self.max_len(),
             },
         ))
     }
@@ -259,7 +316,7 @@ impl VersionPosition {
         }
         if batch.sequence > MAX_SEQUENCE {
             return Err(LocalDbError::new(format!(
-                "batch sequence {} exceeds the 46-bit position cap",
+                "batch sequence {} exceeds the 49-bit position cap",
                 batch.sequence
             )));
         }
@@ -273,7 +330,7 @@ impl VersionPosition {
         Ok(Self::packed(
             location_id,
             offset,
-            len,
+            held_len(len),
             batch.epoch,
             batch.sequence,
             operation_index,
@@ -349,7 +406,7 @@ impl VersionPosition {
         // need the fail-closed checks.
         Self::check_len(len)?;
         Self::check_address(location_id, offset)?;
-        Ok(self.moved(location_id, offset, len))
+        Ok(self.moved(location_id, offset, held_len(len)))
     }
 
     /// Cutoff anchor for a batch (`BatchStart`/`DropCells` replay bounds).
@@ -380,8 +437,8 @@ impl VersionPosition {
     #[inline]
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         self.address == other.address
-            && self.epoch >> OFFSET_HIGH_SHIFT == other.epoch >> OFFSET_HIGH_SHIFT
-            && self.length == other.length
+            && self.epoch >> EPOCH_BITS == other.epoch >> EPOCH_BITS
+            && self.length >> OPERATION_HIGH_BITS == other.length >> OPERATION_HIGH_BITS
     }
 
     /// Placeholder position at an exclusive cut.
@@ -400,7 +457,7 @@ impl VersionPosition {
         );
         assert!(
             cut.sequence <= MAX_SEQUENCE,
-            "published cut sequence {} exceeds the 46-bit position cap",
+            "published cut sequence {} exceeds the 49-bit position cap",
             cut.sequence
         );
         Self::packed(0, 0, 1, cut.epoch, cut.sequence, MAX_OPERATION_INDEX)

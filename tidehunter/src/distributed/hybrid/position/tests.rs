@@ -1,8 +1,8 @@
 //! Position ordering, flat codec, caps and sentinel contract.
 
 use super::{
-    MAX_EPOCH, MAX_LEN, MAX_LOCATION_ID, MAX_OFFSET, MAX_OPERATION_INDEX, MAX_SEQUENCE,
-    TaggedVersionPosition, VersionPosition,
+    LARGE_LEN, LEN_SLACK, MAX_EPOCH, MAX_LEN, MAX_LOCATION_ID, MAX_OFFSET, MAX_OPERATION_INDEX,
+    MAX_SEQUENCE, TaggedVersionPosition, VersionPosition,
 };
 use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::types::{
@@ -271,9 +271,9 @@ fn every_field_cap_is_refused_fail_closed() {
 #[test]
 fn a_row_keeps_its_bytes() {
     let position = VersionPosition::from_parts(
-        batch(0x2_0001, (1u64 << 45) | 5),
+        batch(0x2_0001, (1u64 << 48) | 5),
         3,
-        (0x801 << 45) | 0x10,
+        (0x2001 << 45) | 0x10,
         0x1234,
         0xA_BCDE,
     )
@@ -283,9 +283,9 @@ fn a_row_keeps_its_bytes() {
     let mut expected = BytesMut::new();
     expected.put_u64((3u64 << 45) | 0x10);
     let kind = u32::from(IndexEntryKind::Modified as u8);
-    expected.put_u32((kind << 30) | 0x1234);
-    expected.put_u32((0x801 << 20) | ((0xA_BCDE >> 18) << 18) | 0x2_0001);
-    expected.put_u64_le((u64::from(0xA_BCDE_u32 & 0x3_FFFF) << 46) | (1 << 45) | 5);
+    expected.put_u32((kind << 30) | (0x1234 << 5) | (0xA_BCDE >> 15));
+    expected.put_u32((0x2001 << 18) | 0x2_0001);
+    expected.put_u64_le((u64::from(0xA_BCDE_u32 & 0x7FFF) << 49) | (1 << 48) | 5);
     assert_eq!(&row[..], &expected[..]);
 }
 
@@ -315,7 +315,12 @@ fn random_rows_round_trip_and_keep_their_order() {
         assert_eq!(position.location_id(), location);
         assert_eq!(position.offset(), offset);
         assert_eq!(position.operation_index(), operation);
-        assert_eq!(position.len(), len);
+        assert!(position.names_len(len as usize), "length {len}");
+        assert!(
+            position.max_len() >= len && position.max_len() - len <= LEN_SLACK,
+            "length {len} is held as {}",
+            position.max_len()
+        );
 
         let mut row = BytesMut::new();
         position.write_flat(IndexEntryKind::Clean as u8, &mut row);
@@ -330,7 +335,7 @@ fn random_rows_round_trip_and_keep_their_order() {
         }
         assert!(
             position
-                .with_address(position.address(), position.len())
+                .with_address(position.address(), position.max_len())
                 .same_physical(&position)
         );
         if let Some(previous) = previous {
@@ -343,6 +348,31 @@ fn random_rows_round_trip_and_keep_their_order() {
         }
         previous = Some(position);
     }
+}
+
+/// Lengths are exact below 16 MiB and bounded to 64 bytes from there on.
+#[test]
+fn a_position_holds_lengths_around_the_large_bound() {
+    let held = |len: u32| {
+        let position =
+            VersionPosition::from_parts(batch(1, 1), 0, 0, len, 0).expect("within the caps");
+        let mut row = BytesMut::new();
+        position.write_flat(0, &mut row);
+        let (decoded, _) = VersionPosition::read_flat(&mut &row[..]);
+        assert_eq!(decoded.max_len(), position.max_len(), "length {len}");
+        (position.exact_len(), position.max_len())
+    };
+    assert_eq!(held(LARGE_LEN - 1), (Some(LARGE_LEN - 1), LARGE_LEN - 1));
+    assert_eq!(held(LARGE_LEN), (None, LARGE_LEN));
+    assert_eq!(held(LARGE_LEN + 1), (None, LARGE_LEN + 64));
+    assert_eq!(held(LARGE_LEN + 63), (None, LARGE_LEN + 64));
+    assert_eq!(held(LARGE_LEN + 64), (None, LARGE_LEN + 64));
+    let frame = u32::try_from(crate::distributed::MAX_FRAME_BYTES).expect("frame");
+    assert_eq!(
+        held(frame),
+        (None, frame),
+        "the largest frame is a multiple of 64"
+    );
 }
 
 #[test]
