@@ -114,7 +114,9 @@ impl super::Client {
         // The check before the harvest and the one after it take separate
         // samples: a flight that expires during the harvest must fail this
         // pass, before it advances the prefix or replies for another flight.
-        if self.leased_flight_expired(Instant::now()) {
+        let now = Instant::now();
+        self.retime_after_stall(now);
+        if self.leased_flight_expired(now) {
             // A deadline is a probe, not a verdict: the owner may be overloaded,
             // so the first one keeps the queue and grants one more window. An
             // expiry while `probe_unhealed` is set means that window passed
@@ -134,7 +136,8 @@ impl super::Client {
         }
         let harvest = self.harvest_write_completions()?;
         let packed_completed = self.apply_write_completions(&harvest)?;
-        if self.leased_flight_expired(Instant::now()) {
+        let now = Instant::now();
+        if !self.retime_after_stall(now) && self.leased_flight_expired(now) {
             return Err(super::TcpError::with_kind(
                 std::io::ErrorKind::TimedOut,
                 "leased write deadline expired",
@@ -158,6 +161,22 @@ impl super::Client {
             self.flush_packed_page()?;
         }
         Ok(())
+    }
+
+    /// Gives the flights a new window if the process stood still since the last
+    /// call: their deadlines say nothing about the owner then, and the kernel's
+    /// completions are collected before any of them is judged.
+    fn retime_after_stall(&mut self, now: Instant) -> bool {
+        let Some(writer) = self.live_writer.as_mut() else {
+            return false;
+        };
+        writer.io.look(now);
+        let total = writer.io.stalled();
+        let stalled = total > std::mem::replace(&mut writer.retimed, total);
+        if stalled {
+            self.retime_leased_work();
+        }
+        stalled
     }
 
     /// Whether the oldest flight or a page write passed its deadline, counted

@@ -168,6 +168,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     fn quarantine_ring(&mut self, mut ring: Box<ReadRing>) {
         ring.record_stats(self.direct.slab.counters(self.slot));
         // The reaper outlives the call, so it takes its own references.
+        let stalled_before = ring.io.stalled();
         let job = QuarantineJob {
             slot: self.slot,
             ring,
@@ -178,6 +179,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
                 .collect(),
             bytes: self.bytes.take(),
             drain_deadline: Instant::now() + DRAIN_TIMEOUT,
+            stalled_before,
         };
         self.direct.reaper.push(job);
     }

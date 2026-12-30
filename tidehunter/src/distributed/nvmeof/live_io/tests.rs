@@ -6,6 +6,7 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 mod enter;
 mod lanes;
 mod merge;
+mod pause;
 mod read;
 mod read_ring;
 mod retry;

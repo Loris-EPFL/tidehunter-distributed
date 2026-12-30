@@ -816,6 +816,42 @@ fn open_break_resume_fails_stop_when_taken_over_mid_episode() {
     );
 }
 
+/// A flight whose deadline passed while the process stood still gets a new
+/// window instead of a probe: no resume, and the frame completes.
+#[test]
+fn a_deadline_that_passed_while_the_process_stood_still_is_not_judged() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let hold = client.leased_test_hold(HeldWrite::Frame(0));
+    submit(&mut client, &fixture, 0);
+    let now = Instant::now();
+    let minute = std::time::Duration::from_secs(60);
+    let writer = client.live_writer.as_mut().expect("a bound queue");
+    writer.io.stand_still(minute);
+    client
+        .live_leased
+        .slots
+        .front_mut()
+        .expect("one outstanding flight")
+        .deadline = now;
+    let mut released = Vec::new();
+    client
+        .progress_leased_flights(&mut released)
+        .expect("a pause is not the owner's");
+    let deadline = client
+        .live_leased
+        .slots
+        .front()
+        .expect("in flight")
+        .deadline;
+    assert!(deadline >= now + minute, "the window starts again");
+    client.leased_test_release(hold);
+    client
+        .drain_leased_flights(&mut released)
+        .expect("the held frame completes");
+    assert_eq!(counters(&fixture).resume_attempts, 0);
+}
+
 /// A deadline that expires after a probe completed no frame is not probed a
 /// second time: it is a data break, and with the frame still outstanding the
 /// database fail-stops (design 7.3).

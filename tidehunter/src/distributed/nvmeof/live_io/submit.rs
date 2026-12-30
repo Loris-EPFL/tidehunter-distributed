@@ -233,7 +233,9 @@ impl LiveIo {
         if ranges.is_empty() || self.requests.contains_key(&id) {
             return Err(LiveIoError::Invalid("empty or duplicate request"));
         }
-        if now >= deadline {
+        // A write is not refused here: its caller computed the deadline just
+        // before, so only a process that stood still in between gets here.
+        if now >= deadline && !write {
             // Nothing was submitted and no buffer left the pool: the caller
             // may retry this read. A reused buffer could still receive DMA, so
             // only a request that never reached the ring is retry-safe.
@@ -339,6 +341,10 @@ impl LiveIo {
         now: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         let write = data.is_some();
+        // An empty queue had nothing to look at: a stall counts from here.
+        if self.operations.is_empty() {
+            self.looked = Some(now);
+        }
         let Some(charge) = self.admit(id, &ranges, write, deadline, now)? else {
             return Ok(LiveSubmitOutcome::Full);
         };
@@ -370,6 +376,12 @@ impl LiveIo {
             self.unstage(&entries);
             return Ok(LiveSubmitOutcome::Full);
         }
+        // Past its deadline already: the write gets a limit from now.
+        let deadline = if now >= deadline {
+            now + DRAIN_TIMEOUT
+        } else {
+            deadline
+        };
         let deadline = self.hooks.deadline(deadline);
         self.requests.insert(
             id,

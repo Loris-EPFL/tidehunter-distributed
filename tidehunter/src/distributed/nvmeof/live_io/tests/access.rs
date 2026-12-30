@@ -204,6 +204,19 @@ impl LiveIo {
         self.hooks.expire_after_submit = true;
     }
 
+    /// The queue as it is after the process stood still for `gap`: its last
+    /// look and every limit are that much older.
+    pub(crate) fn stand_still(&mut self, gap: Duration) {
+        let earlier = |at: Instant| at.checked_sub(gap).expect("an uptime");
+        self.looked = self.looked.map(earlier);
+        for request in self.requests.values_mut() {
+            request.deadline = earlier(request.deadline);
+            request.cancelled_at = request.cancelled_at.map(earlier);
+        }
+        self.shutdown_at = self.shutdown_at.map(earlier);
+        self.fatal_at = self.fatal_at.map(earlier);
+    }
+
     /// Override one harvested CQE only after the real kernel operation retires.
     /// No submission or buffer lifetime is simulated.
     pub(crate) fn override_next_completion_result(&mut self, result: i32) {

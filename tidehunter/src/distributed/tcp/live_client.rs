@@ -62,6 +62,8 @@ pub(crate) struct LiveWriteQueue {
     // Only a failed, admitted leased write owns this snapshot. Detachment moves
     // it with the DMA queue; terminal counts are published once, without timing.
     failed_accounting: Option<FailedWriteAccounting>,
+    /// The stalled time of `io` for which the flights already got a new window.
+    retimed: std::time::Duration,
     /// Write-EIO counters of `io` already published to `live_counters`. A page
     /// rewrite spans harvest passes and may end in a drained queue, so the
     /// baseline outlives one pass and every increment is published once.

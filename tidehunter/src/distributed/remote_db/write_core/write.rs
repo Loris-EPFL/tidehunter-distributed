@@ -193,7 +193,7 @@ impl WriteCore {
         let version = queued.version()?;
         let deadline = queued.submitted + self.outcome_timeout;
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
-        self.sequencer.wait(version, deadline)
+        self.sequencer.wait(version, deadline, self.outcome_timeout)
     }
 
     /// Submits one batch of relocated copies; [`Self::finish_relocated`] waits

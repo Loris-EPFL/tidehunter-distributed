@@ -9,6 +9,15 @@ pub(super) struct QuarantineJob {
     pub(super) files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
     pub(super) bytes: Option<GateHold>,
     pub(super) drain_deadline: Instant,
+    /// What the ring had stalled when the job was made: a later stall moves
+    /// the drain bound.
+    pub(super) stalled_before: Duration,
+}
+
+impl QuarantineJob {
+    fn drain_by(&self) -> Instant {
+        self.drain_deadline + self.ring.io.stalled().saturating_sub(self.stalled_before)
+    }
 }
 
 pub(super) struct ReaperShared {
@@ -62,14 +71,10 @@ pub(super) fn run_reaper(shared: &ReaperShared) {
         }
         let now = Instant::now();
         let mut timeout_ms = i32::MAX;
+        // A job past its bound is judged below, after its completions were
+        // collected.
         for job in &jobs {
-            let remaining = job.drain_deadline.saturating_duration_since(now);
-            if remaining.is_zero() && job.ring.io.outstanding() > 0 {
-                abort_reaper(
-                    shared,
-                    "quarantined read ring did not retire within the drain bound",
-                );
-            }
+            let remaining = job.drain_by().saturating_duration_since(now);
             let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
             timeout_ms = timeout_ms.min(millis.max(0));
         }
@@ -95,6 +100,11 @@ pub(super) fn run_reaper(shared: &ReaperShared) {
                 abort_reaper(shared, &format!("reaper poll failed: {error}"));
             }
         }
+        let woke = Instant::now();
+        let asked = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
+        for job in &mut jobs {
+            job.ring.io.slept(now, asked, woke);
+        }
         if fds.first().is_some_and(|entry| entry.revents != 0) {
             let _ = crate::distributed::sys::consume_eventfd(fds[0].fd);
         }
@@ -111,7 +121,7 @@ pub(super) fn run_reaper(shared: &ReaperShared) {
                 finish_job(shared, job);
                 continue;
             }
-            if Instant::now() >= job.drain_deadline && job.ring.io.outstanding() > 0 {
+            if Instant::now() >= job.drain_by() && job.ring.io.outstanding() > 0 {
                 abort_reaper(
                     shared,
                     "quarantined read ring did not retire within the drain bound",

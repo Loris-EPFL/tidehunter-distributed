@@ -1,12 +1,13 @@
 use super::super::CompleteBatch;
 use crate::distributed::hybrid::position::{MAX_SEQUENCE, SEQUENCE_LIMIT};
 use crate::distributed::remote_db::concurrent::WriteGrant;
+use crate::distributed::restarted_limit;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tidehunter_sync_core::CacheLine;
 
 const SHIFT: u32 = 5;
@@ -397,7 +398,8 @@ impl Sequencer {
     pub(super) fn wait(
         &self,
         version: BatchVersion,
-        deadline: Instant,
+        mut deadline: Instant,
+        limit: Duration,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = self.slot(version.sequence);
         let mut data = slot.data.lock();
@@ -415,10 +417,15 @@ impl Sequencer {
                 return outcome;
             }
             if slot.done.wait_until(&mut data, deadline).timed_out() && data.outcome.is_none() {
-                return Err(LocalDbError::unknown(
-                    version,
-                    "write outcome not resolved before deadline",
-                ));
+                match restarted_limit(deadline, limit) {
+                    Some(again) => deadline = again,
+                    None => {
+                        return Err(LocalDbError::unknown(
+                            version,
+                            "write outcome not resolved before deadline",
+                        ));
+                    }
+                }
             }
         }
     }

@@ -135,12 +135,14 @@ The coordinator asks each owner about once a second whether it still holds its g
 stops the database when an owner answers that it does not. An owner that does not answer is
 asked again for as long as it takes.
 
-- A coordinator or storage process that is stopped (`SIGSTOP`, a debugger, swapping) and
-  continued goes on without loss. A stalled storage process still fails the writes that wait for
-  it longer than the request timeouts (`timeout`, `live_nvme.io_timeout_ms`). Unlike
-  single-node, a write that was in flight across a pause longer than `timeout` can report an
-  unknown outcome. With `resume_transient_writes: false`, a coordinator pause with a write in
-  flight stops the database.
+- A coordinator that is stopped (`SIGSTOP`, a debugger, swapping) and continued goes on without
+  loss: time limits on writes count only the time in which the process ran. Unlike single-node,
+  a read that was in flight across a pause longer than `timeout` can report a timeout. A request
+  to an owner that was in flight can time out and is then resumed; with
+  `resume_transient_writes: false` that stops the database.
+- A storage process that is stopped and continued goes on without loss, but it still fails the
+  writes that wait for it longer than the request timeouts (`timeout`,
+  `live_nvme.io_timeout_ms`).
 - A pause of a whole host or virtual machine, or a network cut, can still stop the database: the
   kernel gives up its NVMe connections after the keep-alive timeout and does not reconnect them.
   Reopen.

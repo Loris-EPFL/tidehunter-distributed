@@ -6,6 +6,7 @@ use super::super::core::WriteCore;
 use super::super::sequencer::Resolution;
 use super::PublisherHandle;
 use super::guards::{ChargeToken, HandoffGuard};
+use crate::distributed::restarted_limit;
 use crate::distributed::types::BatchVersion;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -26,7 +27,7 @@ impl PublisherHandle {
         core: &WriteCore,
         version: BatchVersion,
         source: &[Mutation],
-        deadline: Instant,
+        mut deadline: Instant,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = core.sequencer.slot(version.sequence);
         core.test_hooks.handoff_wait(slot);
@@ -81,7 +82,12 @@ impl PublisherHandle {
                     )));
                 }
                 core.test_hooks.caller_parks();
-                expired = slot.done.wait_until(&mut data, deadline).timed_out();
+                if slot.done.wait_until(&mut data, deadline).timed_out() {
+                    match restarted_limit(deadline, core.outcome_timeout) {
+                        Some(again) => deadline = again,
+                        None => expired = true,
+                    }
+                }
                 core.test_hooks.caller_woke(&mut data, slot);
             }
         };

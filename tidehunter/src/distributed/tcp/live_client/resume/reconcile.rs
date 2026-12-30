@@ -296,7 +296,7 @@ impl Client {
     /// A kept queue keeps its deadlines: the break consumed the budget the
     /// frame was granted, so the outstanding work gets one more window. This is
     /// the caller-visible cost of a resume (at most `2 x io_timeout_ms`).
-    pub(super) fn retime_leased_work(&mut self) {
+    pub(in super::super) fn retime_leased_work(&mut self) {
         let Some(timeout_ms) = self.live_config.as_ref().map(|config| config.io_timeout_ms) else {
             return;
         };
