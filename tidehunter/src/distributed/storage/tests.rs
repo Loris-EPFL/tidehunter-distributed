@@ -1,0 +1,1472 @@
+use super::close::all_zero;
+use super::live_append::{append_frame, live_fixture_extent, write_live_fixture};
+use super::test_access::pending_persistence;
+use super::*;
+use crate::distributed::codec::Mutation;
+use crate::distributed::test_bounds::PROGRESS_CAP;
+use crate::distributed::types::ValueRecordReference;
+use crate::key_shape::{KeySpace, KeyType};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::Ordering;
+
+fn shape() -> KeyShape {
+    KeyShape::new_single(4, 1, KeyType::uniform(1))
+}
+
+fn config(partitions: Vec<u32>, partition: u32) -> PartitionConfig {
+    PartitionConfig {
+        inventory: StaticInventory {
+            database: [1; 16],
+            epoch: 5,
+            segment_generation: 27,
+            partitions,
+        },
+        partition,
+        batch_limits: BatchLimits {
+            max_operations: 100,
+            max_encoded_bytes: 500,
+        },
+        group_limits: GroupLimits {
+            max_batches: 4,
+            max_encoded_bytes: 1008,
+        },
+        fragment_bytes: 1024,
+        wal_file_bytes: 2048,
+        max_batches: 64,
+        max_reference_metadata_bytes: 1024 * 1024,
+    }
+}
+
+/// The id of the batch with sequence `number` in this configuration's epoch.
+fn id_for(config: &PartitionConfig, number: u64) -> BatchId {
+    BatchId::of_version(config.inventory.database, version(config, number))
+}
+
+fn batch(config: &PartitionConfig, n: u64) -> CompleteBatch {
+    CompleteBatch::new(
+        &shape(),
+        id_for(config, n).database,
+        BatchVersion {
+            epoch: config.inventory.epoch,
+            sequence: n,
+        },
+        vec![
+            Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key1"[..].into(),
+                value: vec![n as u8; 64].into(),
+            },
+            Mutation::Delete {
+                keyspace: KeySpace(0),
+                key: b"key2"[..].into(),
+            },
+        ],
+        config.batch_limits,
+    )
+    .unwrap()
+}
+
+fn metrics() -> Arc<Metrics> {
+    Metrics::new_in_enabled(&prometheus::Registry::new(), false)
+}
+
+fn live_config() -> PartitionConfig {
+    let mut config = config(vec![3], 3);
+    config.group_limits.max_encoded_bytes = 4088;
+    config.fragment_bytes = 4096;
+    config.wal_file_bytes = 8192;
+    config
+}
+
+/// WAL files of one fragment, so a few dozen frames reach a second file.
+fn multi_file_config() -> PartitionConfig {
+    let mut config = live_config();
+    config.wal_file_bytes = 4096;
+    config
+}
+
+/// End of the single-batch frame that holds `receipt`'s batch.
+fn frame_end(receipt: AppendedBatch) -> u64 {
+    let address = receipt.address();
+    (address.offset + u64::from(address.len)).next_multiple_of(8)
+}
+
+/// Write one single-batch live frame on the leased route and adopt it, closing
+/// the extent when the frame fills it. Returns the adopted receipt.
+fn append_live_fixture(log: &PartitionLog, config: &PartitionConfig, n: u64) -> AppendedBatch {
+    append_live_batch(log, config, batch(config, n))
+}
+
+/// [`append_live_fixture`] for a caller-built batch.
+fn append_live_batch(
+    log: &PartitionLog,
+    config: &PartitionConfig,
+    item: CompleteBatch,
+) -> AppendedBatch {
+    append_frame(log, authority(config), vec![item]).unwrap()[0]
+}
+
+/// The frame CRC covers headers, not entry bytes. A corrupted entry must still
+/// fail adoption through its record CRC, and nothing is published for the
+/// frame.
+#[test]
+fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
+    use crate::distributed::storage::live_append::LiveGroupDescriptor;
+    let temp = tempdir::TempDir::new("live-adoption-corrupt-member").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let group = CompleteGroup::new(
+        &shape(),
+        vec![batch(&config, 0)],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let span = group.len() as u64;
+    let (extent, offset) = live_fixture_extent(&log, authority(&config), span).unwrap();
+    let (_, mut corrupted) =
+        LiveGroupDescriptor::from_group(&group, &log_stream(&config), offset).unwrap();
+    // The only batch: 12-byte batch header, 8-byte record header, then the put
+    // entry header (tag, keyspace, key length, 4-byte key). The next byte is
+    // the first value byte.
+    let value_byte = group.batch_offsets()[0] as usize + 12 + 8 + 8;
+    corrupted[value_byte] ^= 0x80;
+    write_live_fixture(&extent, offset, &corrupted);
+    let through = offset + span;
+    let error = match log.adopt_live_extent(
+        authority(&config),
+        extent.token,
+        through,
+        through == extent.end,
+    ) {
+        Ok(_) => panic!("a corrupted member must not adopt"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, StorageError::IncompleteLiveFrame),
+        "a corrupted member must not adopt through the owned decode path: {error}"
+    );
+    assert_eq!(
+        log.receipt_count(),
+        0,
+        "no receipt may publish for a corrupted frame"
+    );
+}
+
+/// Live geometry whose fragment holds several frames, so the syncer can defer
+/// the root within a fragment.
+fn live_multi_frame_config() -> PartitionConfig {
+    let mut config = live_config();
+    config.fragment_bytes = 64 * 1024;
+    config.wal_file_bytes = 128 * 1024;
+    config
+}
+
+fn live_log_for(path: &Path, config: &PartitionConfig) -> PartitionLog {
+    let log = PartitionLog::create_live(path, config.clone(), &shape(), metrics()).unwrap();
+    log.attach_frontier().unwrap();
+    log
+}
+
+/// Each syncer round syncs the WAL and reports every frame it synced. A crash
+/// recovers every synced frame.
+#[test]
+fn syncer_reports_every_synced_frame() {
+    let temp = tempdir::TempDir::new("live-syncer-report").unwrap();
+    let config = live_multi_frame_config();
+    let path = temp.path().join("stream");
+    let log = live_log_for(&path, &config);
+    let first = append_live_fixture(&log, &config, 0);
+    log.sync_for_frontier().unwrap();
+    let second = append_live_fixture(&log, &config, 1);
+    log.sync_for_frontier().unwrap();
+    assert_eq!(log.stats().wal_file_syncs, 2);
+    log.validate_durable_receipt(DurableBatch(second)).unwrap();
+    let report = log.durable_progress();
+    assert_eq!(
+        (report.synced, report.synced_end),
+        (Some(version(&config, 1)), log.appended_frontier())
+    );
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
+    assert_eq!(recovered.lookup(second.id()).unwrap(), Some(second));
+}
+
+/// An abrupt crash after one synced live append, then the owner operations of
+/// a recovery open on the recovered sealed log: per-receipt persistence
+/// barriers, flush and durable-progress status. A second recovery proves these
+/// operations leave the stream recoverable.
+#[test]
+fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
+    {
+        {
+            let temp = tempdir::TempDir::new("live-abrupt-recovery").unwrap();
+            let mut config = live_config();
+            config.fragment_bytes = 64 * 1024;
+            config.wal_file_bytes = 128 * 1024;
+            let path = temp.path().join("stream");
+            let log =
+                PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+            log.attach_frontier().unwrap();
+            let appended = append_live_fixture(&log, &config, 0);
+            log.sync_for_frontier().unwrap();
+            let end = log.appended_frontier();
+            // Abrupt: no flush, fence or shutdown barrier runs before the drop.
+            drop(log);
+            let mut durable_state = None;
+            // Each pass drops the recovered handle without shutdown: a second
+            // abrupt crash after the post-recovery barriers. The first pass
+            // scans the stream; the second loads its SEAL.
+            for scanned in [true, false] {
+                let recovered =
+                    PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(()))
+                        .unwrap();
+                if scanned {
+                    let receipts = recovered.receipt_page(0, 16).unwrap();
+                    assert_eq!(receipts, vec![appended]);
+                    assert_eq!(
+                        recovered.persist_through(appended).unwrap(),
+                        DurableBatch(appended)
+                    );
+                    assert_eq!(
+                        recovered.persist_many(&receipts).unwrap(),
+                        vec![DurableBatch(appended)]
+                    );
+                    assert_eq!(recovered.lookup(appended.id()).unwrap(), Some(appended));
+                }
+                assert_eq!(recovered.persist_appended().unwrap(), end);
+                let progress = recovered.durable_progress();
+                assert_eq!((progress.appended_end, progress.synced_end), (end, end));
+                assert_eq!(
+                    recovered.read_batch(appended).unwrap().encoded(),
+                    batch(&config, 0).encoded()
+                );
+                let state = read_metadata::<SealedEnd>(&path.join(SEAL)).unwrap();
+                assert_eq!(state.physical_end, end);
+                assert_eq!(*durable_state.get_or_insert_with(|| state.clone()), state);
+            }
+        }
+    }
+}
+
+/// Recovery scans forward and stops at the first invalid frame (a torn tail),
+/// keeping every valid frame before it.
+#[test]
+fn recovery_stops_at_first_invalid_frame() {
+    let temp = tempdir::TempDir::new("live-torn-tail").unwrap();
+    let config = live_multi_frame_config();
+    let path = temp.path().join("stream");
+    let log = live_log_for(&path, &config);
+    let first = append_live_fixture(&log, &config, 0);
+    let second = append_live_fixture(&log, &config, 1);
+    let third = append_live_fixture(&log, &config, 2);
+    log.sync_for_frontier().unwrap();
+    drop(log);
+    // Tear the middle frame: everything from it on is an unproven tail.
+    tear_live_frame(&path, &config, second);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
+    assert_eq!(recovered.lookup(second.id()).unwrap(), None);
+    assert_eq!(recovered.lookup(third.id()).unwrap(), None);
+}
+
+fn version(config: &PartitionConfig, sequence: u64) -> BatchVersion {
+    BatchVersion {
+        epoch: config.inventory.epoch,
+        sequence,
+    }
+}
+
+/// Overwrite the CRC-covered start of `receipt`'s frame and sync the file. The
+/// first WAL file is the only directory entry of the full file size.
+fn tear_live_frame(path: &Path, config: &PartitionConfig, receipt: AppendedBatch) {
+    let wal = fs::read_dir(path)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() == config.wal_file_bytes)
+        })
+        .unwrap()
+        .path();
+    let file = OpenOptions::new().write(true).open(wal).unwrap();
+    file.write_all_at(&[0x5a; 16], receipt.address().offset + 8)
+        .unwrap();
+    file.sync_all().unwrap();
+}
+
+/// A frame below the reported synced end that recovery cannot read is lost
+/// synced data: recovery fails. Without that end the same frame is a torn tail.
+#[test]
+fn a_torn_frame_below_the_reported_synced_end_fails_recovery() {
+    for reported in [false, true] {
+        let temp = tempdir::TempDir::new("live-synced-end").unwrap();
+        let config = live_multi_frame_config();
+        let path = temp.path().join("stream");
+        let log = live_log_for(&path, &config);
+        let first = append_live_fixture(&log, &config, 0);
+        let second = append_live_fixture(&log, &config, 1);
+        log.sync_for_frontier().unwrap();
+        let report = log.durable_progress();
+        assert_eq!(report.synced, Some(version(&config, 1)));
+        drop(log);
+        tear_live_frame(&path, &config, second);
+        let start = ScanStart {
+            replay_from: 0,
+            synced_end: if reported { report.synced_end } else { 0 },
+        };
+        let recovered = PartitionLog::recover_from(&path, &config, metrics(), true, start);
+        if reported {
+            assert!(
+                matches!(recovered, Err(StorageError::Invalid(_))),
+                "{:?}",
+                recovered.as_ref().err()
+            );
+        } else {
+            let recovered = recovered.unwrap();
+            assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
+            assert_eq!(recovered.lookup(second.id()).unwrap(), None);
+        }
+    }
+}
+
+/// The nudge barrier syncs what the syncer has not, reports it, and syncs
+/// nothing when the report is current. A recovered handle has identical byte
+/// ends, so its nudge is a no-op. A stream that is not live leaves the nudge to
+/// its syncer.
+#[test]
+fn progress_nudge_syncs_the_appended_prefix_once() {
+    {
+        let temp = tempdir::TempDir::new("live-progress-nudge").unwrap();
+        let config = live_multi_frame_config();
+        let path = temp.path().join("stream");
+        let log = live_log_for(&path, &config);
+        append_live_fixture(&log, &config, 0);
+        log.sync_for_frontier().unwrap();
+        let first_end = log.appended_frontier();
+        // Unsynced: the barrier syncs the WAL.
+        let appended = append_live_fixture(&log, &config, 1);
+        let syncs = log.stats().wal_file_syncs;
+        log.sync_for_frontier().unwrap();
+        let end = log.appended_frontier();
+        assert!(end > first_end);
+        assert_eq!(log.stats().wal_file_syncs, syncs + 1);
+        let progress = log.durable_progress();
+        assert_eq!(
+            (progress.synced, progress.synced_end, progress.generation),
+            (Some(version(&config, 1)), end, 2)
+        );
+        // Current report: no further sync.
+        log.sync_for_frontier().unwrap();
+        assert_eq!(log.stats().wal_file_syncs, syncs + 1);
+        drop(log);
+        let recovered =
+            PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+        recovered.sync_for_frontier().unwrap();
+        assert_eq!(recovered.stats().wal_file_syncs, 0);
+        let progress = recovered.durable_progress();
+        assert_eq!(
+            (progress.synced, progress.appended_end, progress.synced_end),
+            (None, end, end)
+        );
+        assert_eq!(recovered.lookup(appended.id()).unwrap(), Some(appended));
+    }
+}
+
+/// A barrier demand queued while the syncer is stopping must be consumed by
+/// the drain round: otherwise `next_capture` stays due on the demand forever
+/// while the stop never clears, and the syncer spins past its exit — a fence,
+/// seal or shutdown that races a queued nudge would hang its join. The wait
+/// handshake fails with a timeout instead of hanging if the syncer spins, and
+/// the Syncer is never joined.
+#[test]
+fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
+    use crate::distributed::durability::frontier::{FrontierError, Syncer};
+    let temp = tempdir::TempDir::new("progress-stop-spin").unwrap();
+    let mut config = live_config();
+    // A fragment far above any appended data: no fragment-boundary round can
+    // run before the test raises its demand. `wal_file_bytes` must stay a
+    // multiple of it (`validate`), so keep the default two-fragments-per-file
+    // ratio.
+    config.fragment_bytes = 1 << 20;
+    config.wal_file_bytes = 2 << 20;
+    let log = Arc::new(
+        PartitionLog::create_live(
+            &temp.path().join("stream"),
+            config.clone(),
+            &shape(),
+            metrics(),
+        )
+        .unwrap(),
+    );
+    let frontier = log.attach_frontier().unwrap();
+    let worker = Arc::clone(&log);
+    let syncer = Syncer::spawn("stop-spin-syncer", Arc::clone(&frontier), move |_| {
+        worker.sync_for_frontier()
+    })
+    .unwrap();
+    // One appended batch: the drain has work, and the report lags until it syncs.
+    append_live_fixture(&log, &config, 0);
+    // Hold the syncer's round before its persist, then queue the demand and
+    // stop while the round is parked: the drain round must take the demand.
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    frontier.request_barrier_sync().unwrap();
+    entered
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the syncer reached its hold");
+    frontier.stop();
+    release.send(()).unwrap();
+    // The syncer must end: a flush wait on an unreachable target returns
+    // Stopped exactly when the syncer exited. A spinning syncer keeps the wait
+    // parked until the deadline, so the assertion fails instead of hanging.
+    let outcome = frontier.wait_flush(frontier.appended() + 1, Some(Instant::now() + PROGRESS_CAP));
+    // Never join: under the defect the syncer spins and a join would hang the
+    // test instead of failing it. The forgotten Syncer leaks its thread; the
+    // test process exit reaps it.
+    std::mem::forget(syncer);
+    assert_eq!(
+        outcome,
+        Err(FrontierError::Stopped),
+        "a stopping syncer must consume the queued demand and exit"
+    );
+    assert_eq!(
+        frontier.synced(),
+        frontier.appended(),
+        "the drain synced the appended data before exiting"
+    );
+}
+
+/// Adoption requests no per-frame sync. An owner read of the newest batch
+/// serves the page-cache copy without a WAL sync. A crash after the read
+/// recovers the batch.
+#[test]
+fn owner_read_of_newest_batch_does_not_persist_on_demand() {
+    let temp = tempdir::TempDir::new("live-read-on-demand").unwrap();
+    let config = live_multi_frame_config();
+    let path = temp.path().join("stream");
+    let log = live_log_for(&path, &config);
+    let newest = append_live_fixture(&log, &config, 0);
+    let reference = log.record_reference(newest, 0).unwrap();
+    let before = log.stats();
+    log.validate_durable_record_reference(&reference).unwrap();
+    assert_eq!(
+        log.read_record(&reference).unwrap(),
+        batch(&config, 0).mutations()[0],
+        "the newest batch stays readable from its page-cache copy"
+    );
+    let after = log.stats();
+    assert_eq!(
+        after.wal_file_syncs, before.wal_file_syncs,
+        "a native read issues no WAL sync"
+    );
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(newest.id()).unwrap(), Some(newest));
+}
+
+#[test]
+fn live_recovery_fails_on_acknowledged_corruption_even_skip_header() {
+    for skip_header in [false, true] {
+        let temp = tempdir::TempDir::new("live-frontier-corruption").unwrap();
+        let config = live_config();
+        let path = temp.path().join("stream");
+        let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+        let receipt = append_live_fixture(&log, &config, 0);
+        // This first frame of a fresh log sits at file offset 0 (the corruption
+        // offsets below rely on it); its receipt names the only batch, after
+        // the 8-byte frame header.
+        assert_eq!(receipt.address().offset, 8);
+        log.persist_many(&[receipt]).unwrap();
+        let start = ScanStart {
+            replay_from: 0,
+            synced_end: log.synced_frontier(),
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .open(
+                config
+                    .layout()
+                    .wal_file_name(&path, crate::wal::position::WalFileId::from_u64(0)),
+            )
+            .unwrap();
+        drop(log);
+        if skip_header {
+            file.write_all_at(&[0xff; 8], 0).unwrap();
+        } else {
+            file.write_all_at(&[0x55], 32).unwrap();
+        }
+        file.sync_all().unwrap();
+        assert!(PartitionLog::recover_from(&path, &config, metrics(), true, start).is_err());
+    }
+}
+
+#[test]
+fn a_persist_covers_its_capture_not_a_later_append() {
+    let temp = tempdir::TempDir::new("live-persist-capture").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log =
+        Arc::new(PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap());
+    let first = append_live_fixture(&log, &config, 0);
+    let (entered, resume) = log.pause_next_persist();
+    let writer_log = Arc::clone(&log);
+    let writer = std::thread::spawn(move || writer_log.persist_through(first));
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
+    let later = append_live_fixture(&log, &config, 1);
+    resume.send(()).unwrap();
+    let durable = writer.join().unwrap().unwrap();
+    assert_eq!(durable.appended(), first);
+    assert_eq!(log.durable_progress().synced_end, frame_end(first));
+    assert!(matches!(
+        log.validate_durable_receipt(DurableBatch(later)),
+        Err(StorageError::NeedsPersistence)
+    ));
+    drop(log);
+    // No target namespace exists in this positional-write test.
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
+    // The completed, valid frame beyond the captured end is adopted: it was
+    // appended (and, under the native tier, acknowledged) before the crash.
+    assert_eq!(recovered.lookup(later.id()).unwrap(), Some(later));
+}
+
+#[test]
+fn frame_batches_share_one_persisted_boundary() {
+    let temp = tempdir::TempDir::new("native-group-persist").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let receipts = append_frame(
+        &log,
+        authority(&config),
+        vec![batch(&config, 0), batch(&config, 1)],
+    )
+    .unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(log.stats().appended_groups, 1);
+    assert_eq!(log.stats().persistence_barriers, 0);
+    let third_receipt = append_live_fixture(&log, &config, 2);
+    assert_eq!(log.stats().appended_groups, 2);
+    assert!(matches!(
+        log.validate_durable_receipt(DurableBatch(third_receipt)),
+        Err(StorageError::NeedsPersistence)
+    ));
+    // Even the FIRST member's receipt syncs the entire captured appended prefix.
+    log.persist_through(receipts[0]).unwrap();
+    log.persist_through(receipts[1]).unwrap();
+    log.persist_through(third_receipt).unwrap();
+    assert_eq!(log.stats().persistence_barriers, 1);
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    let recovered_receipts = [receipts[0], receipts[1], third_receipt];
+    assert_eq!(recovered.receipt_page(0, 256).unwrap(), recovered_receipts);
+    for receipt in recovered_receipts {
+        let reference = recovered.record_reference(receipt, 0).unwrap();
+        assert_eq!(
+            recovered.read_record(&reference).unwrap(),
+            batch(&config, receipt.version.sequence).mutations()[0]
+        );
+    }
+}
+
+#[test]
+fn bulk_persistence_validates_every_receipt_before_io_and_keeps_exact_order() {
+    let temp = tempdir::TempDir::new("bulk-persist-receipts").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    assert!(log.persist_many(&[]).unwrap().is_empty());
+    let receipts = append_frame(
+        &log,
+        authority(&config),
+        vec![batch(&config, 0), batch(&config, 1)],
+    )
+    .unwrap();
+    let mut foreign = receipts[1];
+    foreign.address.segment_generation += 1;
+    assert!(matches!(
+        log.persist_many(&[receipts[0], foreign]),
+        Err(StorageError::Invalid(_))
+    ));
+    assert_eq!(log.stats().persistence_barriers, 0);
+    assert_eq!(log.stats().namespace_syncs, 0);
+    let later = append_live_fixture(&log, &config, 2);
+    let reordered = [receipts[1], receipts[0], receipts[1]];
+    let durable = log.persist_many(&reordered).unwrap();
+    assert_eq!(
+        durable.iter().map(|r| r.appended()).collect::<Vec<_>>(),
+        reordered
+    );
+    assert_eq!(log.stats().persistence_barriers, 1);
+    assert_eq!(log.stats().namespace_syncs, 1);
+    // A persistence request captures all complete groups appended so far.
+    log.persist_many(&reordered).unwrap();
+    assert_eq!(log.stats().persistence_barriers, 1);
+    assert!(
+        pending_persistence(&log.state.lock(), later)
+            .unwrap()
+            .is_none()
+    );
+    let mixed = [receipts[0], later, receipts[1]];
+    assert_eq!(
+        log.persist_many(&mixed)
+            .unwrap()
+            .iter()
+            .map(|r| r.appended())
+            .collect::<Vec<_>>(),
+        mixed
+    );
+    assert_eq!(log.stats().persistence_barriers, 1);
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.persist_many(&mixed).unwrap().len(), 3);
+    assert_eq!(recovered.stats().persistence_barriers, 0);
+}
+
+#[test]
+fn namespace_sync_is_amortized_only_for_the_exact_wal_file() {
+    use std::collections::BTreeSet;
+    let temp = tempdir::TempDir::new("persist-namespace-files").unwrap();
+    let config = multi_file_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let mut files = BTreeSet::new();
+    let mut receipts = Vec::new();
+    for n in 0..40 {
+        let receipt = append_live_fixture(&log, &config, n);
+        files.insert(config.layout().locate_file(receipt.address.offset));
+        log.persist_many(&[receipt]).unwrap();
+        receipts.push(receipt);
+        assert_eq!(log.stats().persistence_barriers, n + 1);
+        assert_eq!(log.stats().namespace_syncs, files.len() as u64);
+        assert_eq!(
+            log.state.lock().namespace_synced_file,
+            Some(config.layout().locate_file(receipt.address.offset))
+        );
+    }
+    assert!(files.len() > 1);
+    assert!(log.stats().namespace_syncs < log.stats().persistence_barriers);
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.receipt_page(0, 256).unwrap(), receipts);
+    assert!(recovered.state.lock().namespace_synced_file.is_none());
+    assert_eq!(recovered.persist_many(&receipts).unwrap().len(), 40);
+    assert_eq!(recovered.stats().namespace_syncs, 0);
+}
+
+#[test]
+fn failed_new_file_namespace_sync_never_acknowledges_or_advances_proof() {
+    let temp = tempdir::TempDir::new("persist-namespace-failure").unwrap();
+    let config = multi_file_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let mut all = Vec::new();
+    let first_file = config.layout().locate_file(0);
+    let pending = loop {
+        let n = all.len() as u64;
+        let receipt = append_live_fixture(&log, &config, n);
+        all.push(receipt);
+        if config.layout().locate_file(receipt.address.offset) != first_file {
+            break receipt;
+        }
+        log.persist_through(receipt).unwrap();
+    };
+    let before = log.stats();
+    let durable_end = log.state.lock().durable_end;
+    log.hooks
+        .fail_namespace_persist
+        .store(true, Ordering::Release);
+    assert!(matches!(
+        log.persist_many(&[all[0], pending]),
+        Err(StorageError::Unknown(_))
+    ));
+    assert_eq!(log.stats(), before);
+    assert_eq!(log.state.lock().durable_end, durable_end);
+    assert_eq!(log.state.lock().namespace_synced_file, Some(first_file));
+    assert!(matches!(
+        log.persist_through(pending),
+        Err(StorageError::Poisoned)
+    ));
+    assert!(matches!(
+        append_frame(
+            &log,
+            authority(&config),
+            vec![batch(&config, all.len() as u64)]
+        ),
+        Err(StorageError::Poisoned)
+    ));
+    drop(log);
+    // Fault injection occurs after file fsync; a process restart can find all
+    // records. It remains UNKNOWN at the failed call, never a definite abort.
+    // The frame the poisoned owner did not adopt is on the device too.
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    let found = recovered.receipt_page(0, 256).unwrap();
+    assert_eq!(found[..found.len() - 1], all);
+    let retry = recovered.persist_many(&[pending]).unwrap();
+    assert_eq!(retry[0].appended(), pending);
+}
+
+#[test]
+fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
+    use std::sync::mpsc;
+    let temp = tempdir::TempDir::new("bulk-barrier-gate").unwrap();
+    let config = live_config();
+    let log = Arc::new(
+        PartitionLog::create_live(
+            &temp.path().join("stream"),
+            config.clone(),
+            &shape(),
+            metrics(),
+        )
+        .unwrap(),
+    );
+    let receipts = append_frame(
+        &log,
+        authority(&config),
+        vec![batch(&config, 0), batch(&config, 1)],
+    )
+    .unwrap();
+    let before = log.stats();
+    let (entered, entered_rx) = mpsc::sync_channel(1);
+    let (resume, resume_rx) = mpsc::sync_channel(1);
+    log.hooks.before_persist.arm_raw(entered, resume_rx);
+    let (done, result) = mpsc::sync_channel(1);
+    let thread_log = log.clone();
+    let writer = std::thread::spawn(move || done.send(thread_log.persist_many(&receipts)));
+    entered_rx.recv_timeout(PROGRESS_CAP).unwrap();
+    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(log.stats().persistence_barriers, 0);
+    let next = append_live_fixture(&log, &config, 2);
+    assert!(matches!(
+        log.validate_durable_receipt(DurableBatch(next)),
+        Err(StorageError::NeedsPersistence)
+    ));
+    resume.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    assert_eq!(result.recv().unwrap().unwrap().len(), 2);
+    assert_eq!(log.stats().persistence_barriers, 1);
+    assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs + 1);
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs + 1);
+    log.persist_through(next).unwrap();
+}
+
+#[test]
+fn one_captured_cohort_syncs_every_touched_wal_file() {
+    let temp = tempdir::TempDir::new("captured-multifile-cohort").unwrap();
+    let config = multi_file_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let receipts: Vec<_> = (0..40)
+        .map(|n| append_live_fixture(&log, &config, n))
+        .collect();
+    let before = log.stats();
+    assert_eq!(log.persist_many(&receipts).unwrap().len(), receipts.len());
+    let state = log.state.lock();
+    let touched_files = config.layout().locate_file(state.appended_end - 1).as_u64() + 1;
+    drop(state);
+    assert!(touched_files > 1);
+    assert_eq!(
+        log.stats().wal_file_syncs,
+        before.wal_file_syncs + touched_files
+    );
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs + 1);
+    assert_eq!(log.stats().persistence_barriers, 1);
+    let state = log.state.lock();
+    assert_eq!(state.durable_end, state.appended_end);
+}
+
+#[test]
+fn scalar_read_checks_membership_and_refuses_a_damaged_batch() {
+    let temp = tempdir::TempDir::new("native-scalar-record").unwrap();
+    let mut config = config(vec![3], 3);
+    config.batch_limits.max_encoded_bytes = 2 * 1024 * 1024;
+    config.group_limits.max_encoded_bytes = 3 * 1024 * 1024;
+    config.fragment_bytes = 4 * 1024 * 1024;
+    config.wal_file_bytes = 8 * 1024 * 1024;
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let value = b"tiny".to_vec();
+    let batch = CompleteBatch::new(
+        &shape(),
+        id_for(&config, 0).database,
+        BatchVersion {
+            epoch: config.inventory.epoch,
+            sequence: 0,
+        },
+        vec![
+            Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key1"[..].into(),
+                value: value.clone().into(),
+            },
+            Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key2"[..].into(),
+                value: vec![17; 1024 * 1024].into(),
+            },
+        ],
+        config.batch_limits,
+    )
+    .unwrap();
+    let receipt = append_live_batch(&log, &config, batch.clone());
+    log.persist_through(receipt).unwrap();
+    let reference = log.record_reference(receipt, 0).unwrap();
+    assert_eq!(log.read_record(&reference).unwrap(), batch.mutations()[0]); // mmap path
+    let check_policies = |log: &PartitionLog| {
+        let parent = WalPosition::new(reference.batch_address.offset, reference.batch_address.len);
+        let start = reference.descriptor.offset as usize;
+        let end = start + reference.descriptor.len as usize;
+        let mut encoded = None;
+        for policy in [WalMemberReadPolicy::Mapped, WalMemberReadPolicy::Positional] {
+            let (kind, bytes) = log
+                .wal
+                .read_record_payload_range(parent, start..end, policy)
+                .unwrap();
+            assert!(matches!(
+                (policy, kind),
+                (
+                    WalMemberReadPolicy::Mapped,
+                    crate::context::ReadType::Mapped
+                ) | (
+                    WalMemberReadPolicy::Positional,
+                    crate::context::ReadType::Syscall
+                )
+            ));
+            let bytes = bytes.unwrap();
+            assert_eq!(bytes.len(), reference.descriptor.len as usize);
+            assert_eq!(
+                CompleteBatch::decode_record(&shape(), &reference, bytes.clone()).unwrap(),
+                batch.mutations()[0]
+            );
+            if let Some(previous) = &encoded {
+                assert_eq!(previous, &bytes);
+            }
+            encoded = Some(bytes);
+            assert_eq!(
+                log.wal
+                    .read_record_payload_range(parent, end..end, policy)
+                    .unwrap()
+                    .1
+                    .unwrap()
+                    .len(),
+                0
+            );
+            assert!(
+                log.wal
+                    .read_record_payload_range(parent, (end + 1)..end, policy)
+                    .is_err()
+            );
+            assert!(
+                log.wal
+                    .read_record_payload_range(parent, 0..parent.frame_len() + 1, policy)
+                    .is_err()
+            );
+            assert!(
+                log.wal
+                    .read_record_payload_range(WalPosition::INVALID, 0..1, policy)
+                    .is_err()
+            );
+            let crossing = WalPosition::new(config.fragment_bytes - 8, 32);
+            assert!(
+                log.wal
+                    .read_record_payload_range(crossing, 0..1, policy)
+                    .is_err()
+            );
+            let missing = WalPosition::new(128 * config.wal_file_bytes, 32);
+            assert!(
+                log.wal
+                    .read_record_payload_range(missing, 0..1, policy)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+        }
+    };
+    check_policies(&log);
+    let mut forged = reference;
+    forged.batch_address.segment_generation += 1;
+    assert!(log.read_record(&forged).is_err());
+    forged = reference;
+    forged.descriptor.offset += 1;
+    assert!(log.read_record(&forged).is_err());
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    check_policies(&recovered);
+    assert_eq!(
+        recovered.read_record(&reference).unwrap(),
+        batch.mutations()[0]
+    );
+    let sibling = recovered.record_reference(receipt, 1).unwrap();
+    for policy in [WalMemberReadPolicy::Mapped, WalMemberReadPolicy::Positional] {
+        let bytes = recovered
+            .read_record_encoded_with_policy(&reference, policy)
+            .unwrap();
+        assert_eq!(
+            CompleteBatch::decode_record(&shape(), &reference, bytes).unwrap(),
+            batch.mutations()[0]
+        );
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path.join("wal_0000000000000000"))
+        .unwrap();
+    // A read by reference decodes its whole batch from the WAL, so damage to
+    // any member refuses every read of the batch.
+    file.write_all_at(
+        &[99],
+        receipt.address.offset
+            + u64::from(sibling.descriptor.offset)
+            + u64::from(sibling.descriptor.value_offset),
+    )
+    .unwrap();
+    assert!(recovered.read_record(&reference).is_err());
+    assert!(recovered.read_record(&sibling).is_err());
+    assert!(recovered.read_batch(receipt).is_err());
+}
+
+#[test]
+fn persistence_io_does_not_block_value_reads_or_already_durable_retries() {
+    use std::sync::mpsc;
+    let temp = tempdir::TempDir::new("native-read-during-persist").unwrap();
+    let config = live_config();
+    let log = Arc::new(
+        PartitionLog::create_live(
+            &temp.path().join("stream"),
+            config.clone(),
+            &shape(),
+            metrics(),
+        )
+        .unwrap(),
+    );
+    let old = append_live_fixture(&log, &config, 0);
+    log.persist_through(old).unwrap();
+    let reference = log.record_reference(old, 0).unwrap();
+    let current = append_live_fixture(&log, &config, 1);
+    let (entered, entered_rx) = mpsc::sync_channel(1);
+    let (resume, resume_rx) = mpsc::sync_channel(1);
+    log.hooks.before_persist.arm_raw(entered, resume_rx);
+    let writer_log = log.clone();
+    let writer = std::thread::spawn(move || writer_log.persist_through(current));
+    entered_rx.recv_timeout(PROGRESS_CAP).unwrap();
+    let (read_done, read_rx) = mpsc::sync_channel(1);
+    let reader_log = log.clone();
+    let read_config = config.clone();
+    let reader = std::thread::spawn(move || {
+        let read = reader_log.read_record(&reference);
+        let retry = reader_log.persist_through(old);
+        let next = append_frame(
+            &reader_log,
+            authority(&read_config),
+            vec![batch(&read_config, 2)],
+        );
+        let barriers = reader_log.stats().persistence_barriers;
+        read_done.send((read, retry, next, barriers)).unwrap();
+    });
+    let outcome = read_rx.recv_timeout(Duration::from_secs(2));
+    // Always release/join before asserting so a regression cannot deadlock the
+    // test runner's shutdown. The barrier is demonstrably still pending here.
+    resume.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    reader.join().unwrap();
+    let (value, retry, next, barriers) =
+        outcome.expect("disk persistence held the reference lookup mutex");
+    assert_eq!(barriers, 1);
+    assert!(next.is_ok());
+    assert_eq!(value.unwrap(), batch(&config, 0).mutations()[0]);
+    assert_eq!(retry.unwrap().appended(), old);
+    assert_eq!(log.stats().persistence_barriers, 2);
+}
+
+#[test]
+fn frame_over_the_reference_metadata_limit_publishes_nothing() {
+    let temp = tempdir::TempDir::new("native-reference-limit").unwrap();
+    let mut config = live_config();
+    // The root charge plus one batch of two records, not two batches.
+    config.max_reference_metadata_bytes = 29_300;
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    assert!(matches!(
+        append_frame(
+            &log,
+            authority(&config),
+            vec![batch(&config, 0), batch(&config, 1)],
+        ),
+        Err(StorageError::Capacity)
+    ));
+    assert_eq!(log.receipt_count(), 0);
+    assert_eq!(log.appended_frontier(), 0);
+    // The frame is on the device and cannot be taken back, so the stream stops.
+    // Only the live owner applies this bound, not a reopen: the coordinator
+    // checks it before the write.
+    assert!(matches!(
+        append_frame(&log, authority(&config), vec![batch(&config, 0)]),
+        Err(StorageError::Poisoned)
+    ));
+}
+
+fn authority(config: &PartitionConfig) -> RequestAuthority {
+    RequestAuthority {
+        epoch: config.inventory.epoch,
+    }
+}
+
+#[test]
+fn native_wal_values_survive_multiple_files_and_sealed_reopen() {
+    let temp = tempdir::TempDir::new("native-partition").unwrap();
+    let config = multi_file_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let receipts: Vec<_> = (0..40)
+        .map(|n| {
+            let receipt = append_live_fixture(&log, &config, n);
+            log.persist_through(receipt).unwrap();
+            receipt
+        })
+        .collect();
+    assert!(receipts.last().unwrap().address.offset > config.wal_file_bytes);
+    // Persist through an older file even if mapper has opened later files.
+    log.persist_through(receipts[0]).unwrap();
+    for (n, receipt) in receipts.iter().enumerate() {
+        assert_eq!(
+            log.read_batch(*receipt).unwrap().mutations(),
+            batch(&config, n as u64).mutations()
+        );
+    }
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    assert!(matches!(
+        append_frame(&log, authority(&config), vec![batch(&config, 40)]),
+        Err(StorageError::Sealed)
+    ));
+    drop(log);
+    let reopened = PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    for (n, receipt) in receipts.into_iter().enumerate() {
+        assert_eq!(
+            reopened.read_batch(receipt).unwrap().mutations(),
+            batch(&config, n as u64).mutations()
+        );
+    }
+    assert!(matches!(
+        append_frame(&reopened, authority(&config), vec![batch(&config, 40)]),
+        Err(StorageError::Sealed)
+    ));
+}
+
+#[test]
+fn a_stale_epoch_is_fenced_before_any_effect() {
+    let temp = tempdir::TempDir::new("native-retry").unwrap();
+    let config = live_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    assert!(matches!(
+        append_frame(&log, RequestAuthority { epoch: 4 }, vec![batch(&config, 0)]),
+        Err(StorageError::Fenced)
+    ));
+    assert_eq!(log.receipt_count(), 0);
+    append_live_fixture(&log, &config, 0);
+}
+
+#[test]
+fn complete_unacknowledged_batch_recovers_but_torn_batch_is_never_partial() {
+    let temp = tempdir::TempDir::new("native-tail").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let first = append_live_fixture(&log, &config, 0);
+    log.persist_through(first).unwrap();
+    let unacknowledged = append_live_fixture(&log, &config, 1);
+    // Persist but discard the reply: caller cannot infer the result from its
+    // missing acknowledgement, while storage can admit the next batch.
+    let _lost_reply = log.persist_through(unacknowledged).unwrap();
+    let torn = append_live_fixture(&log, &config, 2);
+    drop(log);
+    // Simulate a torn suffix after writer exit. This is fault injection, not a
+    // hardware power-loss experiment. Prior durable prefix is unchanged.
+    let filename = format!("wal_{:016x}", torn.address.offset / config.wal_file_bytes);
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path.join(filename))
+        .unwrap();
+    file.write_all_at(
+        &[0xff],
+        torn.address.offset % config.wal_file_bytes + u64::from(torn.address.len) - 1,
+    )
+    .unwrap();
+    file.sync_all().unwrap();
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
+    assert_eq!(
+        recovered.lookup(unacknowledged.id()).unwrap(),
+        Some(unacknowledged)
+    );
+    assert_eq!(recovered.lookup(torn.id()).unwrap(), None);
+    assert_eq!(
+        recovered
+            .read_batch(unacknowledged)
+            .unwrap()
+            .mutations()
+            .len(),
+        2
+    );
+    assert!(matches!(
+        append_frame(&recovered, authority(&config), vec![batch(&config, 2)]),
+        Err(StorageError::Sealed)
+    ));
+}
+
+#[test]
+fn foreign_schema_identity_and_address_do_not_cross_partition_boundaries() {
+    let temp = tempdir::TempDir::new("native-validation").unwrap();
+    let partition = |partition| {
+        let mut config = live_config();
+        config.inventory.partitions = vec![0, 1];
+        config.partition = partition;
+        config
+    };
+    let c0 = partition(0);
+    let c1 = partition(1);
+    let a =
+        PartitionLog::create_live(&temp.path().join("a"), c0.clone(), &shape(), metrics()).unwrap();
+    let b =
+        PartitionLog::create_live(&temp.path().join("b"), c1.clone(), &shape(), metrics()).unwrap();
+    let receipt = append_live_fixture(&a, &c0, 0);
+    assert!(b.read_batch(receipt).is_err());
+    assert!(b.persist_through(receipt).is_err());
+    // Routing may place a batch away from its hash owner.
+    append_frame(&b, authority(&c1), vec![batch(&c0, 0)]).unwrap();
+    let wrong_shape = KeyShape::new_single(2, 1, KeyType::uniform(1));
+    let wrong_batch = CompleteBatch::new(
+        &wrong_shape,
+        id_for(&c0, 1).database,
+        BatchVersion {
+            epoch: 5,
+            sequence: 1,
+        },
+        vec![Mutation::Delete {
+            keyspace: KeySpace(0),
+            key: b"xx"[..].into(),
+        }],
+        c0.batch_limits,
+    )
+    .unwrap();
+    assert!(matches!(
+        append_frame(&a, authority(&c0), vec![wrong_batch]),
+        Err(StorageError::Group(GroupError::Batch(_)))
+    ));
+    assert_eq!(a.receipt_count(), 1);
+}
+
+/// WAL-replay history only (the on-disk authenticated receipt root and its
+/// corruption case were removed with OnDisk history): a competing open and a
+/// recovery of an unsealed stream fail, and a sealed stream with a missing
+/// WAL file fails closed.
+#[test]
+fn sealed_history_missing_files_and_competing_open_fail_closed() {
+    let temp = tempdir::TempDir::new("native-fail-closed").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    assert!(PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).is_err());
+    assert!(PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).is_err());
+    append_live_fixture(&log, &config, 0);
+    log.persist_appended().unwrap();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    drop(log);
+    fs::remove_file(path.join("wal_0000000000000000")).unwrap();
+    assert!(PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).is_err());
+}
+
+#[test]
+fn persists_preserve_admission_and_durability_frontiers() {
+    let temp = tempdir::TempDir::new("storage-persist-frontiers").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let receipts = append_frame(
+        &log,
+        authority(&config),
+        vec![batch(&config, 0), batch(&config, 1)],
+    )
+    .unwrap();
+    let appended_next = append_live_fixture(&log, &config, 2);
+    assert_eq!(log.stats().persistence_barriers, 0);
+    assert_eq!(log.state.lock().durable_end, 0);
+
+    let mut foreign = receipts[0];
+    foreign.address.segment_generation += 1;
+    let before = log.stats();
+    assert!(log.persist_many(&[receipts[0], foreign]).is_err());
+    assert_eq!(log.stats(), before);
+
+    let reordered = [receipts[1], receipts[0], receipts[1]];
+    assert_eq!(
+        log.persist_many(&reordered)
+            .unwrap()
+            .iter()
+            .map(|durable| durable.appended())
+            .collect::<Vec<_>>(),
+        reordered
+    );
+    assert_eq!(log.stats().persistence_barriers, 1);
+    assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs + 1);
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs + 1);
+    // The barrier covered the whole appended prefix, not only the receipts.
+    assert!(
+        pending_persistence(&log.state.lock(), appended_next)
+            .unwrap()
+            .is_none()
+    );
+    log.persist_many(&[]).unwrap();
+    for receipt in &receipts {
+        assert!(
+            pending_persistence(&log.state.lock(), *receipt)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let synced = log.stats();
+    log.persist_many(&reordered).unwrap();
+    log.persist_many(&[]).unwrap();
+    assert_eq!(log.stats(), synced);
+    let later = append_live_fixture(&log, &config, 3);
+    assert!(
+        pending_persistence(&log.state.lock(), later)
+            .unwrap()
+            .is_some()
+    );
+    log.persist_many(&[later]).unwrap();
+    assert_eq!(log.stats().persistence_barriers, 2);
+    assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs + 2);
+
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(
+        recovered.receipt_page(0, 256).unwrap(),
+        [receipts, vec![appended_next, later]].concat()
+    );
+}
+
+#[test]
+fn a_pre_io_persist_failure_never_counts_a_barrier() {
+    let temp = tempdir::TempDir::new("persist-failure").unwrap();
+    let config = live_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let receipt = append_live_fixture(&log, &config, 0);
+    log.fail_next_persist();
+    let before = log.stats();
+    assert!(matches!(
+        log.persist_many(&[receipt]),
+        Err(StorageError::Unknown(_))
+    ));
+    assert_eq!(log.stats(), before);
+    assert_eq!(log.state.lock().durable_end, 0);
+    assert_eq!(log.stats().persistence_barriers, 0);
+    assert!(matches!(
+        log.persist_many(&[receipt]),
+        Err(StorageError::Poisoned)
+    ));
+    assert_eq!(log.stats(), before);
+}
+
+#[test]
+fn failed_seal_cannot_be_acknowledged_by_a_retry() {
+    let temp = tempdir::TempDir::new("failed-seal-retry").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let appended = append_live_fixture(&log, &config, 1);
+    log.persist_through(appended).unwrap();
+    fs::create_dir(path.join(SEAL)).unwrap();
+    assert!(log.seal_live_epoch(authority(&config), || Ok(())).is_err());
+    assert!(matches!(
+        log.seal_live_epoch(authority(&config), || Ok(())),
+        Err(StorageError::Poisoned)
+    ));
+    fs::remove_dir(path.join(SEAL)).unwrap();
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(
+        recovered.read_batch(appended).unwrap().id(),
+        batch(&config, 1).id()
+    );
+}
+
+mod conflict_index;
+mod current_file_cap;
+mod live_extent;
+mod live_native;
+
+/// The close scan compares whole words and then the trailing bytes. A nonzero
+/// byte at any offset class must be seen, including the last byte of a tail
+/// whose length is not a multiple of eight.
+#[test]
+fn close_scan_words_report_a_nonzero_byte_at_every_offset_class() {
+    for len in [8, 16, 4096, 8192 + 3] {
+        let zero = vec![0; len];
+        assert!(all_zero(&zero), "a zero tail of {len} bytes must pass");
+        let mut offsets = vec![0, 1, len / 2, len - 1];
+        if len > 8 {
+            offsets.push(7);
+            offsets.push(len - 8);
+        }
+        for offset in offsets {
+            let mut bytes = zero.clone();
+            bytes[offset] = 1;
+            assert!(
+                !all_zero(&bytes),
+                "a nonzero byte at {offset} of {len} must fail"
+            );
+        }
+    }
+    assert!(all_zero(&[]), "an empty tail has no nonzero byte");
+}
+
+/// A fragment must hold its group bound, a group must hold the encoded batch
+/// bound, and a member must be a whole number of fragments. The kernel CI's
+/// restart harness picks concrete values, but the admission rule is this
+/// relation; test it on small values instead of duplicating the harness.
+#[test]
+fn partition_geometry_requires_fragment_and_group_to_hold_their_members() {
+    let mut admitted = config(vec![0], 0);
+    admitted.batch_limits = BatchLimits {
+        max_operations: 8,
+        max_encoded_bytes: 64 * 1024,
+    };
+    admitted.group_limits = GroupLimits {
+        max_batches: 8,
+        max_encoded_bytes: 128 * 1024,
+    };
+    admitted.fragment_bytes = 256 * 1024;
+    admitted.wal_file_bytes = 512 * 1024;
+    admitted
+        .validate()
+        .expect("a fragment that holds its group and batch is admitted");
+
+    let mut group_beyond_fragment = admitted.clone();
+    group_beyond_fragment.group_limits = GroupLimits {
+        max_batches: 8,
+        max_encoded_bytes: 512 * 1024,
+    };
+    assert!(
+        group_beyond_fragment.validate().is_err(),
+        "a group beyond its fragment must be refused"
+    );
+
+    let mut batch_beyond_group = admitted.clone();
+    batch_beyond_group.batch_limits = BatchLimits {
+        max_operations: 8,
+        max_encoded_bytes: 200 * 1024,
+    };
+    assert!(
+        batch_beyond_group.validate().is_err(),
+        "a batch whose encoded member exceeds its group must be refused"
+    );
+}
+
+/// The single-host create path shares `Wal::open_owner`, but no live grant can
+/// expose its fragments: preparation is never eligible, so the owner flag
+/// writes no file bytes and the static stream keeps its cheap fallocation.
+#[test]
+fn single_host_create_runs_no_live_materialization() {
+    let temp = tempdir::TempDir::new("static-no-materialization").unwrap();
+    let log = PartitionLog::create(
+        &temp.path().join("stream"),
+        config(vec![3], 3),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    assert_eq!(
+        log.prepare_next_live_file().unwrap(),
+        None,
+        "a static stream has no live file to prepare"
+    );
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "a static stream never materializes WAL extents"
+    );
+}
+
+#[test]
+fn the_owner_refuses_a_frame_at_the_stream_end() {
+    assert!(check_stream_end(0, 1).is_ok());
+    assert!(check_stream_end(MAX_STREAM_END - 2, 1).is_ok());
+    assert!(check_stream_end(MAX_STREAM_END - 1, 1).is_err());
+    assert!(check_stream_end(u64::MAX, 1).is_err());
+}
+
+#[test]
+fn the_owner_refuses_a_wal_file_size_above_the_stream_end() {
+    let dir = tempdir::TempDir::new("owner-offset-cap").expect("temp dir");
+    let mut cfg = live_config();
+    cfg.wal_file_bytes = MAX_STREAM_END;
+    let error =
+        PartitionLog::create_live_with_prewrite(dir.path(), cfg, &shape(), Metrics::new(), false)
+            .err()
+            .expect("a WAL file at the offset bound must be refused");
+    assert!(
+        error.to_string().contains("invalid live WAL geometry"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_owner_refuses_a_live_extent_grant_at_the_stream_end() {
+    let dir = tempdir::TempDir::new("live-grant-offset-cap").expect("temp dir");
+    let cfg = live_config();
+    let log = PartitionLog::create_live_with_prewrite(
+        &dir.path().join("stream"),
+        cfg.clone(),
+        &shape(),
+        Metrics::new(),
+        false,
+    )
+    .expect("live log");
+    // Place the allocator so the next fragment ends exactly at the bound.
+    let start = MAX_STREAM_END - cfg.fragment_bytes;
+    log.set_live_position_for_test(start, start / cfg.wal_file_bytes);
+    let error = log
+        .lease_live_extent(authority(&cfg))
+        .expect_err("a live grant at the offset bound must be refused");
+    assert!(
+        matches!(error, StorageError::Capacity),
+        "expected Capacity, got {error}"
+    );
+}

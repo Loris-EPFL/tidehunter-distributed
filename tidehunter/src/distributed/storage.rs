@@ -288,3 +288,8 @@ impl PartitionLog {
         stats
     }
 }
+
+#[cfg(test)]
+mod native_layout_tests;
+#[cfg(test)]
+mod tests;
