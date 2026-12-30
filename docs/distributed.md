@@ -264,6 +264,9 @@ version and use the same transport.
   `nvmet-rdma` and a mounted configfs. Coordinators need `nvme-tcp` or `nvme-rdma`: they connect
   through `/dev/nvme-fabrics` and use the block devices.
 * RDMA needs network cards whose drivers serve both the NVMe/RDMA host and target.
+* A storage node's `root` must lie on a normal local file system (ext4, XFS, ...), not on a
+  container's overlay file system: nvmet reports 1-byte blocks for a file on overlayfs, and the
+  coordinator refuses the namespace (`namespace geometry or access mismatch`).
 * Each owner log must be reached over one path: set `nvme_core.multipath=N` on coordinator
   hosts, or keep every other host away from these subsystems, and do not connect to them or
   reset their controllers by hand.
