@@ -112,16 +112,8 @@ struct OwnerShared {
 
 #[derive(Default)]
 struct Counters {
-    persisted_next: AtomicU64,
-    reports: AtomicU64,
-    nudges: AtomicU64,
-    persists: AtomicU64,
     persist_failures: AtomicU64,
     poll_failures: AtomicU64,
-    certifications: AtomicU64,
-    /// Syncs requested by `wait_through` callers (explicit flushes and
-    /// relocation copies).
-    targeted_syncs: AtomicU64,
 }
 
 struct Shared {
@@ -158,10 +150,9 @@ struct Shared {
     /// checked and parked cannot miss the wake.
     failure: Mutex<Option<String>>,
     counters: Counters,
-    /// Parallel publication only: the publisher's shared state, so
-    /// `wait_through` registers a cold waiter and re-wakes the tracker on
-    /// each nudge tick. `None` when the cut was started without a publisher
-    /// (tests); the guard and wake are no-ops then.
+    /// The publisher's shared state, so `wait_through` registers a cold waiter
+    /// and re-wakes the tracker on each nudge tick. `None` when the cut was
+    /// started without a publisher (tests); the guard and wake are no-ops then.
     publisher: Option<Arc<PublisherShared>>,
     /// What the actor has to do, set by [`Shared::wake_actor`] and by stop.
     /// A leaf lock: the actor releases it before it evaluates.
@@ -222,23 +213,12 @@ impl Shared {
 /// Diagnostic snapshot of the durable cut. Counters are weakly consistent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DurableCutStats {
-    /// False when no durable-cut service is attached.
-    pub enabled: bool,
     pub epoch: u64,
     /// In-memory exclusive cut: every batch of `epoch` below this sequence is
     /// synced. The open-time record holds truncations only.
     pub persisted_next: u64,
-    pub reports: u64,
-    pub nudges: u64,
-    pub persists: u64,
     pub persist_failures: u64,
     pub poll_failures: u64,
-    /// Successful [`DurableCut::wait_through`] waits (explicit flushes and
-    /// relocation copy barriers) that observed the cut covering their target.
-    pub certifications: u64,
-    /// Targeted syncs requested by `wait_through` callers (explicit flushes
-    /// and relocation copies).
-    pub targeted_syncs: u64,
 }
 
 #[derive(Default)]
@@ -381,8 +361,7 @@ impl DurableCut {
     }
 
     /// Publication actor, after its contiguous prefix advanced and before the
-    /// floor's `Release` store ([`super::floor::PublishedFloor::advance`] runs
-    /// after `publish_pass` returns, in the actor's `pass`).
+    /// floor's `Release` store ([`super::floor::PublishedFloor::advance`]).
     pub(super) fn published(&self, next: u64) {
         // A reader loads this first, then the receipted ends: the receipt
         // stores of every batch below `next` happen before this store (each was
@@ -423,8 +402,8 @@ impl DurableCut {
         stop: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
         let shared = &self.shared;
-        // Parallel publication: the consistent cut advances only on tracker
-        // passes, and those wakes are batched behind the cursor backlog.
+        // The consistent cut advances only on tracker passes, and those wakes
+        // are batched behind the cursor backlog.
         // Register as a cold waiter (harvesters wake the tracker on every
         // publish meanwhile), wake on entry, and re-wake on each nudge tick:
         // the nudge park is this waiter's slice, so a missed or coalesced-
@@ -445,7 +424,6 @@ impl DurableCut {
             }
             // Acquire pairs with the actor's Release store of the in-memory cut.
             if shared.consistent.load(Ordering::Acquire) >= next {
-                Shared::bump(&shared.counters.certifications);
                 return Ok(());
             }
             stop()?;
@@ -467,17 +445,12 @@ impl DurableCut {
                         continue;
                     }
                     state.hooks.nudged();
-                    // AcqRel pairs with the poller's swap. Counted only when the
-                    // flag was clear.
-                    if !state.nudge.swap(true, Ordering::AcqRel) {
-                        Shared::bump(&shared.counters.nudges);
-                    }
+                    // AcqRel pairs with the poller's swap.
+                    state.nudge.swap(true, Ordering::AcqRel);
                     // The flag is read only after a wake.
                     shared.wake_poller(owner);
                 }
-                Shared::bump(&shared.counters.targeted_syncs);
-                // Re-wake the tracker on this slice tick; parallel-publication
-                // only, no-op in default mode.
+                // Re-wake the tracker on this slice tick.
                 if let Some(publisher) = &shared.publisher {
                     publisher.wake_tracker();
                 }
@@ -503,24 +476,25 @@ impl DurableCut {
         self.shared.owners.get(owner).map(|state| &state.synced_end)
     }
 
-    pub(super) fn stats(&self) -> DurableCutStats {
-        // Without a waiter a floor advance alone does not wake the actor:
-        // retirement reads `persisted_next` here, so its next read sees the cut
-        // at today's floor.
+    /// The consistent prefix (exclusive): every batch of this epoch below it is
+    /// synced on its owner.
+    pub(super) fn covered_next(&self) -> u64 {
+        // Without a waiter a floor advance alone does not wake the actor: this
+        // wake lets the next read see the cut at today's floor.
         self.shared.wake_actor();
+        // Acquire pairs with the actor's Release store of the cut.
+        self.shared.consistent.load(Ordering::Acquire)
+    }
+
+    pub(super) fn stats(&self) -> DurableCutStats {
+        let persisted_next = self.covered_next();
         let counters = &self.shared.counters;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         DurableCutStats {
-            enabled: true,
             epoch: self.shared.epoch,
-            persisted_next: load(&counters.persisted_next),
-            reports: load(&counters.reports),
-            nudges: load(&counters.nudges),
-            persists: load(&counters.persists),
+            persisted_next,
             persist_failures: load(&counters.persist_failures),
             poll_failures: load(&counters.poll_failures),
-            certifications: load(&counters.certifications),
-            targeted_syncs: load(&counters.targeted_syncs),
         }
     }
 
@@ -669,7 +643,6 @@ fn poll_owner(
             .fetch_max(report.synced_end, Ordering::Release);
         // Release: the waiters' and the actor's reads.
         state.synced.fetch_max(synced_next, Ordering::Release);
-        Shared::bump(&shared.counters.reports);
         shared.wake_actor();
     }
 }
@@ -705,20 +678,15 @@ fn run_actor(shared: &Shared, mut tracker: Tracker) {
         let target = tracker.evaluate(published, &receipted);
         if target > persisted {
             persisted = target;
-            shared
-                .counters
-                .persisted_next
-                .store(persisted, Ordering::Relaxed);
             // Consistent prefix for `wait_through`. Every batch below it is
             // owner-synced and published; monotone, and Release pairs with the
-            // Acquire load in `wait_through`.
+            // Acquire load in `wait_through` and `covered_next`.
             shared.consistent.store(persisted, Ordering::Release);
             // Wake `wait_through` callers: the store above happens before the
             // lock is taken, so a waiter that checked the cut under the lock
             // either saw it or is parked when this notify runs.
             drop(shared.advanced.lock());
             shared.advanced_cv.notify_all();
-            Shared::bump(&shared.counters.persists);
         }
         if stopping {
             return;
@@ -735,11 +703,12 @@ mod recovery;
 #[cfg(test)]
 pub(super) use record::RECORD;
 pub(super) use record::{
-    CutRecord, clear_confirmed_mark, confirmed_mark, mark_confirmed, persist_open_record,
-    reject_commit_ledgers,
+    CutRecord, clear_confirmed_mark, confirmed_mark, mark_confirmed, reject_commit_ledgers,
 };
 use record::{EpochCut, FORMAT};
-pub use recovery::{RecoveredCut, RecoveryReason};
+#[cfg(test)]
+pub use recovery::RecoveredCut;
+pub use recovery::RecoveryReason;
 pub(super) use recovery::{RecoveryPlan, RecoveryResult};
 
 #[cfg(test)]

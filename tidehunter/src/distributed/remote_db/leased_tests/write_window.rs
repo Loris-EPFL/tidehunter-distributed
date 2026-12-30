@@ -253,7 +253,7 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
             worker.client.lock().leased_test_packed_seal_withhelds() > 0
         });
         let drain = if close {
-            worker.sender.as_ref().expect("sender").close();
+            worker.sender.close();
             None
         } else {
             let (reply, ack) = mpsc::sync_channel(1);

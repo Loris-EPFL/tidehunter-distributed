@@ -142,17 +142,14 @@ impl PartitionLog {
     }
 
     /// Prepare the next file before the next grant exposes it.
-    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
-        self.prepare_next_live_file_inner()
-    }
-
+    ///
     /// Preallocate the file after the highest prepared one, or the file the
     /// allocator is in when none is (the first file of a fenced epoch). At most
     /// one file beyond the allocator-position file (two beyond the last grant
     /// with two-fragment files). Allocation runs unlocked. Nothing is synced: as
     /// in native, a new file and its name become durable with the first barrier
     /// that covers its bytes.
-    fn prepare_next_live_file_inner(&self) -> Result<Option<u64>, StorageError> {
+    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
         use crate::wal::position::WalFileId;
         let config = self.config();
         let live = |state: &State| {
@@ -376,7 +373,8 @@ impl PartitionLog {
             ));
         }
         let len = config.fragment_bytes - start % config.fragment_bytes;
-        if len >= 1 << 30 || !start.is_multiple_of(4096) || !len.is_multiple_of(4096) {
+        if len >= 1 << 30 || !start.is_multiple_of(BLOCK_BYTES) || !len.is_multiple_of(BLOCK_BYTES)
+        {
             return Err(StorageError::Invalid("invalid live extent geometry"));
         }
         check_stream_end(start, len)?;
@@ -449,7 +447,7 @@ impl PartitionLog {
                 bytes: metadata.len(),
                 device: metadata.dev(),
                 inode: metadata.ino(),
-                block_size: 4096,
+                block_size: LIVE_BLOCK_SIZE as u32,
             },
             start,
             end,

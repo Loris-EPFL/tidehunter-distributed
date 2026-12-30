@@ -22,10 +22,9 @@ impl super::Client {
     pub(crate) fn submit_leased_group(
         &mut self,
         epoch: u64,
-        batches: impl crate::distributed::group::IntoFrameBatches,
+        batches: crate::distributed::group::FrameBatches,
         queue_empty: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
-        let batches = batches.into_frame_batches();
         let result = self.submit_leased_group_inner(epoch, batches, queue_empty);
         if result.is_err() {
             self.live_write_failed = true;

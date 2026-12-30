@@ -8,8 +8,7 @@ use super::*;
 /// name stays fixed across formats, so an older record fails to load instead of
 /// reading as absent.
 pub(in crate::distributed::remote_db) const RECORD: &str = "durable-cut.v1";
-/// 2: the old record also held a periodic live cut and owner continuity marks.
-/// 3: `format`, `database` and `truncations` only.
+/// Format 3 holds `format`, `database` and `truncations`.
 pub(super) const FORMAT: u32 = 3;
 
 /// Every batch of `epoch` with a sequence below `next` is covered.
@@ -112,20 +111,19 @@ impl CutRecord {
         Ok(Some(record))
     }
 
-    pub(super) fn persist(&self, path: &Path) -> Result<(), LocalDbError> {
+    /// A crash after this and before the epoch activates is safe: the next
+    /// open finds the same truncation and an empty tracked epoch.
+    pub(in crate::distributed::remote_db) fn persist(
+        &self,
+        path: &Path,
+    ) -> Result<(), LocalDbError> {
         let bytes = encode_metadata(self).map_err(LocalDbError::component)?;
         install_metadata(path, RECORD, &bytes).map_err(|error| {
             LocalDbError::new(format!(
                 "durable cut record {}: {error}",
                 path.join(RECORD).display()
             ))
-        })?;
-        // Coordinator device attribution: not Exact output.
-        super::super::coordinator_io::record_installed(
-            bytes.len(),
-            super::super::coordinator_io::CoordinatorIoCategory::DurableCut,
-        );
-        Ok(())
+        })
     }
 
     /// Drop the truncation of a trimmed fencing generation. Offline open only:
@@ -174,15 +172,6 @@ pub(in crate::distributed::remote_db) fn clear_confirmed_mark(path: &Path) {
     {
         eprintln!("cannot remove {}: {error}", file.display());
     }
-}
-
-/// Persist the open-time record. A crash after this and before activation is
-/// safe: the next open finds the same truncation and an empty tracked epoch.
-pub(in crate::distributed::remote_db) fn persist_open_record(
-    path: &Path,
-    record: &CutRecord,
-) -> Result<(), LocalDbError> {
-    record.persist(path)
 }
 
 /// Refuse an authority directory written under the `committed_witness` recovery

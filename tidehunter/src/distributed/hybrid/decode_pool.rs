@@ -49,10 +49,9 @@ use crate::key_shape::KeySpaceDesc;
 use minibytes::Bytes;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 #[cfg_attr(test, path = "decode_pool/tests/hooks.rs")]
 mod hooks;
@@ -60,20 +59,9 @@ mod hooks;
 /// A page decodes on the pool only at or above this payload.
 ///
 /// One pooled page costs two cross-thread wakeups, about 8-10 us on the
-/// coordinator. Inline decode costs about 100 ns per member plus about 35 ns
-/// per KiB of payload. Measured on a coordinator (4 pool workers,
-/// best of five, ns per page, inline / pooled):
-///
-/// ```text
-/// value  8 members        16 members       32 members       64 members
-/// 1 KiB  943 / 9290       1979 / 8366      4030 / 9534      8034 / 10764
-/// 8 KiB  2751 / 7066      5268 / 11113     11165 / 10788    20995 / 14222
-/// 64 KiB 17034 / 11126    33043 / 16050    65560 / 24986    131599 / 47152
-/// ```
-///
-/// The pool wins from about 512 KiB of payload and loses below it: one handoff
-/// dominates a page of small members (64 x 1 KiB is 1.3x slower pooled), and
-/// 32 x 8 KiB is a wash, while 64 x 8 KiB and 8 x 64 KiB pay.
+/// coordinator, while inline decode costs about 100 ns per member plus about
+/// 35 ns per KiB of payload. Measured there, the pool wins from about 512 KiB
+/// of payload and loses below it.
 const POOL_MIN_PAYLOAD_BYTES: usize = 512 * 1024;
 
 /// Fixed worker ceiling. Decode is a small CPU stage beside the transport, so a
@@ -169,16 +157,11 @@ impl DecodePool {
         self.senders.len()
     }
 
-    /// Decode every task and return one outcome per task, in task order, with
-    /// the summed wait from submission to a worker starting each chunk.
+    /// Decode every task and return one outcome per task, in task order.
     ///
     /// A chunk whose worker is gone is decoded on the caller instead, so a lost
     /// worker degrades the batch and never fails it.
-    pub(super) fn decode(
-        &self,
-        desc: &KeySpaceDesc,
-        tasks: Vec<DecodeTask>,
-    ) -> (Vec<DecodeOutcome>, u64) {
+    pub(super) fn decode(&self, desc: &KeySpaceDesc, tasks: Vec<DecodeTask>) -> Vec<DecodeOutcome> {
         let workers = self.senders.len();
         let members = tasks.len();
         // One chunk per worker and the caller's own, the last one.
@@ -187,7 +170,7 @@ impl DecodePool {
         // member decodes on the caller: the pool is a handoff, never a
         // requirement of the read.
         if workers == 0 || chunk_count <= 1 {
-            return (decode_tasks(desc, &tasks), 0);
+            return decode_tasks(desc, &tasks);
         }
         let handed_over = chunk_count - 1;
         let first = if handed_over < workers {
@@ -207,7 +190,6 @@ impl DecodePool {
                 tasks: tasks.by_ref().take(len).collect(),
                 batch: Arc::clone(&batch),
                 part,
-                queued_at: Instant::now(),
                 hooks: self.hooks.chunk(),
             };
             deliver(sender, chunk, &batch);
@@ -217,8 +199,8 @@ impl DecodePool {
         // only fill the batch they share.
         let own: Vec<DecodeTask> = tasks.collect();
         batch.finish(handed_over, decode_tasks(desc, &own));
-        let wait_ns = batch.wait_for_all();
-        (batch.take_outcomes(), wait_ns)
+        batch.wait_for_all();
+        batch.take_outcomes()
     }
 }
 
@@ -241,7 +223,6 @@ struct Chunk {
     tasks: Vec<DecodeTask>,
     batch: Arc<BatchCompletion>,
     part: usize,
-    queued_at: Instant,
     hooks: hooks::ChunkHooks,
 }
 
@@ -280,7 +261,6 @@ fn decode_here(batch: &BatchCompletion, chunk: Chunk) {
 struct BatchCompletion {
     parts: parking_lot::Mutex<Vec<Option<ChunkOutcomes>>>,
     panic: parking_lot::Mutex<Option<Box<dyn Any + Send>>>,
-    queue_wait_ns: AtomicU64,
     pending: AtomicUsize,
     wait: parking_lot::Mutex<()>,
     changed: parking_lot::Condvar,
@@ -291,7 +271,6 @@ impl BatchCompletion {
         Self {
             parts: parking_lot::Mutex::new((0..parts).map(|_| None).collect()),
             panic: parking_lot::Mutex::new(None),
-            queue_wait_ns: AtomicU64::new(0),
             pending: AtomicUsize::new(parts),
             wait: parking_lot::Mutex::new(()),
             changed: parking_lot::Condvar::new(),
@@ -326,9 +305,8 @@ impl BatchCompletion {
         }
     }
 
-    /// Wait for every part, resume a recorded panic, and return the summed
-    /// queue wait.
-    fn wait_for_all(&self) -> u64 {
+    /// Wait for every part and resume a recorded panic.
+    fn wait_for_all(&self) {
         let mut wait = self.wait.lock();
         while self.pending.load(Ordering::Acquire) != 0 {
             self.changed.wait(&mut wait);
@@ -337,7 +315,6 @@ impl BatchCompletion {
         if let Some(payload) = self.panic.lock().take() {
             resume_unwind(payload);
         }
-        self.queue_wait_ns.load(Ordering::Relaxed)
     }
 
     /// Take the results in part order, which is task order.
@@ -356,10 +333,6 @@ impl BatchCompletion {
 fn run(receiver: mpsc::Receiver<Chunk>) {
     while let Ok(chunk) = receiver.recv() {
         chunk.hooks.dequeued();
-        chunk.batch.queue_wait_ns.fetch_add(
-            u64::try_from(chunk.queued_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
         match catch_unwind(AssertUnwindSafe(|| decode_tasks(&chunk.desc, &chunk.tasks))) {
             Ok(outcomes) => chunk.batch.finish(chunk.part, outcomes),
             Err(payload) => {

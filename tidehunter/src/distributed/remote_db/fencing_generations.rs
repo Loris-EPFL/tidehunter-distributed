@@ -22,7 +22,7 @@
 //! before the handle is returned, so no foreground write, read or durability
 //! poll can observe or race it.
 
-use super::durable_cut::{self, CutRecord};
+use super::durable_cut::CutRecord;
 use super::write_core::core::WriteCore;
 use super::*;
 use crate::distributed::hybrid::region::StreamFront;
@@ -478,7 +478,7 @@ fn commit_trim(core: &Arc<WriteCore>, generation: u64) -> Result<(), LocalDbErro
     let manifest = core.publisher.request(|reply| {
         super::write_core::publisher_actor::ControlMsg::TrimCommit { generation, reply }
     })??;
-    persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
+    persist_manifest(&core.path, &manifest)
 }
 
 /// Owner trims, then the cut truncation, then the authority intent. Repeatable
@@ -510,13 +510,13 @@ fn finish_trim(
     if let Some(record) = record.as_mut()
         && record.forget_retired_generation(generation)
     {
-        durable_cut::persist_open_record(&core.path, record)?;
+        record.persist(&core.path)?;
     }
     hooks.before_clear(core)?;
     let manifest = core.publisher.request(|reply| {
         super::write_core::publisher_actor::ControlMsg::ClearTrimIntent { generation, reply }
     })??;
-    persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
+    persist_manifest(&core.path, &manifest)
 }
 
 fn disagrees(partition: u32, reason: impl std::fmt::Display) -> LocalDbError {

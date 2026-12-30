@@ -4,6 +4,23 @@ use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::key_shape::KeyShape;
 
+/// The batch lists tests build their frames from.
+pub(crate) trait IntoFrameBatches {
+    fn into_frame_batches(self) -> FrameBatches;
+}
+
+impl IntoFrameBatches for FrameBatches {
+    fn into_frame_batches(self) -> FrameBatches {
+        self
+    }
+}
+
+impl IntoFrameBatches for Vec<Arc<CompleteBatch>> {
+    fn into_frame_batches(self) -> FrameBatches {
+        FrameBatches::from_vec(self)
+    }
+}
+
 impl IntoFrameBatches for Vec<CompleteBatch> {
     fn into_frame_batches(self) -> FrameBatches {
         self.into_iter().map(Arc::new).collect()
@@ -11,6 +28,14 @@ impl IntoFrameBatches for Vec<CompleteBatch> {
 }
 
 impl LiveFrame {
+    /// [`Self::new`] over any batch list.
+    pub(crate) fn of(
+        batches: impl IntoFrameBatches,
+        limits: GroupLimits,
+    ) -> Result<Self, GroupError> {
+        Self::new(batches.into_frame_batches(), limits)
+    }
+
     /// Bytes of the frame of `batches`, header included.
     pub(crate) fn frame_len_for_batches<B: Borrow<CompleteBatch>>(
         batches: &[B],

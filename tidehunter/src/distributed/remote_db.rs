@@ -46,7 +46,6 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -65,16 +64,14 @@ use client_worker::*;
 pub(crate) use config::PACKED_PAGE_INFLIGHT_DEFAULT;
 pub use config::{RemoteDatabaseConfig, RemoteEndpoint};
 use manifest::*;
-pub use stats::{AuthorityWriteStats, PipelineStats, RecoveryStats, WriteMetricsSnapshot};
+pub use stats::RecoveryStats;
 mod callback_starts;
 #[cfg(any(test, feature = "test-utils"))]
 mod fixtures;
 mod stream_positions;
 use stream_positions::{OwnerTail, check_stream_bound, seed_positions};
-mod coordinator_io;
 mod failure;
 pub(crate) mod holder_watch;
-use coordinator_io::CoordinatorIoCategory;
 pub(in crate::distributed::remote_db) use failure::{
     FirstFailure, failure_context, record_first_failure,
 };
@@ -91,8 +88,10 @@ pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
 pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
-pub use coordinator_io::{CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot};
-pub use durable_cut::{DurableCutStats, RecoveredCut, RecoveryReason};
+pub use durable_cut::DurableCutStats;
+#[cfg(test)]
+use durable_cut::RecoveredCut;
+use durable_cut::RecoveryReason;
 mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
@@ -207,12 +206,6 @@ impl RemoteDatabase {
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
     }
-    /// Enable the adapter's cache policy, chosen by keyspace name.
-    pub(super) fn configure_sui_read_cache(&mut self) {
-        let policy = ReadCachePolicy::for_sui_shape(&self.core.shape);
-        self.core.read_cache.configure_policy(policy);
-    }
-
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
         self.close_engine(|core| core.shutdown())
     }
@@ -231,10 +224,6 @@ impl Drop for RemoteDatabase {
 /// An I/O failure of the coordinator, with its kind kept.
 fn io_error(error: std::io::Error) -> LocalDbError {
     LocalDbError::with_kind(error.kind(), error.to_string())
-}
-
-fn elapsed(start: Instant) -> u64 {
-    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
 /// Bound independent endpoint operations by the available CPU parallelism.

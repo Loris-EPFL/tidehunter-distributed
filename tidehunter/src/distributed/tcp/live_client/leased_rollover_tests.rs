@@ -13,7 +13,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
             let mut batches: crate::distributed::group::FrameBatches =
                 smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
             loop {
-                match client.submit_leased_group(1, batches, true).unwrap() {
+                match client.submit_test_batches(1, batches, true).unwrap() {
                     LeasedSubmit::Submitted(_) => break,
                     LeasedSubmit::Deferred(deferred) => {
                         batches = deferred;
@@ -131,7 +131,7 @@ fn per_owner_rebind_opens_the_next_member_on_the_shared_controller() {
         let mut batches: crate::distributed::group::FrameBatches =
             smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
         loop {
-            match client.submit_leased_group(1, batches, true).unwrap() {
+            match client.submit_test_batches(1, batches, true).unwrap() {
                 LeasedSubmit::Submitted(_) => break,
                 LeasedSubmit::Deferred(deferred) => {
                     batches = deferred;

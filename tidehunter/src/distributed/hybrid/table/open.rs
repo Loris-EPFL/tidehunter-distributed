@@ -154,7 +154,6 @@ impl HybridTable {
             health.clone(),
         )
         .map_err(|error| LocalDbError::new(format!("open index WAL: {error}")))?;
-        let region_load_started = std::time::Instant::now();
         let (mut region_store, region) =
             HybridRegionStore::loaded(dir.join(CONTROL_REGION_FILE), &shape, region);
         if let Some(region) = &region {
@@ -162,8 +161,6 @@ impl HybridTable {
         }
         let locations =
             region_store.allocate_locations(retained_streams, cuts.epoch(), partitions)?;
-        let region_load_ns =
-            u64::try_from(region_load_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let empty;
         let snapshot = match &region {
             Some(region) => region.region.snapshot(),
@@ -224,7 +221,6 @@ impl HybridTable {
             loader.as_ref(),
         );
         table.attach_background_health(health.clone());
-        let region_loaded = region.is_some();
         let opened_cut = region
             .as_ref()
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
@@ -264,8 +260,6 @@ impl HybridTable {
             opened_cut,
             opened_published_floor,
             opened_stored_head,
-            region_loaded,
-            region_load_ns,
             pass: Mutex::new(false),
             cuts,
             allocation,

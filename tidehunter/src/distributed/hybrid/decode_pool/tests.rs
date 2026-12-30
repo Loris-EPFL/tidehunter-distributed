@@ -10,7 +10,7 @@ use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A one-keyspace shape with the uniform key the Sui crosswalk uses.
 fn shape() -> KeyShape {
@@ -81,7 +81,7 @@ fn a_pooled_batch_decodes_every_member_in_task_order() {
     );
     let members = 37;
     let tasks: Vec<DecodeTask> = (0..members).map(|index| task(&shape, index)).collect();
-    let (outcomes, _wait) = pool.decode(desc, tasks);
+    let outcomes = pool.decode(desc, tasks);
     assert_eq!(
         outcomes.len(),
         members,
@@ -114,7 +114,7 @@ fn narrow_batches_spread_over_the_workers() {
         for batch in 0..2 {
             scope.spawn(move || {
                 let tasks = vec![task(shape, batch * 2), task(shape, batch * 2 + 1)];
-                let (outcomes, _wait) = pool.decode(desc, tasks);
+                let outcomes = pool.decode(desc, tasks);
                 assert_eq!(outcomes.len(), 2, "batch {batch} decodes");
             });
         }
@@ -138,7 +138,7 @@ fn a_zeroed_member_is_refused_on_the_pool() {
     let pool = DecodePool::new();
     let mut tasks: Vec<DecodeTask> = (0..4).map(|index| task(&shape, index)).collect();
     tasks[2].frame = Bytes::from(vec![0u8; tasks[2].frame.len()]);
-    let (mut outcomes, _wait) = pool.decode(desc, tasks);
+    let mut outcomes = pool.decode(desc, tasks);
     let error = outcomes
         .remove(2)
         .expect_err("a zeroed member cannot decode");
@@ -161,7 +161,7 @@ fn a_decode_failure_is_attributed_to_its_slot() {
     let last = damaged.len() - 1;
     damaged[last] ^= 0xFF;
     tasks[corrupt].frame = Bytes::from_owner(damaged);
-    let (outcomes, _wait) = pool.decode(desc, tasks);
+    let outcomes = pool.decode(desc, tasks);
     assert_eq!(outcomes.len(), members, "every task keeps its outcome");
     for (index, outcome) in outcomes.into_iter().enumerate() {
         if index == corrupt {
@@ -197,11 +197,11 @@ fn concurrent_batches_do_not_share_results() {
     std::thread::scope(|scope| {
         let first = scope.spawn(|| {
             let tasks: Vec<DecodeTask> = (0..24).map(|index| task(&shape, index)).collect();
-            pool.decode(desc, tasks).0
+            pool.decode(desc, tasks)
         });
         let second = scope.spawn(|| {
             let tasks: Vec<DecodeTask> = (100..124).map(|index| task(&shape, index)).collect();
-            pool.decode(desc, tasks).0
+            pool.decode(desc, tasks)
         });
         for (handle, base) in [(first, 0usize), (second, 100usize)] {
             let outcomes = handle.join().expect("a decode thread does not panic");
@@ -268,7 +268,7 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
         // producer decodes one more member itself.
         scope.spawn(move || {
             let tasks: Vec<DecodeTask> = (0..=WORKERS).map(|member| task(shape, member)).collect();
-            let (outcomes, _wait) = pool.decode(desc, tasks);
+            let outcomes = pool.decode(desc, tasks);
             assert_eq!(outcomes.len(), WORKERS + 1, "the first batch decodes");
             finished.fetch_add(1, Ordering::Release);
         });
@@ -290,7 +290,7 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
                 let tasks: Vec<DecodeTask> = (0..=WORKERS)
                     .map(|member| task(shape, base + member))
                     .collect();
-                let (outcomes, _wait) = pool.decode(desc, tasks);
+                let outcomes = pool.decode(desc, tasks);
                 assert_eq!(outcomes.len(), WORKERS + 1, "batch {batch} decodes");
                 finished.fetch_add(1, Ordering::Release);
             });
@@ -317,7 +317,7 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
             let tasks: Vec<DecodeTask> = (0..=WORKERS)
                 .map(|member| task(shape, 10_000 + member))
                 .collect();
-            let (outcomes, _wait) = pool.decode(desc, tasks);
+            let outcomes = pool.decode(desc, tasks);
             assert_eq!(
                 outcomes.len(),
                 WORKERS + 1,

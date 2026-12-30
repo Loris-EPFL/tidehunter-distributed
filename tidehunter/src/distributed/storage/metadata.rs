@@ -18,7 +18,7 @@ pub(super) struct SealedEnd {
     pub(super) physical_end: u64,
 }
 
-/// Version 6: without the frame count.
+/// The version of the SEAL file.
 pub(super) const SEAL_FORMAT: u32 = 6;
 
 /// The stored SEAL of stream `(epoch, generation)` in `path`.

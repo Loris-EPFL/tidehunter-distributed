@@ -1,6 +1,7 @@
 //! Unit tests of the complete-batch codec.
 use super::*;
 use crate::db::WalEntry;
+use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 
 fn shape() -> KeyShape {
@@ -186,9 +187,7 @@ fn construction_and_decode_drop_oversized_input_owners_without_changing_records(
     );
     let encoded = canonical.encoded().clone();
     assert_eq!(canonical.mutations.capacity(), canonical.mutations.len());
-    let BatchDescriptors::Points(descriptors) = &canonical.descriptors else {
-        panic!("point batch has point descriptors");
-    };
+    let descriptors = &canonical.descriptors;
     assert_eq!(descriptors.capacity(), descriptors.len());
     let decoded = CompleteBatch::decode(&shape(), &stream(), encoded.clone(), limits()).unwrap();
     assert_eq!(canonical.mutations(), decoded.mutations());

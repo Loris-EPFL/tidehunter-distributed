@@ -1,15 +1,12 @@
 //! Verifying and decoding one fetched member frame.
 
 use crate::db::decode_record_frame;
+use crate::distributed::codec::MEMBER_HEADER_LEN;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::LocalDbError;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
 use std::io;
-
-/// Bytes of the per-member frame header: entry length and entry CRC. The
-/// hybrid read verifies the position's CRC.
-pub(super) const MEMBER_HEADER_LEN: usize = 8;
 
 /// The key a member must carry.
 #[derive(Clone, Copy, Debug)]

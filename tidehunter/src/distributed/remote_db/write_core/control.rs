@@ -1,4 +1,4 @@
-use super::super::{LocalDbError, PipelineStats, failure_context, receive};
+use super::super::{LocalDbError, failure_context, receive};
 use super::core::WriteCore;
 use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
@@ -103,8 +103,7 @@ impl WriteCore {
                 Err(error)
             }
             Err(error) => {
-                // Relaxed: a diagnostic count and its log limit order nothing.
-                self.store_deferrals.fetch_add(1, Ordering::Relaxed);
+                // Relaxed: the log limit orders nothing.
                 if self
                     .store_deferrals_logged
                     .fetch_or(reason, Ordering::Relaxed)
@@ -227,30 +226,6 @@ impl WriteCore {
         self.durable_cut
             .get()
             .map_or_else(super::super::DurableCutStats::default, |cut| cut.stats())
-    }
-
-    pub(in crate::distributed::remote_db) fn pipeline_stats(&self) -> PipelineStats {
-        let mut stats = self.stats.pipeline();
-        let (requests, bytes) = self.admission.pipeline_peaks();
-        stats.concurrent_pending_peak = requests;
-        stats.concurrent_queue_bytes_peak = bytes;
-        stats.concurrent_queued_peak = requests;
-        // These are weakly consistent diagnostic counters. No ownership or
-        // payload depends on observing the same instant across owner workers.
-        stats.append_requests = self
-            .clients
-            .iter()
-            .map(|worker| worker.accounting.formed.load(Ordering::Relaxed))
-            .sum();
-        for worker in &self.clients {
-            let accounting = &worker.accounting;
-            // Extents merged into the newest queue entry at the cap. Not a loss:
-            // the replay start stays at or below them, only coarser. The queue
-            // holds one entry per batch and is sized in 4 KiB frames, so small
-            // batches packed into pages reach the cap without any lag.
-            stats.allocation_cap_hits += accounting.cap_hits.load(Ordering::Relaxed);
-        }
-        stats
     }
 
     pub(in crate::distributed::remote_db) fn shutdown(

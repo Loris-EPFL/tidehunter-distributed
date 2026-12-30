@@ -67,7 +67,7 @@ impl Scenario {
 
 fn submit_batch(client: &mut Client, batch: CompleteBatch) -> u64 {
     match client
-        .submit_leased_group(1, vec![batch], true)
+        .submit_test_batches(1, vec![batch], true)
         .expect("leased submission")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -209,7 +209,7 @@ fn rollover_state(fixture: Fixture) -> Scenario {
         .token;
     batches.extend(switch.iter().cloned());
     match client
-        .submit_leased_group(1, switch, true)
+        .submit_test_batches(1, switch, true)
         .expect("leased switch submission")
     {
         LeasedSubmit::Submitted(_) => {}
@@ -282,7 +282,7 @@ fn a_data_break_at_the_marker_keeps_every_confirmed_frame() {
     );
     // The first submission of the roll-over is the marker.
     client.leased_test_fail_submit(libc::ENODEV);
-    let error = match client.submit_leased_group(1, switch, true) {
+    let error = match client.submit_test_batches(1, switch, true) {
         Err(error) => error,
         Ok(_) => panic!("a data break at the marker fail-stops"),
     };

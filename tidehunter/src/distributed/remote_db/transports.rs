@@ -39,11 +39,6 @@ impl Drop for LivePoolOpenGuard {
     }
 }
 
-pub(super) struct Connections {
-    pub clients: Vec<Client>,
-    pub elapsed_ns: u64,
-}
-
 pub(super) fn connect(
     config: &RemoteDatabaseConfig,
     shape: &KeyShape,
@@ -52,8 +47,7 @@ pub(super) fn connect(
     pool: &Arc<super::super::nvmeof::live_pool::LiveControllerPool>,
     metrics: &Arc<super::super::nvmeof::live_metrics::LiveNvmeMetrics>,
     fixture: LiveFixture,
-) -> Result<Connections, LocalDbError> {
-    let started = Instant::now();
+) -> Result<Vec<Client>, LocalDbError> {
     let mut jobs: Vec<_> = config
         .endpoints
         .iter()
@@ -122,16 +116,13 @@ pub(super) fn connect(
         let messages: Vec<_> = failures.iter().map(LocalDbError::message).collect();
         return Err(LocalDbError::with_kind(first.kind(), messages.join("; ")));
     }
-    Ok(Connections {
-        clients,
-        elapsed_ns: elapsed(started),
-    })
+    Ok(clients)
 }
 
 /// Starts bounded read-connection preparation while control recovery proceeds.
 /// Drop joins even on a control/fencing/replay error, before the authority lock
 /// can leave scope. These connections cannot issue reads before activation.
-pub(super) struct ReadSetup(Option<JoinHandle<Result<Connections, LocalDbError>>>);
+pub(super) struct ReadSetup(Option<JoinHandle<Result<Vec<Client>, LocalDbError>>>);
 
 impl ReadSetup {
     pub(super) fn start(
@@ -159,7 +150,7 @@ impl ReadSetup {
         Ok(Self(Some(thread)))
     }
 
-    pub(super) fn finish(mut self) -> Result<Connections, LocalDbError> {
+    pub(super) fn finish(mut self) -> Result<Vec<Client>, LocalDbError> {
         // `Drop` forces the `Option`; `finish` consumes `self`, so no earlier call took the thread.
         #[allow(
             clippy::expect_used,

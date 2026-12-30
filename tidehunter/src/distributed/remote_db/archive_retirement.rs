@@ -6,11 +6,12 @@
 //! An empty archive shard is deleted after its controller is disconnected.
 
 use super::fencing_generations::TrimHooks;
+use super::pending_read::transport_error;
 use super::write_core::core::WriteCore;
 use crate::distributed::storage::{LocalDbError, RetireProof};
 use crate::distributed::tcp::{
     ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim, Client,
-    LiveArchiveShard, TcpError,
+    LiveArchiveShard,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,10 +39,6 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_request_id() -> u64 {
     NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-pub(super) fn transport_error(error: TcpError) -> LocalDbError {
-    LocalDbError::with_kind(error.kind(), error.to_string())
 }
 
 fn proofs_for(victims: &[ArchiveRetirementVictim], bytes: u64) -> Vec<RetireProof> {
@@ -127,7 +124,7 @@ fn retire_owner_generation(
     // Drop victims the owner already reports Removed before sending a new
     // retirement request: a retry after a partial failure must not fail on an
     // already-removed victim.
-    let (states, _, _) = poll_status_now(owner.client, epoch, generation, deadline)?;
+    let (states, _, _) = poll_status(owner.client, epoch, generation, None, deadline)?;
     owner
         .archived
         .retain(|&file| states.get(&(generation, file)) != Some(&ArchiveRetirementState::Removed));
@@ -260,7 +257,7 @@ impl OwnerRetirement<'_> {
                     accepted_victims.append(&mut pending);
                     break;
                 }
-                let (states, _, _) = poll_status_now(self.client, epoch, generation, deadline)?;
+                let (states, _, _) = poll_status(self.client, epoch, generation, None, deadline)?;
                 pending.retain(|victim| {
                     !matches!(
                         states.get(&(victim.generation, victim.file_index)),
@@ -385,10 +382,13 @@ impl OwnerRetirement<'_> {
     }
 }
 
-fn poll_status_now(
+/// Every page of the owner's retirement status. With `wait_after` the first
+/// request waits until the status changed after that revision.
+fn poll_status(
     client: &Arc<Mutex<Client>>,
     epoch: u64,
     generation: u64,
+    mut wait_after: Option<u64>,
     deadline: Instant,
 ) -> Result<RetirementStatus, LocalDbError> {
     let mut states = BTreeMap::new();
@@ -398,10 +398,25 @@ fn poll_status_now(
         if Instant::now() >= deadline {
             return Err(LocalDbError::new("archive retirement status timed out"));
         }
-        let reply = client
-            .lock()
-            .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
-            .map_err(transport_error)?;
+        let reply = match wait_after.take() {
+            // A full wait hub returns a typed WouldBlock; fail this trim step
+            // so the next maintain pass retries instead of re-issuing at once.
+            Some(revision) => client.lock().wait_live_archive_retirement_status(
+                epoch,
+                true,
+                None,
+                after,
+                STATUS_LIMIT,
+                revision,
+                5_000,
+            ),
+            None => {
+                client
+                    .lock()
+                    .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
+            }
+        }
+        .map_err(transport_error)?;
         if shards.is_none() {
             shards = Some(reply.shards);
         }
@@ -419,61 +434,6 @@ fn poll_status_now(
     }
 }
 
-fn poll_status(
-    client: &Arc<Mutex<Client>>,
-    epoch: u64,
-    generation: u64,
-    wait_after_revision: u64,
-    deadline: Instant,
-) -> Result<RetirementStatus, LocalDbError> {
-    let mut states = BTreeMap::new();
-    let mut shards = None;
-    let mut after = None;
-    let mut revision = wait_after_revision;
-    let mut first = true;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(LocalDbError::new("archive retirement status timed out"));
-        }
-        let reply = if first {
-            first = false;
-            // A full wait hub returns a typed WouldBlock; fail this trim step
-            // so the next maintain pass retries instead of re-issuing at once.
-            client
-                .lock()
-                .wait_live_archive_retirement_status(
-                    epoch,
-                    true,
-                    None,
-                    after,
-                    STATUS_LIMIT,
-                    revision,
-                    5_000,
-                )
-                .map_err(transport_error)?
-        } else {
-            client
-                .lock()
-                .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
-                .map_err(transport_error)?
-        };
-        revision = reply.status_revision;
-        if shards.is_none() {
-            shards = Some(reply.shards);
-        }
-        for entry in &reply.retired {
-            if entry.generation == generation {
-                states.insert((entry.generation, entry.file_index), entry.state);
-            }
-        }
-        match reply.next_retired {
-            Some(next) => after = Some(next),
-            None => break,
-        }
-    }
-    Ok((states, shards.unwrap_or_default(), revision))
-}
-
 fn wait_removed(
     client: &Arc<Mutex<Client>>,
     epoch: u64,
@@ -483,8 +443,13 @@ fn wait_removed(
 ) -> Result<RetirementStatus, LocalDbError> {
     let mut wait_after_revision = 0;
     loop {
-        let (states, shards, revision) =
-            poll_status(client, epoch, generation, wait_after_revision, deadline)?;
+        let (states, shards, revision) = poll_status(
+            client,
+            epoch,
+            generation,
+            Some(wait_after_revision),
+            deadline,
+        )?;
         wait_after_revision = revision;
         let all_removed = files
             .iter()

@@ -5,13 +5,13 @@
 use super::super::super::{
     CompleteBatch, DurableBatch, LocalDbError, Mutation, MutationVersion, stream_positions,
 };
-use super::super::core::{PendingExtent, WriteCore};
+use super::super::completion::Harvested;
+use super::super::core::WriteCore;
 use super::super::range::{Deferred, overflow_error};
-use super::super::sequencer::{Resolution, SlotData, SlotPublication};
+use super::super::sequencer::{Resolution, SlotData};
 use super::guards::{ApplyGuard, ChargeToken, HarvesterGuard};
-use super::{
-    HarvestContext, PARK_STATE_INDEFINITELY, PARK_STATE_LINGERING, PublishOutcome, PublisherHandle,
-};
+use super::{PARK_STATE_INDEFINITELY, PARK_STATE_LINGERING, PublisherHandle};
+use crate::distributed::codec::CodecError;
 use crate::distributed::native_publication;
 #[cfg(test)]
 use crate::distributed::nvmeof::live_metrics::observe;
@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl PublisherHandle {
-    /// Publishes one harvested frame on the calling thread. Each receipt is
+    /// Publishes one harvested frame of `owner`, its receipts in allocation
+    /// order, on the calling thread. Each receipt is
     /// validated (Ready->Durable), fencing admission runs against the cold
     /// ArcSwap snapshot, a bounded CAS claims the generation
     /// (Durable->Inserting), the row inserts, a second CAS releases it
@@ -37,25 +38,22 @@ impl PublisherHandle {
     pub(in crate::distributed::remote_db) fn publish_one(
         &self,
         core: &WriteCore,
-        ctx: HarvestContext,
-    ) -> PublishOutcome {
+        owner: u32,
+        receipts: Harvested,
+    ) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.publish_one_inner(core, ctx)
+            self.publish_one_inner(core, owner, receipts)
         }));
-        match result {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                let error = LocalDbError::new(
-                    "publication callback panicked; unresolved write outcomes require recovery",
-                );
-                core.begin_failure(&error);
-                core.finish_failure();
-                PublishOutcome::Discarded
-            }
+        if result.is_err() {
+            let error = LocalDbError::new(
+                "publication callback panicked; unresolved write outcomes require recovery",
+            );
+            core.begin_failure(&error);
+            core.finish_failure();
         }
     }
 
-    fn publish_one_inner(&self, core: &WriteCore, ctx: HarvestContext) -> PublishOutcome {
+    fn publish_one_inner(&self, core: &WriteCore, owner: u32, receipts: Harvested) {
         // RAII in-flight count: inc before any claim, dec on every exit
         // path (early returns and errors included), so `drain_and_stop`'s
         // bounded quiescence wait never observes zero mid-publish.
@@ -66,19 +64,16 @@ impl PublisherHandle {
             .fetch_add(1, Ordering::Relaxed);
         let _in_flight = HarvesterGuard(&self.shared.harvesters_in_flight);
         if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
-            return PublishOutcome::Discarded;
+            return;
         }
         if core.ensure_healthy().is_err() {
-            return PublishOutcome::Discarded;
+            return;
         }
-        let HarvestContext {
-            owner, receipts, ..
-        } = ctx;
         if !core.partition_indexes.contains_key(&owner) {
             let error = LocalDbError::new("receipt names an unregistered owner");
             core.begin_failure(&error);
             core.finish_failure();
-            return PublishOutcome::Discarded;
+            return;
         }
         // The frame's terminal charges return together.
         let mut returns = ChargeToken::new(core);
@@ -94,11 +89,10 @@ impl PublisherHandle {
                 Err(error) => {
                     core.begin_failure(&error);
                     core.finish_failure();
-                    return PublishOutcome::Discarded;
+                    return;
                 }
             }
         }
-        PublishOutcome::Published
     }
 
     /// Accepts one receipt of `owner`'s frame and publishes its batch. While no
@@ -189,8 +183,7 @@ impl PublisherHandle {
             .data
             .lock()
             .publication
-            .as_ref()
-            .map(|publication| Arc::clone(&publication.batch));
+            .clone();
         batch.is_some_and(|batch| {
             core.table
                 .touches_cells(batch.mutations(), scope.keyspace, &scope.first, &scope.last)
@@ -218,13 +211,12 @@ impl PublisherHandle {
         at_barrier: bool,
         returns: &mut ChargeToken<'_>,
     ) -> Result<bool, LocalDbError> {
-        // (1) `DropCells` barrier, read as `publish_pass` reads it: a
-        // sequence above a fresh range is deferred to the tracker, which
-        // releases it when the prefix crosses the range and re-runs the
-        // deferred suffix. The range's own sequence publishes only when the
-        // contiguous prefix reaches it — a lower-version insert landing
-        // after the clear would resurrect what the range dropped — so the
-        // harvester holds it back and wakes the tracker; the tracker
+        // `DropCells` barrier: a sequence above a fresh range is deferred to
+        // the tracker, which releases it when the prefix crosses the range and
+        // re-runs the deferred suffix. The range's own sequence publishes only
+        // when the contiguous prefix reaches it — a lower-version insert
+        // landing after the clear would resurrect what the range dropped — so
+        // the harvester holds it back and wakes the tracker; the tracker
         // re-arms it (`at_barrier`) at the crossing.
         if let Some(range) = self.shared.range.sequence() {
             if sequence > range && self.waits_for_range(core, sequence) {
@@ -258,7 +250,7 @@ impl PublisherHandle {
         sequence: u64,
         data: &mut SlotData,
         apply_guard: &mut Option<ApplyGuard<'a>>,
-    ) -> Result<Option<(DurableBatch, SlotPublication)>, LocalDbError> {
+    ) -> Result<Option<(DurableBatch, Arc<CompleteBatch>)>, LocalDbError> {
         if core.sequencer.generation(sequence) != Some(sequence)
             || core.sequencer.resolution(sequence) != Some(Resolution::Durable)
         {
@@ -284,11 +276,11 @@ impl PublisherHandle {
         &self,
         core: &WriteCore,
         sequence: u64,
-        payload: Option<(DurableBatch, SlotPublication)>,
+        payload: Option<(DurableBatch, Arc<CompleteBatch>)>,
         apply_guard: Option<ApplyGuard<'_>>,
         returns: &mut ChargeToken<'_>,
     ) -> Result<bool, LocalDbError> {
-        let Some((durable, publication)) = payload else {
+        let Some((durable, batch)) = payload else {
             return Ok(false);
         };
         let Some(apply_guard) = apply_guard else {
@@ -296,14 +288,7 @@ impl PublisherHandle {
                 "claimed publication lost its apply guard",
             ));
         };
-        self.apply_claimed(
-            core,
-            sequence,
-            (durable, publication),
-            &[],
-            apply_guard,
-            returns,
-        )?;
+        self.apply_claimed(core, sequence, (durable, batch), &[], apply_guard, returns)?;
         Ok(true)
     }
 
@@ -317,7 +302,7 @@ impl PublisherHandle {
         sequence: u64,
         data: &mut SlotData,
         apply_guard: &mut Option<ApplyGuard<'a>>,
-    ) -> Result<Option<(DurableBatch, SlotPublication)>, LocalDbError> {
+    ) -> Result<Option<(DurableBatch, Arc<CompleteBatch>)>, LocalDbError> {
         let guard = apply_guard.insert(ApplyGuard::new(core, sequence));
         let payload = match core.sequencer.claim(sequence) {
             Err(error) => Err(error),
@@ -325,11 +310,7 @@ impl PublisherHandle {
             Ok(true) => {
                 core.test_hooks.claim_won(sequence);
                 match (data.receipt, data.publication.take()) {
-                    (Some(durable), Some(publication))
-                        if data.last_mutation == Some(publication.last_mutation) =>
-                    {
-                        Ok(Some((durable, publication)))
-                    }
+                    (Some(durable), Some(batch)) => Ok(Some((durable, batch))),
                     _ => Err(LocalDbError::new(
                         "durable slot lost its publication payload",
                     )),
@@ -349,7 +330,7 @@ impl PublisherHandle {
         &self,
         core: &WriteCore,
         sequence: u64,
-        (durable, publication): (DurableBatch, SlotPublication),
+        (durable, batch): (DurableBatch, Arc<CompleteBatch>),
         source: &[Mutation],
         mut guard: ApplyGuard<'_>,
         returns: &mut ChargeToken<'_>,
@@ -359,7 +340,7 @@ impl PublisherHandle {
             sequence,
         };
         core.test_hooks.before_apply();
-        match self.apply_claimed_inner(core, sequence, durable, publication, source, returns) {
+        match self.apply_claimed_inner(core, sequence, durable, batch, source, returns) {
             Ok(version) => {
                 guard.disarm();
                 Ok(version)
@@ -396,7 +377,7 @@ impl PublisherHandle {
         core: &WriteCore,
         sequence: u64,
         durable: DurableBatch,
-        SlotPublication { batch, .. }: SlotPublication,
+        batch: Arc<CompleteBatch>,
         source: &[Mutation],
         returns: &mut ChargeToken<'_>,
     ) -> Result<BatchVersion, LocalDbError> {
@@ -411,7 +392,7 @@ impl PublisherHandle {
             address.segment_generation,
         )?;
         core.test_hooks.publication_starts(sequence)?;
-        // (5) Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
+        // Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
         native_publication::publish(&batch, durable, &core.table, source)
             .map_err(LocalDbError::component)?;
         core.test_hooks.publication_inserted();
@@ -431,10 +412,7 @@ impl PublisherHandle {
                     "publication slot left Inserting during the index insert",
                 ));
             }
-            data.pending = Some(PendingExtent {
-                address,
-                encoded_len: batch.encoded().len(),
-            });
+            data.pending = Some(address);
             core.sequencer
                 .transition(sequence, Resolution::Inserting, Resolution::Published)?;
             core.test_hooks.published_transition(sequence);
@@ -455,7 +433,7 @@ impl PublisherHandle {
         // own publication wakes it.
         let head_published =
             || core.sequencer.resolution(self.shared.floor.value()) == Some(Resolution::Published);
-        let cold_waiter = || self.shared.cold_waiters.load(Ordering::Acquire) > 0;
+        let cold_waiter = || self.shared.cold_waiters.any();
         // The second wake reads `park_state` before the head: seeing the park
         // (SeqCst) makes the floor read after it the one the tracker parked on.
         if !suppress_wakes
@@ -505,18 +483,17 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
+            if address.len as usize != batch.encoded().len() {
+                return Err(LocalDbError::component(CodecError::InvalidReference));
+            }
             let mut fills = SmallVec::<[_; 1]>::with_capacity(batch.mutations().len());
-            for (operation, mutation) in batch.mutations().iter().enumerate() {
+            for (descriptor, mutation) in batch.record_descriptors().iter().zip(batch.mutations()) {
                 let Mutation::Put {
                     keyspace, value, ..
                 } = mutation
                 else {
                     continue;
                 };
-                let descriptor = batch
-                    .record_reference(address, operation)
-                    .map_err(LocalDbError::component)?
-                    .descriptor;
                 let identity = MutationVersion {
                     batch: batch.version(),
                     operation_index: descriptor.operation_index,

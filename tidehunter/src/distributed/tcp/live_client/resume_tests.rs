@@ -36,7 +36,7 @@ fn resumed_writer(fixture: &Fixture) -> Client {
 
 fn submit(client: &mut Client, fixture: &Fixture, sequence: u64) -> u64 {
     match client
-        .submit_leased_group(1, vec![fixture.batch(sequence)], true)
+        .submit_test_batches(1, vec![fixture.batch(sequence)], true)
         .expect("leased submission")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -445,7 +445,7 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
     // every earlier write completed, so the resume runs.
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
+    let error = match client.submit_test_batches(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("the resume must fail after the takeover"),
     };
@@ -565,7 +565,7 @@ fn eio_from_a_deleting_controller_is_a_data_break() {
     // controller is not live: a stopped controller, not a media verdict.
     client.leased_test_controller_lost(true);
     client.leased_test_fail_submit(libc::EIO);
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
+    let error = match client.submit_test_batches(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("a data break with an outstanding write fail-stops"),
     };
@@ -791,7 +791,7 @@ fn open_break_resume_fails_stop_when_taken_over_mid_episode() {
     client.leased_test_supersede_after_step(3, superseded);
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
+    let error = match client.submit_test_batches(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("a superseded open refuses the resume"),
     };
@@ -1571,7 +1571,7 @@ fn submit_big(
 ) {
     for _ in 0..8 {
         let submitted = client
-            .submit_leased_group(1, vec![fixture.big_batch(sequence)], true)
+            .submit_test_batches(1, vec![fixture.big_batch(sequence)], true)
             .expect("leased submission");
         client
             .drain_leased_flights(released)
@@ -2328,7 +2328,7 @@ impl PooledWriter {
 
     fn submit_refused(&mut self, fixture: &Fixture, sequence: u64) -> TcpError {
         self.client
-            .submit_leased_group(1, vec![fixture.batch(sequence)], true)
+            .submit_test_batches(1, vec![fixture.batch(sequence)], true)
             .map(|_| ())
             .expect_err("every connect is refused")
     }

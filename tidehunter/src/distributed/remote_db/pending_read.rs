@@ -159,20 +159,12 @@ pub(crate) struct ReadBatch {
 impl ReadBatch {
     /// `wanted` holds `(owner node, result slot, address)` of each member.
     pub(crate) fn new(
-        service: &ReadService,
         values: Vec<Option<Bytes>>,
         mut wanted: Vec<(usize, usize, PhysicalValueAddress)>,
         deadline: Instant,
     ) -> Result<Self, LocalDbError> {
         for (_, _, position) in &wanted {
             check_frame_bound(position)?;
-        }
-        if !wanted.is_empty() {
-            service
-                .state
-                .diagnostics
-                .batch_pages
-                .fetch_add(1, Ordering::Relaxed);
         }
         // The one grouping of the page: one owner's members are adjacent, in
         // slot order, so that a wave split at an owner boundary keeps each

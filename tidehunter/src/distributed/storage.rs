@@ -3,13 +3,13 @@
 //! WAL replay keeps a bounded retry window.
 //! Recovery permanently seals an old epoch and scans from its owner position.
 //! Whole-file retirement requires a durable recovery/reachability decision;
-//! no live values move and physical addresses are never reused.
+//! relocation copies live values first, and physical addresses are never reused.
 
 use super::MAX_FRAME_BYTES;
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
 use super::frame::{self, Kind, Stream};
-use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
+use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits, LIVE_BLOCK_SIZE};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
 use super::{durability, nvmeof};
 use crate::crc::CrcFrame;
@@ -43,6 +43,8 @@ pub(super) const SEAL: &str = "partition-seal-v5";
 /// stream bound: about 8 MiB.
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
+/// [`LIVE_BLOCK_SIZE`] for offsets and lengths.
+const BLOCK_BYTES: u64 = LIVE_BLOCK_SIZE as u64;
 /// Exclusive end of the 45-bit stream offset space: a frame must end below
 /// this bound so its start offset fits the V5 packed address.
 pub(crate) const MAX_STREAM_END: u64 = 1u64 << 45;
@@ -75,9 +77,10 @@ pub(crate) use metadata::{
 use metadata::{highest_wal_end, wal_file_entry, wal_file_id};
 mod open;
 mod partition;
-pub use partition::{NATIVE_FRAGMENT_BYTES, PartitionConfig, StaticInventory};
+#[cfg(test)]
+pub use partition::NATIVE_FRAGMENT_BYTES;
+pub use partition::{PartitionConfig, StaticInventory};
 mod persist;
-use persist::physical_end;
 mod receipt;
 use receipt::validate_batch;
 pub use receipt::{AppendedBatch, DurableBatch};
@@ -86,9 +89,11 @@ mod frame_limit;
 mod record_lease;
 pub(crate) use frame_limit::check_frame_capacity;
 mod wal_replay;
+pub use wal_replay::DecodedGroup;
+#[cfg(test)]
+pub use wal_replay::ReplayPage;
 use wal_replay::WalRoot;
 pub(crate) use wal_replay::aligned_replay_start;
-pub use wal_replay::{DecodedGroup, ReplayPage};
 #[cfg_attr(test, path = "storage/tests/hooks.rs")]
 mod hooks;
 use hooks::{BatchExtent, LogHooks, RoundHooks, StateHooks, Stopwatch};

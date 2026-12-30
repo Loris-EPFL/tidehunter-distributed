@@ -453,33 +453,15 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
     let original = fixture.open();
     let log = fixture.nodes[0].log_for_test(original.epoch());
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
-    // The lane opens its exports once when it starts. Wait for that exchange
-    // to finish so this test does not read the counters while the prefetch is
-    // still running; a failure is named by its counter.
-    let prefetch_deadline = Instant::now() + PROGRESS_CAP;
-    let (prefetched, failures) = loop {
-        let (mut prefetched, mut failures) = (0, 0);
-        db.visit_read_counters(&mut |name, value| {
-            if name == "read_profile_live_exports_prefetched" {
-                prefetched += value;
-            } else if name == "read_profile_live_exports_prefetch_failures" {
-                failures += value;
-            }
-        });
-        if prefetched + failures >= 1 {
-            break (prefetched, failures);
+    // The open prefetched the exports before it returned; a failure is named by
+    // its counter.
+    let mut failures = 0;
+    db.visit_read_counters(&mut |name, value| {
+        if name == "read_profile_live_exports_prefetch_failures" {
+            failures += value;
         }
-        assert!(
-            Instant::now() < prefetch_deadline,
-            "the lane did not finish its export prefetch"
-        );
-        thread::yield_now();
-    };
+    });
     assert_eq!(failures, 0, "the start-time export prefetch must succeed");
-    assert!(
-        prefetched >= 1,
-        "at least one start-time export prefetch runs (both lanes and direct prefetch until lane removal): {prefetched}"
-    );
     let first: Vec<_> = (0..57)
         .map(|key| Edit {
             key,
