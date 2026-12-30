@@ -18,7 +18,8 @@
 use super::native_parity_gates::{
     Bounds, Edit, Model, Phase, apply_phase, assert_same_reads, assert_same_rows, close_arm,
     expected_rows, filtered_shape, fixture, hex, keys, model_edit, native_arm_config,
-    native_config, open_hybrid, open_native, read_one, scan, sequential_apply, value,
+    native_config, native_metrics, open_hybrid, open_native, read_one, scan, sequential_apply,
+    value,
 };
 use crate::RelocationGate;
 use crate::distributed::db::Db as AdapterDb;
@@ -223,7 +224,8 @@ fn concurrent_schedule_sweep_matches_the_sequential_model() {
     let shape = filtered_shape(Arc::clone(&live));
     let fixture = fixture(&index_config, shape.clone());
     let native_root = tempdir::TempDir::new("native-schedule-sweep").expect("native root");
-    let mut native = open_native(native_root.path(), &value_config, &shape);
+    let metrics = native_metrics();
+    let mut native = open_native(native_root.path(), &value_config, &shape, &metrics);
     let mut hybrid = open_hybrid(&fixture);
     let ks = native.ks(KS_NAME);
     let domain = keys();
@@ -262,12 +264,14 @@ fn concurrent_schedule_sweep_matches_the_sequential_model() {
             ks,
             &fresh,
             &format!("schedule {schedule} native fresh"),
+            &metrics,
         );
         apply_phase(
             &hybrid,
             ks,
             &fresh,
             &format!("schedule {schedule} hybrid fresh"),
+            &metrics,
         );
         {
             let mut model = live.lock();
@@ -280,6 +284,7 @@ fn concurrent_schedule_sweep_matches_the_sequential_model() {
                 ks,
                 &Phase::relocate(),
                 &format!("schedule {schedule} native"),
+                &metrics,
             );
             assert!(
                 matches!(native_gate, Some(RelocationGate::DidWork)),
@@ -293,6 +298,7 @@ fn concurrent_schedule_sweep_matches_the_sequential_model() {
             ks,
             &Phase::relocate(),
             &format!("schedule {schedule} hybrid"),
+            &metrics,
         );
         assert!(
             matches!(hybrid_gate, Some(RelocationGate::DidWork)),
@@ -322,7 +328,7 @@ fn concurrent_schedule_sweep_matches_the_sequential_model() {
         if (schedule + 1) % REOPEN_EVERY == 0 || schedule + 1 == schedules {
             close_arm(native, "native before reopen");
             close_arm(hybrid, "hybrid before reopen");
-            native = open_native(native_root.path(), &value_config, &shape);
+            native = open_native(native_root.path(), &value_config, &shape, &metrics);
             hybrid = open_hybrid(&fixture);
             assert_same_reads(
                 schedule_seed,

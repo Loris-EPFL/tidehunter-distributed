@@ -16,16 +16,16 @@ name = "kernel_nvme_tcp"
 required-features = ["experimental-distributed"]
 
 [dependencies]
-tidehunter-sync-core = { path = "../tidehunter-sync-core" }
+tidehunter-sync-core = { path = "../tidehunter-sync-core", optional = true }
 arc-swap = "1.6.0"
 memmap2 = "0.7.0"
 minibytes = { path = "../third-party/minibytes", default-features = false, features = ["frommmap", "frombytes"] }
 smallvec = { version = "1.13.2", features = ["serde"] }
 parking_lot = { workspace = true, features = ["arc_lock"] }
-crc32fast = "1.5.0"
+crc32fast = "1.3.2"
 bytes = {workspace = true}
 bincode = "1.3.3"
-serde = { version = "1.0.208", features = ["derive", "rc"] }
+serde = { version = "1.0.208", features = ["derive"] }
 serde_yaml = "0.9.21"
 # The existing locked serializer; used only by the distributed build.
 serde_json = { version = "1.0.140", optional = true }
@@ -62,7 +62,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 [features]
 # Always includes the leased live NVMe-oF route. It runs on Linux only: remote
 # and owner opens on other targets fail with a named error.
-experimental-distributed = ["dep:blake2b_simd", "dep:rustls", "dep:io-uring", "dep:serde_json"]
+experimental-distributed = ["dep:tidehunter-sync-core", "dep:blake2b_simd", "dep:rustls", "dep:io-uring", "dep:serde_json", "serde/rc"]
 tokio = ["dep:tokio"]
 test_methods = []
 test-utils = []

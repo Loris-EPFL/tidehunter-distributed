@@ -477,7 +477,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
         entry.promote_pending_for(&reduced_key, loader);
 
-        entry.insert(reduced_key, v, full_key, Some(value), loader);
+        entry.insert_for(reduced_key, v, full_key, Some(value), loader);
 
         let index_size = entry.data.len();
         if loader.flush_supported() && self.too_many_dirty(entry) {
@@ -517,7 +517,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let entry = self.entry_mut(&mut row, &cell);
 
         entry.promote_pending_for(&k, loader);
-        entry.remove(k, v, loader);
+        entry.remove_for(k, v, loader);
         Ok(())
     }
 }
@@ -2210,7 +2210,8 @@ impl<P: IndexPosition, L: Loader<P>> WriteFrontiers<P> for &L {
     }
 }
 
-/// For the flusher completions of a native database, which have no loader.
+/// For a native database where no loader is at hand: a [`LastProcessed`] cut
+/// reads none of it.
 #[derive(Clone, Copy)]
 struct NoFrontiers;
 
@@ -2242,13 +2243,13 @@ fn split_lru_update(
     }
 }
 
-/// The native entries of the `_for` constructors, for their tests: a
-/// constructor alone does not fix the position type.
-#[cfg(test)]
+/// The native entry points: a constructor or a removal alone does not fix the
+/// position type.
 impl LargeTableEntry {
     pub fn new_empty(context: KsContext, cell: CellId, unload_jitter: usize) -> Self {
         Self::new_empty_for(context, cell, unload_jitter)
     }
+
     pub fn new_unloaded(
         context: KsContext,
         cell: CellId,
@@ -2257,6 +2258,17 @@ impl LargeTableEntry {
         bloom_filter: Option<BloomFilter>,
     ) -> Self {
         Self::new_unloaded_for(context, cell, levels, unload_jitter, bloom_filter)
+    }
+
+    /// Records the write of `k` at WAL position `v`.
+    /// The lru_value must be provided if LRU is configured.
+    pub fn insert(&mut self, k: Bytes, v: WalPosition, full_key: Bytes, lru_value: Option<&Bytes>) {
+        self.insert_for(k, v, full_key, lru_value, NoFrontiers)
+    }
+
+    /// Records the removal of `k` at WAL position `v`.
+    pub fn remove(&mut self, k: Bytes, v: WalPosition) {
+        self.remove_for(k, v, NoFrontiers)
     }
 }
 
@@ -2403,7 +2415,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
 
     /// Records the write of `k` at WAL position `v`.
     /// The lru_value must be provided if LRU is configured.
-    pub(crate) fn insert<F: WriteFrontiers<P> + Copy>(
+    pub(crate) fn insert_for<F: WriteFrontiers<P> + Copy>(
         &mut self,
         k: Bytes,
         v: P,
@@ -2431,11 +2443,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     }
 
     /// Records the removal of `k` at WAL position `v`.
-    pub(crate) fn remove<F: WriteFrontiers<P> + Copy>(&mut self, k: Bytes, v: P, frontiers: F) {
+    pub(crate) fn remove_for<F: WriteFrontiers<P> + Copy>(&mut self, k: Bytes, v: P, frontiers: F) {
         self.mark_dirty(v, frontiers);
         let data = self.data.make_mut();
         if data.remove_settled(k.clone(), v, || frontiers.settled()) == WriteOrder::Stale {
-            // See `insert`.
+            // See `insert_for`.
             self.count_stale_update("remove");
             return;
         }
@@ -2595,7 +2607,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             if committed_change.is_modified {
                 let (full_key, lru_value) =
                     split_lru_update(&committed_change.key, committed_change.lru_update);
-                self.insert(
+                self.insert_for(
                     committed_change.key,
                     committed_change.value,
                     full_key,
@@ -2603,7 +2615,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                     frontiers,
                 );
             } else {
-                self.remove(committed_change.key, committed_change.value, frontiers);
+                self.remove_for(committed_change.key, committed_change.value, frontiers);
             }
         }
     }
