@@ -8,6 +8,8 @@ mod external;
 pub(crate) use distributed::{ExternalWalAllocation, WalMemberReadPlan};
 #[cfg(all(test, feature = "experimental-distributed"))]
 pub(crate) use distributed::{FIRST_SYNCED, WalMemberReadPolicy};
+#[cfg(all(test, feature = "experimental-distributed", target_os = "linux"))]
+pub(crate) use external::fiemap;
 pub(crate) mod files;
 pub mod layout;
 mod mapper;

@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "fresh_stream_tests.rs"]
+mod fresh_stream_tests;
+#[cfg(test)]
+#[path = "distributed_tests.rs"]
+mod tests;
+
 // The first file `persist_registered_files_from` synced on this thread, so a
 // test can check the floor its caller passed.
 #[cfg(test)]
