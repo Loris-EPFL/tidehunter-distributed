@@ -419,6 +419,16 @@ impl super::Client {
             // evicts the dead lease and reconnects. A live identity mismatch
             // keeps its fatal class.
             .map_err(super::namespace_open_error)?;
+        // A controller connected ahead, at open or for the next file, can be
+        // lost before its queue opens, and its cached namespace still opens.
+        // Nothing was written through it, so this is the resumable break. It
+        // reads sysfs once per queue.
+        if lease.controller_lost() {
+            return Err(super::TcpError::with_kind(
+                std::io::ErrorKind::ConnectionAborted,
+                "live controller lost before its write queue opened",
+            ));
+        }
         // A bind can take as long as its retries: an open that lost the
         // database during it writes nothing.
         self.ensure_held()?;
