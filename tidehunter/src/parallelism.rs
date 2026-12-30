@@ -8,3 +8,6 @@ pub fn available() -> usize {
     static AVAILABLE: OnceLock<usize> = OnceLock::new();
     *AVAILABLE.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
+
+#[cfg(test)]
+mod tests;

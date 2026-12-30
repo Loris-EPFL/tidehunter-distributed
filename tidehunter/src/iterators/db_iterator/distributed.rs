@@ -3,6 +3,10 @@
 use super::*;
 use crate::key_shape::KeyIndexing;
 
+#[cfg(test)]
+#[path = "distributed_source_tests.rs"]
+mod tests;
+
 impl DbIterator {
     /// Refresh the distributed source's stop bound. An unreduced keyspace
     /// compares its index key with the bound directly. A prefix reduction

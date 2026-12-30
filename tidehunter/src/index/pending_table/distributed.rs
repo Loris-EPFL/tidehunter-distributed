@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 impl<V: Copy> PendingTable<V> {
     /// [`Self::take_committed_for`] that does not pre-size its result, so a
     /// reader meeting a large uncommitted batch allocates nothing.
