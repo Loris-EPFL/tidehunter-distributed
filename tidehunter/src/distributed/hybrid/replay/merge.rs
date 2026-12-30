@@ -1,6 +1,7 @@
 //! The k-way merge of the owner streams in batch-version order, yielding the
-//! frames the native replay driver applies.
+//! frames the replay driver applies.
 
+use super::driver::{ReplayFrame, ReplaySource};
 use super::{OwnerPages, ReplayOutcome, ReplaySourceError, stream_starts};
 use crate::CellId;
 use crate::db::WalEntry;
@@ -10,7 +11,6 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::key_shape::KeySpace;
-use crate::wal_replay::{ReplayFrame, ReplaySource};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 

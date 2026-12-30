@@ -18,9 +18,9 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::region::{HybridRegionStore, snapshot_due};
 use crate::distributed::hybrid::table::{HybridTable, PublishedMutation};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordKind};
+use crate::index::position::IndexCut;
 use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::Metrics;
-use crate::wal::position::IndexCut;
 use minibytes::Bytes;
 use std::sync::Arc;
 

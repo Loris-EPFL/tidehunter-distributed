@@ -8,7 +8,7 @@ use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::wal::position::IndexCut;
+use crate::index::position::IndexCut;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

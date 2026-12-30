@@ -4,10 +4,10 @@ pub(crate) mod allocator;
 mod distributed;
 #[cfg(feature = "experimental-distributed")]
 mod external;
-#[cfg(all(test, feature = "experimental-distributed"))]
-pub(crate) use distributed::WalMemberReadPolicy;
 #[cfg(feature = "experimental-distributed")]
 pub(crate) use distributed::{ExternalWalAllocation, WalMemberReadPlan};
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) use distributed::{FIRST_SYNCED, WalMemberReadPolicy};
 #[cfg(all(test, feature = "experimental-distributed", target_os = "linux"))]
 pub(crate) use external::fiemap;
 pub(crate) mod files;
@@ -15,7 +15,7 @@ pub mod layout;
 mod mapper;
 pub mod position;
 mod syncer;
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-distributed"))]
 pub(crate) mod test_position;
 pub(crate) mod tracker;
 pub(crate) mod tracking_mmap;
@@ -28,14 +28,13 @@ use crate::file_reader::FileReader;
 use crate::file_reader::set_direct_options;
 use crate::index_blob_cache::IndexBlobFill;
 use crate::lookup::{FileRange, RandomRead};
-use crate::metrics::{MetricIntGauge, Metrics};
+use crate::metrics::Metrics;
 use arc_swap::ArcSwap;
 use minibytes::Bytes;
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Range;
-#[cfg(all(test, feature = "experimental-distributed"))]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -50,7 +49,7 @@ use layout::WalLayout;
 #[cfg(feature = "experimental-distributed")]
 pub(crate) use mapper::ExternalFilePreparer;
 pub(crate) use mapper::MIN_MAX_MAPS;
-use mapper::{INITIAL_MAPS_BUFFER, WalMapper};
+use mapper::{INITIAL_MAPS_BUFFER, MapPolicy, WalMapper};
 use position::{LastProcessed, MapId, WalPosition};
 use syncer::WalSyncer;
 use tracker::{SharedLastProcessed, WalGuard, WalTracker, WalTrackerLatch};
@@ -62,13 +61,6 @@ pub struct WalWriter {
     pub(crate) fp: WalFailPoints,
 }
 
-// The first file `persist_registered_files_from` synced on this thread, so a
-// test can check the floor its caller passed.
-#[cfg(all(test, feature = "experimental-distributed"))]
-thread_local! {
-    pub(crate) static FIRST_SYNCED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
 pub struct Wal {
     files: Arc<ArcSwap<WalFiles>>,
     /// `WalFiles::deletions` of `files`, held here so a reader loads it
@@ -77,30 +69,25 @@ pub struct Wal {
     layout: WalLayout,
     maps: Arc<ArcSwap<WalMaps>>,
     metrics: Arc<Metrics>,
+    // The fields below are those of a distributed store's WALs; a single-node
+    // database leaves them at what `open` sets.
     #[cfg(feature = "experimental-distributed")]
     background_health: Arc<BackgroundHealth>,
+    /// Sealed: no writer, no file created or resized.
     #[cfg(feature = "experimental-distributed")]
     retained: bool,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<external::ExternalPreparation>,
     /// Files below this id hold only finished writes and are synced; see
-    /// `sync_files_through`. Read only when the distributed feature is on: the
-    /// coordinator's index snapshot persists the index WAL files it names; a
-    /// single-node `Db` syncs each WAL's current file instead.
-    #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
+    /// `sync_files_through`.
+    #[cfg(feature = "experimental-distributed")]
     synced_below: AtomicU64,
-    /// One-shot: this open created the stream's first file, which still holds
-    /// no byte any writer could find stale. Only an owner stream sets it;
-    /// native opens leave it unset and run upstream's clear unconditionally.
+    /// Set for an owner stream only, one-shot: this open created the stream's
+    /// first file, which holds no byte a writer could find stale.
+    #[cfg(feature = "experimental-distributed")]
     first_file_created: Option<std::sync::atomic::AtomicBool>,
-    /// Whether maps created for this WAL pre-fault their pages
-    /// (`MAP_POPULATE`). The single-host engine writes through its writer map
-    /// and keeps the lookahead resident, so it populates. A distributed owner
-    /// does not populate at mmap time: live frames are written to the target
-    /// file by the coordinator (the owner writes only skip markers through the
-    /// map), and populating a freshly allocated WAL would read holes at open for
-    /// no benefit.
-    populate_maps: bool,
+    #[cfg(feature = "experimental-distributed")]
+    map_policy: MapPolicy,
 }
 
 pub struct WalIterator {
@@ -122,9 +109,11 @@ pub(crate) struct Map {
     id: MapId,
     pub data: Bytes,
     writeable: bool,
-    /// Whether the pages were pre-faulted with `MAP_POPULATE` at mmap time.
+    /// Whether the pages were pre-faulted at mmap time (`MAP_POPULATE`).
     /// False for the read-only historical maps restored by
-    /// `WalIterator::premap_live_fragments` and for distributed owner maps.
+    /// `WalIterator::premap_live_fragments` and for the maps of a distributed
+    /// WAL that does not populate or is advised random; see
+    /// `Wal::frame_source` for how reads treat them.
     populated: bool,
 }
 
@@ -340,79 +329,9 @@ impl Wal {
         layout: WalLayout,
         metrics: Arc<Metrics>,
     ) -> io::Result<Arc<Self>> {
-        Self::open_inner(
-            base_path,
-            layout,
-            metrics,
-            true,
-            #[cfg(feature = "experimental-distributed")]
-            Arc::new(BackgroundHealth::inactive()),
-            #[cfg(feature = "experimental-distributed")]
-            false,
-            #[cfg(feature = "experimental-distributed")]
-            false,
-            #[cfg(feature = "experimental-distributed")]
-            false,
-        )
-    }
-
-    // Private constructor behind four public entry points; the distributed
-    // flags are cfg-gated, so the default build passes four arguments.
-    #[allow(clippy::too_many_arguments)]
-    fn open_inner(
-        base_path: &Path,
-        layout: WalLayout,
-        metrics: Arc<Metrics>,
-        populate_maps: bool,
-        #[cfg(feature = "experimental-distributed")] background_health: Arc<BackgroundHealth>,
-        #[cfg(feature = "experimental-distributed")] prewrite: bool,
-        #[cfg(feature = "experimental-distributed")] pin_reads: bool,
-        #[cfg(feature = "experimental-distributed")] live_owner: bool,
-    ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
-        let files = WalFiles::new(
-            base_path,
-            &layout,
-            #[cfg(feature = "experimental-distributed")]
-            pin_reads,
-        )?;
+        let files = WalFiles::new(base_path, &layout)?;
         let deletions = files.load().deletions.clone();
-        #[cfg(feature = "experimental-distributed")]
-        let external_preparation = {
-            let registry = files.load();
-            // Only files that existed on disk at open can hold stale bytes: a
-            // load that created the directory fresh has none (its file 0 is a
-            // hole or a fallocated extent, and every read inside it sees
-            // zeros). The prewrite knob zeroes reopened files at open; fresh
-            // files are allocated only, and the background preparer prepares
-            // each lease file before readiness publishes it.
-            let prewritten_through = if prewrite && !registry.created {
-                registry.files.keys().next_back().map_or(0, |&id| id.0 + 1)
-            } else {
-                0
-            };
-            let preparation = Arc::new(external::ExternalPreparation::new(
-                prewrite,
-                live_owner,
-                prewritten_through,
-            ));
-            if prewrite {
-                for (&id, file) in &registry.files {
-                    preparation.prepare(file, id, layout.wal_file_size, &mut Vec::new())?;
-                }
-            }
-            preparation
-        };
-        // Read before `files` moves into the struct: the flag is one shot and
-        // one `Wal` creates each writer once. Native opens do not set it.
-        #[cfg(feature = "experimental-distributed")]
-        let first_file_created = if live_owner {
-            Some(std::sync::atomic::AtomicBool::new(files.load().created))
-        } else {
-            None
-        };
-        #[cfg(not(feature = "experimental-distributed"))]
-        let first_file_created: Option<std::sync::atomic::AtomicBool> = None;
         let wal = Wal {
             files,
             deletions,
@@ -420,27 +339,26 @@ impl Wal {
             maps: Default::default(),
             metrics,
             #[cfg(feature = "experimental-distributed")]
-            background_health,
+            background_health: Arc::new(BackgroundHealth::inactive()),
             #[cfg(feature = "experimental-distributed")]
             retained: false,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation,
+            external_preparation: Arc::new(external::ExternalPreparation::new(false, false, 0)),
+            #[cfg(feature = "experimental-distributed")]
             synced_below: AtomicU64::new(0),
-            first_file_created,
-            populate_maps,
+            #[cfg(feature = "experimental-distributed")]
+            first_file_created: None,
+            #[cfg(feature = "experimental-distributed")]
+            map_policy: MapPolicy::NATIVE,
         };
         Ok(Arc::new(wal))
     }
 
-    fn is_retained(&self) -> bool {
+    fn map_policy(&self) -> MapPolicy {
         #[cfg(feature = "experimental-distributed")]
-        {
-            self.retained
-        }
+        return self.map_policy;
         #[cfg(not(feature = "experimental-distributed"))]
-        {
-            false
-        }
+        MapPolicy::NATIVE
     }
 
     pub(crate) fn open_file(path: &Path, layout: &WalLayout) -> io::Result<File> {
@@ -487,8 +405,18 @@ impl Wal {
                 ))
             }
             Some(FrameSource::File(file)) => {
-                let bytes = FileReader::new(file, self.layout.direct_io)
-                    .read_exact_at(self.layout.offset_in_wal_file(pos.offset), pos.frame_len())?;
+                let buffer_size = if self.layout.direct_io {
+                    self.layout.align(pos.frame_len() as u64) as usize
+                } else {
+                    pos.frame_len()
+                };
+                let mut buf = FileReader::io_buffer_bytes(buffer_size, self.layout.direct_io);
+                file.read_exact_at(&mut buf, self.layout.offset_in_wal_file(pos.offset))?;
+                let mut bytes = Bytes::from(bytes::Bytes::from(buf));
+                if self.layout.direct_io && bytes.len() > pos.frame_len() {
+                    // Direct IO buffer can be larger then needed
+                    bytes = bytes.slice(..pos.frame_len());
+                }
                 Ok((
                     ReadType::Syscall,
                     Some(CrcFrame::read_from_bytes(&bytes, 0)?),
@@ -567,15 +495,13 @@ impl Wal {
     /// dimension belongs here, not in a caller.
     ///
     /// `whole_frame` says the caller will copy the entire frame. A map whose
-    /// pages were not pre-faulted (a read-only historical map, or an owner
-    /// map the deferred prefault has not populated yet; see `Wal::populate_maps`)
-    /// or a map advised random (`WalLayout::random_maps`) is then resolved to
-    /// the file instead: copying a cold frame through such a map would fault it
-    /// in piece by piece, while a single `pread` fetches the whole range at
-    /// once. Partial reads keep
-    /// using the map; they touch a handful of pages. The file always exists
-    /// while such a map does: premapping requires it at open and
-    /// `delete_files` skips files that have a map.
+    /// pages were not pre-faulted (see `WalMaps::map_readonly`) is then
+    /// resolved to the file instead: the WAL fd carries `POSIX_FADV_RANDOM`,
+    /// so copying a cold frame through such a map would fault it in one page
+    /// at a time, while a single `pread` fetches the whole range at once.
+    /// Partial reads keep using the map; they touch a handful of pages. The
+    /// file always exists while such a map does: premapping requires it at
+    /// open and `delete_files` skips files that have a map.
     fn frame_source(&self, pos: WalPosition, whole_frame: bool) -> Option<FrameSource> {
         assert_ne!(
             pos,
@@ -584,7 +510,7 @@ impl Wal {
         );
         let (map, offset) = self.layout.locate(pos.offset);
         if let Some(map) = self.get_map(map)
-            && (!whole_frame || map.populated && !self.layout.random_maps)
+            && (map.populated || !whole_frame)
         {
             return Some(FrameSource::Mapped(map, offset));
         }
@@ -598,7 +524,7 @@ impl Wal {
         self.maps.load().get(id).cloned()
     }
 
-    /// Resize to fit the map.
+    /// Resize file to fit the specified map id
     fn extend_to_map_id(layout: &WalLayout, file: &File, map_id: MapId) -> io::Result<()> {
         let end = Self::map_end_in_file(layout, map_id);
         let len = file.metadata()?.len();
@@ -780,7 +706,8 @@ impl WalIterator {
     }
 
     fn new_impl(wal: Arc<Wal>, position: u64, for_writer: bool) -> Result<Self, WalError> {
-        if for_writer && wal.is_retained() {
+        #[cfg(feature = "experimental-distributed")]
+        if for_writer && wal.retained {
             return Err(
                 io::Error::new(io::ErrorKind::PermissionDenied, "retained WAL is sealed").into(),
             );
@@ -788,22 +715,14 @@ impl WalIterator {
         let mut maps = WalMaps::default();
         let (map_id, _) = wal.layout.locate(position);
         let files = wal.files.load();
-        let map = Self::make_map(
-            &wal.layout,
-            map_id,
-            &files,
-            &mut maps,
-            wal.metrics.wal_mmap_bytes.clone(),
-            for_writer,
-            &wal,
-        )?;
-        // A retained WAL is sealed and never extends a short or unlinked
-        // file, so a missing first map is the end of its scan.
-        let map = if wal.is_retained() {
-            map.ok_or(WalError::EndOfWal)?
-        } else {
-            map.expect("First map must be available") // todo check this is actually true
-        };
+        let map = Self::make_map(&wal, map_id, &files, &mut maps, for_writer)?;
+        // A retained WAL never extends a short or unlinked file, so a missing
+        // first map is the end of its scan.
+        #[cfg(feature = "experimental-distributed")]
+        if wal.retained && map.is_none() {
+            return Err(WalError::EndOfWal);
+        }
+        let map = map.expect("First map must be available"); // todo check this is actually true
         Ok(Self {
             maps,
             wal,
@@ -840,15 +759,8 @@ impl WalIterator {
         let (map_id, offset) = self.wal.layout.locate(self.position);
         if self.map.id != map_id {
             let files = self.wal.files.load();
-            let Some(map) = Self::make_map(
-                &self.wal.layout,
-                map_id,
-                &files,
-                &mut self.maps,
-                self.wal.metrics.wal_mmap_bytes.clone(),
-                self.for_writer,
-                &self.wal,
-            )?
+            let Some(map) =
+                Self::make_map(&self.wal, map_id, &files, &mut self.maps, self.for_writer)?
             else {
                 return Err(WalError::EndOfWal);
             };
@@ -872,28 +784,34 @@ impl WalIterator {
     }
 
     fn make_map(
-        layout: &WalLayout,
+        wal: &Wal,
         map_id: MapId,
         files: &WalFiles,
         maps: &mut WalMaps,
-        wal_mmap_bytes: MetricIntGauge,
         for_writer: bool,
-        wal: &Wal,
     ) -> Result<Option<Map>, WalError> {
+        let layout = &wal.layout;
+        let wal_mmap_bytes = wal.metrics.wal_mmap_bytes.clone();
         // Check if the file still exists before trying to extend it.
         // GC may have removed the file asynchronously (via the mapper thread)
         // between iterator steps.
         let Some(file) = files.get_checked(layout.file_for_map(map_id)) else {
             return Ok(None);
         };
-        if wal.is_retained() {
-            return WalMaps::create_retained_map(file, layout, map_id, wal_mmap_bytes)
-                .map_err(WalError::from);
+        #[cfg(feature = "experimental-distributed")]
+        if wal.retained {
+            return Ok(WalMaps::create_retained_map(
+                file,
+                layout,
+                map_id,
+                wal_mmap_bytes,
+            )?);
         }
         Wal::extend_to_map_id(layout, file, map_id)?;
+        let policy = wal.map_policy();
         if for_writer {
             Ok(Some(
-                maps.map(file, layout, map_id, wal_mmap_bytes, wal.populate_maps)
+                maps.map(file, layout, map_id, wal_mmap_bytes, policy)
                     .clone(),
             ))
         } else {
@@ -902,7 +820,7 @@ impl WalIterator {
                 layout,
                 map_id,
                 wal_mmap_bytes,
-                wal.populate_maps,
+                policy,
             )))
         }
     }
@@ -979,6 +897,7 @@ impl WalIterator {
                 layout,
                 map_id,
                 self.wal.metrics.wal_mmap_bytes.clone(),
+                self.wal.map_policy(),
             );
             mapped += 1;
         }
@@ -1010,17 +929,19 @@ impl WalIterator {
             );
         }
 
-        // A writer that starts in file 0 of a stream this open created has
-        // nothing to clear: the new file reads as zero everywhere. Skipping the
-        // clear avoids faulting and journaling one page per 4 KiB of the first
-        // fragment inside the caller's open. At a 1 GiB fragment that clear
-        // costs seconds per stream and, with one stream per owner opening at
-        // once, exceeds the owner's fencing deadline. Every other writer keeps
-        // the clear, so a stale frame above its start can never replay.
+        // A writer that starts in file 0 of an owner stream this open created
+        // has nothing to clear: the new file reads as zero everywhere. At a
+        // 1 GiB fragment the clear costs seconds per stream and, with every
+        // owner opening its stream at once, exceeds the fencing deadline.
+        // Every other writer keeps the clear, so that no stale frame above its
+        // start can ever replay.
+        #[cfg(feature = "experimental-distributed")]
         let fresh_start = self.wal.first_file_created.as_ref().is_some_and(|flag| {
             self.wal.layout.locate_file(position) == position::WalFileId(0)
                 && flag.swap(false, Ordering::Relaxed)
         });
+        #[cfg(not(feature = "experimental-distributed"))]
+        let fresh_start = false;
         if !fresh_start {
             self.clear_fragment_from_position(position);
         }
@@ -1050,7 +971,16 @@ impl WalIterator {
             self.wal.background_health.clone(),
         );
         self.wal.maps.store(Arc::new(self.maps));
-        let mapper = WalMapper::start(&self.wal, syncer);
+        let mapper = WalMapper::start(
+            self.wal.maps.clone(),
+            self.wal.files.clone(),
+            self.wal.layout.clone(),
+            syncer,
+            self.wal.metrics.clone(),
+            self.wal.map_policy(),
+            #[cfg(feature = "experimental-distributed")]
+            self.wal.mapper_owner(),
+        );
         // The writer doesn't use `self.map` directly — it looks up the
         // correct map via `get_writeable_map` against `self.wal.maps`,
         // creating the file/mapping on demand via the mapper thread if
@@ -1063,8 +993,6 @@ impl WalIterator {
             mapper,
             LastProcessed::new(position),
             self.wal.metrics.clone(),
-            #[cfg(feature = "experimental-distributed")]
-            self.wal.background_health.clone(),
             last_processed,
         );
         let allocator = WalAllocator::new(self.wal.layout.clone(), position);
@@ -1090,12 +1018,6 @@ impl WalIterator {
     /// doesn't exist; the writer that takes over from this iterator
     /// will create the file lazily via the mapper thread when its first
     /// write lands there.
-    /// Zeroes the fragment suffix from `position` to the fragment end.
-    ///
-    /// A writer never resumes above the replay position it was created at, so
-    /// everything after it in the fragment is either a torn frame or space the
-    /// writer has not reached; clearing the whole suffix leaves zeros either
-    /// way and cannot resurrect a stale frame from an earlier generation.
     fn clear_fragment_from_position(&self, position: u64) {
         let (map_id, offset) = self.wal.layout.locate(position);
         if map_id != self.map.id {
@@ -1235,8 +1157,785 @@ impl WalFailPoints {
 }
 
 #[cfg(test)]
-#[path = "fresh_stream_tests.rs"]
-mod fresh_stream_tests;
+mod tests {
+    use super::*;
+    use crate::wal::layout::WalKind;
+    use crate::wal::position::WalFileId;
+    use bytes::{BufMut, BytesMut};
+    use std::collections::HashSet;
 
-#[cfg(test)]
-mod tests;
+    /// A position in a file the WAL has not created yet is clamped to the
+    /// start of that file; one in a created file is left alone.
+    #[test]
+    fn test_within_created_files() {
+        let dir = tempdir::TempDir::new("test-within-created-files").unwrap();
+        let layout = WalLayout {
+            frag_size: 1024,
+            max_maps: 3,
+            direct_io: false,
+            wal_file_size: 10 << 12,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        assert_eq!(wal.file_ids(), vec![WalFileId(0)]);
+        assert_eq!(wal.within_created_files(100), 100);
+        assert_eq!(
+            wal.within_created_files(layout.wal_file_size + 100),
+            layout.wal_file_size
+        );
+        assert_eq!(
+            wal.within_created_files(layout.wal_file_size),
+            layout.wal_file_size
+        );
+    }
+
+    #[test]
+    fn test_wal() {
+        let dir = tempdir::TempDir::new("test-wal").unwrap();
+        let layout = WalLayout {
+            frag_size: 1024,
+            max_maps: 3,
+            direct_io: false,
+            wal_file_size: 10 << 12,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        // todo - add second test case when there is no space for skip marker after large
+        let large = vec![1u8; 1024 - 8 - CrcFrame::CRC_HEADER_LENGTH * 3 - 9];
+        {
+            let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+            let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
+            let pos = writer
+                .write(&PreparedWalWrite::new(&vec![1, 2, 3]))
+                .unwrap();
+            let data = wal.read(*pos.wal_position()).unwrap();
+            assert_eq!(&[1, 2, 3], data.1.as_ref().unwrap().as_ref());
+            let pos = writer.write(&PreparedWalWrite::new(&vec![])).unwrap();
+            let data = wal.read(*pos.wal_position()).unwrap();
+            assert_eq!(&[] as &[u8], data.1.as_ref().unwrap().as_ref());
+            drop(data);
+            let pos = writer.write(&PreparedWalWrite::new(&large)).unwrap();
+            let data = wal.read(*pos.wal_position()).unwrap();
+            assert_eq!(&large, data.1.unwrap().as_ref());
+        }
+        {
+            let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+            let mut wal_iterator = wal.wal_iterator_for_writer(0).unwrap();
+            assert_bytes(&[1, 2, 3], wal_iterator.next());
+            assert_bytes(&[], wal_iterator.next());
+            assert_bytes(&large, wal_iterator.next());
+            wal_iterator.next().expect_err("Error expected");
+            let writer = wal_iterator.into_writer(None);
+            let pos = writer
+                .write(&PreparedWalWrite::new(&vec![91, 92, 93]))
+                .unwrap();
+            assert_eq!(pos.wal_position().offset(), 1024); // assert we skipped over to next frag
+            let data = wal.read(*pos.wal_position()).unwrap();
+            assert_eq!(&[91, 92, 93], data.1.unwrap().as_ref());
+        }
+        {
+            let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+            let mut wal_iterator = wal.wal_iterator_for_scan(0).unwrap();
+            let p1 = assert_bytes(&[1, 2, 3], wal_iterator.next());
+            let p2 = assert_bytes(&[], wal_iterator.next());
+            let p3 = assert_bytes(&large, wal_iterator.next());
+            let p4 = assert_bytes(&[91, 92, 93], wal_iterator.next());
+            wal_iterator.next().expect_err("Error expected");
+            let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+            assert_eq!(&[1, 2, 3], wal.read(p1).unwrap().1.unwrap().as_ref());
+            assert_eq!(&[] as &[u8], wal.read(p2).unwrap().1.unwrap().as_ref());
+            assert_eq!(&large, wal.read(p3).unwrap().1.unwrap().as_ref());
+            assert_eq!(&[91, 92, 93], wal.read(p4).unwrap().1.unwrap().as_ref());
+        }
+        // we wrote into two frags
+        // assert_eq!(2048, fs::metadata(file).unwrap().len());
+    }
+
+    #[test]
+    fn test_concurrent_wal_write() {
+        println!("Phase 1");
+        let dir = tempdir::TempDir::new("test-wal").unwrap();
+        let layout = WalLayout {
+            frag_size: 512,
+            max_maps: 4,
+            direct_io: false,
+            wal_file_size: 10 << 12,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let wal_writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
+        let wal_writer = Arc::new(wal_writer);
+        let threads = 8u64;
+        let writes_per_thread = 256u64;
+        let mut all_writes = HashSet::new();
+        let mut jhs = Vec::with_capacity(threads as usize);
+        for thread in 0..threads {
+            all_writes.extend((0..writes_per_thread).map(|w| (thread << 16) + w));
+            let wal_writer = wal_writer.clone();
+            let jh = thread::spawn(move || {
+                for write in 0..writes_per_thread {
+                    let value = (thread << 16) + write;
+                    let write = PreparedWalWrite::new(&value);
+                    wal_writer.write(&write).unwrap();
+                }
+            });
+            jhs.push(jh);
+        }
+        for jh in jhs {
+            jh.join().unwrap();
+        }
+        drop(wal_writer);
+        drop(wal);
+        println!("Phase 2");
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let mut iterator = wal.wal_iterator_for_scan(0).unwrap();
+        while let Ok((_, value)) = iterator.next() {
+            let value = u64::from_be_bytes(value[..].try_into().unwrap());
+            if !all_writes.remove(&value) {
+                panic!("Value {value} was in wal but was not written")
+            }
+        }
+        assert!(
+            all_writes.is_empty(),
+            "Some writes not found in wal({})",
+            all_writes.len()
+        )
+    }
+
+    #[test]
+    fn test_position() {
+        let mut buf = BytesMut::new();
+        WalPosition::TEST.write_to_buf(&mut buf);
+        let bytes: bytes::Bytes = buf.into();
+        let mut buf = bytes.as_ref();
+        let position = WalPosition::read_from_buf(&mut buf);
+        assert_eq!(position, WalPosition::TEST);
+    }
+
+    /// Test that the wal file is resized correctly when the file is corrupted in such a way that
+    /// the file length is not a multiple of the frag size.
+    #[test]
+    fn test_wal_tracker_integration() {
+        let dir = tempdir::TempDir::new("test_wal_tracker").unwrap();
+        let layout = WalLayout {
+            frag_size: 1024,
+            max_maps: 16,
+            direct_io: false,
+            wal_file_size: 10 << 12,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
+        let wal_iterator = wal.wal_iterator_for_writer(0).unwrap();
+        let writer = wal_iterator.into_writer(None);
+
+        // Write some data and get a guard
+        let data = vec![1, 2, 3, 4, 5];
+        let prepared_write = PreparedWalWrite::new(&data);
+        let guard = writer.write(&prepared_write).unwrap();
+        let guard_position = *guard.wal_position();
+
+        // Wait a bit to let any immediate processing settle
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // Get initial last_processed from the writer
+        let initial_last_processed = writer.last_processed();
+
+        // Initial last_processed should be less than or equal to guard position
+        assert!(
+            initial_last_processed.as_u64() <= guard_position.offset(),
+            "initial last_processed ({}) should be <= guard position ({})",
+            initial_last_processed.as_u64(),
+            guard_position.offset()
+        );
+
+        // Drop the guard
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Check that last_processed is greater than the guard position
+        let final_last_processed = writer.last_processed();
+        assert!(
+            final_last_processed.as_u64() > guard_position.offset(),
+            "final last_processed ({}) should be > guard position ({})",
+            final_last_processed.as_u64(),
+            guard_position.offset()
+        );
+    }
+
+    #[test]
+    fn test_wal_resize() {
+        let dir = tempdir::TempDir::new("test_wal_resize").unwrap();
+        let file_path = dir.path().join("wal_0000000000000000");
+        let frag_size = 512;
+        let layout = WalLayout {
+            frag_size,
+            max_maps: 3,
+            direct_io: false,
+            wal_file_size: 10 << 12,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+
+        // Write an entry into the WAL and extract just the position (not the guard)
+        let position = {
+            let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+            let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
+            writer
+                .write(&PreparedWalWrite::new(&vec![1, 2, 3]))
+                .unwrap()
+                .into_wal_position()
+        };
+        // Guard dropped immediately above, WalWriter drops here and joins background threads
+
+        // Corrupt the file length
+        let file = OpenOptions::new().write(true).open(&file_path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - frag_size / 2).unwrap();
+        assert_ne!(file.metadata().unwrap().len() % frag_size, 0);
+
+        // Re-open the WAL and ensure it resizes correctly
+        let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
+        let data = wal.read(position).unwrap();
+        assert_eq!(&[1, 2, 3], data.1.unwrap().as_ref());
+        assert_eq!(file.metadata().unwrap().len() % frag_size, 0);
+    }
+
+    #[test]
+    fn test_multi_file_wal() {
+        let dir = tempdir::TempDir::new("test-multi-file-wal").unwrap();
+        let layout = WalLayout {
+            frag_size: 1024,
+            max_maps: 3,
+            direct_io: false,
+            wal_file_size: 8192,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
+        for i in 0..100 {
+            let mut data = vec![0; 256];
+            data[0] = i as u8;
+            writer.write(&PreparedWalWrite::new(&data)).unwrap();
+        }
+
+        // Check that multiple WAL files were created
+        let wal_files = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?;
+                if name.starts_with("wal_") {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(wal_files.len(), 5);
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let mut wal_iterator = wal.wal_iterator_for_scan(0).unwrap();
+
+        for i in 0..100 {
+            let (_, data) = wal_iterator.next().unwrap();
+            assert!(data[0] == i as u8 && data.len() == 256);
+        }
+    }
+
+    #[test]
+    fn test_wal_random_reader_at() {
+        use rand::{Rng, SeedableRng};
+
+        let dir = tempdir::TempDir::new("test-wal-random-reader").unwrap();
+        let layout = WalLayout {
+            frag_size: 4096, // 4KB as requested
+            max_maps: 16,
+            direct_io: false,
+            wal_file_size: 1024 << 12, // 4MB to handle 1000 writes
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+
+        let wal = Arc::new(Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap());
+        let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
+
+        // Use a seeded RNG for reproducibility
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+
+        // Store written data and their positions for verification
+        let mut written_data: Vec<(WalPosition, Vec<u8>)> = Vec::new();
+
+        // Write 1000 random-sized values
+        for i in 0..1000 {
+            let size = rng.gen_range(0..=1024);
+            let mut data = vec![0u8; size];
+            rng.fill(&mut data[..]);
+
+            // Also add a marker at the beginning to help with debugging
+            if size >= 4 {
+                data[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            }
+
+            let prepared = PreparedWalWrite::new(&data);
+            let guard = writer.write(&prepared).unwrap();
+            let pos = *guard.wal_position();
+
+            written_data.push((pos, data));
+        }
+
+        // Now read each position with random offsets
+        for (i, (pos, original_data)) in written_data.iter().enumerate() {
+            // Skip if the data is empty
+            if original_data.is_empty() {
+                continue;
+            }
+
+            // Generate a random offset within the data
+            let max_offset = original_data.len();
+            let random_offset = rng.gen_range(0..max_offset);
+
+            // Read using random_reader_at
+            let reader = wal.random_reader_at(*pos, random_offset).unwrap();
+
+            // Extract the data from the reader using the RandomRead trait
+            use crate::lookup::RandomRead;
+            let len = reader.len();
+            let read_data = reader.read(0..len).to_vec();
+
+            // Verify the read data matches the original data from the offset
+            let expected_data = &original_data[random_offset..];
+            assert_eq!(
+                read_data.as_slice(),
+                expected_data,
+                "Entry {}: Data mismatch at offset {}. Size was {}",
+                i,
+                random_offset,
+                original_data.len()
+            );
+        }
+
+        // Also test reading the full data (offset 0) for a subset of entries
+        for (i, (pos, original_data)) in written_data.iter().enumerate() {
+            if original_data.is_empty() {
+                continue;
+            }
+
+            let reader = wal.random_reader_at(*pos, 0).unwrap();
+            use crate::lookup::RandomRead;
+            let read_data = reader.read(0..reader.len()).to_vec();
+
+            assert_eq!(
+                read_data.as_slice(),
+                original_data.as_slice(),
+                "Entry {} (full read): Data mismatch",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn test_writer_after() {
+        let dir = tempdir::TempDir::new("test-writer-after").unwrap();
+        let layout = WalLayout {
+            frag_size: 4096,
+            max_maps: 16,
+            direct_io: false,
+            wal_file_size: 1024 << 12, // 4MB
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+
+        let pos1 = {
+            let wal = Arc::new(Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap());
+            let writer = wal.writer_after(None).unwrap();
+            writer
+                .write(&PreparedWalWrite::new(&vec![1, 2, 3]))
+                .unwrap()
+                .into_wal_position()
+        };
+
+        let pos2 = {
+            let wal = Arc::new(Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap());
+            let writer = wal.writer_after(Some(pos1)).unwrap();
+            writer
+                .write(&PreparedWalWrite::new(&vec![4, 5, 6]))
+                .unwrap()
+                .into_wal_position()
+        };
+
+        let wal = Arc::new(Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap());
+        assert_eq!(&[1, 2, 3], wal.read(pos1).unwrap().1.unwrap().as_ref());
+        assert_eq!(&[4, 5, 6], wal.read(pos2).unwrap().1.unwrap().as_ref());
+    }
+
+    /// Fills `frags` fragments of a fresh WAL with 4 entries of `payload`
+    /// bytes each and returns their positions. With `payload` 200 an entry
+    /// occupies 208 bytes and the fourth leaves 192 bytes of slack in a
+    /// 1024-byte fragment; with 248 the four entries fill it exactly, so the
+    /// next write starts on the fragment boundary.
+    fn fill_fragments(
+        dir: &Path,
+        layout: &WalLayout,
+        frags: u64,
+        payload: usize,
+    ) -> Vec<WalPosition> {
+        let wal = Wal::open(dir, layout.clone(), Metrics::new()).unwrap();
+        let writer = wal.writer_after(None).unwrap();
+        (0..frags * 4)
+            .map(|i| {
+                writer
+                    .write(&PreparedWalWrite::new(&vec![i as u8; payload]))
+                    .unwrap()
+                    .into_wal_position()
+            })
+            .collect()
+    }
+
+    fn index_layout(max_maps: usize, wal_file_size: u64) -> WalLayout {
+        WalLayout {
+            frag_size: 1024,
+            max_maps,
+            direct_io: false,
+            wal_file_size,
+            kind: WalKind::Index,
+            label: WalKind::Index.name().to_string(),
+        }
+    }
+
+    /// Read type a partial (index lookup style) read of `pos` takes.
+    fn lookup_type(wal: &Wal, pos: WalPosition) -> ReadType {
+        wal.random_reader_at(pos, 0).unwrap().read_type()
+    }
+
+    /// Read type a whole-frame copy of `pos` takes.
+    fn load_type(wal: &Wal, pos: WalPosition) -> ReadType {
+        wal.read(pos).unwrap().0
+    }
+
+    /// Blocks until the mapper thread has processed every message the
+    /// writer's tracker has produced so far (fragment finalizations included).
+    fn mapper_barrier(writer: &WalWriter) {
+        writer.wal_tracker_barrier();
+        // `gc(0)` deletes nothing and round-trips through the mapper thread
+        // behind everything already queued to it.
+        writer.gc(0).unwrap();
+    }
+
+    #[test]
+    fn test_writer_after_premapped() {
+        let dir = tempdir::TempDir::new("test-writer-after-premapped").unwrap();
+        // writer's fragment + 2 lookahead + room for 2 historical maps
+        let layout = index_layout(5, 10 << 12);
+        let positions = fill_fragments(dir.path(), &layout, 8, 200);
+        let frag = |pos: &WalPosition| layout.locate(pos.offset()).0.as_u64();
+        let in_frag = |f: u64| *positions.iter().find(|p| frag(p) == f).unwrap();
+        let last = *positions.last().unwrap();
+        assert_eq!(frag(&last), 7);
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        // Live positions in fragments 0, 2, 5 and in the writer's own
+        // fragment 7. Budget is 2, so the two most recent historical
+        // fragments (5 and 2) get mapped; 0 does not, and 3 has no live data.
+        let writer = wal
+            .writer_after_premapped(Some(last), [in_frag(0), in_frag(2), in_frag(5), in_frag(7)])
+            .unwrap();
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(7)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(5)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(2)));
+        assert_eq!(ReadType::Syscall, lookup_type(&wal, in_frag(0)));
+        assert_eq!(ReadType::Syscall, lookup_type(&wal, in_frag(3)));
+        // Whole-frame copies bypass the lazily faulted historical maps but
+        // still use the writer's pre-faulted one.
+        assert_eq!(ReadType::Mapped, load_type(&wal, in_frag(7)));
+        assert_eq!(ReadType::Syscall, load_type(&wal, in_frag(5)));
+        assert_eq!(ReadType::Syscall, load_type(&wal, in_frag(2)));
+        // Every path returns the same bytes.
+        for (i, p) in positions.iter().enumerate() {
+            assert_eq!(
+                &[i as u8; 200][..],
+                wal.read(*p).unwrap().1.unwrap().as_ref()
+            );
+            let reader = wal.random_reader_at(*p, 0).unwrap();
+            assert_eq!(&[i as u8; 200][..], reader.read(0..reader.len()).as_ref());
+        }
+
+        // The writer still lands in fragment 7 for the first write (there
+        // is room for one more entry), so reads of it are mapped.
+        let pos = writer
+            .write(&PreparedWalWrite::new(&vec![91u8; 100]))
+            .unwrap()
+            .into_wal_position();
+        assert_eq!(frag(&pos), 7);
+        assert_eq!(ReadType::Mapped, load_type(&wal, pos));
+        assert_eq!(&[91u8; 100][..], wal.read(pos).unwrap().1.unwrap().as_ref());
+
+        // Crossing into fragment 8 finalizes 7; the mapper then maps 10 and,
+        // with 6 maps over a budget of 5, evicts the oldest historical map
+        // (fragment 2). Fragment 5 stays mapped.
+        let pos = writer
+            .write(&PreparedWalWrite::new(&vec![92u8; 200]))
+            .unwrap()
+            .into_wal_position();
+        assert_eq!(frag(&pos), 8);
+        mapper_barrier(&writer);
+        assert_eq!(ReadType::Syscall, lookup_type(&wal, in_frag(2)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(5)));
+        assert_eq!(&[92u8; 200][..], wal.read(pos).unwrap().1.unwrap().as_ref());
+    }
+
+    #[test]
+    fn test_writer_after_premapped_no_budget() {
+        let dir = tempdir::TempDir::new("test-writer-after-premapped-nb").unwrap();
+        // writer's fragment + 2 lookahead: nothing left for history
+        let layout = index_layout(3, 10 << 12);
+        let positions = fill_fragments(dir.path(), &layout, 3, 200);
+        let last = *positions.last().unwrap();
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let _writer = wal
+            .writer_after_premapped(Some(last), positions.iter().copied())
+            .unwrap();
+        assert_eq!(ReadType::Syscall, lookup_type(&wal, positions[0]));
+        assert_eq!(ReadType::Syscall, lookup_type(&wal, positions[4]));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, last));
+    }
+
+    #[test]
+    fn test_writer_after_premapped_skips_deleted_files() {
+        let dir = tempdir::TempDir::new("test-writer-after-premapped-gc").unwrap();
+        // 4 fragments per file
+        let layout = index_layout(5, 4096);
+        let positions = fill_fragments(dir.path(), &layout, 12, 200);
+        let frag = |pos: &WalPosition| layout.locate(pos.offset()).0.as_u64();
+        let in_frag = |f: u64| *positions.iter().find(|p| frag(p) == f).unwrap();
+        let last = *positions.last().unwrap();
+        assert_eq!(frag(&last), 11);
+        // Sparse GC removed the middle file (fragments 4..8).
+        std::fs::remove_file(layout.wal_file_name(dir.path(), WalFileId(1))).unwrap();
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        // Candidates are visited newest first: 9 is mapped, 6 sits in the
+        // deleted file and is skipped without consuming budget, so 1 is
+        // mapped as well.
+        let writer = wal
+            .writer_after_premapped(Some(last), [in_frag(1), in_frag(6), in_frag(9)])
+            .unwrap();
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(9)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(1)));
+        assert!(!wal.is_reachable(in_frag(6)));
+        assert!(wal.read(in_frag(6)).unwrap().1.is_none());
+        let pos = writer
+            .write(&PreparedWalWrite::new(&vec![7u8; 100]))
+            .unwrap()
+            .into_wal_position();
+        assert_eq!(&[7u8; 100][..], wal.read(pos).unwrap().1.unwrap().as_ref());
+    }
+
+    /// A writer whose restored position is exactly a fragment start
+    /// finalizes the fragment below it on its first write. Here that
+    /// fragment is a premapped read-only map, which must not be treated as
+    /// a finalized writer fragment: no extra lookahead map, no eviction.
+    #[test]
+    fn test_writer_after_premapped_at_fragment_boundary() {
+        let dir = tempdir::TempDir::new("test-writer-after-premapped-boundary").unwrap();
+        let layout = index_layout(5, 10 << 12);
+        let positions = fill_fragments(dir.path(), &layout, 4, 248);
+        let frag = |pos: &WalPosition| layout.locate(pos.offset()).0.as_u64();
+        let in_frag = |f: u64| *positions.iter().find(|p| frag(p) == f).unwrap();
+        let last = *positions.last().unwrap();
+        assert_eq!(frag(&last), 3);
+        assert_eq!(layout.next_after_wal_position(last), 4 * 1024);
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let writer = wal
+            .writer_after_premapped(Some(last), [in_frag(1), in_frag(3)])
+            .unwrap();
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(1)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(3)));
+
+        // The first write lands at the start of fragment 4 and finalizes 3.
+        let pos = writer
+            .write(&PreparedWalWrite::new(&vec![1u8; 200]))
+            .unwrap()
+            .into_wal_position();
+        assert_eq!(pos.offset(), 4 * 1024);
+        mapper_barrier(&writer);
+        // Lookahead is still fragments 5 and 6, and neither historical map
+        // was evicted to make room for a third.
+        assert!(wal.get_map(MapId::new(6)).is_some());
+        assert!(wal.get_map(MapId::new(7)).is_none());
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(1)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(3)));
+        assert_eq!(&[1u8; 200][..], wal.read(pos).unwrap().1.unwrap().as_ref());
+    }
+
+    #[test]
+    #[should_panic(expected = "read-only premapped fragment")]
+    fn test_into_writer_rejects_start_in_premapped_fragment() {
+        let dir = tempdir::TempDir::new("test-into-writer-premapped").unwrap();
+        let layout = index_layout(5, 10 << 12);
+        let positions = fill_fragments(dir.path(), &layout, 4, 200);
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let start = layout.next_after_wal_position(*positions.last().unwrap());
+        let mut iterator = wal.wal_iterator_for_writer(start).unwrap();
+        // positions[4] is in fragment 1.
+        assert_eq!(1, iterator.premap_live_fragments([positions[4]]).unwrap());
+        let _writer = iterator.into_writer(Some(positions[4].offset()));
+    }
+
+    /// A file truncated below a fragment the control region still
+    /// references is corruption; premapping must not grow it back with
+    /// zeros, which would turn loud read failures into silent misses.
+    #[test]
+    fn test_writer_after_premapped_skips_short_files() {
+        let dir = tempdir::TempDir::new("test-writer-after-premapped-short").unwrap();
+        // 4 fragments per file
+        let layout = index_layout(5, 4096);
+        let positions = fill_fragments(dir.path(), &layout, 12, 200);
+        let frag = |pos: &WalPosition| layout.locate(pos.offset()).0.as_u64();
+        let in_frag = |f: u64| *positions.iter().find(|p| frag(p) == f).unwrap();
+        let last = *positions.last().unwrap();
+        // Cut the middle file (fragments 4..8) down to fragments 4 and 5.
+        let short_file = layout.wal_file_name(dir.path(), WalFileId(1));
+        OpenOptions::new()
+            .write(true)
+            .open(&short_file)
+            .unwrap()
+            .set_len(2048)
+            .unwrap();
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        // Budget 2, newest first: 9 is mapped, 6 is skipped because its file
+        // ends before it, so 5 is mapped as well.
+        let _writer = wal
+            .writer_after_premapped(Some(last), [in_frag(5), in_frag(6), in_frag(9)])
+            .unwrap();
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(9)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(5)));
+        assert_eq!(ReadType::Syscall, lookup_type(&wal, in_frag(6)));
+        assert_eq!(2048, std::fs::metadata(&short_file).unwrap().len());
+    }
+
+    /// Sparse GC must not be held up by read-only premapped maps: deleting a
+    /// file drops its historical maps instead of skipping the file, while a
+    /// file with a writeable map is still skipped.
+    #[test]
+    fn test_delete_files_drops_premapped_maps() {
+        let dir = tempdir::TempDir::new("test-delete-files-premapped").unwrap();
+        // 4 fragments per file
+        let layout = index_layout(5, 4096);
+        let positions = fill_fragments(dir.path(), &layout, 12, 200);
+        let frag = |pos: &WalPosition| layout.locate(pos.offset()).0.as_u64();
+        let in_frag = |f: u64| *positions.iter().find(|p| frag(p) == f).unwrap();
+        let last = *positions.last().unwrap();
+        assert_eq!(frag(&last), 11);
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let writer = wal
+            .writer_after_premapped(Some(last), [in_frag(1), in_frag(5)])
+            .unwrap();
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(1)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(5)));
+
+        // File 0 only has a premapped map: it goes, and the map with it.
+        writer.delete_files(vec![WalFileId(0)]).unwrap();
+        assert!(!wal.file_ids().contains(&WalFileId(0)));
+        assert!(!wal.is_reachable(in_frag(1)));
+        assert!(wal.read(in_frag(1)).unwrap().1.is_none());
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, in_frag(5)));
+
+        // File 2 holds the writer's fragment 11 and stays.
+        writer.delete_files(vec![WalFileId(2)]).unwrap();
+        assert!(wal.file_ids().contains(&WalFileId(2)));
+        assert_eq!(ReadType::Mapped, lookup_type(&wal, last));
+        let pos = writer
+            .write(&PreparedWalWrite::new(&vec![9u8; 100]))
+            .unwrap()
+            .into_wal_position();
+        assert_eq!(&[9u8; 100][..], wal.read(pos).unwrap().1.unwrap().as_ref());
+    }
+
+    /// The fragments replay maps below the writer's start are never written,
+    /// so they must not hold their files back from GC: a prefix GC deletes
+    /// every file below the watermark instead of skipping the replayed files
+    /// and deleting the finalized ones above them.
+    #[test]
+    fn test_gc_after_replay_deletes_whole_prefix() {
+        let start = gc_after_replay_deletes_whole_prefix(256, 5 * 1024 + 300);
+        assert!(
+            start > 5 * 1024 && start < 6 * 1024,
+            "writer starts at {start}"
+        );
+    }
+
+    /// As above with the writer starting on the first byte of fragment 6:
+    /// fragment 5 is finalized by the writer's first write.
+    #[test]
+    fn test_gc_after_replay_deletes_whole_prefix_at_fragment_boundary() {
+        // Frames of 256 bytes with their header: four per fragment.
+        let start =
+            gc_after_replay_deletes_whole_prefix(256 - CrcFrame::CRC_HEADER_LENGTH, 6 * 1024);
+        assert_eq!(start, 6 * 1024);
+    }
+
+    /// Returns the position the writer started at after replay.
+    fn gc_after_replay_deletes_whole_prefix(payload_len: usize, first_run_end: u64) -> u64 {
+        let dir = tempdir::TempDir::new("test-gc-after-replay").unwrap();
+        // 2 fragments per file; the map window spans 4 files.
+        let layout = WalLayout {
+            frag_size: 1024,
+            max_maps: 8,
+            direct_io: false,
+            wal_file_size: 2048,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        let data = vec![7u8; payload_len];
+        let end = {
+            let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+            let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
+            while writer.position() < first_run_end {
+                writer.write(&PreparedWalWrite::new(&data)).unwrap();
+            }
+            writer.position()
+        };
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let mut iterator = wal.wal_iterator_for_writer(0).unwrap();
+        while iterator.next().is_ok() {}
+        // Replay mapped fragments 0-5 (and 6, empty, at the boundary).
+        let writer = iterator.into_writer(None);
+        let start = writer.position();
+        assert_eq!(start, end);
+        // Into fragment 8 (file 4): fragments 5-7 are finalized, the
+        // replayed fragments 3 and 4 (files 1 and 2) are still mapped.
+        while writer.position() < 8 * 1024 + 300 {
+            writer.write(&PreparedWalWrite::new(&data)).unwrap();
+        }
+        writer.wal_tracker_barrier();
+        writer.gc(4 * 2048).unwrap();
+        let ids: Vec<u64> = wal.file_ids().iter().map(|id| id.0).collect();
+        assert_eq!(ids, vec![4, 5]);
+        start
+    }
+
+    #[track_caller]
+    fn assert_bytes(e: &[u8], v: Result<(WalPosition, Bytes), WalError>) -> WalPosition {
+        let v = v.expect("Expected value, got nothing");
+        assert_eq!(e, v.1.as_ref());
+        v.0
+    }
+
+    impl IntoBytesFixed for u64 {
+        fn len(&self) -> usize {
+            8
+        }
+
+        fn write_into_bytes(&self, buf: &mut BytesMut) {
+            buf.put_u64(*self)
+        }
+    }
+}

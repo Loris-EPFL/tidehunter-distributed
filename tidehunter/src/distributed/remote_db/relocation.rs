@@ -94,7 +94,7 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::MAX_PAGE_RECORDS;
 use crate::distributed::storage::{RelocationBatch, RelocationPut};
 use crate::distributed::types::{OwnerPosition, PhysicalValueAddress};
-use crate::wal::position::IndexCut;
+use crate::index::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

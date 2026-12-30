@@ -11,9 +11,7 @@
 //! Each case also states whether the load must take the zero-copy shortcut
 //! ([`ZeroCopy::Taken`]: a clean fixed-key blob, counter +1) or must not
 //! ([`ZeroCopy::NotTaken`]: a blob with a tombstone or a variable-length key,
-//! counter +0). The counter is the native `#[cfg(test)]` hook
-//! `zero_copy_loads_for_test()`, per thread; `loader.load` runs on the calling
-//! thread.
+//! counter +0), seen as a flat buffer that points into the blob.
 //!
 //! Negative control for every case (mutation run of production code): restore
 //! the old blob layout in `VersionPosition::{write_blob, read_blob}` (epoch word
@@ -26,9 +24,9 @@ use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::HybridTable;
-use crate::index::index_format::{IndexFormat, IndexFormatType};
+use crate::index::index_format::IndexFormatType;
 use crate::index::index_table::IndexTable;
-use crate::index::index_table::zero_copy_loads_for_test;
+use crate::index::position::PositionIndexFormat;
 use crate::index::uniform_lookup::UniformLookupIndex;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::large_table::Loader;
@@ -109,13 +107,17 @@ fn round_trip(
         stored.push((key, written));
     }
     let at = loader.flush(ks, &data).expect("write the index frame");
-    let loads_before = zero_copy_loads_for_test();
     let loaded = loader.load(desc, at).expect("load the frame");
-    let loads = zero_copy_loads_for_test() - loads_before;
-    eprintln!("{name}: zero-copy loads {loads}, expected {zero_copy:?}");
+    let body = desc.index_format().serialize_index_for(&data, desc);
+    let decoded: IndexTable<VersionPosition> = desc
+        .index_format()
+        .deserialize_index_for(desc, body.clone());
+    let taken = body
+        .as_ptr_range()
+        .contains(&decoded.flat_bytes_for_test().as_ptr());
     assert_eq!(
-        loads,
-        u64::from(zero_copy == ZeroCopy::Taken),
+        taken,
+        zero_copy == ZeroCopy::Taken,
         "{name}: zero-copy shortcut {zero_copy:?}"
     );
 
@@ -129,8 +131,12 @@ fn round_trip(
     // The lazy path reads the same blob: no `load`, one random reader.
     let reader = loader.index_reader(at).expect("random reader");
     let lookup = |key: &[u8]| {
-        desc.index_format()
-            .lookup_unloaded::<VersionPosition>(desc, &reader, key, table.metrics())
+        desc.index_format().lookup_unloaded_for::<VersionPosition>(
+            desc,
+            &reader,
+            key,
+            table.metrics(),
+        )
     };
     for (index, (key, written)) in stored.iter().enumerate() {
         let found = lookup(key);

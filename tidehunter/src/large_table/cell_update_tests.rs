@@ -37,7 +37,6 @@ impl DiskLoader {
 }
 
 impl Loader for DiskLoader {
-    type Position = WalPosition;
     type Error = DbError;
 
     fn load(&self, _ks: &KeySpaceDesc, _position: WalPosition) -> DbResult<IndexTable> {
@@ -67,20 +66,16 @@ impl Loader for DiskLoader {
         Ok(WalPosition::test_value(100))
     }
 
-    fn last_processed(&self) -> LastProcessed {
+    fn last_processed_wal_position(&self) -> LastProcessed {
         LastProcessed::new(5_000)
     }
 
-    fn current(&self) -> LastProcessed {
-        LastProcessed::new(5_000)
+    fn current_wal_position(&self) -> u64 {
+        5_000
     }
 
-    fn min_position(&self) -> LastProcessed {
-        LastProcessed::none()
-    }
-
-    fn current_position(&self) -> WalPosition {
-        WalPosition::test_value(5_000)
+    fn min_wal_position(&self) -> u64 {
+        0
     }
 
     fn flushed_at_bytes(&self, cut: LastProcessed) -> u64 {
@@ -351,8 +346,7 @@ struct LogicalDiskLoader {
     disk: parking_lot::Mutex<IndexTable<LogicalPosition>>,
 }
 
-impl Loader for LogicalDiskLoader {
-    type Position = LogicalPosition;
+impl Loader<LogicalPosition> for LogicalDiskLoader {
     type Error = Infallible;
 
     fn load(
@@ -380,20 +374,16 @@ impl Loader for LogicalDiskLoader {
         Ok(WalPosition::test_value(100))
     }
 
-    fn last_processed(&self) -> TestCut {
+    fn last_processed_wal_position(&self) -> TestCut {
         PROCESSED
     }
 
-    fn current(&self) -> TestCut {
-        PROCESSED
+    fn current_wal_position(&self) -> u64 {
+        PROCESSED.0
     }
 
-    fn min_position(&self) -> TestCut {
-        TestCut(0)
-    }
-
-    fn current_position(&self) -> LogicalPosition {
-        LogicalPosition::new(PROCESSED.0, 0)
+    fn min_wal_position(&self) -> u64 {
+        0
     }
 
     fn flushed_at_bytes(&self, cut: TestCut) -> u64 {
@@ -404,7 +394,7 @@ impl Loader for LogicalDiskLoader {
 /// Re-points key 1 to `address`, keeping its identity.
 fn repoint_key(index: &mut IndexTable<LogicalPosition>, address: u32) {
     index.apply_update(&key(1), |tagged| {
-        let (position, kind) = LogicalPosition::untag(*tagged);
+        let (position, kind) = (tagged.position, tagged.kind);
         *tagged = LogicalPosition::new(position.ordinal, address).tag(kind);
     });
 }

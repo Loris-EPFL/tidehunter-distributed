@@ -1,4 +1,11 @@
 use super::*;
+use crate::db::{DbError, DbResult};
+use std::cell::OnceCell;
+
+/// The index positions of the on-disk level blobs that hold a key. A flush
+/// writes its blobs at new positions, so equal stamps mean that no flush
+/// changed the key's disk entry between the two.
+pub(crate) type LevelStamp = SmallVec<[WalPosition; INLINE_LEVELS]>;
 
 /// Why [`LargeTable::update_cell_index`] could not run its update.
 #[derive(Debug)]
@@ -47,7 +54,7 @@ impl<P: IndexPosition> LargeTable<P> {
     /// order resolve, newer write, flush, unload, refill changes the stamp and
     /// fills nothing; without the flush, memory still holds the newer write or
     /// its tombstone.
-    pub(crate) fn refill_lru<L: Loader<Position = P>>(
+    pub(crate) fn refill_lru<L: Loader<P>>(
         &self,
         context: &KsContext,
         reduced_key: Bytes,
@@ -91,7 +98,24 @@ impl<P: IndexPosition> LargeTable<P> {
             };
             value_lru.push(reduced_key, (full_key, value))
         };
-        entry.apply_lru_change(previous, delta);
+        LargeTableEntry::<P>::update_lru_metric(&entry.context, previous, delta);
+    }
+
+    /// [`Self::get`] that, when it walks the on-disk levels, puts the stamp of
+    /// those levels into `stamp`, taken under the same row lock hold as the
+    /// walk's level list. A refill of a key that memory does not hold needs it.
+    pub(crate) fn get_stamped<L: Loader<P>>(
+        &self,
+        context: &KsContext,
+        k: &[u8],
+        loader: &L,
+        stamp: Option<&mut LevelStamp>,
+    ) -> Result<GetResult<P>, L::Error> {
+        self.get_with(context, k, loader, |entry| {
+            if let Some(stamp) = stamp {
+                *stamp = entry.level_stamp(k);
+            }
+        })
     }
 
     /// Cut-checked lookup that also serves the native per-cell value LRU for a
@@ -101,20 +125,32 @@ impl<P: IndexPosition> LargeTable<P> {
     /// answered without an owner round trip; a checkpoint below the flush
     /// frontier still resolves the index position so the per-key as-of rule is
     /// unchanged. Only the hybrid coordinator calls this.
-    pub(crate) fn get_checkpoint_cached<L: Loader<Position = P>>(
+    pub(crate) fn get_checkpoint_cached<L: Loader<P>>(
         &self,
         context: &KsContext,
         k: &[u8],
         last_processed: P::Cut,
         loader: &L,
     ) -> Result<GetResult<P>, L::Error> {
-        self.get_checkpoint_impl::<L, true>(context, k, last_processed, loader)
+        self.get_checkpoint_with(context, k, last_processed, loader, |entry| {
+            let clean = match entry.state {
+                LargeTableEntryState::Unloaded => true,
+                LargeTableEntryState::DirtyUnloaded => entry.data.get(k).is_none(),
+                _ => false,
+            };
+            if last_processed < entry.last_processed || !clean {
+                return None;
+            }
+            let (full_key, value) = entry.value_lru.as_mut()?.get(k)?;
+            context.inc_lookup_result(LookupResult::Found, LookupSource::Lru);
+            Some(GetResult::Value(full_key.clone(), value.clone()))
+        })
     }
 
     /// Promotes one `(keyspace, mutex)` shard for the hybrid's dirty queue.
     /// The hybrid owns the queue and its wakeups; native promotion continues
     /// to use [`Self::promote_dirty_pending`] unchanged.
-    pub(crate) fn promote_pending_shard<L: Loader<Position = P>>(
+    pub(crate) fn promote_pending_shard<L: Loader<P>>(
         &self,
         loader: &L,
         ks_idx: usize,
@@ -169,7 +205,7 @@ impl<P: IndexPosition> LargeTable<P> {
             reason = "test-facing wrapper; production uses the cleanup variant"
         )
     )]
-    pub(crate) fn update_cell_index<L: Loader<Position = P>, R>(
+    pub(crate) fn update_cell_index<L: Loader<P>, R>(
         &self,
         context: &KsContext,
         cell: &CellId,
@@ -205,7 +241,7 @@ impl<P: IndexPosition> LargeTable<P> {
         cleanup: impl FnOnce(&mut LargeTableEntry<P>, &R),
     ) -> Result<Option<R>, CellUpdateError<L::Error>>
     where
-        L: Loader<Position = P>,
+        L: Loader<P>,
         B: FnOnce(Option<&IndexTable<P>>, &IndexLevels) -> Result<D, L::Error>,
     {
         let mut row = self
@@ -216,7 +252,7 @@ impl<P: IndexPosition> LargeTable<P> {
         };
         // Read before `promote_pending`, as a flush does (see
         // `unload_if_ks_enabled`).
-        let last_processed = loader.last_processed();
+        let last_processed = loader.last_processed_wal_position();
         entry.promote_pending(loader);
         if entry.state.is_empty() {
             return Ok(None);
@@ -229,12 +265,11 @@ impl<P: IndexPosition> LargeTable<P> {
             entry.pending_last_processed = Some(last_processed);
             let levels = entry.levels.clone();
             drop(row);
-            let mark = PendingRelocationFlush {
+            let mark = CellReadMark {
                 table: self,
                 context,
                 cell_id: cell,
-                marker_taken: false,
-                _in_flight: None,
+                taken: false,
             };
             let l0 = l0
                 .map(|position| loader.load(&context.ks_config, position))
@@ -302,7 +337,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// [`Self::update_flushed_index`] for a loader whose cut needs its byte
     /// cadence and anchor bound supplied by the loader (the hybrid).
-    pub(crate) fn update_flushed_index_with_loader<L: Loader<Position = P>>(
+    pub(crate) fn update_flushed_index_with_loader<L: Loader<P>>(
         &self,
         context: &KsContext,
         cell: &CellId,
@@ -331,7 +366,7 @@ impl<P: IndexPosition> LargeTable<P> {
         }
     }
 
-    pub(super) fn with_promoted_entry_with_loader<L: Loader<Position = P>, R>(
+    pub(super) fn with_promoted_entry_with_loader<L: Loader<P>, R>(
         &self,
         context: &KsContext,
         cell: &CellId,
@@ -362,7 +397,52 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 .pop(key)
                 .map(|(full_key, value)| (key.clone(), (full_key, value)))
         });
-        self.apply_lru_change(previous, 0);
+        Self::update_lru_metric(&self.context, previous, 0);
+    }
+
+    /// The stamp of the blobs that hold `key`'s entry on disk, whatever the
+    /// state of the cell: every level, or L0 and the shard of `key`.
+    pub(super) fn level_stamp(&self, key: &[u8]) -> LevelStamp {
+        if !self.levels.is_sharded() {
+            return self.levels.iter().collect();
+        }
+        self.levels
+            .l0()
+            .into_iter()
+            .chain(self.levels.shard_for(key).map(|shard| shard.position))
+            .collect()
+    }
+
+    /// [`Self::promote_pending`] and `promote_pending_for` (with `key`) for a
+    /// cut without byte meaning.
+    pub(super) fn promote_pending_versioned<F: WriteFrontiers<P> + Copy>(
+        &mut self,
+        key: Option<&Bytes>,
+        frontiers: F,
+    ) {
+        if self.pending_data.len() == 0 {
+            return;
+        }
+        // Read before the committed writes are taken: a lower batch that is
+        // still pending can commit while the row lock is held, and the cell's
+        // anchor must not cover it.
+        let anchor_bound = frontiers.anchor_bound();
+        // Without pre-sizing, so that a reader of a cell with a large
+        // uncommitted batch allocates nothing.
+        let (committed, removed) = match key {
+            None => self.pending_data.take_committed_lazy(),
+            Some(key) => self.pending_data.take_committed_for_lazy(key),
+        };
+        if removed > 0 {
+            self.context.pending_table_len.add(-(removed as i64));
+        }
+        let settled = OnceCell::new();
+        let frontiers = Captured {
+            frontiers,
+            anchor_bound,
+            settled: &settled,
+        };
+        self.apply_committed_changes(committed, frontiers);
     }
 
     /// The locked half of [`LargeTable::update_cell_index`]: runs `f` on the
@@ -414,6 +494,67 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     }
 }
 
+/// The frontiers of one promotion: the anchor bound read before it, and the
+/// settled frontier read at most once.
+#[derive(Clone, Copy)]
+struct Captured<'a, P: IndexPosition, F> {
+    frontiers: F,
+    anchor_bound: P::Cut,
+    settled: &'a OnceCell<P::Cut>,
+}
+
+impl<P: IndexPosition, F: WriteFrontiers<P>> WriteFrontiers<P> for Captured<'_, P, F> {
+    fn anchor_bound(&self) -> P::Cut {
+        self.anchor_bound
+    }
+
+    fn flushed_at(&self, cut: P::Cut) -> u64 {
+        self.frontiers.flushed_at(cut)
+    }
+
+    fn settled(&self) -> P::Cut {
+        *self.settled.get_or_init(|| self.frontiers.settled())
+    }
+}
+
+/// Marks a cell with a pending flush while its index blobs are read without
+/// the row lock. Dropping it without [`Self::unmark`] clears the mark.
+struct CellReadMark<'a, P: IndexPosition> {
+    table: &'a LargeTable<P>,
+    context: &'a KsContext,
+    cell_id: &'a CellId,
+    taken: bool,
+}
+
+impl<'a, P: IndexPosition> CellReadMark<'a, P> {
+    /// Locks the cell's row and clears the mark.
+    fn unmark(mut self) -> MutexGuard<'a, Row<P>> {
+        let row = self.clear();
+        self.taken = true;
+        row
+    }
+
+    fn clear(&self) -> MutexGuard<'a, Row<P>> {
+        let table: &'a LargeTable<P> = self.table;
+        let mutex = self.context.ks_config.mutex_for_cell(self.cell_id);
+        let mut row = table
+            .ks_rows(&self.context.ks_config)
+            .lock(mutex, &self.context.large_table_contention);
+        if let Some(entry) = row.try_entry_mut(self.cell_id) {
+            entry.abort_relocation_flush();
+        }
+        row
+    }
+}
+
+impl<P: IndexPosition> Drop for CellReadMark<'_, P> {
+    fn drop(&mut self) {
+        if !self.taken {
+            drop(self.clear());
+        }
+    }
+}
+
 impl<P: IndexPosition> CellAsOfView<P> {
     /// The whole view as one table: every level below L0 decoded and merged
     /// under `top`, positions and tombstones preserved.
@@ -425,7 +566,7 @@ impl<P: IndexPosition> CellAsOfView<P> {
             let read_type = reader.read_type();
             context.inc_read(WalEntryKind::Index, read_type);
             context.inc_read_bytes(WalEntryKind::Index, read_type, bytes.len() as u64);
-            let table = ks.index_format().deserialize_index::<P>(ks, bytes);
+            let table = ks.index_format().deserialize_index_for::<P>(ks, bytes);
             merged.merge_dirty_and_clean(&table);
         }
         merged.merge_dirty_and_clean(&self.top);

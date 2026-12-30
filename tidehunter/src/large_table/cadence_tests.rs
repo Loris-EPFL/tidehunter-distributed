@@ -226,8 +226,8 @@ fn snapshot_leaves_a_clean_cell_frontier_and_bounds_replay_from() {
     assert_eq!(cell.last_processed, TestCut(40));
     assert_eq!(
         snapshot.replay_from,
-        TestCut::NONE,
+        0,
         "the loader's cut ({:?}) is below the cell's, so it bounds replay_from",
-        loader.last_processed()
+        loader.last_processed_wal_position()
     );
 }

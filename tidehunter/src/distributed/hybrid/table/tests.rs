@@ -11,13 +11,13 @@ use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
-use crate::index::index_format::{HEADER_SIZE, IndexFormat};
+use crate::index::index_format::HEADER_SIZE;
 use crate::index::index_table::IndexTable;
+use crate::index::position::{IndexPosition, PositionIndexFormat};
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use crate::large_table::Loader;
 use crate::metrics::Metrics;
 use crate::wal::PreparedWalWrite;
-use crate::wal::position::IndexPosition;
 use minibytes::Bytes;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -460,7 +460,7 @@ fn a_reopened_epoch_keeps_earlier_epoch_entries_through_the_l1_clean_up() {
     let mut fixture = Fixture::new("hybrid-table-min-position");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.reopen();
-    let floor = Loader::min_position(&*fixture.table);
+    let floor = fixture.table.min_wal_position();
     let earlier_epoch = position(2, 100);
     assert!(!earlier_epoch.below(floor), "{floor:?} drops live entries");
 

@@ -13,6 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
+
 /// Open WAL files keyed by `WalFileId`. The map may be sparse — the index WAL
 /// is GC'd by file id, so middle file ids can be missing after a snapshot
 /// reclaims dead files. The replay WAL keeps a contiguous prefix by virtue of
@@ -20,10 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct WalFiles {
     pub(crate) base_path: PathBuf,
     pub(crate) files: BTreeMap<WalFileId, Arc<File>>,
-    /// This load created file 0 because the directory held no WAL file. Every
-    /// byte of that file is a hole or a fallocated extent, so a writer starting
-    /// in it has nothing to clear; a reopened file may hold stale bytes.
-    pub(crate) created: bool,
+    /// Leases of the files of a distributed owner stream, one counter per
+    /// registered file. `None` natively.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) read_pins: Option<BTreeMap<WalFileId, Arc<AtomicUsize>>>,
     /// How many times files were removed from the map, shared by every
@@ -33,24 +34,8 @@ pub(crate) struct WalFiles {
 }
 
 impl WalFiles {
-    pub(crate) fn new(
-        base_path: &Path,
-        layout: &WalLayout,
-        #[cfg(feature = "experimental-distributed")] pin_reads: bool,
-    ) -> io::Result<Arc<ArcSwap<Self>>> {
+    pub(crate) fn new(base_path: &Path, layout: &WalLayout) -> io::Result<Arc<ArcSwap<Self>>> {
         let wal_files = Self::load(base_path, layout)?;
-        #[cfg(feature = "experimental-distributed")]
-        let mut wal_files = wal_files;
-        #[cfg(feature = "experimental-distributed")]
-        if pin_reads {
-            wal_files.read_pins = Some(
-                wal_files
-                    .files
-                    .keys()
-                    .map(|&id| (id, Arc::new(AtomicUsize::new(0))))
-                    .collect(),
-            );
-        }
         Ok(Arc::new(ArcSwap::from(Arc::new(wal_files))))
     }
 
@@ -71,60 +56,14 @@ impl WalFiles {
                 files.insert(WalFileId(id), Arc::new(file));
             }
         }
-        let created = files.is_empty();
-        if created {
+        if files.is_empty() {
             let file = Wal::open_file(&layout.wal_file_name(base_path, WalFileId(0)), layout)?;
             files.insert(WalFileId(0), Arc::new(file));
         }
         Ok(Self {
             base_path: base_path.to_path_buf(),
-            created,
             #[cfg(feature = "experimental-distributed")]
             read_pins: None,
-            files,
-            deletions: Default::default(),
-        })
-    }
-
-    /// Open a sealed distributed stream without recreating reclaimed file zero.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn load_retained(base_path: &Path, layout: &WalLayout) -> io::Result<Self> {
-        let mut files = BTreeMap::new();
-        let prefix = format!("{}_", layout.kind.name());
-        for entry in std::fs::read_dir(base_path)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
-                continue;
-            };
-            let invalid =
-                || io::Error::new(io::ErrorKind::InvalidData, "invalid retained WAL file");
-            if !entry.file_type()?.is_file() || suffix.len() != 16 {
-                return Err(invalid());
-            }
-            let id = WalFileId(u64::from_str_radix(suffix, 16).map_err(|_| invalid())?);
-            if id.0.checked_mul(layout.wal_file_size).is_none()
-                || entry.path() != layout.wal_file_name(base_path, id)
-            {
-                return Err(invalid());
-            }
-            // Existing scan mappings require read/write access, but retained
-            // opening and scanning never create, resize or write the files.
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true).write(true);
-            crate::file_reader::set_direct_options(&mut options, layout.direct_io);
-            files.insert(id, Arc::new(options.open(entry.path())?));
-        }
-        let read_pins = Some(
-            files
-                .keys()
-                .map(|&id| (id, Arc::new(AtomicUsize::new(0))))
-                .collect(),
-        );
-        Ok(Self {
-            base_path: base_path.to_path_buf(),
-            created: false,
-            read_pins,
             files,
             deletions: Default::default(),
         })
@@ -187,7 +126,6 @@ impl WalFiles {
         (
             Self {
                 base_path: self.base_path.clone(),
-                created: self.created,
                 #[cfg(feature = "experimental-distributed")]
                 read_pins,
                 files,
@@ -214,7 +152,6 @@ impl WalFiles {
         }
         Self {
             base_path: self.base_path.clone(),
-            created: self.created,
             #[cfg(feature = "experimental-distributed")]
             read_pins,
             files,

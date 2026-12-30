@@ -19,7 +19,9 @@ pub struct RequestAuthority {
 }
 
 /// Original logical order within one database; unrelated databases are unordered.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
 pub struct BatchVersion {
     pub epoch: u64,
     pub sequence: u64,

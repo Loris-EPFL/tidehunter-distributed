@@ -1,4 +1,4 @@
-//! Shuttle models of the batch commit flag and the dirty-flag/queue handoff.
+//! Shuttle models of the dirty-flag/queue handoff.
 //!
 //! `shuttle` runs every atomic as `SeqCst` (`shuttle-std 0.1.5`), so these
 //! models test protocol order and the visibility invariant, not the
@@ -6,7 +6,7 @@
 //! dirty before its payload is committed; an early promotion consumes the
 //! flag and the post-commit payload is never promoted.
 
-use super::{CommitFlag, CommitState, DirtyFlag, DirtyQueue};
+use super::{DirtyFlag, DirtyQueue};
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 use shuttle::sync::Arc;
 use shuttle::sync::mpsc::sync_channel;
@@ -14,7 +14,6 @@ use shuttle::thread;
 
 const CI_ITERATIONS: usize = 100;
 const DFS_ITERATIONS: usize = 2_000;
-const SEED_COMMIT: u64 = 0x5eed_0021;
 const SEED_DIRTY: u64 = 0x5eed_0022;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -26,114 +25,6 @@ fn join<T>(handle: shuttle::thread::JoinHandle<T>) -> T {
         Ok(value) => value,
         Err(payload) => std::panic::resume_unwind(payload),
     }
-}
-
-#[derive(Default)]
-struct Cell {
-    visible: [bool; 2],
-}
-
-/// Runs one promotion scan in the production per-update form
-/// (`PendingTable::do_take_committed` reads `state()` for every update). A
-/// commit can land between two updates of one scan, so this pass may promote
-/// one member and leave the other pending; a later pass must promote it.
-fn promote_pass(cell: &Mutex<Cell>, staged: &Mutex<Vec<(CommitFlag, usize, u8)>>) {
-    let mut updates = lock(staged);
-    let mut keep = Vec::new();
-    for (flag, key, value) in updates.drain(..) {
-        match flag.state() {
-            CommitState::Pending => keep.push((flag, key, value)),
-            CommitState::Committed => {
-                lock(cell).visible[key] = value == 11 || value == 12;
-            }
-            CommitState::Reverted => {}
-        }
-    }
-    *updates = keep;
-}
-
-/// Stages a batch's two members under the row lock, then commits or reverts
-/// the shared flag. A scan can split a commit across members; the guarantees
-/// are per-key visibility after commit returns, that every later read sees
-/// every member once one member was seen, that a reverted batch is never
-/// visible, and that a member left pending is promoted by a later pass.
-fn batch_visibility(commit: bool) {
-    let cell = Arc::new(Mutex::new(Cell::default()));
-    let flag = Arc::new(CommitFlag::default());
-    let staged = Arc::new(Mutex::new(Vec::<(CommitFlag, usize, u8)>::new()));
-
-    let writer = {
-        let flag = Arc::clone(&flag);
-        let staged = Arc::clone(&staged);
-        thread::spawn(move || {
-            {
-                let mut updates = lock(&staged);
-                updates.push(((*flag).clone(), 0, 11));
-                updates.push(((*flag).clone(), 1, 12));
-            }
-            if commit {
-                flag.commit();
-            } else {
-                flag.revert();
-            }
-            let _ = lock(&staged).len();
-        })
-    };
-    let reader = {
-        let cell = Arc::clone(&cell);
-        let staged = Arc::clone(&staged);
-        thread::spawn(move || {
-            let mut saw_one = false;
-            for _ in 0..4 {
-                promote_pass(&cell, &staged);
-                let seen = lock(&cell).visible;
-                if !commit {
-                    assert_eq!(
-                        seen,
-                        [false, false],
-                        "a reverted batch must never become visible",
-                    );
-                }
-                if saw_one {
-                    assert_eq!(
-                        seen,
-                        [true, true],
-                        "a read after one batch member was seen must see every member",
-                    );
-                }
-                saw_one |= seen[0] || seen[1];
-            }
-        })
-    };
-    join(writer);
-    join(reader);
-    promote_pass(&cell, &staged);
-    let seen = lock(&cell).visible;
-    if commit {
-        assert_eq!(
-            seen,
-            [true, true],
-            "every committed member must be visible to a read after commit returned",
-        );
-    } else {
-        assert_eq!(
-            seen,
-            [false, false],
-            "a reverted batch must remain invisible after its writer returns",
-        );
-    }
-}
-
-#[test]
-fn committed_batch_members_are_visible_to_later_reads() {
-    shuttle::check_random_with_seed(|| batch_visibility(true), SEED_COMMIT, CI_ITERATIONS);
-    shuttle::check_dfs(|| batch_visibility(true), Some(DFS_ITERATIONS));
-}
-
-#[test]
-fn reverted_batch_is_never_visible() {
-    shuttle::check_random_with_seed(|| batch_visibility(false), SEED_COMMIT, CI_ITERATIONS);
-    shuttle::check_dfs(|| batch_visibility(false), Some(DFS_ITERATIONS));
 }
 
 /// The production handoff: payload staged and committed before the dirty mark;

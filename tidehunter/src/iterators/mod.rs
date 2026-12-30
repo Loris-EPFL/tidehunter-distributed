@@ -9,23 +9,6 @@ use minibytes::Bytes;
 
 pub mod db_iterator;
 
-pub(crate) struct IteratorResult<T> {
-    pub cell: Option<CellId>,
-    pub key: Bytes,
-    pub value: T,
-}
-
-impl<T> IteratorResult<T> {
-    /// Replaces key and value in the result with provided values and returns new iterator result
-    pub fn with_key_value<V>(self, key: Bytes, value: V) -> IteratorResult<V> {
-        IteratorResult {
-            cell: self.cell,
-            key,
-            value,
-        }
-    }
-}
-
 /// The index walk a [`db_iterator::DbIterator`] needs when the database's index
 /// does not live in a native [`crate::db::Db`].
 ///
@@ -69,4 +52,21 @@ pub(crate) trait DistributedIterSource: Send + Sync {
     /// and is not an order-preserving prefix reduction. A call resets any
     /// read-ahead state.
     fn set_stop_bound(&mut self, stop: Option<Bytes>);
+}
+
+pub(crate) struct IteratorResult<T> {
+    pub cell: Option<CellId>,
+    pub key: Bytes,
+    pub value: T,
+}
+
+impl<T> IteratorResult<T> {
+    /// Replaces key and value in the result with provided values and returns new iterator result
+    pub fn with_key_value<V>(self, key: Bytes, value: V) -> IteratorResult<V> {
+        IteratorResult {
+            cell: self.cell,
+            key,
+            value,
+        }
+    }
 }

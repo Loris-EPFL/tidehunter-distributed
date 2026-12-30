@@ -46,6 +46,11 @@ mod fixtures;
 mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
+#[cfg(feature = "test_methods")]
+pub use relocation::observation::{
+    RelocationCallback, RelocationGate, RelocationObservation, RelocationStreamId,
+    RelocationTestError, RelocationWorkerWitness, StreamObservation,
+};
 
 /// The result of the adapter's calls, with native's error type.
 pub type Result<T, E = DbError> = std::result::Result<T, E>;
@@ -193,6 +198,18 @@ impl Db {
                 .shutdown_live_target_final()
                 .map_err(remote_error),
             Backend::Native(_) => Err(error("final live shutdown requires a live remote backend")),
+        }
+    }
+
+    /// Registers the relocation progress counters of a remote database in
+    /// `registry`.
+    pub fn register_relocation_metrics(&self, registry: &prometheus::Registry) -> Result<()> {
+        match &self.backend {
+            Backend::Remote(remote) => remote
+                .db
+                .register_relocation_metrics(registry)
+                .map_err(remote_error),
+            Backend::Native(_) => Err(error("relocation counters require a remote backend")),
         }
     }
 

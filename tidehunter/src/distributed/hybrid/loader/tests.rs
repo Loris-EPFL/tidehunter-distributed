@@ -7,7 +7,7 @@ use super::cut::{
 use super::{AllocationView, CutFront, CutSources, allocation_capacity, next_stored_target};
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::types::BatchVersion;
-use crate::wal::position::IndexCut;
+use crate::index::position::IndexCut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

@@ -5,7 +5,6 @@ use crate::compressed_batch::BatchCodec;
 use crate::config::Config;
 use crate::context::ReadType;
 use crate::metrics::Metrics;
-use crate::wal::layout::WalKind;
 use crate::wal::position::{WalFileId, WalPosition};
 use crate::wal::{PreparedWalWrite, Wal, WalWriter};
 use std::time::Duration;
@@ -40,7 +39,6 @@ fn defaults_are_suis_production_values_but_the_index_window() {
     assert!(!config.direct_io);
     assert!(!config.sync_flush);
     assert!(config.metrics_enabled);
-    assert_eq!(config.memory_gauge_interval_secs, 0);
     assert!(!config.batch_compression_requested());
 }
 
@@ -126,13 +124,15 @@ fn only_the_distributed_index_mappings_are_advised_random() {
         wal_file_size: 4 * 4096,
         ..HybridIndexConfig::default()
     };
-    let single = config.to_native_config().wal_layout(WalKind::Index);
-    for (layout, random, whole_frame) in [
-        (config.index_wal_layout(), true, ReadType::Syscall),
-        (single, false, ReadType::Mapped),
-    ] {
+    for (random, whole_frame) in [(true, ReadType::Syscall), (false, ReadType::Mapped)] {
         let dir = tempdir::TempDir::new("hybrid-index-advice").unwrap();
-        let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
+        let layout = config.index_wal_layout();
+        let wal = if random {
+            Wal::open_coordinator_index(dir.path(), layout, Metrics::new(), Default::default())
+        } else {
+            Wal::open(dir.path(), layout, Metrics::new())
+        }
+        .unwrap();
         let writer = wal.writer_after(None).unwrap();
         let position = writer
             .write(&PreparedWalWrite::new(&vec![7u8; 1000]))
@@ -177,7 +177,6 @@ fn to_native_config_carries_every_index_field() {
         commit_pool_size: 3,
         index_auto_shard_threshold: Some(1024),
         snapshot_unload_threshold: 42,
-        memory_gauge_interval_secs: 7,
         ..HybridIndexConfig::default()
     };
 
@@ -187,7 +186,6 @@ fn to_native_config_carries_every_index_field() {
     assert_eq!(native.num_flusher_threads, 2);
     assert_eq!(native.index_auto_shard_threshold, Some(1024));
     assert_eq!(native.snapshot_unload_threshold, 42);
-    assert_eq!(native.memory_gauge_interval_secs, 7);
     assert_eq!(
         native.commit_pool_size, 3,
         "the hybrid commit pool size maps to the native batch-commit pool"
@@ -205,11 +203,9 @@ fn from_native_preserves_index_fields_and_reports_compression() {
     native.relocation_max_reclaim_pct = 17;
     native.relocation_stripe_bytes = 8 * 1024 * 1024;
 
-    native.memory_gauge_interval_secs = 11;
     let hybrid = HybridIndexConfig::from_native(&native);
     assert_eq!(hybrid.frag_size, native.frag_size);
     assert_eq!(hybrid.max_dirty_keys, native.max_dirty_keys);
-    assert_eq!(hybrid.memory_gauge_interval_secs, 11);
     assert_eq!(hybrid.num_flusher_threads, 3);
     assert_eq!(hybrid.wal_file_size, native.wal_file_size);
     assert_eq!(hybrid.relocation_max_reclaim_pct, 17);
@@ -253,10 +249,6 @@ fn an_empty_section_uses_the_defaults() {
     let defaults = HybridIndexConfig::default();
     assert_eq!(decoded.frag_size, defaults.frag_size);
     assert_eq!(decoded.max_dirty_keys, defaults.max_dirty_keys);
-    assert_eq!(
-        decoded.memory_gauge_interval_secs, 0,
-        "a missing memory gauge interval uses the 0 s default"
-    );
 }
 
 #[test]

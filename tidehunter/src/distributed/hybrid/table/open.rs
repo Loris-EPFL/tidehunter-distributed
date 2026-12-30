@@ -19,11 +19,11 @@ use crate::distributed::hybrid::region::{
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::flusher::IndexFlusher;
+use crate::index::position::{IndexCut, IndexPosition};
 use crate::index_blob_cache::IndexBlobCache;
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::large_table::{LargeTable, SnapshotEntryData};
 use crate::metrics::Metrics;
-use crate::wal::position::{IndexCut, IndexPosition};
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{Wal, WalError};
 use parking_lot::Mutex;
@@ -147,7 +147,7 @@ impl HybridTable {
         }
         let native_config = Arc::new(config.to_native_config());
         let health = Arc::new(BackgroundHealth::default());
-        let index_wal = Wal::open_with_background_health(
+        let index_wal = Wal::open_coordinator_index(
             dir,
             config.index_wal_layout(),
             metrics.clone(),
@@ -255,6 +255,7 @@ impl HybridTable {
             shape,
             config: config.clone(),
             metrics: metrics.clone(),
+            relocation_counters: super::RelocationCounters::new(),
             contexts,
             loader,
             table,

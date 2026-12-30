@@ -692,10 +692,10 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::region::StreamFront;
+    use crate::distributed::hybrid::replay::hooks;
     use crate::distributed::hybrid::replay::{ReplayTransport, replay_into};
     use crate::distributed::hybrid::table::HybridTable;
     use crate::key_shape::{KeyShape, KeySpaceConfig, KeyType};
-    use crate::wal_replay::hooks;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
     const APPLY: Duration = Duration::from_millis(2500);
@@ -754,10 +754,10 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::region::StreamFront;
+    use crate::distributed::hybrid::replay::hooks;
     use crate::distributed::hybrid::replay::{ReplayTransport, replay_into};
     use crate::distributed::hybrid::table::HybridTable;
     use crate::key_shape::{KeyShape, KeySpaceConfig, KeyType};
-    use crate::wal_replay::hooks;
     use std::cell::RefCell;
     use std::rc::Rc;
 

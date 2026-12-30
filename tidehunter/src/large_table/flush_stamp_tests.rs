@@ -30,8 +30,7 @@ impl StampLoader {
     }
 }
 
-impl Loader for StampLoader {
-    type Position = TestPosition;
+impl Loader<TestPosition> for StampLoader {
     type Error = DbError;
 
     fn load(
@@ -60,7 +59,7 @@ impl Loader for StampLoader {
         Ok(WalPosition::test_value(500))
     }
 
-    fn last_processed(&self) -> TestCut {
+    fn last_processed_wal_position(&self) -> TestCut {
         TestCut(200)
     }
 
@@ -68,16 +67,12 @@ impl Loader for StampLoader {
         (TestCut(200), self.pin_bytes)
     }
 
-    fn current(&self) -> TestCut {
-        TestCut(200)
+    fn current_wal_position(&self) -> u64 {
+        200
     }
 
-    fn min_position(&self) -> TestCut {
-        TestCut::NONE
-    }
-
-    fn current_position(&self) -> TestPosition {
-        TestPosition(WalPosition::test_value(200))
+    fn min_wal_position(&self) -> u64 {
+        0
     }
 
     fn flushed_at_bytes(&self, _cut: TestCut) -> u64 {

@@ -247,7 +247,7 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
             ),
         }
         if matches!(stop, Stop::Unlisted) {
-            let unmet = core.table.metrics().relocation_unmet_survivors.get();
+            let unmet = core.table.relocation_counters().unmet_survivors.get();
             eprintln!("{context}: {unmet} unmet survivor blocked its stream");
             assert_eq!(unmet, 1, "{context}: premise: the stream is blocked");
         }

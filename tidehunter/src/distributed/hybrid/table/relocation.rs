@@ -6,14 +6,16 @@ use crate::background_health::BackgroundThread;
 use crate::cell::CellId;
 use crate::distributed::hybrid::loader::HybridLoader;
 use crate::distributed::hybrid::location::LocationTable;
-use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::hybrid::position::{TaggedVersionPosition, VersionPosition};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
+use crate::index::index_table::IndexEntryKind;
 use crate::index::index_table::IndexTable;
 use crate::index::levels::IndexLevels;
+use crate::index::position::IndexPosition;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::{CellUpdateError, Loader};
-use crate::wal::position::{IndexEntryKind, IndexPosition, WalPosition};
+use crate::wal::position::WalPosition;
 use minibytes::Bytes;
 use std::collections::HashSet;
 
@@ -273,8 +275,8 @@ impl TableInner {
         let context = self.contexts.ks_context(ks);
         let loader = self.loader.as_ref();
         // Whether an entry is the value the pass copied for `expected`.
-        let is_expected = |tagged, expected: &VersionPosition| {
-            let (current, kind) = VersionPosition::untag(tagged);
+        let is_expected = |tagged: TaggedVersionPosition, expected: &VersionPosition| {
+            let (current, kind) = (tagged.position(), tagged.kind());
             kind != IndexEntryKind::Removed
                 && current.same_physical(expected)
                 && below_target(current)
@@ -293,7 +295,7 @@ impl TableInner {
                 key,
                 |tagged| is_expected(tagged, expected),
                 |tagged| {
-                    let kind = VersionPosition::untag(*tagged).1;
+                    let kind = tagged.kind();
                     *tagged = new.tag(kind);
                     *moved = (*moved).max(Some(expected.batch()));
                 },
@@ -315,7 +317,7 @@ impl TableInner {
                     // a held cut reads the copied version from them. Native's
                     // flush draws the same line: it re-points the table without
                     // the writes above its frontier.
-                    let frontier = Loader::last_processed(loader);
+                    let frontier = loader.last_processed_wal_position();
                     let mut missing: Vec<usize> = (0..updates.len())
                         .filter(|&at| {
                             let (key, expected, _) = &updates[at];

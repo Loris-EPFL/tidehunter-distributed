@@ -7,10 +7,10 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::index::index_format::IndexIterCaches;
+use crate::index::position::IndexCut;
 use crate::iterators::IteratorResult;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::{GetResult, LevelStamp};
-use crate::wal::position::IndexCut;
 use minibytes::Bytes;
 
 impl TableInner {

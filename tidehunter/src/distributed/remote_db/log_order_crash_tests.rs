@@ -224,8 +224,8 @@ fn a_checkpoint_taken_during_the_copy_keeps_its_values() {
         db.remote_for_test()
             .write_core()
             .table
-            .metrics()
-            .relocation_unmet_survivors
+            .relocation_counters()
+            .unmet_survivors
             .get(),
         0
     );

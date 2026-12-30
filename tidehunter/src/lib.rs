@@ -49,13 +49,13 @@ mod latch;
 // todo remove re-export
 pub use minibytes;
 
-pub use index::index_table::TaggedWalPosition as IndexWalPosition;
-pub use relocation::{Decision, RelocationStrategy, compute_target_position_from_ratio};
-#[cfg(feature = "test_methods")]
-pub use relocation::{
+#[cfg(all(feature = "experimental-distributed", feature = "test_methods"))]
+pub use distributed::db::{
     RelocationCallback, RelocationGate, RelocationObservation, RelocationStreamId,
     RelocationTestError, RelocationWorkerWitness, StreamObservation,
 };
+pub use index::index_table::IndexWalPosition;
+pub use relocation::{Decision, RelocationStrategy, compute_target_position_from_ratio};
 
 #[doc(hidden)] // Used by tools/tideconsole for control region inspection
 pub use cell::CellId;
@@ -77,16 +77,10 @@ pub mod wal_allocator {
 #[cfg(feature = "test-utils")]
 pub mod test_utils {
     pub use crate::db::WalEntry;
-    #[cfg(feature = "experimental-distributed")]
-    pub use crate::distributed::remote_db::read_cache::{ReadCache, ShardedPreparation};
     pub use crate::index::index_format::IndexFormat;
     pub use crate::index::index_table::IndexTable;
     pub use crate::metrics::Metrics;
-    pub use crate::primitives::sharded_mutex::ShardedMutex;
     pub use crate::wal::files::list_wal_files_with_sizes;
     pub use crate::wal::layout::WalLayout;
-    #[cfg(feature = "experimental-distributed")]
-    pub use crate::wal::position::CadenceEntryExtra;
-    pub use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
     pub use crate::wal::{Wal, WalError, WalIterator};
 }

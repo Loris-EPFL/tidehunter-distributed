@@ -9,26 +9,25 @@
 //! Any code that still derives a byte cadence from the cut therefore stores 0
 //! for it, which the cadence tests assert against.
 
-use super::position::{IndexCut, IndexEntryKind, IndexPosition, WalPosition};
-use crate::index::index_table::TaggedWalPosition;
+use crate::index::index_table::{IndexEntryKind, IndexTable};
+use crate::index::position::{CadenceEntryExtra, IndexCut, IndexPosition, TaggedPosition};
+use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::Loader;
 use crate::wal::WalRandomRead;
-use crate::{
-    index::index_table::IndexTable,
-    key_shape::{KeySpace, KeySpaceDesc},
-};
+use crate::wal::position::{LastProcessed, WalPosition};
 use bytes::{Buf, BufMut};
 use minibytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::marker::PhantomData;
 
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, Hash, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Default, Eq, PartialEq, Ord, PartialOrd, Debug, Hash, Serialize, Deserialize,
+)]
 pub(crate) struct TestCut(pub(crate) u64);
 
 impl IndexCut for TestCut {
     const NONE: Self = Self(0);
-    const CONTROL_REGION_VERSION: u32 = 9;
 
     fn saturating_lag(self, later: Self) -> u64 {
         later.0.saturating_sub(self.0)
@@ -44,18 +43,58 @@ impl IndexCut for TestCut {
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, Hash)]
 pub(crate) struct TestPosition(pub(crate) WalPosition);
 
+/// The kind-bearing form of [`TestPosition`].
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, Hash)]
+pub(crate) struct TestTagged {
+    position: TestPosition,
+    kind: IndexEntryKind,
+}
+
+impl TaggedPosition for TestTagged {
+    type Position = TestPosition;
+
+    fn into_update_position(self) -> TestPosition {
+        self.position
+    }
+
+    fn kind(self) -> IndexEntryKind {
+        self.kind
+    }
+
+    fn replace_position(&mut self, position: TestPosition) {
+        self.position = position;
+    }
+}
+
 impl IndexPosition for TestPosition {
     type Cut = TestCut;
-    type Tagged = TaggedWalPosition;
-    type Extra = crate::wal::position::CadenceEntryExtra<TestCut>;
+    type Offset = u64;
+    type Tagged = TestTagged;
+    type Extra = CadenceEntryExtra<TestCut>;
     type RequestCut = ();
+
     const SEPARATE_CADENCE: bool = true;
-
-    #[inline]
-    fn request_cut(_cut: Self::Cut) -> Self::RequestCut {}
-
     const LENGTH: usize = WalPosition::LENGTH;
     const INVALID: Self = Self(WalPosition::INVALID);
+    const OFFSET_END: u64 = u64::MAX;
+
+    fn request_cut(_cut: TestCut) {}
+
+    fn requested_cut(_cut: ()) -> Option<TestCut> {
+        None
+    }
+
+    fn cut_offset(cut: TestCut) -> u64 {
+        cut.0
+    }
+
+    fn offset_cut(offset: u64) -> TestCut {
+        TestCut(offset)
+    }
+
+    fn tail(offset: u64) -> Self {
+        Self(WalPosition::new(offset.max(1), 1))
+    }
 
     fn is_valid(self) -> bool {
         self.0.is_valid()
@@ -73,26 +112,20 @@ impl IndexPosition for TestPosition {
         self.0.offset() < other.0.offset()
     }
 
-    fn tag(self, kind: IndexEntryKind) -> TaggedWalPosition {
-        self.0.tag(kind)
-    }
-
-    fn untag(tagged: TaggedWalPosition) -> (Self, IndexEntryKind) {
-        let (position, kind) = WalPosition::untag(tagged);
-        (Self(position), kind)
-    }
-
-    fn from_disk_position(position: Self) -> TaggedWalPosition {
-        WalPosition::from_disk_position(position.0)
+    fn tag(self, kind: IndexEntryKind) -> TestTagged {
+        TestTagged {
+            position: self,
+            kind,
+        }
     }
 
     fn write_flat<B: BufMut>(&self, kind: u8, buf: &mut B) {
         self.0.write_flat(kind, buf);
     }
 
-    fn read_flat<B: Buf>(buf: &mut B) -> (Self, u8) {
-        let (position, kind) = WalPosition::read_flat(buf);
-        (Self(position), kind)
+    fn read_flat_tagged_at(buf: &[u8], at: usize) -> TestTagged {
+        let native = WalPosition::read_flat_tagged_at(buf, at);
+        Self(native.into_update_position()).tag(native.kind())
     }
 
     fn write_blob<B: BufMut>(&self, buf: &mut B) {
@@ -107,8 +140,8 @@ impl IndexPosition for TestPosition {
 /// A [`Loader`] for the replay and cadence tests: no disk, no flushing. Its
 /// `flushed_at_bytes` is the supplied mapping, so a test chooses a cadence
 /// that is distinguishable from the cut's own byte position. Its
-/// `last_processed` (the insertion bound an `Empty` cell anchors its first
-/// write on) defaults to [`IndexCut::NONE`].
+/// `last_processed_wal_position` (the insertion bound an `Empty` cell anchors
+/// its first write on) defaults to [`IndexCut::NONE`].
 pub(crate) struct CadenceLoader<P: IndexPosition> {
     cadence: fn(P::Cut) -> u64,
     last_processed: P::Cut,
@@ -140,8 +173,7 @@ impl<P: IndexPosition> CadenceLoader<P> {
     }
 }
 
-impl<P: IndexPosition> Loader for CadenceLoader<P> {
-    type Position = P;
+impl<P: IndexPosition> Loader<P> for CadenceLoader<P> {
     type Error = Infallible;
 
     fn load(
@@ -165,20 +197,16 @@ impl<P: IndexPosition> Loader for CadenceLoader<P> {
         Ok(WalPosition::test_value(1))
     }
 
-    fn last_processed(&self) -> P::Cut {
+    fn last_processed_wal_position(&self) -> P::Cut {
         self.last_processed
     }
 
-    fn current(&self) -> P::Cut {
-        P::Cut::NONE
+    fn current_wal_position(&self) -> P::Offset {
+        P::cut_offset(P::Cut::NONE)
     }
 
-    fn min_position(&self) -> P::Cut {
-        P::Cut::NONE
-    }
-
-    fn current_position(&self) -> P {
-        P::INVALID
+    fn min_wal_position(&self) -> P::Offset {
+        P::cut_offset(P::Cut::NONE)
     }
 
     fn flushed_at_bytes(&self, cut: P::Cut) -> u64 {
@@ -254,31 +282,64 @@ impl std::hash::Hash for LogicalTagged {
     }
 }
 
+impl TaggedPosition for LogicalTagged {
+    type Position = LogicalPosition;
+
+    fn into_update_position(self) -> LogicalPosition {
+        self.position
+    }
+
+    fn kind(self) -> IndexEntryKind {
+        self.kind
+    }
+
+    fn replace_position(&mut self, position: LogicalPosition) {
+        self.position = position;
+    }
+
+    fn same_physical(&self, other: &Self) -> bool {
+        self.position.ordinal == other.position.ordinal
+            && self.position.address == other.position.address
+            && self.kind == other.kind
+    }
+}
+
 impl IndexPosition for LogicalPosition {
     type Cut = TestCut;
+    type Offset = u64;
     type Tagged = LogicalTagged;
-    type Extra = crate::wal::position::CadenceEntryExtra<TestCut>;
+    type Extra = CadenceEntryExtra<TestCut>;
     type RequestCut = TestCut;
+
     const SEPARATE_CADENCE: bool = true;
     const DROP_SUPERSEDED: bool = true;
-    const REQUEST_CUT: bool = true;
-
-    #[inline]
-    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
-        cut
-    }
-
-    #[inline]
-    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
-        cut
-    }
-
     // [ordinal: u64][address | kind << 30: u32], the native flat row size.
     const LENGTH: usize = 12;
     const INVALID: Self = Self {
         ordinal: u64::MAX,
         address: u32::MAX,
     };
+    const OFFSET_END: u64 = u64::MAX;
+
+    fn request_cut(cut: TestCut) -> TestCut {
+        cut
+    }
+
+    fn requested_cut(cut: TestCut) -> Option<TestCut> {
+        Some(cut)
+    }
+
+    fn cut_offset(cut: TestCut) -> u64 {
+        cut.0
+    }
+
+    fn offset_cut(offset: u64) -> TestCut {
+        TestCut(offset)
+    }
+
+    fn tail(offset: u64) -> Self {
+        Self::new(offset, 0)
+    }
 
     fn is_valid(self) -> bool {
         self.ordinal != u64::MAX
@@ -303,19 +364,16 @@ impl IndexPosition for LogicalPosition {
         }
     }
 
-    fn untag(tagged: LogicalTagged) -> (Self, IndexEntryKind) {
-        (tagged.position, tagged.kind)
-    }
-
     fn write_flat<B: BufMut>(&self, kind: u8, buf: &mut B) {
         buf.put_u64(self.ordinal);
         buf.put_u32(self.address | (u32::from(kind) << 30));
     }
 
-    fn read_flat<B: Buf>(buf: &mut B) -> (Self, u8) {
-        let ordinal = buf.get_u64();
-        let word = buf.get_u32();
-        (Self::new(ordinal, word & 0x3FFF_FFFF), (word >> 30) as u8)
+    fn read_flat_tagged_at(buf: &[u8], at: usize) -> LogicalTagged {
+        let mut row = &buf[at..at + Self::LENGTH];
+        let ordinal = row.get_u64();
+        let word = row.get_u32();
+        Self::new(ordinal, word & 0x3FFF_FFFF).tag(IndexEntryKind::from_u8((word >> 30) as u8))
     }
 
     fn write_blob<B: BufMut>(&self, buf: &mut B) {
@@ -328,12 +386,6 @@ impl IndexPosition for LogicalPosition {
         Self::new(ordinal, buf.get_u32())
     }
 
-    fn tagged_same_physical(a: LogicalTagged, b: LogicalTagged) -> bool {
-        a.position.ordinal == b.position.ordinal
-            && a.position.address == b.position.address
-            && a.kind == b.kind
-    }
-
     /// The hybrid policy: a commit never moves a cell's frontier back.
     fn committed_cut(old: TestCut, new: TestCut) -> TestCut {
         old.max(new)
@@ -341,7 +393,11 @@ impl IndexPosition for LogicalPosition {
 
     /// The hybrid policy: the anchor never sits above the loader's insertion
     /// bound, because a lower version can still arrive in the same cell.
-    fn anchor_cut(first: LogicalPosition, bound: impl FnOnce() -> TestCut) -> TestCut {
+    fn anchor_cut(
+        first: LogicalPosition,
+        _tracked: LastProcessed,
+        bound: impl FnOnce() -> TestCut,
+    ) -> TestCut {
         first.frontier().min(bound())
     }
 }

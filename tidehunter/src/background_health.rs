@@ -31,7 +31,7 @@ pub struct BackgroundFailure {
     pub reason: BackgroundFailureReason,
 }
 
-pub(crate) struct BackgroundHealth {
+pub struct BackgroundHealth {
     enabled: bool,
     failed: AtomicBool,
     first: OnceLock<Arc<BackgroundFailure>>,

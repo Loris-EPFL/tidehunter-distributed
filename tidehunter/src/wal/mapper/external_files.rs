@@ -1,12 +1,65 @@
 use super::*;
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::time::Duration;
+
+#[cfg(test)]
+#[path = "mapper_tests.rs"]
+mod tests;
+
+impl UnlinkWorker {
+    /// No thread: an owner stream closes and removes its retired files on the
+    /// mapper thread, so that a node does not run a thread per stream for it.
+    pub(super) fn inline() -> Self {
+        Self {
+            sender: None,
+            jh: None,
+        }
+    }
+}
+
+pub(super) fn unlink_inline(path: PathBuf, file: Arc<File>) {
+    drop(file);
+    if path.exists() {
+        std::fs::remove_file(&path).expect("Failed to remove wal file");
+    }
+}
 
 /// Handles of retired files removed by `DetachRetiredFiles`, or the refusal.
-#[cfg(feature = "experimental-distributed")]
 pub(crate) type DetachReply = std::io::Result<Vec<(WalFileId, Arc<File>)>>;
+
+/// What a WAL's mapper needs from a distributed owner of the WAL.
+pub(crate) struct MapperOwner {
+    /// Where a failed mapper, unlinker or tracker thread is reported.
+    pub(in crate::wal) health: Arc<BackgroundHealth>,
+    /// Owner streams join their threads before releasing the directory lock;
+    /// native keeps upstream's timed join and warning.
+    pub(in crate::wal) strict_join: bool,
+    pub(in crate::wal) external_preparation: Arc<ExternalPreparation>,
+    pub(in crate::wal) files: Arc<ArcSwap<WalFiles>>,
+}
+
+impl MapperOwner {
+    /// For message-loop fixtures, which never grant or fill: the dummy
+    /// geometry only keeps the fragment-to-file division total.
+    #[cfg(test)]
+    pub(super) fn unstarted() -> Self {
+        Self {
+            health: Arc::new(BackgroundHealth::inactive()),
+            strict_join: false,
+            external_preparation: Arc::new(ExternalPreparation::new(false, false, 0)),
+            files: Arc::new(ArcSwap::from_pointee(WalFiles {
+                base_path: PathBuf::new(),
+                files: BTreeMap::new(),
+                read_pins: None,
+                deletions: Default::default(),
+            })),
+        }
+    }
+}
 
 /// Cold external-file requests share the mapper's bounded five-message queue.
 /// Sending waits for capacity; dropping this handle releases its sender.
-#[cfg(feature = "experimental-distributed")]
 #[derive(Clone)]
 pub(crate) struct ExternalFilePreparer {
     sender: mpsc::SyncSender<WalMapperMessage>,
@@ -14,7 +67,6 @@ pub(crate) struct ExternalFilePreparer {
     files: Arc<ArcSwap<WalFiles>>,
 }
 
-#[cfg(feature = "experimental-distributed")]
 impl ExternalFilePreparer {
     /// Check allocation coverage and current registration without a mapper request.
     pub(crate) fn is_ready(&self, id: WalFileId) -> bool {
@@ -74,23 +126,64 @@ impl ExternalFilePreparer {
 }
 
 impl WalMapper {
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn external_file_preparer(&self) -> ExternalFilePreparer {
         ExternalFilePreparer {
             sender: self.sender.as_ref().expect("WAL mapper dropped").clone(),
-            external_preparation: self.external_preparation.clone(),
-            files: self.files.clone(),
+            external_preparation: self.owner.external_preparation.clone(),
+            files: self.owner.files.clone(),
         }
     }
 
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn ensure_external_file(&self, id: WalFileId) -> std::io::Result<()> {
         self.external_file_preparer().ensure(id)
     }
 }
 
 impl WalMapperThread {
-    #[cfg(feature = "experimental-distributed")]
+    /// Test hook: parks the mapper before it maps the paused fragment.
+    #[cfg(test)]
+    pub(super) fn wait_if_paused(&mut self, map_id: MapId) {
+        if self
+            .map_pause
+            .as_ref()
+            .is_some_and(|pause| pause.0 == map_id)
+        {
+            let (_, entered, resume) = self.map_pause.take().unwrap();
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    }
+
+    /// Handles `DetachRetiredFiles`: detaches, then makes one lookahead map
+    /// for each writable map it dropped. `map_id` is the last map made.
+    pub(super) fn detach_and_refill(
+        &mut self,
+        ids: &[WalFileId],
+        passed: WalFileId,
+        reply: mpsc::SyncSender<DetachReply>,
+        map_id: &mut MapId,
+    ) {
+        let (result, dropped_writable) = self.detach_retired_files(ids, passed);
+        for _ in 0..dropped_writable {
+            if result.is_err() {
+                break;
+            }
+            let next = map_id.next_map();
+            let current = self.files.load().current_file_id();
+            *map_id = if self.layout.file_for_map(next) < current {
+                // The trailing map id is inside a victim or an earlier retired
+                // file. Start the replacement in the current file; no
+                // historical map is recreated.
+                let maps_per_file = self.layout.wal_file_size / self.layout.frag_size;
+                MapId::new(current.0 * maps_per_file)
+            } else {
+                next
+            };
+            self.make_map(*map_id);
+        }
+        let _ = reply.send(result);
+    }
+
     pub(super) fn ensure_external_file(&mut self, id: WalFileId) -> std::io::Result<()> {
         // Relaxed is sufficient on the sole writer; readers use Acquire below.
         if self.external_preparation.ready.load(Ordering::Relaxed) > id.0
@@ -122,7 +215,6 @@ impl WalMapperThread {
     /// below `passed` also drops its stale writable map. The run loop replaces
     /// one lookahead map per dropped writable map. The removed file handles go
     /// back to the caller, never to the unlink worker.
-    #[cfg(feature = "experimental-distributed")]
     pub(super) fn detach_retired_files(
         &mut self,
         ids: &[WalFileId],
@@ -186,9 +278,39 @@ impl WalMapperThread {
 }
 
 impl WalMaps {
+    /// Map only existing bytes in a sealed fragment, including a short crash tail.
+    pub(in crate::wal) fn create_retained_map(
+        file: &File,
+        layout: &WalLayout,
+        map_id: MapId,
+        wal_mmap_bytes: MetricIntGauge,
+    ) -> std::io::Result<Option<Map>> {
+        let start = layout.offset_in_wal_file(layout.map_range(map_id).start);
+        let available = file.metadata()?.len().saturating_sub(start);
+        let length = available.min(layout.frag_size);
+        if length == 0 {
+            return Ok(None);
+        }
+        // SAFETY: the sealed WAL owner forbids writers, truncation and address
+        // reuse. The mapping covers only existing bytes; unlink retains the inode.
+        let mmap = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(start)
+                .len(usize::try_from(length).map_err(|_| {
+                    std::io::Error::other("retained WAL mapping length exceeds address space")
+                })?)
+                .map_mut(file)?
+        };
+        Ok(Some(Map {
+            id: map_id,
+            writeable: false,
+            populated: false,
+            data: TrackingMMapMut::new(mmap, wal_mmap_bytes).into(),
+        }))
+    }
+
     /// Remove future lookup admission; existing `Map`/`Bytes` read owners keep
     /// their mappings alive until outstanding reads and completions retire.
-    #[cfg(feature = "experimental-distributed")]
     pub(in crate::wal) fn without_files(&self, layout: &WalLayout, files: &[WalFileId]) -> Self {
         Self {
             maps: self

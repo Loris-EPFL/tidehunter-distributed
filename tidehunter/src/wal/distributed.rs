@@ -1,5 +1,36 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "fresh_stream_tests.rs"]
+mod fresh_stream_tests;
+#[cfg(test)]
+#[path = "distributed_tests.rs"]
+mod tests;
+
+// The first file `persist_registered_files_from` synced on this thread, so a
+// test can check the floor its caller passed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRST_SYNCED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Joins an owner worker before its directory lock is released.
+pub(super) fn join_thread_strict(jh: std::thread::JoinHandle<()>, thread_name: &str) {
+    if let Err(error) = jh.join() {
+        panic!("{thread_name} thread panicked: {error:?}");
+    }
+}
+
+impl position::WalFileId {
+    pub(crate) fn from_u64(id: u64) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 /// Native allocation pin for an externally written final frame. The tracker
 /// cannot advance over it until validated adoption explicitly releases it.
 #[cfg(feature = "experimental-distributed")]
@@ -145,17 +176,55 @@ impl Wal {
         prewrite: bool,
     ) -> io::Result<Arc<Self>> {
         // The owner grants fragments to a remote writer: the background
-        // preparer prepares their files before readiness publishes, never at open.
-        Self::open_inner(
-            base_path,
-            layout,
-            metrics,
-            /* populate_maps */ false,
-            Arc::default(),
+        // preparer prepares their files before readiness publishes, never at
+        // open.
+        let created = !WalFiles::any_exists(base_path, &layout)?;
+        let mut wal = Self::open(base_path, layout, metrics)?;
+        let owner = Arc::get_mut(&mut wal).expect("a new WAL has one owner");
+        owner.background_health = Arc::default();
+        // Live frames are written to the file by the coordinator and the owner
+        // writes only skip markers through the map, so populating a freshly
+        // allocated WAL would read holes for no benefit.
+        owner.map_policy.populate = false;
+        owner.first_file_created = Some(std::sync::atomic::AtomicBool::new(created));
+        owner
+            .files
+            .store(Arc::new(owner.files.load().with_read_pins()));
+        // Only files that existed on disk at open can hold stale bytes. The
+        // prewrite knob zeroes reopened files at open; fresh files are
+        // allocated only, and the background preparer prepares each lease file
+        // before readiness publishes it.
+        let registry = owner.files.load();
+        let prewritten_through = if prewrite && !created {
+            registry.files.keys().next_back().map_or(0, |&id| id.0 + 1)
+        } else {
+            0
+        };
+        owner.external_preparation = Arc::new(external::ExternalPreparation::new(
             prewrite,
-            /* pin_reads */ true,
             /* live_owner */ true,
-        )
+            prewritten_through,
+        ));
+        if prewrite {
+            for (&id, file) in &registry.files {
+                let size = owner.layout.wal_file_size;
+                owner
+                    .external_preparation
+                    .prepare(file, id, size, &mut Vec::new())?;
+            }
+        }
+        drop(registry);
+        Ok(wal)
+    }
+
+    /// What the mapper of this WAL's writer takes from it.
+    pub(super) fn mapper_owner(&self) -> mapper::MapperOwner {
+        mapper::MapperOwner {
+            health: self.background_health.clone(),
+            strict_join: self.first_file_created.is_some(),
+            external_preparation: self.external_preparation.clone(),
+            files: self.files.clone(),
+        }
     }
 
     /// Open a sealed distributed WAL without creating or extending files.
@@ -176,39 +245,35 @@ impl Wal {
             layout,
             maps: Default::default(),
             metrics,
-            #[cfg(feature = "experimental-distributed")]
             background_health: Arc::default(),
             retained: true,
-            #[cfg(feature = "experimental-distributed")]
             external_preparation: Arc::new(external::ExternalPreparation::new(false, false, 0)),
             synced_below: AtomicU64::new(0),
             first_file_created: None,
             // A retained stream is sealed and never gets a writer; its maps
             // are lazy historical maps (`map_readonly`/`create_retained_map`).
-            populate_maps: false,
+            map_policy: MapPolicy {
+                populate: false,
+                random: false,
+            },
         }))
     }
 
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn open_with_background_health(
+    /// The index WAL of the distributed coordinator: its worker failures are
+    /// reported to `background_health`, and its mappings are advised random.
+    /// With every live fragment mapped, read-around on a page fault would read
+    /// up to the device's readahead for each lookup that misses the page cache.
+    pub(crate) fn open_coordinator_index(
         base_path: &Path,
         layout: WalLayout,
         metrics: Arc<Metrics>,
         background_health: Arc<BackgroundHealth>,
     ) -> io::Result<Arc<Self>> {
-        Self::open_inner(
-            base_path,
-            layout,
-            metrics,
-            true,
-            background_health,
-            #[cfg(feature = "experimental-distributed")]
-            false,
-            #[cfg(feature = "experimental-distributed")]
-            false,
-            #[cfg(feature = "experimental-distributed")]
-            false,
-        )
+        let mut wal = Self::open(base_path, layout, metrics)?;
+        let index = Arc::get_mut(&mut wal).expect("a new WAL has one owner");
+        index.background_health = background_health;
+        index.map_policy.random = true;
+        Ok(wal)
     }
 
     /// Persist the file containing a completed frame, even if mapping lookahead

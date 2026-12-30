@@ -1,6 +1,6 @@
 //! The control region of the remote index and its byte-cadence arithmetic.
 //!
-//! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
+//! Native Tidehunter stores a `ControlRegion` (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
 //! native snapshot container with a [`BatchVersion`] cut, plus two things the
 //! multi-owner value WAL needs and native never did:
@@ -18,7 +18,7 @@
 //!
 //! The file uses the native layout — 8-byte sentinel `u64::MAX`, 4-byte
 //! little-endian version, then the bincode payload — with the version of
-//! [`IndexCut::CONTROL_REGION_VERSION`]. The native reader refuses it and this
+//! [`CONTROL_REGION_VERSION`]. The native reader refuses it and this
 //! reader refuses every other version: such a directory is never silently
 //! reinterpreted as a native one, whose 12-byte positions would be misread, and
 //! older regions are refused instead of migrating their semantics.
@@ -26,12 +26,11 @@
 use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
-use crate::control::ControlRegion;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
+use crate::index::position::IndexCut;
 use crate::key_shape::{KeyShape, KeyType};
 use crate::large_table::SnapshotEntryData;
-use crate::wal::position::IndexCut;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -41,11 +40,17 @@ use std::sync::Arc;
 
 #[cfg_attr(test, path = "region/tests/hooks.rs")]
 mod hooks;
+mod index;
+
+use index::IndexRegion;
 
 /// Size of the native sentinel + version header.
 const HEADER_LEN: usize = 12;
 /// Native sentinel ("this is a versioned control region, not V1 bincode").
 const SENTINEL: u64 = u64::MAX;
+/// Format 9 of the remote index's control region (native keeps 3 and 4). Rows
+/// carry no value CRC; `StreamFront` carries `synced_end`.
+pub(super) const CONTROL_REGION_VERSION: u32 = 9;
 
 /// Upper bound on the owner streams one control region (and the coordinator's
 /// position and callback-start tables) may name.
@@ -137,7 +142,7 @@ pub(super) fn older_replay_from(
 /// Native control-region payload plus the hybrid-only fields.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct HybridControlRegion {
-    pub(crate) region: ControlRegion<BatchVersion>,
+    pub(crate) region: IndexRegion,
     pub(crate) streams: Vec<StreamFront>,
     pub(crate) cell_bytes: BTreeMap<(u8, CellId), u64>,
     /// Append-only location table: ID `i` names `locations[i]`. Never truncated
@@ -173,7 +178,7 @@ impl HybridControlRegion {
         stored_head: BatchVersion,
     ) -> Self {
         Self {
-            region: ControlRegion::new(snapshot, cut, key_shape, None),
+            region: IndexRegion::new(snapshot, cut, key_shape),
             streams,
             cell_bytes,
             locations,
@@ -337,7 +342,7 @@ impl HybridRegionStore {
             )));
         }
         let found = read_u32(&bytes, 8);
-        let expected = <BatchVersion as IndexCut>::CONTROL_REGION_VERSION;
+        let expected = CONTROL_REGION_VERSION;
         if found != expected {
             let reason = if matches!(found, 5..=8) {
                 "an older hybrid format is refused without migration; load the database \
@@ -413,8 +418,7 @@ impl HybridRegionStore {
         }
         let mut serialized = Vec::with_capacity(HEADER_LEN + 64 * 1024);
         serialized.extend_from_slice(&SENTINEL.to_le_bytes());
-        serialized
-            .extend_from_slice(&<BatchVersion as IndexCut>::CONTROL_REGION_VERSION.to_le_bytes());
+        serialized.extend_from_slice(&CONTROL_REGION_VERSION.to_le_bytes());
         bincode::serialize_into(&mut serialized, &region).map_err(|error| {
             LocalDbError::new(format!(
                 "failed to serialize control region {}: {error}",

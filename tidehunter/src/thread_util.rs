@@ -37,11 +37,3 @@ pub fn join_thread_with_timeout(jh: JoinHandle<()>, thread_name: &str, timeout_s
         }
     }
 }
-
-/// Joins an owner worker before its directory lock is released.
-#[cfg(feature = "experimental-distributed")]
-pub fn join_thread_strict(jh: JoinHandle<()>, thread_name: &str) {
-    if let Err(error) = jh.join() {
-        panic!("{thread_name} thread panicked: {error:?}");
-    }
-}

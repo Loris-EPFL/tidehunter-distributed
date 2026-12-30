@@ -4,18 +4,18 @@
 // Two in-memory formats, selected by `IndexTable::key_size`:
 //
 //   Variable-length (key_size == None):
-//     [count: u32][offsets: u32 * count][key_len: u16][key][position: P::LENGTH]*
+//     [count: u32][offsets: u32 * count][key_len: u16][key][wal_offset: u64][encoded_len: u32]*
 //     Offsets enable O(log n) binary search without scanning entries.
 //
 //   Fixed-length (key_size == Some(n)):
-//     [key (n bytes)][position: P::LENGTH]*
-//     No per-entry overhead; count = flat.len() / (n + P::LENGTH).
+//     [key (n bytes)][wal_offset: u64][encoded_len: u32]*
+//     No per-entry overhead; count = flat.len() / (n + 12).
 //
-// The position bytes are produced and parsed by `IndexPosition::write_flat` /
-// `read_flat`. For the native `WalPosition` instantiation this is byte-identical
-// to the historical format: `[wal_offset: u64][encoded_len: u32]`, where
-// `encoded_len` packs the entry kind into the top 2 bits of the length field.
-// WAL frame sizes are always < 1 GiB (2^30), so bits 30-31 are free:
+// The 12 bytes are those of the native `WalPosition`; another position writes
+// its own `IndexPosition::LENGTH` bytes in their place.
+//
+// `encoded_len` packs the entry kind into the top 2 bits of the 4-byte length
+// field.  WAL frame sizes are always < 1 GiB (2^30), so bits 30-31 are free:
 //   bits 31-30 = kind  (0 = Clean, 1 = Modified, 2 = Removed)
 //   bits 29-0  = actual WAL frame length
 //
@@ -23,12 +23,18 @@
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-use super::IndexEntryKind;
-use super::{DataOverlay, data_latest_per_key};
-use crate::wal::position::IndexPosition;
-use bytes::BytesMut;
+use super::DataOverlay;
+use super::{IndexEntryKind, IndexWalPosition, data_latest_per_key};
+use crate::index::position::{IndexPosition, TaggedPosition};
+#[cfg(test)]
+use crate::wal::position::LastProcessed;
+use crate::wal::position::WalPosition;
+use bytes::{BufMut, BytesMut};
 use minibytes::Bytes;
+use smallvec::SmallVec;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 // ---- Variable-length helpers (operate on the flat buffer directly) --------
 
@@ -50,10 +56,9 @@ fn var_flat_read_entry_offset(flat: &[u8], idx: usize) -> usize {
 
 /// Encode `kind` into the top 2 bits of `len`. `len` must be < 2^30 (asserted in `Wal::multi_write`).
 /// Tombstones read from disk carry `WalPosition::INVALID` whose len is `u32::MAX` —
-/// `TaggedWalPosition::from_disk` normalises that to `0` so the encoding here stays lossless.
-#[cfg(test)]
+/// `IndexWalPosition::from_disk` normalises that to `0` so the encoding here stays lossless.
 #[inline]
-pub(super) fn encode_kind_in_len(len: u32, kind: IndexEntryKind) -> u32 {
+pub(crate) fn encode_kind_in_len(len: u32, kind: IndexEntryKind) -> u32 {
     assert!(
         len < (1 << 30),
         "encode_kind_in_len: len must be < 2^30 (got 0x{len:08x}) — kind bits collide",
@@ -62,7 +67,6 @@ pub(super) fn encode_kind_in_len(len: u32, kind: IndexEntryKind) -> u32 {
 }
 
 /// Extract `kind` from the top 2 bits and the actual `len` from the bottom 30 bits.
-#[cfg(test)]
 #[inline]
 pub(super) fn decode_kind_from_len(encoded: u32) -> (u32, IndexEntryKind) {
     (
@@ -71,23 +75,50 @@ pub(super) fn decode_kind_from_len(encoded: u32) -> (u32, IndexEntryKind) {
     )
 }
 
-/// Parse a `(key_slice, tagged position)` from the var-len entries section at
-/// `byte_offset`. Layout: `[key_len: u16][key][position: P::LENGTH]`.
-/// The position decoder handles the tombstone sentinel offset (`u64::MAX`) in
-/// `P::read_flat_tagged_at`, which for native `WalPosition` is the same
-/// decode as upstream `flat::decode_entry`.
-fn var_flat_parse_entry<P: IndexPosition>(
+/// Decode a flat entry's position from its offset and `encoded_len`. No
+/// record lives at the tombstone sentinel offset (`u64::MAX`), so an entry
+/// there decodes as a tombstone whatever kind and length it carries:
+/// blobs written by builds between `de06024` and `1866101` store tombstones
+/// as Clean entries of length 0 or `0x3FFF_FFFF`, and rewrites carry them
+/// over. Every reader of the entry, `is_removed` included, then sees one
+/// tombstone.
+#[inline]
+pub(crate) fn decode_entry(offset: u64, encoded: u32) -> IndexWalPosition {
+    if offset == WalPosition::INVALID.offset() {
+        return IndexWalPosition {
+            offset,
+            len: 0,
+            kind: IndexEntryKind::Removed,
+        };
+    }
+    let (len, kind) = decode_kind_from_len(encoded);
+    IndexWalPosition { offset, len, kind }
+}
+
+/// Parse a `(key_slice, IndexWalPosition)` from the var-len entries section at `byte_offset`.
+/// Layout: [key_len: u16][key][wal_offset: u64][encoded_len: u32]
+fn var_flat_parse_entry<T: TaggedPosition>(
     entries_section: &[u8],
     byte_offset: usize,
-) -> (&[u8], P::Tagged) {
+) -> (&[u8], T) {
     let key_len = u16::from_be_bytes(
         entries_section[byte_offset..byte_offset + 2]
             .try_into()
             .unwrap(),
     ) as usize;
     let key = &entries_section[byte_offset + 2..byte_offset + 2 + key_len];
-    let start = byte_offset + 2 + key_len;
-    (key, P::read_flat_tagged_at(entries_section, start))
+    let wal_start = byte_offset + 2 + key_len;
+    (
+        key,
+        T::Position::read_flat_tagged_at(entries_section, wal_start),
+    )
+}
+
+/// Append the position and kind of one entry.
+#[inline]
+fn write_entry<T: TaggedPosition>(iwp: T, out: &mut impl BufMut) {
+    iwp.into_update_position()
+        .write_flat(iwp.kind().to_u8(), out);
 }
 
 // ---------------------------------------------------------------------------
@@ -105,28 +136,41 @@ pub(super) fn flat_count<P: IndexPosition>(flat: &[u8], key_size: Option<usize>)
     }
 }
 
-/// Returns the key slice and tagged position for the entry at position `idx`.
+/// Returns the key slice and `IndexWalPosition` for the entry at position `idx`.
 /// The returned key slice borrows from `flat`.
 /// Panics if `idx >= flat_count(flat, key_size)`.
-pub(super) fn flat_entry_at<P: IndexPosition>(
+pub(super) fn flat_entry_at<T: TaggedPosition>(
     flat: &[u8],
     key_size: Option<usize>,
     idx: usize,
-) -> (&[u8], P::Tagged) {
+) -> (&[u8], T) {
     match key_size {
         None => {
             let count = var_flat_entry_count(flat);
             let entries_start = var_flat_entries_section_start(count);
             let entries = &flat[entries_start..];
             let off = var_flat_read_entry_offset(flat, idx);
-            var_flat_parse_entry::<P>(entries, off)
+            var_flat_parse_entry(entries, off)
         }
         Some(ks) => {
-            let elem_size = ks + P::LENGTH;
+            let elem_size = ks + T::Position::LENGTH;
             let start = idx * elem_size;
             let key = &flat[start..start + ks];
-            (key, P::read_flat_tagged_at(flat, start + ks))
+            (key, T::Position::read_flat_tagged_at(flat, start + ks))
         }
+    }
+}
+
+/// The key of entry `idx`. A position with `KEY_ONLY_FLAT_SEARCH` does not
+/// decode the position of a fixed-size entry.
+#[inline]
+fn flat_key_at<P: IndexPosition>(flat: &[u8], key_size: Option<usize>, idx: usize) -> &[u8] {
+    match key_size {
+        Some(ks) if P::KEY_ONLY_FLAT_SEARCH => {
+            let start = idx * (ks + P::LENGTH);
+            &flat[start..start + ks]
+        }
+        _ => flat_entry_at::<P::Tagged>(flat, key_size, idx).0,
     }
 }
 
@@ -138,26 +182,11 @@ pub(super) fn flat_lower_bound<P: IndexPosition>(
     target: &[u8],
 ) -> usize {
     let count = flat_count::<P>(flat, key_size);
-    if P::KEY_ONLY_FLAT_SEARCH {
-        if let Some(key_size) = key_size {
-            // Fixed-size rows: compare only the key bytes. The caller decodes
-            // the position once at the hit, so the binary search does not
-            // decode a position at every probe.
-            let stride = key_size + P::LENGTH;
-            return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-                let start = mid * stride;
-                &flat[start..start + key_size] < target
-            });
-        }
-        return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-            flat_entry_at::<P>(flat, key_size, mid).0 < target
-        });
-    }
     let mut lo = 0usize;
     let mut hi = count;
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let (mid_key, _) = flat_entry_at::<P>(flat, key_size, mid);
+        let mid_key = flat_key_at::<P>(flat, key_size, mid);
         if mid_key < target {
             lo = mid + 1;
         } else {
@@ -175,23 +204,11 @@ pub(super) fn flat_upper_bound<P: IndexPosition>(
     target: &[u8],
 ) -> usize {
     let count = flat_count::<P>(flat, key_size);
-    if P::KEY_ONLY_FLAT_SEARCH {
-        if let Some(key_size) = key_size {
-            let stride = key_size + P::LENGTH;
-            return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-                let start = mid * stride;
-                &flat[start..start + key_size] <= target
-            });
-        }
-        return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-            flat_entry_at::<P>(flat, key_size, mid).0 <= target
-        });
-    }
     let mut lo = 0usize;
     let mut hi = count;
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let (mid_key, _) = flat_entry_at::<P>(flat, key_size, mid);
+        let mid_key = flat_key_at::<P>(flat, key_size, mid);
         if mid_key <= target {
             lo = mid + 1;
         } else {
@@ -201,11 +218,16 @@ pub(super) fn flat_upper_bound<P: IndexPosition>(
     lo
 }
 
-/// Build a flat buffer from a sorted list of `(key, tagged position)` pairs.
+/// Build a flat buffer from a sorted list of `(key, IndexWalPosition)` pairs.
 ///
 /// Pass `key_size = Some(n)` for fixed-length key spaces; `None` for variable-length.
-pub(super) fn build_flat_bytes<P: IndexPosition>(
-    entries: Vec<(Bytes, P::Tagged)>,
+///
+/// Fixed format:    `[key (n)][wal_offset: u64][encoded_len: u32]*`
+/// Variable format: `[count: u32][offsets: u32*n][key_len: u16][key][wal_offset: u64][encoded_len: u32]*`
+///
+/// `encoded_len` packs the entry kind into the top 2 bits (see `encode_kind_in_len`).
+pub(super) fn build_flat_bytes<T: TaggedPosition>(
+    entries: Vec<(Bytes, T)>,
     key_size: Option<usize>,
 ) -> Bytes {
     let n = entries.len();
@@ -214,21 +236,24 @@ pub(super) fn build_flat_bytes<P: IndexPosition>(
     }
 
     if let Some(key_size) = key_size {
-        // Fixed-length format: [key (key_size)][position (P::LENGTH)]
-        let elem_size = key_size + P::LENGTH;
+        // Fixed-length format: [key (key_size)][wal_offset (8)][encoded_len (4)]
+        let elem_size = key_size + T::Position::LENGTH;
         let mut result = Vec::with_capacity(n * elem_size);
         for (key, iwp) in &entries {
             debug_assert_eq!(key.len(), key_size, "key length mismatch in fixed flat");
             result.extend_from_slice(key);
-            write_tagged::<P>(*iwp, &mut result);
+            write_entry(*iwp, &mut result);
         }
         Bytes::from(result)
     } else {
-        // Variable-length format: [count: u32][offsets: u32*n][key_len: u16][key][position]*
+        // Variable-length format: [count: u32][offsets: u32*n][key_len: u16][key][wal_offset (8)][encoded_len (4)]*
+        // Each entry contributes 14 + key.len() bytes (2 + key + 8 + 4) to the entries section;
+        // the header is 4 (count) + 4*n (offset table). Pre-size the buffer so `append_flat_varlen`
+        // writes into a single allocation.
         let total_key_bytes: usize = entries.iter().map(|(k, _)| k.len()).sum();
-        let total_size = 4 + 4 * n + (2 + P::LENGTH) * n + total_key_bytes;
+        let total_size = 4 + 4 * n + (2 + T::Position::LENGTH) * n + total_key_bytes;
         let mut out = BytesMut::with_capacity(total_size);
-        append_flat_varlen::<P>(&entries, &mut out);
+        append_flat_varlen(&entries, &mut out);
         debug_assert_eq!(out.len(), total_size, "varlen flat size mismatch");
         Bytes::from(out.freeze())
     }
@@ -236,14 +261,11 @@ pub(super) fn build_flat_bytes<P: IndexPosition>(
 
 /// Append variable-length entries directly into `out`, avoiding a separate allocation.
 ///
-/// Format: `[count: u32][offsets: u32*n][key_len: u16][key][position]`.
+/// Format: `[count: u32][offsets: u32*n][key_len: u16][key][wal_offset: u64][encoded_len: u32]*`
 ///
 /// Offsets are relative to the start of the entries section (immediately after the offset table),
 /// which is the same convention used by `build_flat_bytes` and the read-side helpers.
-pub(super) fn append_flat_varlen<P: IndexPosition>(
-    entries: &[(Bytes, P::Tagged)],
-    out: &mut BytesMut,
-) {
+pub(super) fn append_flat_varlen<T: TaggedPosition>(entries: &[(Bytes, T)], out: &mut BytesMut) {
     let n = entries.len();
     if n == 0 {
         return;
@@ -267,24 +289,18 @@ pub(super) fn append_flat_varlen<P: IndexPosition>(
             .copy_from_slice(&entry_offset.to_be_bytes());
         out.extend_from_slice(&(key.len() as u16).to_be_bytes());
         out.extend_from_slice(key);
-        write_tagged::<P>(*iwp, out);
+        write_entry(*iwp, out);
     }
 
     // Back-fill the count field.
     out[header_start..header_start + 4].copy_from_slice(&(n as u32).to_be_bytes());
 }
 
-#[inline]
-fn write_tagged<P: IndexPosition>(tagged: P::Tagged, out: &mut impl bytes::BufMut) {
-    let (position, kind) = P::untag(tagged);
-    position.write_flat(kind.to_u8(), out);
-}
-
 // ---------------------------------------------------------------------------
 // Sequential flat iterator
 // ---------------------------------------------------------------------------
 
-pub(super) enum FlatIter<'a, P: IndexPosition> {
+pub(super) enum FlatIter<'a, T: TaggedPosition = IndexWalPosition> {
     Empty,
     VarLen {
         flat: &'a [u8], // full flat buffer, starts with count field
@@ -293,17 +309,15 @@ pub(super) enum FlatIter<'a, P: IndexPosition> {
         index: usize,
     },
     Fixed {
-        entries: &'a [u8], // full flat buffer: packed key+position elements
+        entries: &'a [u8], // full flat buffer: packed key+pos elements
         key_size: usize,
         count: usize,
         index: usize,
-        // Ties `P` to the enum without a third variant: a dummy variant
-        // would add a match arm to every `next()`.
-        position: std::marker::PhantomData<fn() -> P>,
+        position: PhantomData<T>,
     },
 }
 
-impl<'a, P: IndexPosition> FlatIter<'a, P> {
+impl<'a, T: TaggedPosition> FlatIter<'a, T> {
     pub(super) fn new(flat: &'a [u8], key_size: Option<usize>) -> Self {
         if flat.is_empty() {
             return Self::Empty;
@@ -325,7 +339,7 @@ impl<'a, P: IndexPosition> FlatIter<'a, P> {
                 }
             }
             Some(key_size) => {
-                let elem_size = key_size + P::LENGTH;
+                let elem_size = key_size + T::Position::LENGTH;
                 let count = if elem_size > 0 {
                     flat.len() / elem_size
                 } else {
@@ -336,15 +350,15 @@ impl<'a, P: IndexPosition> FlatIter<'a, P> {
                     key_size,
                     count,
                     index: 0,
-                    position: std::marker::PhantomData,
+                    position: PhantomData,
                 }
             }
         }
     }
 }
 
-impl<'a, P: IndexPosition> Iterator for FlatIter<'a, P> {
-    type Item = (&'a [u8], P::Tagged);
+impl<'a, T: TaggedPosition> Iterator for FlatIter<'a, T> {
+    type Item = (&'a [u8], T);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -359,7 +373,7 @@ impl<'a, P: IndexPosition> Iterator for FlatIter<'a, P> {
                     return None;
                 }
                 let byte_offset = var_flat_read_entry_offset(flat, *index);
-                let (key, iwp) = var_flat_parse_entry::<P>(entries_section, byte_offset);
+                let (key, iwp) = var_flat_parse_entry(entries_section, byte_offset);
                 *index += 1;
                 Some((key, iwp))
             }
@@ -373,11 +387,15 @@ impl<'a, P: IndexPosition> Iterator for FlatIter<'a, P> {
                 if *index >= *count {
                     return None;
                 }
-                let elem_size = *key_size + P::LENGTH;
+                // Fixed layout per entry: [key (key_size)][wal_offset (8)][encoded_len (4)]
+                let elem_size = *key_size + T::Position::LENGTH;
                 let start = *index * elem_size;
                 let key = &entries[start..start + *key_size];
                 *index += 1;
-                Some((key, P::read_flat_tagged_at(entries, start + *key_size)))
+                Some((
+                    key,
+                    T::Position::read_flat_tagged_at(entries, start + *key_size),
+                ))
             }
         }
     }
@@ -392,18 +410,19 @@ impl<'a, P: IndexPosition> Iterator for FlatIter<'a, P> {
 /// entries override flat entries when the keys are equal.
 ///
 /// For each key, `data` may carry multiple positions — only the *latest*
-/// participates in the merge. If that latest is not below `cut`, the entire
-/// key is skipped (and any matching flat entry is kept as-is).
-fn merge_walk<P: IndexPosition>(
+/// (largest IWP) participates in the merge. If that latest is unprocessed
+/// (offset >= last_processed), the entire key is skipped (and any matching
+/// flat entry is kept as-is). Pass `LastProcessed::new(u64::MAX)` to merge
+/// everything.
+fn merge_walk<T: TaggedPosition>(
     flat: &[u8],
     key_size: Option<usize>,
-    data: &DataOverlay<P>,
-    cut: P::Cut,
-    mut f: impl FnMut(&[u8], P::Tagged),
+    data: &BTreeMap<Bytes, SmallVec<[T; 1]>>,
+    last_processed: <T::Position as IndexPosition>::Cut,
+    mut f: impl FnMut(&[u8], T),
 ) {
-    let mut flat_iter = FlatIter::<P>::new(flat, key_size);
-    let mut data_iter =
-        data_latest_per_key::<P>(data).filter(|(_, v)| P::tagged_position(**v).below(cut));
+    let mut flat_iter = FlatIter::<T>::new(flat, key_size);
+    let mut data_iter = data_latest_per_key(data).filter(|(_, v)| v.below(last_processed));
     let mut flat_cur = flat_iter.next();
     let mut data_cur = data_iter.next();
 
@@ -438,10 +457,11 @@ fn merge_walk<P: IndexPosition>(
 
 /// Merge `flat` and `data` into a new flat buffer with a single allocation.
 ///
-/// `cut` filters the data side: for each key, only the *latest* position
-/// participates and only if it is below `cut`. Keys whose latest position is
-/// not below `cut` are skipped entirely (the existing flat entry, if any, is
-/// kept).
+/// `last_processed` filters the data side: for each key, only the *latest*
+/// position participates and only if its WAL offset is strictly below
+/// `last_processed`. Keys whose latest position is unprocessed are skipped
+/// entirely (the existing flat entry, if any, is kept). Pass
+/// `LastProcessed::new(u64::MAX)` to merge everything.
 ///
 /// Two passes over the merge:
 ///  1. Sizing: count emitted entries (and total key bytes for var-len) and
@@ -449,19 +469,19 @@ fn merge_walk<P: IndexPosition>(
 ///  2. Fill: write entries directly into a pre-sized `BytesMut`.
 ///
 /// Returns the new flat buffer and the dirty-entry count.
-pub(super) fn merge_into_flat<P: IndexPosition>(
+pub(super) fn merge_into_flat_for<T: TaggedPosition>(
     flat: &[u8],
     key_size: Option<usize>,
-    data: &DataOverlay<P>,
-    cut: P::Cut,
+    data: &BTreeMap<Bytes, SmallVec<[T; 1]>>,
+    last_processed: <T::Position as IndexPosition>::Cut,
 ) -> (Bytes, usize) {
     let mut entry_count: usize = 0;
     let mut total_key_bytes: usize = 0;
     let mut dirty_count: usize = 0;
-    merge_walk::<P>(flat, key_size, data, cut, |key, iwp| {
+    merge_walk(flat, key_size, data, last_processed, |key, iwp| {
         entry_count += 1;
         total_key_bytes += key.len();
-        if !P::tagged_is_clean(iwp) {
+        if !iwp.is_clean() {
             dirty_count += 1;
         }
     });
@@ -472,22 +492,23 @@ pub(super) fn merge_into_flat<P: IndexPosition>(
 
     let new_flat = match key_size {
         Some(ks) => {
-            // Fixed-len: [key (ks)][position]*
-            let elem_size = ks + P::LENGTH;
+            // Fixed-len: [key (ks)][wal_offset: u64][encoded_len: u32]*
+            let elem_size = ks + T::Position::LENGTH;
             let total_size = entry_count * elem_size;
             let mut out = BytesMut::with_capacity(total_size);
-            merge_walk::<P>(flat, key_size, data, cut, |key, iwp| {
+            merge_walk(flat, key_size, data, last_processed, |key, iwp| {
                 debug_assert_eq!(key.len(), ks, "key length mismatch in fixed flat");
                 out.extend_from_slice(key);
-                write_tagged::<P>(iwp, &mut out);
+                write_entry(iwp, &mut out);
             });
             debug_assert_eq!(out.len(), total_size, "fixed flat size mismatch");
             Bytes::from(out.freeze())
         }
         None => {
-            // Var-len: [count: u32][offsets: u32 * n][key_len: u16][key][position]*
+            // Var-len: [count: u32][offsets: u32 * n][key_len: u16][key][wal_offset: u64][encoded_len: u32]*
+            // Per entry contributes 14 + key.len() bytes (2 + key + 8 + 4) to the entries section.
             let header_size = 4 + 4 * entry_count;
-            let entries_size = entry_count * (2 + P::LENGTH) + total_key_bytes;
+            let entries_size = entry_count * (2 + T::Position::LENGTH) + total_key_bytes;
             let total_size = header_size + entries_size;
             let mut out = BytesMut::with_capacity(total_size);
             out.extend_from_slice(&(entry_count as u32).to_be_bytes());
@@ -496,7 +517,7 @@ pub(super) fn merge_into_flat<P: IndexPosition>(
             out.resize(offsets_start + 4 * entry_count, 0);
             let data_start = out.len();
             let mut i: usize = 0;
-            merge_walk::<P>(flat, key_size, data, cut, |key, iwp| {
+            merge_walk(flat, key_size, data, last_processed, |key, iwp| {
                 let entry_offset: u32 = (out.len() - data_start)
                     .try_into()
                     .expect("flat buffer exceeds u32 offset range");
@@ -504,7 +525,7 @@ pub(super) fn merge_into_flat<P: IndexPosition>(
                     .copy_from_slice(&entry_offset.to_be_bytes());
                 out.extend_from_slice(&(key.len() as u16).to_be_bytes());
                 out.extend_from_slice(key);
-                write_tagged::<P>(iwp, &mut out);
+                write_entry(iwp, &mut out);
                 i += 1;
             });
             debug_assert_eq!(out.len(), total_size, "varlen flat size mismatch");
@@ -513,4 +534,15 @@ pub(super) fn merge_into_flat<P: IndexPosition>(
     };
 
     (new_flat, dirty_count)
+}
+
+/// [`merge_into_flat_for`] of the native index, for its tests.
+#[cfg(test)]
+pub(super) fn merge_into_flat(
+    flat: &[u8],
+    key_size: Option<usize>,
+    data: &DataOverlay,
+    last_processed: LastProcessed,
+) -> (Bytes, usize) {
+    merge_into_flat_for(flat, key_size, data, last_processed)
 }

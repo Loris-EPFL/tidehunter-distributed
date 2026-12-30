@@ -670,7 +670,7 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
         if version(sequence) >= replay_from {
             for (slot, key) in keys.iter().enumerate() {
                 let cell = reopened.shape().ks(ks).cell_id(key);
-                replay.insert::<true>(
+                replay.insert(
                     ks,
                     cell,
                     Bytes::copy_from_slice(key),
@@ -681,7 +681,7 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
     }
     reopened
         .large_table()
-        .apply_replay_buffer(replay, None, &*reopened);
+        .apply_replay_buffer_hybrid(replay, None, &*reopened);
     reopened.advance_applied(version(6));
     for (key, offset) in lower_keys
         .iter()

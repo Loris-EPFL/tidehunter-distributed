@@ -20,8 +20,8 @@ use crate::distributed::hybrid::{
 };
 use crate::distributed::tcp::{OwnerFault, STALE_AUTHORITY};
 use crate::distributed::types::PhysicalValueAddress;
+use crate::index::position::IndexCut;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
-use crate::wal::position::IndexCut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // This module carries its own copy of the fixture surface `test_support`

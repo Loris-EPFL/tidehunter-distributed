@@ -44,9 +44,12 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod driver;
 mod merge;
 mod producer;
 mod report;
+#[cfg(test)]
+pub(crate) use driver::hooks;
 pub(crate) use merge::HybridReplaySource;
 pub(crate) use report::{ReplayOutcome, ReplayReport, ReplaySourceError};
 
@@ -242,15 +245,15 @@ fn replay_pages<P: OwnerPages>(
         "flat promotion started before replay finished"
     );
     let replay_started = std::time::Instant::now();
-    let mut spill_stats = crate::wal_replay::ReplaySpillStats::default();
-    let outcome = crate::wal_replay::replay_wal::<_, _, _, true>(
+    let mut spill_stats = driver::ReplaySpillStats::default();
+    let outcome = driver::replay_wal(
         table.large_table(),
         table.shape(),
         source,
         table.metrics(),
         table.loader(),
         &mut spill_stats,
-        Some(usize::MAX),
+        usize::MAX,
     )
     .map_err(LocalDbError::component)?;
     let tail_replay_ns = u64::try_from(replay_started.elapsed().as_nanos()).unwrap_or(u64::MAX);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::db::DbResult;
 
 impl<P: IndexPosition> LargeTable<P> {
     /// Like `lock_cell_waiting_for_flush`, but returns the recorded background
@@ -8,7 +9,7 @@ impl<P: IndexPosition> LargeTable<P> {
         &self,
         context: &KsContext,
         cell: &CellId,
-    ) -> DbResult<RowGuard<'_, P>> {
+    ) -> DbResult<MutexGuard<'_, Row<P>>> {
         self.lock_cell_waiting_for_flush_checked_with(context, cell, || ())
             .map(|((), row)| row)
     }
@@ -20,7 +21,7 @@ impl<P: IndexPosition> LargeTable<P> {
         context: &KsContext,
         cell: &CellId,
         before_lock: impl Fn() -> G,
-    ) -> DbResult<(G, RowGuard<'_, P>)> {
+    ) -> DbResult<(G, MutexGuard<'_, Row<P>>)> {
         let mutex = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
 
@@ -51,7 +52,7 @@ impl<P: IndexPosition> LargeTable<P> {
     /// alone. A checkpoint latch at or below a re-point keeps it in memory;
     /// the store that covers the stripe then finds it. Returns the blob
     /// positions the flush removed.
-    pub(crate) fn flush_repointed_cell<L: Loader<Position = P>>(
+    pub(crate) fn flush_repointed_cell<L: Loader<P>>(
         &self,
         context: &KsContext,
         cell_id: &CellId,
@@ -95,11 +96,11 @@ impl<P: IndexPosition> LargeTable<P> {
             return Ok(entry.dropped_positions(before));
         }
         // A marked cell is dirty: a flush that leaves it clean clears the mark.
-        let Some(flush_kind) = entry.flush_kind(HashSet::new(), last_processed) else {
+        let Some(flush_kind) = entry.flush_kind(HashSet::new()) else {
             return Ok(LevelPositions::new());
         };
         entry.pending_last_processed = Some(last_processed);
-        entry.set_pending_flushed_at(flushed_at);
+        entry.extra.set_pending_flushed_at(Some(flushed_at));
         drop(row);
 
         let pending = PendingRelocationFlush {
@@ -107,14 +108,12 @@ impl<P: IndexPosition> LargeTable<P> {
             context,
             cell_id,
             marker_taken: false,
-            _in_flight: Some(in_flight),
+            _in_flight: in_flight,
         };
-        let flushed = handle_command(
-            loader,
-            &IndexFlushCommand::new(context.id(), cell_id.clone(), flush_kind),
-            context,
-            RelocationFlush::None,
-        );
+        let mut command = IndexFlushCommand::new(context.id(), cell_id.clone(), flush_kind);
+        command.cut = P::request_cut(last_processed);
+        let flushed =
+            IndexFlusherThread::handle_command(loader, &command, context, RelocationFlush::None);
         let Some((original_index, new_levels)) = flushed else {
             return Ok(LevelPositions::new());
         };
@@ -124,7 +123,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// [`Self::update_relocated_index`] for a loader whose cut needs its byte
     /// cadence and anchor bound supplied by the loader (the hybrid).
-    pub(crate) fn update_relocated_index_with_loader<L: Loader<Position = P>>(
+    pub(crate) fn update_relocated_index_with_loader<L: Loader<P>>(
         &self,
         context: &KsContext,
         cell: &CellId,
@@ -142,7 +141,7 @@ impl<P: IndexPosition> LargeTable<P> {
     /// stripe, native's `rebuild_control_region_from(stripe_end.max(..))`: a
     /// cell behind `scan_cut` or holding a re-point no blob holds is flushed
     /// whatever its byte age, so that the stored cut can cover the scan.
-    pub(crate) fn flush_and_accumulate_for_relocation<L: Loader<Position = P>>(
+    pub(crate) fn flush_and_accumulate_for_relocation<L: Loader<P>>(
         &self,
         loader: &L,
         layout: &WalLayout,
@@ -175,7 +174,7 @@ impl<P: IndexPosition> LargeTable<P> {
 impl<P: IndexPosition> PendingRelocationFlush<'_, P> {
     /// [`Self::complete`] for a loader whose cut needs the loader's anchor
     /// bound to promote pending writes (the hybrid).
-    pub(super) fn complete_with_loader<L: Loader<Position = P>>(
+    pub(super) fn complete_with_loader<L: Loader<P>>(
         mut self,
         loader: &L,
         original_index: Arc<IndexTable<P>>,

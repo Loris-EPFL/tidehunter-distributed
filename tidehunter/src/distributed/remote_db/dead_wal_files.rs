@@ -394,7 +394,7 @@ fn retire_proofs(
         return Ok(false);
     }
     core.table
-        .metrics()
+        .relocation_counters()
         .wal_retired_files
         .inc_by(proofs.len() as u64);
     Ok(true)
@@ -488,7 +488,7 @@ fn retire_dead(
         return Ok(false);
     }
     core.table
-        .metrics()
+        .relocation_counters()
         .wal_retired_files
         .inc_by(files.len() as u64);
     Ok(true)

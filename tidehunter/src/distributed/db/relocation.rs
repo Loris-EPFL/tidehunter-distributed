@@ -25,6 +25,8 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[cfg(feature = "test_methods")]
+pub(crate) mod observation;
+#[cfg(feature = "test_methods")]
 mod test_methods;
 
 /// What one distributed relocation pass persisted, beside the native-shaped

@@ -2,26 +2,28 @@ use crate::cell::CellId;
 use crate::checkpoint::DbCheckpoint;
 use crate::db::{Db, DbResult};
 use crate::index::index_format::IndexIterCaches;
-use crate::iterators::IteratorResult;
 #[cfg(feature = "experimental-distributed")]
-use crate::key_shape::KeyIndexing;
+use crate::iterators::DistributedIterSource;
+use crate::iterators::IteratorResult;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
 use std::sync::Arc;
 
-/// Backing store a [`DbIterator`] walks: a live [`Db`], a point-in-time
-/// [`DbCheckpoint`], or a database whose index lives outside the native `Db`
-/// (the distributed hybrid keeps it in the coordinator's `LargeTable`).
-/// Holding the `Arc` keeps the source alive for the iterator's lifetime — for a
-/// checkpoint that also pins its latch. `ks`/`next_cell` are identical for all
-/// three; only `next_entry` differs (the checkpoint filters to its frontier and
-/// the distributed source reads values by position), so the read-mode
-/// distinction does not leak into the iterator logic.
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
+
+/// Backing store a [`DbIterator`] walks: either a live [`Db`] or a
+/// point-in-time [`DbCheckpoint`]. Holding the `Arc` keeps the source alive
+/// for the iterator's lifetime — for a checkpoint that also pins its latch.
+/// `ks`/`next_cell` are identical for both; only `next_entry` differs (the
+/// checkpoint filters to its frontier), so the read-mode distinction does not
+/// leak into the iterator logic.
 pub(crate) enum IterationSource {
     Db(Arc<Db>),
     Checkpoint(Arc<DbCheckpoint>),
+    /// A database whose index lives outside the native `Db`.
     #[cfg(feature = "experimental-distributed")]
-    Distributed(Box<dyn crate::iterators::DistributedIterSource>),
+    Distributed(Box<dyn DistributedIterSource>),
 }
 
 impl IterationSource {
@@ -131,6 +133,7 @@ impl DbIterator {
             };
         }
         self.full_lower_bound = Some(full_lower_bound);
+        #[cfg(feature = "experimental-distributed")]
         self.update_stop_bound();
     }
 
@@ -160,6 +163,7 @@ impl DbIterator {
                     .next_cell(ks, &ks.cell_id(&reduced_upper_bound), false);
         }
         self.full_upper_bound = Some(full_upper_bound);
+        #[cfg(feature = "experimental-distributed")]
         self.update_stop_bound();
     }
 
@@ -177,43 +181,8 @@ impl DbIterator {
         if let Some(upper_bound) = self.full_upper_bound.take() {
             self.set_upper_bound(upper_bound);
         }
-        self.update_stop_bound();
-    }
-
-    /// Refresh the distributed source's stop bound. An unreduced keyspace
-    /// compares its index key with the bound directly. A prefix reduction
-    /// (`KeyIndexing::Reduction` starting at byte 0) is order preserving, so
-    /// the source may stop strictly past the reduced bound and still leaves
-    /// every equal-reduction candidate for `DbIterator` to check. Any other
-    /// reduced or hashed index key is not the full key, so no stop bound is
-    /// handed out and `DbIterator` still filters those rows itself.
-    fn update_stop_bound(&mut self) {
         #[cfg(feature = "experimental-distributed")]
-        {
-            let IterationSource::Distributed(source) = &mut self.source else {
-                return;
-            };
-            let ks = source.ks(self.ks);
-            let prefix_reduced = matches!(
-                ks.key_indexing(),
-                KeyIndexing::Reduction(_, range) if range.start == 0
-            );
-            let stop = if self.with_key_reduction && !prefix_reduced {
-                None
-            } else {
-                let bound = if self.reverse {
-                    self.full_lower_bound.clone()
-                } else {
-                    self.full_upper_bound.clone()
-                };
-                if prefix_reduced {
-                    bound.map(|bound| ks.reduced_key_bytes(bound))
-                } else {
-                    bound
-                }
-            };
-            source.set_stop_bound(stop);
-        }
+        self.update_stop_bound();
     }
 
     fn try_next(&mut self) -> Result<Option<DbResult<(Bytes, Bytes)>>, IteratorAction> {
@@ -342,10 +311,24 @@ fn is_nonmax(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
 
-/// The distributed source drives the same native walk: bounds, reversal and
-/// error handling live in `DbIterator`, so they must behave identically over
-/// any `DistributedIterSource`. The source here is a one-cell in-memory index.
-#[cfg(all(test, feature = "experimental-distributed"))]
-mod distributed_source_tests;
+    #[test]
+    fn test_saturated_decrement_vec() {
+        assert_eq!(saturated_decrement_vec(&[1, 2, 3]).as_ref(), &[1, 2, 2]);
+        assert_eq!(saturated_decrement_vec(&[1, 2, 0]).as_ref(), &[1, 1, 255]);
+        assert_eq!(saturated_decrement_vec(&[1, 0, 0]).as_ref(), &[0, 255, 255]);
+        assert_eq!(saturated_decrement_vec(&[0, 0, 0]).as_ref(), &[0, 0, 0]);
+    }
+
+    #[test]
+    fn test_saturated_increment_vec() {
+        assert_eq!(saturated_increment_vec(&[1, 2, 3]).as_ref(), &[1, 2, 4]);
+        assert_eq!(saturated_increment_vec(&[1, 2, 255]).as_ref(), &[1, 3, 0]);
+        assert_eq!(
+            saturated_increment_vec(&[255, 255, 255]).as_ref(),
+            &[255, 255, 255]
+        );
+    }
+}

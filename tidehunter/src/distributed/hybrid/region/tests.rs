@@ -9,9 +9,9 @@ use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::control::ControlRegion;
 use crate::db::CONTROL_REGION_FILE;
+use crate::distributed::hybrid::region::CONTROL_REGION_VERSION;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyType, UniformKeyConfig};
-use crate::wal::position::IndexCut;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -159,8 +159,7 @@ fn newer_versions_are_refused() {
     let (_dir, path) = path();
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&u64::MAX.to_le_bytes());
-    bytes
-        .extend_from_slice(&(<BatchVersion as IndexCut>::CONTROL_REGION_VERSION + 1).to_le_bytes());
+    bytes.extend_from_slice(&(CONTROL_REGION_VERSION + 1).to_le_bytes());
     bytes.extend_from_slice(&[0u8; 16]);
     fs::write(&path, bytes).expect("write");
 
@@ -169,27 +168,14 @@ fn newer_versions_are_refused() {
 }
 
 #[test]
+#[should_panic(expected = "Unsupported control region version 9")]
 fn the_native_v3_reader_refuses_v6() {
     // The other direction of the I9 format gate: the native reader must
-    // refuse a hybrid directory with a typed error instead of reinterpreting
-    // its rows.
+    // refuse a hybrid directory instead of reinterpreting its rows.
     let (_dir, path) = path();
     let mut store = HybridRegionStore::new(path.clone());
     store.store(region(v(1, 1))).expect("store");
-    let error = ControlRegion::<crate::wal::position::LastProcessed>::read(&path, &shape())
-        .expect_err("native must refuse the hybrid version");
-    let message = error.to_string();
-    assert!(
-        message.contains(crate::control::CONTROL_REGION_VERSION_MISMATCH),
-        "{message}"
-    );
-    assert!(
-        message.contains(&format!(
-            "file has version {}",
-            <BatchVersion as IndexCut>::CONTROL_REGION_VERSION
-        )),
-        "{message}"
-    );
+    let _ = ControlRegion::read(&path, &shape());
 }
 
 #[test]
@@ -436,7 +422,7 @@ fn a_hand_crafted_over_bound_region_file_is_refused_when_the_table_opens() {
     over.cell_bytes = BTreeMap::new();
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&super::SENTINEL.to_le_bytes());
-    bytes.extend_from_slice(&<BatchVersion as IndexCut>::CONTROL_REGION_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&CONTROL_REGION_VERSION.to_le_bytes());
     bincode::serialize_into(&mut bytes, &over).expect("serialize the crafted region");
     fs::write(&path, &bytes).expect("write the crafted region");
 

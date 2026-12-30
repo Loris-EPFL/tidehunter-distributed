@@ -26,7 +26,7 @@ struct UpstreamEntryShape {
 #[test]
 fn native_entry_extra_is_zero_sized_and_layout_matches_upstream() {
     assert_eq!(
-        std::mem::size_of::<crate::wal::position::NativeEntryExtra>(),
+        std::mem::size_of::<crate::index::position::NativeEntryExtra>(),
         0,
         "native entry extra must not add storage"
     );
@@ -78,7 +78,8 @@ fn native_flush_command_keeps_upstream_layout() {
 #[test]
 fn version_entry_extra_carries_three_fields() {
     assert!(
-        std::mem::size_of::<crate::wal::position::CadenceEntryExtra>()
-            >= std::mem::size_of::<u64>() + std::mem::size_of::<Option<u64>>()
+        std::mem::size_of::<
+            crate::index::position::CadenceEntryExtra<crate::distributed::types::BatchVersion>,
+        >() >= std::mem::size_of::<u64>() + std::mem::size_of::<Option<u64>>()
     );
 }

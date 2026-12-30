@@ -73,6 +73,16 @@ impl ConcurrentRemoteDatabase {
         self.database.database_id()
     }
 
+    pub fn register_relocation_metrics(
+        &self,
+        registry: &prometheus::Registry,
+    ) -> Result<(), LocalDbError> {
+        self.hybrid_table()
+            .relocation_counters()
+            .register(registry)
+            .map_err(LocalDbError::component)
+    }
+
     pub fn register_nvmeof_metrics(
         &self,
         registry: &prometheus::Registry,
@@ -142,12 +152,6 @@ impl ConcurrentRemoteDatabase {
     /// The coordinator's native index, for the iterator and snapshot paths.
     pub(in crate::distributed) fn hybrid_table(&self) -> &HybridTable {
         &self.table
-    }
-
-    /// Cold snapshot of the coordinator index's logical memory gauges,
-    /// refreshed only when its interval elapsed and the reporter is enabled.
-    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
-        self.hybrid_table().report_memory_stats_if_due()
     }
 
     /// The value path: a position names an owner member frame; the reader
@@ -244,7 +248,7 @@ impl ConcurrentRemoteDatabase {
             })
             .collect();
         let mut members = Vec::with_capacity(mutations.len());
-        let mut through = <BatchVersion as crate::wal::position::IndexCut>::NONE;
+        let mut through = <BatchVersion as crate::index::position::IndexCut>::NONE;
         let mut start = 0;
         let mut in_flight = VecDeque::with_capacity(RELOCATION_COPIES_IN_FLIGHT);
         let core = &self.database.core;

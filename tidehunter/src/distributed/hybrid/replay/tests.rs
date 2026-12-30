@@ -8,6 +8,7 @@
 //! the owner drain. This file proves the half that decides *which* batches reach
 //! the index, in what order, and which streams are replayed at all.
 
+use super::driver::{ReplayFrame, ReplaySource};
 use super::producer::produce_step;
 use super::{
     HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, replay_pages, replay_start,
@@ -27,7 +28,6 @@ use crate::distributed::storage::{DurableBatch, aligned_replay_start};
 use crate::distributed::tcp::{RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor, RecordKind};
 use crate::key_shape::{KeyShape, KeyType};
-use crate::wal_replay::{ReplayFrame, ReplaySource};
 use minibytes::Bytes;
 use std::collections::HashMap;
 use std::sync::mpsc::sync_channel;
@@ -321,7 +321,7 @@ fn spill_shape() -> KeyShape {
 
 #[test]
 fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
-    use crate::wal_replay::hooks;
+    use crate::distributed::hybrid::replay::hooks;
     use std::cell::RefCell;
     use std::rc::Rc;
 

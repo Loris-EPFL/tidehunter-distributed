@@ -49,7 +49,7 @@ pub(super) fn db_test(key_shape: KeyShape) {
         let ks = db.single_ks();
         assert_eq!(Some(vec![5, 6].into()), db.get(ks, &[1, 2, 3, 4]).unwrap());
         assert_eq!(Some(vec![7].into()), db.get(ks, &[3, 4, 5, 6]).unwrap());
-        db.wal_writer.wal_tracker_barrier();
+        thread::sleep(Duration::from_millis(10)); // todo replace this with wal tracker barrier
         db.rebuild_control_region().unwrap();
         assert!(
             db.large_table.is_all_clean(),
@@ -613,7 +613,6 @@ fn test_decompress_cache_does_not_resurrect_gcd_frames() {
 ///   3. Be able to materialise fragment M+1 on a fresh insert and
 ///      land it at the start of that fragment.
 ///   4. Persist that fresh insert across another close/open cycle.
-
 #[test]
 fn test_replay_recovers_from_missing_next_fragment_file() {
     let dir =
@@ -636,8 +635,9 @@ fn test_replay_recovers_from_missing_next_fragment_file() {
     let value_b = vec![0xBBu8; 5000];
     let value_c = vec![0xCCu8; 32];
 
-    // Phase 1: write two large records, then synchronously destroy the Db
-    // so WAL tracker/mapper teardown completes before changing the directory.
+    // Phase 1: write two large records. Drop the Db so background
+    // threads (mapper, tracker, syncer, flusher) join cleanly before we
+    // touch on-disk WAL files.
     {
         let db = Db::open(
             dir.path(),
@@ -649,7 +649,6 @@ fn test_replay_recovers_from_missing_next_fragment_file() {
         let ks = db.single_ks();
         db.insert(ks, key_a.clone(), value_a.clone()).unwrap();
         db.insert(ks, key_b.clone(), value_b.clone()).unwrap();
-        db.wait_for_background_threads_to_finish();
     }
 
     let file_0 = dir.path().join("wal_0000000000000000");
@@ -711,7 +710,6 @@ fn test_replay_recovers_from_missing_next_fragment_file() {
             Some(value_c.clone().into()),
             "fresh insert after recovery must be readable",
         );
-        db.wait_for_background_threads_to_finish();
     }
     assert!(
         file_1.exists(),
@@ -727,7 +725,6 @@ fn test_replay_recovers_from_missing_next_fragment_file() {
         assert_eq!(db.get(ks, &key_a).unwrap(), Some(value_a.into()));
         assert_eq!(db.get(ks, &key_b).unwrap(), None);
         assert_eq!(db.get(ks, &key_c).unwrap(), Some(value_c.into()));
-        db.wait_for_background_threads_to_finish();
     }
 }
 
@@ -867,7 +864,7 @@ pub(super) fn test_remove(key_shape: KeyShape) {
         db.insert(ks, vec![1, 2, 3, 4], vec![9, 10]).unwrap();
         assert_eq!(Some(vec![7].into()), db.get(ks, &[3, 4, 5, 6]).unwrap());
         assert_eq!(Some(vec![9, 10].into()), db.get(ks, &[1, 2, 3, 4]).unwrap());
-        db.wal_writer.wal_tracker_barrier();
+        thread::sleep(Duration::from_millis(100)); // todo replace this with wal tracker barrier
         db.rebuild_control_region().unwrap();
         db.remove(ks, vec![1, 2, 3, 4]).unwrap();
         assert_eq!(None, db.get(ks, &[1, 2, 3, 4]).unwrap());
@@ -2158,40 +2155,6 @@ pub(super) fn hashed_index_key_shape() -> KeyShape {
     )
 }
 
-/// One cell whose dirty bound is two keys: WAL replay may buffer two entries
-/// before it spills, so a reopen of any real workload spills many times.
-pub(super) fn tiny_budget_shape() -> KeyShape {
-    KeyShape::new_single_config(
-        4,
-        1,
-        KeyType::uniform(1),
-        KeySpaceConfig::default().with_max_dirty_keys(2),
-    )
-}
-
-/// The same cell with a dirty bound above every record the tests write: replay
-/// buffers the whole log and never spills.
-pub(super) fn unbounded_budget_shape() -> KeyShape {
-    KeyShape::new_single_config(
-        4,
-        1,
-        KeyType::uniform(1),
-        KeySpaceConfig::default().with_max_dirty_keys(4096),
-    )
-}
-
-/// Every live key and value in the database's single keyspace, as the iterator
-/// yields them: tombstones and unloaded cells included in the read path.
-pub(super) fn read_all(db: &Arc<Db>) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
-    let ks = db.single_ks();
-    db.iterator(ks)
-        .map(|item| {
-            let (key, value) = item.expect("iterator read");
-            (key.to_vec(), value.to_vec())
-        })
-        .collect()
-}
-
 fn lru_lookups(ks: &str, metrics: &Metrics) -> u64 {
     metrics
         .lookup_result
@@ -3398,8 +3361,7 @@ fn test_bloom_filter_restore() {
             db.insert(ks, i.to_be_bytes().to_vec(), vec![0, 1, 2])
                 .unwrap();
         }
-        // `rebuild_control_region` flushes only processed entries.
-        db.wal_writer.wal_tracker_barrier();
+        thread::sleep(Duration::from_millis(10)); // todo replace this with wal tracker barrier
         db.rebuild_control_region().unwrap();
         assert!(db.large_table.is_all_clean());
     }
@@ -4041,11 +4003,7 @@ fn db_test_snapshot_unload_threshold() {
             .expect("insert failed");
     }
 
-    // `rebuild_control_region` does not pin the WAL tracker (`db.rs:1616`),
-    // and `ks_snapshot` moves every clean cell's `last_processed` to the
-    // frontier it reads. Wait on that frontier instead of the clock, or the
-    // recorded replay position depends on the tracker thread's timing.
-    db.wal_writer.wal_tracker_barrier();
+    thread::sleep(Duration::from_millis(10));
 
     // Get the current WAL position before snapshot
     let wal_position_before = db.wal_writer.position();
@@ -5054,8 +5012,8 @@ pub(super) fn drop_db(key_shape: KeyShape) {
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert!(path.exists());
 
-    // Explicitly close before deleting: background jobs can outlive the caller's Arc.
-    db.wait_for_background_threads_to_finish();
+    // DB is closed — drop_db must remove the directory
+    drop(db);
     Db::drop_db(&path).unwrap();
     assert!(!path.exists());
 
@@ -5663,93 +5621,6 @@ fn test_auto_sharding_concurrent() {
         resharding > 0,
         "expected re-sharding (incremental sharded promote) to fire"
     );
-}
-
-#[test]
-fn test_auto_sharding_deterministic_reshard() {
-    let key_shape = KeyShape::new_single(8, 2, KeyType::uniform(1));
-    let ks = KeySpaces::from_key_shape(&key_shape).single();
-    let label = &["root"];
-
-    // Re-sharding must fire by construction, not by the churn's luck. A
-    // promote rewrites shards only when the cell is already sharded and the
-    // promote image exceeds `l0_max_entries`. This instance keeps the bulk
-    // below `max_dirty_keys` so no flush samples an older frontier, pins the
-    // tracker, and promotes once to shard L1, then once more into those shards.
-    const RESHARD_BULK: usize = 256;
-    let mut reshard_config = Config::small();
-    reshard_config.frag_size = 4 * 1024;
-    reshard_config.max_dirty_keys = RESHARD_BULK * 2;
-    reshard_config.l0_max_entries = Some(16);
-    reshard_config.snapshot_unload_threshold = 0;
-    reshard_config.with_index_auto_sharding();
-    let reshard_config = Arc::new(reshard_config);
-    let reshard_dir = tempdir::TempDir::new("test-auto-sharding-reshard").unwrap();
-    let reshard_metrics = Metrics::new();
-    let reshard_db = Db::open(
-        reshard_dir.path(),
-        key_shape.clone(),
-        reshard_config.clone(),
-        reshard_metrics.clone(),
-    )
-    .unwrap();
-    let reshard_value = vec![0x5A; 8];
-    let bulk_rows = RESHARD_BULK;
-    assert!(
-        bulk_rows < reshard_config.max_dirty_keys,
-        "{bulk_rows} bulk rows must stay below max_dirty_keys={} so that no \
-         insert dispatches a flush from an older frontier",
-        reshard_config.max_dirty_keys,
-    );
-    assert!(
-        bulk_rows
-            > reshard_config
-                .l0_max_entries
-                .expect("l0_max_entries is set"),
-        "the promote needs more rows than l0_max_entries: {bulk_rows} rows",
-    );
-    for row in 0..RESHARD_BULK {
-        reshard_db
-            .insert(
-                ks,
-                (row as u64).to_be_bytes().to_vec(),
-                reshard_value.clone(),
-            )
-            .unwrap();
-    }
-    reshard_db.wal_writer.wal_tracker_barrier();
-    reshard_db.force_rebuild_control_region().unwrap();
-    let splits = reshard_metrics
-        .l1_shard_split_total
-        .with_label_values(label)
-        .get();
-    assert!(
-        splits > 0,
-        "the first promoted image must split L1 into shards: \
-         l1_shard_split_total={splits}",
-    );
-
-    for row in RESHARD_BULK..(RESHARD_BULK * 2) {
-        reshard_db
-            .insert(
-                ks,
-                (row as u64).to_be_bytes().to_vec(),
-                reshard_value.clone(),
-            )
-            .unwrap();
-    }
-    reshard_db.wal_writer.wal_tracker_barrier();
-    reshard_db.force_rebuild_control_region().unwrap();
-    let resharding = reshard_metrics
-        .l1_shard_rewritten_total
-        .with_label_values(label)
-        .get();
-    assert!(
-        resharding > 0,
-        "a promote into the sharded L1 must rewrite shards: \
-         l1_shard_rewritten_total={resharding}",
-    );
-    reshard_db.wait_for_background_threads_to_finish();
 }
 
 /// A batch commit wakes only a pending-promotion thread that has already

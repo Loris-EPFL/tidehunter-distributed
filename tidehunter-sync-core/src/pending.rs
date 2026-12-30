@@ -1,75 +1,8 @@
-//! The single-batch commit flag shared by pending-table promotion.
-//!
-//! One `CommitFlag` is cloned into every staged update of a batch. A single
-//! `SeqCst` transition at [`CommitFlag::commit`] makes the whole batch
-//! visible; a reader that promotes a cell loads the state under the row lock
-//! and applies only committed updates.
+//! The dirty-flag and queue handoff to the pending-promotion thread of the
+//! remote index.
 
-use crate::sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, PoisonError};
+use crate::sync::{AtomicBool, Mutex, Ordering, PoisonError};
 use std::collections::VecDeque;
-
-const PENDING: usize = 0;
-const COMMITTED: usize = 1;
-const REVERTED: usize = 2;
-
-/// State of one batch's commit flag.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CommitState {
-    /// Staged, not committed; readers must keep the update pending.
-    Pending,
-    /// Committed; readers must apply the update.
-    Committed,
-    /// Dropped without commit; readers must discard the update.
-    Reverted,
-}
-
-/// Shared commit flag cloned into every pending update of one batch.
-#[derive(Clone)]
-pub struct CommitFlag {
-    status: Arc<AtomicUsize>,
-}
-
-impl Default for CommitFlag {
-    fn default() -> Self {
-        Self {
-            status: Arc::new(AtomicUsize::new(PENDING)),
-        }
-    }
-}
-
-impl CommitFlag {
-    /// Reads the current state.
-    ///
-    /// The load and the two stores below are `SeqCst`, as in the single-node
-    /// pending table. The staged updates are published by the row lock, so the
-    /// flag does not need the total order; it is kept because each batch
-    /// writes it once and nothing here is hot enough to argue a weaker one.
-    ///
-    /// # Panics
-    /// Panics if the flag holds an invalid raw state, which indicates a
-    /// broken protocol invariant rather than a recoverable condition.
-    #[must_use]
-    pub fn state(&self) -> CommitState {
-        match self.status.load(Ordering::SeqCst) {
-            PENDING => CommitState::Pending,
-            COMMITTED => CommitState::Committed,
-            raw => {
-                assert_eq!(raw, REVERTED, "invalid transaction status");
-                CommitState::Reverted
-            }
-        }
-    }
-
-    /// Makes every update carrying this flag visible, in one `SeqCst` store.
-    pub fn commit(&self) {
-        self.status.store(COMMITTED, Ordering::SeqCst);
-    }
-
-    /// Marks every update carrying this flag discarded, in one `SeqCst` store.
-    pub fn revert(&self) {
-        self.status.store(REVERTED, Ordering::SeqCst);
-    }
-}
 
 /// Per-`(keyspace, mutex)` dirty flag for the promotion handoff.
 pub struct DirtyFlag {

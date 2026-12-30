@@ -5,7 +5,7 @@ use crate::key_shape::{KeyShape, KeySpace};
 use crate::large_table::SnapshotEntryData;
 use crate::metrics::Metrics;
 use crate::wal::layout::WalLayout;
-use crate::wal::position::{IndexCut, LastProcessed, WalFileId};
+use crate::wal::position::WalFileId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -30,25 +30,17 @@ use std::path::{Path, PathBuf};
 ///   V1 layout is `last_position: u64`, which would only take the value
 ///   `u64::MAX` in a pathological/corrupt file — never in a real database.
 ///
-/// Writers emit their instantiation's version: native V4 when the snapshot
-/// may hold generation-flagged positions (see [`SideWalState`]) and V3
-/// otherwise, a version-carrying instantiation its own version. Readers detect
-/// the sentinel and accept only their instantiation's version (plus, for the
-/// native instantiation, the V4 side-WAL layout and the legacy V2/V1 layouts
-/// it can migrate). A binary that does not know side WALs stops at the V4
-/// version number instead of resolving flagged positions against the main WAL,
-/// where they read as garbage-collected records.
+/// Writers emit V4 when the snapshot may hold generation-flagged positions
+/// (see [`SideWalState`]) and V3 otherwise; readers detect the sentinel and
+/// fall back to V2 or V1 parsing + one-way migration as needed. A binary
+/// that does not know side WALs stops at the V4 version number instead of
+/// resolving flagged positions against the main WAL, where they read as
+/// garbage-collected records.
 const CONTROL_REGION_V2_SENTINEL: u64 = u64::MAX;
 const CONTROL_REGION_V2_VERSION: u32 = 2;
 const CONTROL_REGION_V3_VERSION: u32 = 3;
 const CONTROL_REGION_V4_VERSION: u32 = 4;
 const CONTROL_REGION_V2_HEADER_LEN: usize = 12;
-
-/// Named refusal message for the index-format gate (plan I9): the control
-/// region on disk was written by a different index instantiation — a native
-/// byte cut and a hybrid batch version are not interchangeable, so either side
-/// refuses the other's file instead of reinterpreting it.
-pub(crate) const CONTROL_REGION_VERSION_MISMATCH: &str = "control region version mismatch";
 
 /// What a control region records about the side WALs its snapshot points
 /// into. Present exactly when a side WAL held bytes at the store, which is
@@ -169,13 +161,11 @@ impl SideWalState {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(bound = "C: IndexCut")]
 #[doc(hidden)] // Used by tools/tideconsole for control region inspection
-pub struct ControlRegion<C: IndexCut = LastProcessed> {
-    /// The durable index frontier: natively `LastProcessed(0)` when the WAL is
-    /// empty or nothing has been processed; the hybrid keeps its batch version.
-    last_position: C,
-    snapshot: LargeTableContainer<SnapshotEntryData<C>>,
+pub struct ControlRegion {
+    /// 0 when wal is empty or nothing has been processed
+    last_position: u64,
+    snapshot: LargeTableContainer<SnapshotEntryData>,
     /// Keyspace names in canonical id order — used to verify that the
     /// canonical shape resolved at open matches the one this snapshot was
     /// written with, and to recover the canonical order for databases that
@@ -187,9 +177,9 @@ pub struct ControlRegion<C: IndexCut = LastProcessed> {
     side_wals: Option<SideWalState>,
 }
 
-pub(crate) struct ControlRegionStore<C: IndexCut = LastProcessed> {
+pub(crate) struct ControlRegionStore {
     path: PathBuf,
-    last_position: C,
+    last_position: u64,
 }
 
 /// Set of index WAL files that should be force-relocated because their
@@ -265,41 +255,7 @@ impl RelocateFiles {
     }
 }
 
-impl ControlRegion<LastProcessed> {
-    /// Every on-disk index-blob position the serialized control region
-    /// `bytes` references, read without checking it against a key shape.
-    pub(crate) fn index_positions(bytes: &[u8]) -> io::Result<Vec<WalPosition>> {
-        let control_region = Self::deserialize_any_version(bytes)?;
-        Ok(control_region.snapshot.iter_valid_val_positions().collect())
-    }
-
-    /// `Config::wal_generations` recorded in the control region file at
-    /// `path`: `Some` when the file carries side-WAL state, `None` when it
-    /// does not or does not exist. Reads only the head of the file.
-    pub(crate) fn stored_wal_generations(path: &Path) -> io::Result<Option<u8>> {
-        let mut file = match File::open(path) {
-            Ok(file) => BufReader::new(file),
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let mut header = [0u8; CONTROL_REGION_V2_HEADER_LEN];
-        match file.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-            Err(err) => return Err(err),
-        }
-        let sentinel = u64::from_le_bytes(header[..8].try_into().unwrap());
-        let version = u32::from_le_bytes(header[8..].try_into().unwrap());
-        if sentinel != CONTROL_REGION_V2_SENTINEL || version != CONTROL_REGION_V4_VERSION {
-            return Ok(None);
-        }
-        let side_wals: SideWalState = bincode::deserialize_from(&mut file)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        Ok(Some(side_wals.wal_generations))
-    }
-}
-
-impl<C: IndexCut> ControlRegion<C> {
+impl ControlRegion {
     pub fn new_empty(key_shape: &KeyShape) -> Self {
         let snapshot =
             LargeTableContainer::new_from_key_shape(key_shape, SnapshotEntryData::empty());
@@ -308,7 +264,7 @@ impl<C: IndexCut> ControlRegion<C> {
             .map(|ks| ks.name().to_string())
             .collect();
         Self {
-            last_position: C::NONE,
+            last_position: 0,
             snapshot,
             keyspace_names,
             side_wals: None,
@@ -316,8 +272,8 @@ impl<C: IndexCut> ControlRegion<C> {
     }
 
     pub fn new(
-        snapshot: LargeTableContainer<SnapshotEntryData<C>>,
-        last_position: C,
+        snapshot: LargeTableContainer<SnapshotEntryData>,
+        last_position: u64,
         key_shape: &KeyShape,
         side_wals: Option<SideWalState>,
     ) -> Self {
@@ -346,91 +302,87 @@ impl<C: IndexCut> ControlRegion<C> {
     #[doc(hidden)] // Used by tools/tideconsole for control region inspection
     pub fn read(path: &Path, key_shape: &KeyShape) -> io::Result<Self> {
         let bytes = fs::read(path)?;
-        let mut control_region = Self::deserialize_any_version(&bytes)?;
+        let mut control_region = Self::deserialize_any_version(&bytes)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
         control_region.populate_keyspace_names_if_empty(key_shape);
         control_region.verify_shape(key_shape);
         control_region.extend_snapshot_if_needed(key_shape);
         Ok(control_region)
     }
 
-    /// Deserializes a control region from bytes written by *this*
-    /// instantiation, transparently handling V1 (pre-levels), V2 (pre-sharding
-    /// `IndexLevels`), V3 and V4 (V3 with the side-WAL state ahead of it)
-    /// formats for the native cut.
+    /// Every on-disk index-blob position the serialized control region
+    /// `bytes` references, read without checking it against a key shape.
+    pub(crate) fn index_positions(bytes: &[u8]) -> io::Result<Vec<WalPosition>> {
+        let control_region = Self::deserialize_any_version(bytes)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        Ok(control_region.snapshot.iter_valid_val_positions().collect())
+    }
+
+    /// `Config::wal_generations` recorded in the control region file at
+    /// `path`: `Some` when the file carries side-WAL state, `None` when it
+    /// does not or does not exist. Reads only the head of the file.
+    pub(crate) fn stored_wal_generations(path: &Path) -> io::Result<Option<u8>> {
+        let mut file = match File::open(path) {
+            Ok(file) => BufReader::new(file),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut header = [0u8; CONTROL_REGION_V2_HEADER_LEN];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        let sentinel = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let version = u32::from_le_bytes(header[8..].try_into().unwrap());
+        if sentinel != CONTROL_REGION_V2_SENTINEL || version != CONTROL_REGION_V4_VERSION {
+            return Ok(None);
+        }
+        let side_wals: SideWalState = bincode::deserialize_from(&mut file)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        Ok(Some(side_wals.wal_generations))
+    }
+
+    /// Deserializes a control region from bytes, transparently handling
+    /// V1 (pre-levels), V2 (pre-sharding `IndexLevels`), V3 and V4 (V3 with
+    /// the side-WAL state ahead of it) formats.
     ///
     /// V1 control regions are migrated on read: each single-position cell
     /// becomes a one-level `IndexLevels`. V2 control regions are migrated
     /// on read: each cell's `IndexLevels` is rebuilt with an empty shard
     /// btree. The migration is one-way — the next successful `store`
-    /// rewrites the file in the current format.
-    ///
-    /// A file written by another instantiation (a native V3 file read by a
-    /// batch-version instantiation, or the reverse) is refused with
-    /// [`CONTROL_REGION_VERSION_MISMATCH`] instead of being reinterpreted:
-    /// the payload's frontier type is part of the format.
-    fn deserialize_any_version(bytes: &[u8]) -> io::Result<Self> {
-        let invalid = |e: bincode::Error| io::Error::new(ErrorKind::InvalidData, e);
+    /// rewrites the file in V3 format.
+    fn deserialize_any_version(bytes: &[u8]) -> Result<Self, bincode::Error> {
         if bytes.len() >= CONTROL_REGION_V2_HEADER_LEN {
-            let sentinel = u64::from_le_bytes(
-                bytes[..8]
-                    .try_into()
-                    .expect("slice length checked against the header length"),
-            );
+            let sentinel = u64::from_le_bytes(bytes[..8].try_into().unwrap());
             if sentinel == CONTROL_REGION_V2_SENTINEL {
-                let version = u32::from_le_bytes(
-                    bytes[8..12]
-                        .try_into()
-                        .expect("slice length checked against the header length"),
-                );
+                let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
                 let payload = &bytes[CONTROL_REGION_V2_HEADER_LEN..];
-                if version == C::CONTROL_REGION_VERSION {
-                    return bincode::deserialize::<ControlRegion<C>>(payload).map_err(invalid);
-                }
-                // The legacy native layouts carry a byte frontier, and V4
-                // carries the side-WAL state ahead of the V3 payload.
-                if C::CONTROL_REGION_VERSION == CONTROL_REGION_V3_VERSION {
-                    match version {
-                        CONTROL_REGION_V4_VERSION => {
-                            let mut payload = payload;
-                            let side_wals: SideWalState =
-                                bincode::deserialize_from(&mut payload).map_err(invalid)?;
-                            let mut control_region: ControlRegion<C> =
-                                bincode::deserialize(payload).map_err(invalid)?;
-                            control_region.side_wals = Some(side_wals);
-                            return Ok(control_region);
-                        }
-                        CONTROL_REGION_V2_VERSION => {
-                            let v2: legacy_v2::ControlRegionV2 =
-                                bincode::deserialize(payload).map_err(invalid)?;
-                            return v2.migrate();
-                        }
-                        _ => {}
+                return match version {
+                    CONTROL_REGION_V3_VERSION => bincode::deserialize::<ControlRegion>(payload),
+                    CONTROL_REGION_V4_VERSION => {
+                        let mut payload = payload;
+                        let side_wals: SideWalState = bincode::deserialize_from(&mut payload)?;
+                        let mut control_region: ControlRegion = bincode::deserialize(payload)?;
+                        control_region.side_wals = Some(side_wals);
+                        Ok(control_region)
                     }
-                }
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!(
-                        "{CONTROL_REGION_VERSION_MISMATCH}: file has version {version}, this \
-                         build writes {}. This binary is older than the database it is trying to \
-                         open, or the database was written by a different index mode.",
-                        C::CONTROL_REGION_VERSION
+                    CONTROL_REGION_V2_VERSION => {
+                        let v2: legacy_v2::ControlRegionV2 = bincode::deserialize(payload)?;
+                        Ok(v2.migrate())
+                    }
+                    _ => panic!(
+                        "Unsupported control region version {version}; expected \
+                         {CONTROL_REGION_V3_VERSION} or {CONTROL_REGION_V4_VERSION} (or legacy \
+                         {CONTROL_REGION_V2_VERSION}). \
+                         This binary is older than the database it is trying to open."
                     ),
-                ));
+                };
             }
         }
-        // No sentinel ⇒ legacy V1 layout, which only the native cut can read.
-        if C::CONTROL_REGION_VERSION != CONTROL_REGION_V3_VERSION {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "{CONTROL_REGION_VERSION_MISMATCH}: file has the legacy V1 layout, this build \
-                     writes version {}",
-                    C::CONTROL_REGION_VERSION
-                ),
-            ));
-        }
-        let v1: legacy_v1::ControlRegionV1 = bincode::deserialize(bytes).map_err(invalid)?;
-        v1.migrate()
+        // No sentinel ⇒ legacy V1 layout.
+        let v1: legacy_v1::ControlRegionV1 = bincode::deserialize(bytes)?;
+        Ok(v1.migrate())
     }
 
     /// Populates keyspace names from key_shape if they're empty (for old control regions)
@@ -446,12 +398,8 @@ impl<C: IndexCut> ControlRegion<C> {
         }
     }
 
-    /// Extends the snapshot to include new keyspaces if the key_shape has more keyspaces.
-    ///
-    /// Crate-visible for a reader on another instantiation: a control region
-    /// written before a keyspace was declared must grow the same way whichever
-    /// cut type reads it.
-    pub(crate) fn extend_snapshot_if_needed(&mut self, key_shape: &KeyShape) {
+    /// Extends the snapshot to include new keyspaces if the key_shape has more keyspaces
+    fn extend_snapshot_if_needed(&mut self, key_shape: &KeyShape) {
         let snapshot_len = self.snapshot.data.len();
         let num_ks = key_shape.num_ks();
 
@@ -471,11 +419,7 @@ impl<C: IndexCut> ControlRegion<C> {
     /// order to the canonical one before reading the control region, so a
     /// mismatch here means the canonical registry (shape file) and the
     /// control region have diverged — not a user-level reorder.
-    ///
-    /// Crate-visible so a region reader on another instantiation (the hybrid
-    /// coordinator reading its own payload) reuses this one check instead of
-    /// carrying a second copy of the name list.
-    pub(crate) fn verify_shape(&self, key_shape: &KeyShape) {
+    fn verify_shape(&self, key_shape: &KeyShape) {
         let snapshot_len = self.snapshot.data.len();
         let num_ks = key_shape.num_ks();
 
@@ -488,13 +432,12 @@ impl<C: IndexCut> ControlRegion<C> {
         }
 
         // Verify that existing keyspaces match by name in canonical order
-        let stored_names = self.keyspace_names();
         for (idx, ks_desc) in key_shape.iter_ks().enumerate().take(snapshot_len) {
             let current_name = ks_desc.name();
 
             // Check if we have stored keyspace names (backward compatibility: might be empty for old control regions)
-            if idx < stored_names.len() {
-                let stored_name = &stored_names[idx];
+            if idx < self.keyspace_names.len() {
+                let stored_name = &self.keyspace_names[idx];
                 if current_name != stored_name {
                     panic!(
                         "Keyspace mismatch at canonical position {idx}: control region has keyspace '{stored_name}', \
@@ -506,18 +449,11 @@ impl<C: IndexCut> ControlRegion<C> {
         }
     }
 
-    /// Canonical keyspace names this region was written with, in id order.
-    /// Crate-visible for the same reason as [`Self::verify_shape`]; its
-    /// in-slice caller is `verify_shape` itself.
-    pub(crate) fn keyspace_names(&self) -> &[String] {
-        &self.keyspace_names
-    }
-
-    pub fn snapshot(&self) -> &LargeTableContainer<SnapshotEntryData<C>> {
+    pub fn snapshot(&self) -> &LargeTableContainer<SnapshotEntryData> {
         &self.snapshot
     }
 
-    pub fn last_position(&self) -> C {
+    pub fn last_position(&self) -> u64 {
         self.last_position
     }
 
@@ -532,8 +468,8 @@ impl<C: IndexCut> ControlRegion<C> {
     }
 }
 
-impl<C: IndexCut> ControlRegionStore<C> {
-    pub fn new(path: PathBuf, control_region: &ControlRegion<C>) -> Self {
+impl ControlRegionStore {
+    pub fn new(path: PathBuf, control_region: &ControlRegion) -> Self {
         Self {
             path,
             last_position: control_region.last_position,
@@ -550,40 +486,30 @@ impl<C: IndexCut> ControlRegionStore<C> {
     /// side-WAL files), so a power loss must not bring that one back.
     pub fn store(
         &mut self,
-        snapshot: LargeTableContainer<SnapshotEntryData<C>>,
-        last_position: C,
+        snapshot: LargeTableContainer<SnapshotEntryData>,
+        last_position: u64,
         key_shape: &KeyShape,
         side_wals: Option<SideWalState>,
         metrics: &Metrics,
     ) {
         assert!(
             last_position >= self.last_position,
-            "control region last_position regressed: new={last_position:?} < old={:?}",
+            "control region last_position regressed: new={last_position} < old={}",
             self.last_position,
         );
         let control_region = ControlRegion::new(snapshot, last_position, key_shape, side_wals);
-        // Sentinel + version + payload; with side-WAL state the native payload
-        // is V4, the state followed by the V3 payload. See the comment on
+        // Sentinel + version + payload; with side-WAL state the payload is
+        // V4, the state followed by the V3 payload. See the comment on
         // `CONTROL_REGION_V2_SENTINEL` for the rationale.
         let mut serialized = Vec::with_capacity(CONTROL_REGION_V2_HEADER_LEN + 4 * 1024);
         serialized.extend_from_slice(&CONTROL_REGION_V2_SENTINEL.to_le_bytes());
-        if C::CONTROL_REGION_VERSION == CONTROL_REGION_V3_VERSION {
-            match &control_region.side_wals {
-                Some(side_wals) => {
-                    serialized.extend_from_slice(&CONTROL_REGION_V4_VERSION.to_le_bytes());
-                    bincode::serialize_into(&mut serialized, side_wals)
-                        .expect("Failed to serialize side WAL state");
-                }
-                None => {
-                    serialized.extend_from_slice(&CONTROL_REGION_V3_VERSION.to_le_bytes());
-                }
+        match &control_region.side_wals {
+            Some(side_wals) => {
+                serialized.extend_from_slice(&CONTROL_REGION_V4_VERSION.to_le_bytes());
+                bincode::serialize_into(&mut serialized, side_wals)
+                    .expect("Failed to serialize side WAL state");
             }
-        } else {
-            assert!(
-                control_region.side_wals.is_none(),
-                "side WAL state is native-only"
-            );
-            serialized.extend_from_slice(&C::CONTROL_REGION_VERSION.to_le_bytes());
+            None => serialized.extend_from_slice(&CONTROL_REGION_V3_VERSION.to_le_bytes()),
         }
         bincode::serialize_into(&mut serialized, &control_region)
             .expect("Failed to serialize control region");
@@ -638,7 +564,7 @@ impl<C: IndexCut> ControlRegionStore<C> {
         &self.path
     }
 
-    pub fn last_position(&self) -> C {
+    pub fn last_position(&self) -> u64 {
         self.last_position
     }
 }
@@ -651,16 +577,15 @@ impl<C: IndexCut> ControlRegionStore<C> {
 /// auto-sharding shards (empty for cells that haven't split). The migration
 /// rebuilds each cell's `IndexLevels` with `shards = BTreeMap::new()`.
 mod legacy_v2 {
-    use super::{CONTROL_REGION_VERSION_MISMATCH, ControlRegion};
+    use super::ControlRegion;
     use crate::cell::CellId;
     use crate::container::LargeTableContainer;
     use crate::index::levels::{INLINE_LEVELS, IndexLevels};
     use crate::large_table::SnapshotEntryData;
-    use crate::wal::position::{IndexCut, LastProcessed, WalPosition};
+    use crate::wal::position::{LastProcessed, WalPosition};
     use serde::{Deserialize, Serialize};
     use smallvec::SmallVec;
     use std::collections::BTreeMap;
-    use std::io;
 
     /// Exact on-disk layout of `IndexLevels` prior to the auto-sharding
     /// schema change. Mirrors the V2 wire format so bincode reads cleanly.
@@ -684,22 +609,8 @@ mod legacy_v2 {
     }
 
     impl SnapshotEntryDataV2 {
-        fn migrate<C: IndexCut>(self) -> io::Result<SnapshotEntryData<C>> {
-            let last_processed = C::from_byte_position(self.last_processed.byte_position())
-                .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{CONTROL_REGION_VERSION_MISMATCH}: the V2 layout stores a byte frontier, \
-                         this build writes version {}",
-                        C::CONTROL_REGION_VERSION
-                    ),
-                )
-            })?;
-            Ok(SnapshotEntryData::from_levels(
-                self.levels.migrate(),
-                last_processed,
-            ))
+        fn migrate(self) -> SnapshotEntryData {
+            SnapshotEntryData::from_levels(self.levels.migrate(), self.last_processed)
         }
     }
 
@@ -715,32 +626,24 @@ mod legacy_v2 {
     }
 
     impl ControlRegionV2 {
-        pub(super) fn migrate<C: IndexCut>(self) -> io::Result<ControlRegion<C>> {
-            let last_position = C::from_byte_position(self.last_position).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{CONTROL_REGION_VERSION_MISMATCH}: the V2 layout stores a byte frontier, \
-                         this build writes version {}",
-                        C::CONTROL_REGION_VERSION
-                    ),
-                )
-            })?;
-            let mut data: Vec<BTreeMap<CellId, SnapshotEntryData<C>>> =
-                Vec::with_capacity(self.snapshot.data.len());
-            for ks_map in self.snapshot.data {
-                let mut migrated = BTreeMap::new();
-                for (cell, entry) in ks_map {
-                    migrated.insert(cell, entry.migrate::<C>()?);
-                }
-                data.push(migrated);
-            }
-            Ok(ControlRegion {
-                last_position,
+        pub(super) fn migrate(self) -> ControlRegion {
+            let data: Vec<BTreeMap<CellId, SnapshotEntryData>> = self
+                .snapshot
+                .data
+                .into_iter()
+                .map(|ks_map| {
+                    ks_map
+                        .into_iter()
+                        .map(|(cell, entry)| (cell, entry.migrate()))
+                        .collect()
+                })
+                .collect();
+            ControlRegion {
+                last_position: self.last_position,
                 snapshot: LargeTableContainer { data },
                 keyspace_names: self.keyspace_names,
                 side_wals: None,
-            })
+            }
         }
     }
 }
@@ -753,15 +656,14 @@ mod legacy_v2 {
 /// `INLINE_LEVELS`). The migration maps every valid single position to a
 /// one-element level list; `WalPosition::INVALID` maps to an empty list.
 mod legacy_v1 {
-    use super::{CONTROL_REGION_VERSION_MISMATCH, ControlRegion};
+    use super::ControlRegion;
     use crate::cell::CellId;
     use crate::container::LargeTableContainer;
     use crate::index::levels::IndexLevels;
     use crate::large_table::SnapshotEntryData;
-    use crate::wal::position::{IndexCut, LastProcessed, WalPosition};
+    use crate::wal::position::{LastProcessed, WalPosition};
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
-    use std::io;
 
     /// Exact on-disk layout of `SnapshotEntryData` prior to the two-level
     /// LSM schema change. Field names and ordering must stay in sync with
@@ -773,22 +675,11 @@ mod legacy_v1 {
     }
 
     impl SnapshotEntryDataV1 {
-        fn migrate<C: IndexCut>(self) -> io::Result<SnapshotEntryData<C>> {
-            let last_processed = C::from_byte_position(self.last_processed.byte_position())
-                .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{CONTROL_REGION_VERSION_MISMATCH}: the V1 layout stores a byte frontier, \
-                         this build writes version {}",
-                        C::CONTROL_REGION_VERSION
-                    ),
-                )
-            })?;
-            Ok(SnapshotEntryData::from_levels(
+        fn migrate(self) -> SnapshotEntryData {
+            SnapshotEntryData::from_levels(
                 IndexLevels::from_legacy_position(self.position),
-                last_processed,
-            ))
+                self.last_processed,
+            )
         }
     }
 
@@ -804,35 +695,377 @@ mod legacy_v1 {
     }
 
     impl ControlRegionV1 {
-        pub(super) fn migrate<C: IndexCut>(self) -> io::Result<ControlRegion<C>> {
-            let last_position = C::from_byte_position(self.last_position).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{CONTROL_REGION_VERSION_MISMATCH}: the V1 layout stores a byte frontier, \
-                         this build writes version {}",
-                        C::CONTROL_REGION_VERSION
-                    ),
-                )
-            })?;
-            let mut data: Vec<BTreeMap<CellId, SnapshotEntryData<C>>> =
-                Vec::with_capacity(self.snapshot.data.len());
-            for ks_map in self.snapshot.data {
-                let mut migrated = BTreeMap::new();
-                for (cell, entry) in ks_map {
-                    migrated.insert(cell, entry.migrate::<C>()?);
-                }
-                data.push(migrated);
-            }
-            Ok(ControlRegion {
-                last_position,
+        pub(super) fn migrate(self) -> ControlRegion {
+            let data: Vec<BTreeMap<CellId, SnapshotEntryData>> = self
+                .snapshot
+                .data
+                .into_iter()
+                .map(|ks_map| {
+                    ks_map
+                        .into_iter()
+                        .map(|(cell, entry)| (cell, entry.migrate()))
+                        .collect()
+                })
+                .collect();
+            ControlRegion {
+                last_position: self.last_position,
                 snapshot: LargeTableContainer { data },
                 keyspace_names: self.keyspace_names,
                 side_wals: None,
-            })
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::cell::CellId;
+    use crate::index::levels::{IndexLevels, IndexShard};
+    use crate::key_shape::{KeyShape, KeyType, UniformKeyConfig};
+    use crate::wal::position::{LastProcessed, WalPosition};
+    use std::collections::BTreeMap;
+
+    /// Returns a minimal key_shape with one uniform keyspace of a few cells,
+    /// suitable for round-tripping control regions through disk.
+    fn tiny_shape() -> KeyShape {
+        KeyShape::new_single(
+            /*key_size=*/ 8,
+            /*mutexes=*/ 2,
+            KeyType::Uniform(UniformKeyConfig::new(/*cells_per_mutex=*/ 2)),
+        )
+    }
+
+    #[test]
+    fn v3_roundtrip() {
+        let dir = tempdir::TempDir::new("cr_v3_roundtrip").unwrap();
+        let path = dir.path().join("cr");
+        let shape = tiny_shape();
+
+        let mut cr = ControlRegion::new_empty(&shape);
+        // Populate two cells: one with a single L0, one with a sharded L1.
+        // Round-tripping both flavors confirms the V3 payload handles the
+        // shard btree (empty + non-empty) intact.
+        cr.snapshot.data[0].insert(
+            CellId::Integer(0),
+            SnapshotEntryData::from_levels(
+                IndexLevels::single(WalPosition::test_value(7777)),
+                LastProcessed::new_test(42),
+            ),
+        );
+        let mut shard_btree: BTreeMap<Vec<u8>, IndexShard> = BTreeMap::new();
+        shard_btree.insert(
+            b"aaaaaaaa".to_vec(),
+            IndexShard::new(WalPosition::test_value(1001), b"low_max".to_vec()),
+        );
+        shard_btree.insert(
+            b"mid".to_vec(),
+            IndexShard::new(WalPosition::test_value(1002), b"zzzzzzzz".to_vec()),
+        );
+        cr.snapshot.data[0].insert(
+            CellId::Integer(1),
+            SnapshotEntryData::from_levels(
+                IndexLevels::sharded(shard_btree.clone()),
+                LastProcessed::new_test(43),
+            ),
+        );
+        cr.last_position = 100;
+
+        let mut store = ControlRegionStore::new(path.clone(), &cr);
+        store.store(cr.snapshot, cr.last_position, &shape, None, &Metrics::new());
+
+        assert_eq!(stored_version(&path), CONTROL_REGION_V3_VERSION);
+        assert_eq!(ControlRegion::stored_wal_generations(&path).unwrap(), None);
+        let read_cr = ControlRegion::read(&path, &shape).unwrap();
+        assert_eq!(read_cr.side_wals(), None);
+        assert_eq!(read_cr.last_position, 100);
+        let entry0 = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(0))
+            .expect("cell 0 exists");
+        assert_eq!(entry0.levels.len(), 1);
+        assert_eq!(entry0.levels.latest(), Some(WalPosition::test_value(7777)));
+        assert!(!entry0.levels.is_sharded());
+        assert_eq!(entry0.last_processed, LastProcessed::new_test(42));
+
+        let entry1 = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(1))
+            .expect("cell 1 exists");
+        assert!(entry1.levels.is_sharded());
+        assert_eq!(entry1.levels.shards(), &shard_btree);
+        assert_eq!(entry1.last_processed, LastProcessed::new_test(43));
+    }
+
+    /// The version number of the control region file at `path`.
+    fn stored_version(path: &Path) -> u32 {
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            CONTROL_REGION_V2_SENTINEL
+        );
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+    }
+
+    #[test]
+    fn side_wal_state_is_stored_as_v4() {
+        let dir = tempdir::TempDir::new("cr_v4_roundtrip").unwrap();
+        let path = dir.path().join("cr");
+        let shape = tiny_shape();
+
+        let mut cr = ControlRegion::new_empty(&shape);
+        cr.snapshot.data[0].insert(
+            CellId::Integer(0),
+            SnapshotEntryData::from_levels(
+                IndexLevels::single(WalPosition::test_value(7777)),
+                LastProcessed::new_test(42),
+            ),
+        );
+        let reclaimed = vec![vec![WalFileId::new_for_test(0), WalFileId::new_for_test(2)]];
+        let side_wals =
+            SideWalState::for_store(3, vec![4096, 0], vec![KeySpace(0)], reclaimed.clone());
+        assert!(side_wals.is_some());
+
+        let mut store = ControlRegionStore::new(path.clone(), &cr);
+        store.store(cr.snapshot, 100, &shape, side_wals.clone(), &Metrics::new());
+
+        // The version number is what stops a binary that predates side WALs.
+        assert_eq!(stored_version(&path), CONTROL_REGION_V4_VERSION);
+        assert_eq!(
+            ControlRegion::stored_wal_generations(&path).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            ControlRegion::stored_wal_generations(&dir.path().join("missing")).unwrap(),
+            None
+        );
+        let read_cr = ControlRegion::read(&path, &shape).unwrap();
+        assert_eq!(read_cr.side_wals(), side_wals.as_ref());
+        let side_wals = read_cr.side_wals().unwrap();
+        assert_eq!(side_wals.wal_generations(), 3);
+        assert_eq!(side_wals.watermark(1), 4096);
+        assert_eq!(side_wals.watermark(2), 0);
+        assert_eq!(side_wals.promoted_keyspaces(), [KeySpace(0)]);
+        assert_eq!(side_wals.reclaimed_files(1), reclaimed[0]);
+        assert_eq!(side_wals.reclaimed_files(2), []);
+        assert_eq!(read_cr.last_position, 100);
+        let entry = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(0))
+            .expect("cell 0 exists");
+        assert_eq!(entry.levels.latest(), Some(WalPosition::test_value(7777)));
+        assert_eq!(entry.last_processed, LastProcessed::new_test(42));
+    }
+
+    #[test]
+    fn side_wal_state_restricts_wal_generations() {
+        let state = |wal_generations: u8, watermarks: &[u64]| {
+            SideWalState::for_store(wal_generations, watermarks.to_vec(), vec![], vec![]).unwrap()
+        };
+        let allowed = |state: &SideWalState, wal_generations: u8| {
+            state.check_wal_generations(wal_generations).is_ok()
+        };
+
+        // Records in generation 1 only: its id is 0 under every width, so
+        // any value that keeps generation 1 opens.
+        let g1_only = state(2, &[4096]);
+        assert!(!allowed(&g1_only, 1), "generation 1 must stay configured");
+        for wal_generations in [2, 3, 4, 5, 9, 255] {
+            assert!(allowed(&g1_only, wal_generations), "{wal_generations}");
+        }
+        let g1_of_five = state(5, &[4096, 0, 0, 0]);
+        for wal_generations in [2, 3, 4, 5, 6] {
+            assert!(allowed(&g1_of_five, wal_generations), "{wal_generations}");
+        }
+
+        // Records in generation 2, stored with a 1-bit id (3 generations).
+        let g2 = state(3, &[4096, 8192]);
+        assert!(allowed(&g2, 3));
+        assert!(!allowed(&g2, 2), "generation 2 must stay configured");
+        assert!(!allowed(&g2, 4), "a 2-bit id reads generation 2 as 3");
+
+        // Records in generation 3, stored with a 2-bit id (4 generations):
+        // 5 generations use the same width, 3 and 6 do not.
+        let g3 = state(4, &[0, 0, 8192]);
+        assert!(allowed(&g3, 5));
+        assert!(!allowed(&g3, 3));
+        assert!(!allowed(&g3, 6));
+
+        // An offset that needs the bit a wider id takes.
+        let high_offset = state(2, &[(1 << 62) + 1]);
+        assert!(allowed(&high_offset, 2));
+        assert!(!allowed(&high_offset, 3));
+    }
+
+    #[test]
+    fn empty_side_wals_have_no_state() {
+        assert_eq!(SideWalState::for_store(1, vec![], vec![], vec![]), None);
+        assert_eq!(SideWalState::for_store(3, vec![0, 0], vec![], vec![]), None);
+        // A key space marked before its first copy reached the side WAL.
+        assert_eq!(
+            SideWalState::for_store(2, vec![0], vec![KeySpace(0)], vec![]),
+            None
+        );
+    }
+
+    #[test]
+    fn v2_file_migrates_to_v3() {
+        // Hand-build a V2 byte stream (sentinel + version=2 + V2 payload)
+        // and read it through the public path to ensure the V2→V3 migration
+        // walks every cell and zero-fills the shard btree.
+        use smallvec::SmallVec;
+
+        let dir = tempdir::TempDir::new("cr_v2_migrate").unwrap();
+        let path = dir.path().join("cr_v2");
+        let shape = tiny_shape();
+        let num_ks = shape.num_ks();
+
+        // [INVALID, L1] — the post-promote shape, exercised to make sure the
+        // SmallVec round-trips faithfully through migration.
+        let mut promoted: SmallVec<[WalPosition; 2]> = SmallVec::new();
+        promoted.push(WalPosition::INVALID);
+        promoted.push(WalPosition::test_value(9001));
+
+        let mut single: SmallVec<[WalPosition; 2]> = SmallVec::new();
+        single.push(WalPosition::test_value(9002));
+
+        let mut ks_map: BTreeMap<CellId, legacy_v2::SnapshotEntryDataV2> = BTreeMap::new();
+        ks_map.insert(
+            CellId::Integer(0),
+            legacy_v2::SnapshotEntryDataV2 {
+                levels: legacy_v2::IndexLevelsV2 {
+                    positions: promoted,
+                },
+                last_processed: LastProcessed::new_test(10),
+            },
+        );
+        ks_map.insert(
+            CellId::Integer(1),
+            legacy_v2::SnapshotEntryDataV2 {
+                levels: legacy_v2::IndexLevelsV2 { positions: single },
+                last_processed: LastProcessed::new_test(11),
+            },
+        );
+        let mut data = vec![ks_map];
+        for _ in 1..num_ks {
+            data.push(BTreeMap::new());
+        }
+        let keyspace_names: Vec<String> = shape.iter_ks().map(|ks| ks.name().to_string()).collect();
+        let v2 = legacy_v2::ControlRegionV2 {
+            last_position: 77,
+            snapshot: LargeTableContainer { data },
+            keyspace_names,
+        };
+        let payload = bincode::serialize(&v2).unwrap();
+        let mut bytes = Vec::with_capacity(CONTROL_REGION_V2_HEADER_LEN + payload.len());
+        bytes.extend_from_slice(&CONTROL_REGION_V2_SENTINEL.to_le_bytes());
+        bytes.extend_from_slice(&CONTROL_REGION_V2_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let read_cr = ControlRegion::read(&path, &shape).unwrap();
+        assert_eq!(read_cr.last_position, 77);
+        let cell0 = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(0))
+            .expect("cell 0 present");
+        assert_eq!(cell0.levels.len(), 2);
+        assert_eq!(cell0.levels.latest(), Some(WalPosition::test_value(9001)));
+        assert!(
+            !cell0.levels.is_sharded(),
+            "V2 → V3 yields empty shard btree"
+        );
+
+        let cell1 = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(1))
+            .expect("cell 1 present");
+        assert_eq!(cell1.levels.len(), 1);
+        assert_eq!(cell1.levels.latest(), Some(WalPosition::test_value(9002)));
+        assert!(!cell1.levels.is_sharded());
+    }
+
+    #[test]
+    fn v1_file_migrates_to_v3() {
+        // Hand-build a V1 byte stream and read it through the public `read`
+        // path to ensure the sentinel detection and migration do the right
+        // thing on a file that predates the schema change.
+        let dir = tempdir::TempDir::new("cr_v1_migrate").unwrap();
+        let path = dir.path().join("cr_v1");
+        let shape = tiny_shape();
+        let num_ks = shape.num_ks();
+
+        let mut ks_map: BTreeMap<CellId, legacy_v1::SnapshotEntryDataV1> = BTreeMap::new();
+        ks_map.insert(
+            CellId::Integer(0),
+            legacy_v1::SnapshotEntryDataV1 {
+                position: WalPosition::test_value(1234),
+                last_processed: LastProcessed::new_test(10),
+            },
+        );
+        ks_map.insert(
+            CellId::Integer(1),
+            legacy_v1::SnapshotEntryDataV1 {
+                position: WalPosition::INVALID,
+                last_processed: LastProcessed::none(),
+            },
+        );
+        let mut data = vec![ks_map];
+        // Pad to match shape's keyspace count; verify_shape requires equality.
+        for _ in 1..num_ks {
+            data.push(BTreeMap::new());
+        }
+        let keyspace_names: Vec<String> = shape.iter_ks().map(|ks| ks.name().to_string()).collect();
+        let v1 = legacy_v1::ControlRegionV1 {
+            last_position: 55,
+            snapshot: LargeTableContainer { data },
+            keyspace_names,
+        };
+        let bytes = bincode::serialize(&v1).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let read_cr = ControlRegion::read(&path, &shape).unwrap();
+        assert_eq!(read_cr.last_position, 55);
+
+        let cell0 = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(0))
+            .expect("cell 0 present");
+        assert_eq!(cell0.levels.len(), 1);
+        assert_eq!(cell0.levels.latest(), Some(WalPosition::test_value(1234)));
+
+        let cell1 = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(1))
+            .expect("cell 1 present");
+        assert!(cell1.levels.is_empty(), "INVALID ⇒ empty level list");
+    }
+
+    #[test]
+    fn test_relocate_files_from_accumulator() {
+        let layout = WalLayout::new_simple(1000);
+        let file = |off: u64| layout.locate_file(off);
+
+        // 4 files (ids 0..=3) with varying live-byte counts.
+        // wal_file_size = 1000, threshold pct = 15 ⇒ threshold_bytes = 150.
+        // file 0: 100 bytes  → low.
+        // file 1: 500 bytes  → keep.
+        // file 2:  50 bytes  → low.
+        // file 3: 200 bytes  → keep.
+        let mut acc: HashMap<WalFileId, u64> = HashMap::new();
+        acc.insert(file(100), 100);
+        acc.insert(file(1500), 500);
+        acc.insert(file(2500), 50);
+        acc.insert(file(3500), 200);
+
+        // Without exclusion (set exclude_from past every file), files 0 and 2 are flagged.
+        let rf = RelocateFiles::from_accumulator(acc.clone(), layout.clone(), 15, u64::MAX);
+        assert!(rf.contains(&WalPosition::new(100, 1)));
+        assert!(!rf.contains(&WalPosition::new(1500, 1)));
+        assert!(rf.contains(&WalPosition::new(2500, 1)));
+        assert!(!rf.contains(&WalPosition::new(3500, 1)));
+
+        // exclude_from inside file 2 ⇒ files 2 and 3 dropped from candidates.
+        let rf = RelocateFiles::from_accumulator(acc.clone(), layout.clone(), 15, 2200);
+        assert!(rf.contains(&WalPosition::new(100, 1)));
+        assert!(!rf.contains(&WalPosition::new(2500, 1)));
+        assert!(!rf.contains(&WalPosition::new(3500, 1)));
+
+        // pct == 0 disables the mechanism.
+        let rf = RelocateFiles::from_accumulator(acc, layout, 0, u64::MAX);
+        assert!(rf.is_empty());
+    }
+}

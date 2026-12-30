@@ -69,6 +69,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
+mod counters;
 #[cfg_attr(test, path = "table/tests/hooks.rs")]
 mod hooks;
 mod lookup;
@@ -76,6 +77,7 @@ mod open;
 mod publish;
 mod relocation;
 mod workers;
+pub(crate) use counters::RelocationCounters;
 pub(crate) use relocation::{RelocationApply, RelocationTargets};
 
 use hooks::Hooks;
@@ -141,6 +143,7 @@ pub(crate) struct TableInner {
     shape: Arc<KeyShape>,
     config: HybridIndexConfig,
     metrics: Arc<Metrics>,
+    relocation_counters: RelocationCounters,
     contexts: Arc<KsContextVec>,
     loader: Arc<HybridLoader>,
     table: LargeTable<VersionPosition>,
@@ -325,12 +328,12 @@ impl TableInner {
 
     /// The flush frontier: `min(applied, held latch)`.
     pub(crate) fn last_processed(&self) -> BatchVersion {
-        self.loader.last_processed()
+        self.loader.last_processed_wal_position()
     }
 
     /// The publication watermark, native `current`.
     pub(crate) fn current(&self) -> BatchVersion {
-        self.loader.current()
+        self.loader.current_wal_position()
     }
 
     /// The cut a live point or batch read resolves at: [`LIVE_CUT`], which
@@ -361,18 +364,16 @@ impl TableInner {
         &self.table
     }
 
-    /// Cold snapshot of the coordinator index's logical memory gauges,
-    /// refreshed only when its interval elapsed and the reporter is enabled.
-    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
-        self.table.report_memory_stats_if_due()
-    }
-
     pub(crate) fn config(&self) -> &HybridIndexConfig {
         &self.config
     }
 
     pub(crate) fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    pub(crate) fn relocation_counters(&self) -> &RelocationCounters {
+        &self.relocation_counters
     }
 
     pub(crate) fn shape(&self) -> &KeyShape {
