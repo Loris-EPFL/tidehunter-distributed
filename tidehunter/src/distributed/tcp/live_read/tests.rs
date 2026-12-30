@@ -506,8 +506,6 @@ fn shutdown_control_keeps_a_deferred_slot_until_its_reader_releases() {
     );
 }
 
-/// A dedicated pin session that breaks while a pin is referenced is replaced,
-/// and the loss is counted once so that its slots retire.
 #[test]
 fn retiring_the_last_attached_file_of_a_grant_drops_it() {
     let mut fixture = fixture();
@@ -528,6 +526,8 @@ fn retiring_the_last_attached_file_of_a_grant_drops_it() {
     assert!(cache.grants.is_empty(), "nothing of the grant is in use");
 }
 
+/// A dedicated pin session that breaks while a pin is referenced is replaced,
+/// and the loss is counted once so that its slots retire.
 #[test]
 fn a_broken_pin_session_with_a_referenced_pin_is_replaced() {
     let fixture = fixture();

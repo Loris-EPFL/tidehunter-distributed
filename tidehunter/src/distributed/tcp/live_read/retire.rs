@@ -181,8 +181,8 @@ impl LiveReadCache {
         }
         // A grant holds its controller, and with it a share of the budget that
         // the writer's later subsystems take. One with no file left attached,
-        // of a subsystem that loses files, is dropped: a read of a file that
-        // stays connects it again.
+        // of a subsystem at or below a retired file, is dropped: a read of a
+        // file that stays connects it again.
         if let Some(&last) = victims.iter().max() {
             for index in (0..self.grants.len()).rev() {
                 let grant = &self.grants[index];
