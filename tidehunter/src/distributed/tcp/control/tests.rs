@@ -8,7 +8,9 @@ use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
 mod access;
+mod archive_open;
 mod archive_retirement;
+mod archive_retirement_ack;
 mod archive_staging;
 pub(super) mod live_fencing;
 mod node;
