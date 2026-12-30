@@ -701,6 +701,25 @@ fn open_asks_every_owner_for_live_exports_at_once() {
     });
 }
 
+/// An open returns with the first file of every owner exported, before any
+/// write: the write controllers connect from that export
+/// (`Client::connect_write_queue`), so no write waits behind a connect.
+#[test]
+fn an_open_returns_with_every_owners_first_file_exported() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let epoch = db.epoch();
+    for (owner, node) in fixture.nodes.iter().enumerate() {
+        assert!(
+            node.live_binding_snapshot_for_test()
+                .iter()
+                .any(|(file, _, writable)| *file == (epoch, 0) && *writable),
+            "owner {owner} exported no first file"
+        );
+    }
+    drop(db);
+}
+
 /// Owner 0 fails after owner 1 was asked too. The open returns owner 0's
 /// error, and the next open succeeds over what the failed one left on owner 1.
 #[test]
