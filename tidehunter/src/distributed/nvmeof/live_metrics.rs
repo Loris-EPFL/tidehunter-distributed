@@ -68,8 +68,6 @@ counter_fields!(
     completed_read_bytes => "Bytes completed by live read operations",
     completed_write_ops => "Completed live write operations",
     completed_write_bytes => "Bytes completed by live write operations",
-    recovery_read_ops => "Completed live recovery read operations",
-    recovery_read_bytes => "Bytes completed by live recovery reads",
     errors => "Live data plane errors",
     unknown_writes => "Writes with unknown outcome",
     failed_write_ops => "Negative terminal write CQEs including retirement after a timeout",
@@ -150,11 +148,6 @@ impl LiveNvmeCounters {
             .fetch_add(operations, Ordering::Relaxed);
         self.completed_read_bytes
             .fetch_add(bytes, Ordering::Relaxed);
-    }
-    pub fn record_recovery_read(&self, operations: u64, bytes: u64) {
-        self.recovery_read_ops
-            .fetch_add(operations, Ordering::Relaxed);
-        self.recovery_read_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
     pub fn record_write(&self, operations: u64, bytes: u64) {
         self.completed_write_ops

@@ -36,17 +36,9 @@ pub(crate) const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
 /// Bounded metadata charged for one cached file pin.
 pub(crate) const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
 /// Record one pre-computed delta of a read ring's counters.
-pub(crate) fn record_read_io_delta(
-    counters: &LiveNvmeCounters,
-    delta: ReadIoDelta,
-    recovery: bool,
-) {
+pub(crate) fn record_read_io_delta(counters: &LiveNvmeCounters, delta: ReadIoDelta) {
     if delta.operations != 0 {
-        if recovery {
-            counters.record_recovery_read(delta.operations, delta.bytes);
-        } else {
-            counters.record_read(delta.operations, delta.bytes);
-        }
+        counters.record_read(delta.operations, delta.bytes);
     }
     if delta.read_eio_retries | delta.read_eio_exhausted != 0 {
         counters.record_read_eio(delta.read_eio_retries, delta.read_eio_exhausted);

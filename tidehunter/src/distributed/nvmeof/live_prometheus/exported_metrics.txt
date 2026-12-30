@@ -11,8 +11,6 @@ tidehunter_nvmeof_live_namespace_watch_degraded_total	counter	Namespace resoluti
 tidehunter_nvmeof_live_read_controller_resumes_total	counter	Reads re-issued on a new controller after a verified controller loss
 tidehunter_nvmeof_live_read_eio_exhausted_total	counter	Read operations that still returned EIO after every retry
 tidehunter_nvmeof_live_read_eio_retries_total	counter	Read CQEs that returned EIO and were resubmitted
-tidehunter_nvmeof_live_recovery_read_bytes_total	counter	Bytes completed by live recovery reads
-tidehunter_nvmeof_live_recovery_read_ops_total	counter	Completed live recovery read operations
 tidehunter_nvmeof_live_resume_attempts_total	counter	Write-resume attempts that reached the reconnect
 tidehunter_nvmeof_live_resume_refused_total	counter	Write resumes refused by a decision check or by the budget
 tidehunter_nvmeof_live_short_write_ops_total	counter	Short terminal write CQEs including retirement after a timeout
