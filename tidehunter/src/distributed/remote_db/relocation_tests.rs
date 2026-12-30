@@ -34,6 +34,9 @@ const FRAGMENT: u64 = 512 * KIB;
 const VALUE: usize = 8 * KIB as usize;
 const NO_STOP: u64 = u64::MAX;
 
+/// Key, value and decision of one filter call.
+type FilterCall = (Vec<u8>, Vec<u8>, Decision);
+
 /// Filter decisions, read by every filtered keyspace of one database.
 struct Policy {
     /// `sequence << 8 | member` of the Stop member, or `NO_STOP`. Earlier
@@ -44,7 +47,7 @@ struct Policy {
     /// Parks the next filter call: sends on the first, waits on the second.
     pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     /// Key, value and decision of every filter call, in order.
-    calls: Mutex<Vec<(Vec<u8>, Vec<u8>, Decision)>>,
+    calls: Mutex<Vec<FilterCall>>,
 }
 
 impl Policy {
