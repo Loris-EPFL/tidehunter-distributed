@@ -299,7 +299,12 @@ mod relocation_tests;
 mod pipeline_tests;
 
 #[cfg(test)]
+mod durable_cut_tests;
+#[cfg(test)]
 mod packing_bytes_tests;
+
+#[cfg(test)]
+mod retained_generation_counter_tests;
 
 #[cfg(test)]
 mod retained_generation_tests;

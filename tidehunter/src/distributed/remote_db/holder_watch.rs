@@ -279,6 +279,9 @@ impl WatchContext {
     }
 }
 
+#[cfg(test)]
+mod tests;
+
 impl super::RemoteDatabase {
     /// Close the engine. The watch stops first: a sealed generation has no
     /// holder, so a check answered after the Seal would read as a refusal.
