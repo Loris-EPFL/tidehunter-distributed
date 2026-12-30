@@ -491,6 +491,7 @@ impl ReadCache {
 }
 
 #[cfg_attr(not(test), path = "read_cache/hooks.rs")]
+#[cfg_attr(test, path = "read_cache/test_hooks.rs")]
 mod hooks;
 mod stats;
 mod table;
@@ -503,3 +504,10 @@ use table::{AccessHistory, CacheKey, CacheTable, Entry, InsertPreparation, detac
 #[cfg(test)]
 #[path = "read_cache/test_access.rs"]
 mod test_access;
+#[cfg(test)]
+#[path = "read_cache/tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "read_cache/entry_charge_tests.rs"]
+mod entry_charge_tests;

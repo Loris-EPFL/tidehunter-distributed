@@ -407,4 +407,8 @@ impl Drop for ReadService {
 mod concurrent;
 
 #[cfg(test)]
+mod direct_tests;
+#[cfg(test)]
+mod fd_limit_tests;
+#[cfg(test)]
 mod test_access;

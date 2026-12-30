@@ -73,3 +73,7 @@ pub(super) fn namespace_error(error: io::Error) -> TcpError {
 pub(super) fn connect_budget(call: Instant, since: Instant, connect_timeout: Duration) -> Instant {
     call.min(since + connect_timeout)
 }
+
+#[cfg(test)]
+#[path = "connect_tests.rs"]
+mod tests;

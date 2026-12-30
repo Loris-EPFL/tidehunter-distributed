@@ -170,3 +170,6 @@ impl Drop for ReadSetup {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
