@@ -1,3 +1,5 @@
+#[cfg(feature = "experimental-distributed")]
+mod background_health;
 pub mod batch;
 mod cell;
 pub mod checkpoint;
@@ -12,6 +14,8 @@ pub mod control;
 #[doc(hidden)] // Used by benchmarks and tools for WAL writes
 pub mod crc;
 pub mod db;
+#[cfg(feature = "experimental-distributed")]
+pub mod distributed;
 #[cfg(test)]
 mod failpoints;
 pub mod file_reader;
@@ -27,6 +31,8 @@ mod lock;
 pub mod lookup;
 mod math;
 pub mod metrics;
+#[cfg(feature = "experimental-distributed")]
+pub mod parallelism;
 mod position_cache;
 mod primitives;
 mod relocation;

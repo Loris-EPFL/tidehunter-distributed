@@ -9,7 +9,12 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "experimental-distributed")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
 
 /// Open WAL files keyed by `WalFileId`. The map may be sparse — the index WAL
 /// is GC'd by file id, so middle file ids can be missing after a snapshot
@@ -18,6 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct WalFiles {
     pub(crate) base_path: PathBuf,
     pub(crate) files: BTreeMap<WalFileId, Arc<File>>,
+    /// Leases of the files of a distributed owner stream, one counter per
+    /// registered file. `None` natively.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) read_pins: Option<BTreeMap<WalFileId, Arc<AtomicUsize>>>,
     /// How many times files were removed from the map, shared by every
     /// version of it. Bumped before the version without them is published,
     /// so a reader that finds a file gone also sees the bump.
@@ -53,6 +62,8 @@ impl WalFiles {
         }
         Ok(Self {
             base_path: base_path.to_path_buf(),
+            #[cfg(feature = "experimental-distributed")]
+            read_pins: None,
             files,
             deletions: Default::default(),
         })
@@ -97,8 +108,14 @@ impl WalFiles {
         to_remove: &[WalFileId],
     ) -> (Self, Vec<(WalFileId, Arc<File>)>) {
         let mut files = self.files.clone();
+        #[cfg(feature = "experimental-distributed")]
+        let mut read_pins = self.read_pins.clone();
         let mut removed = Vec::with_capacity(to_remove.len());
         for id in to_remove {
+            #[cfg(feature = "experimental-distributed")]
+            if let Some(pins) = &mut read_pins {
+                pins.remove(id);
+            }
             if let Some(file) = files.remove(id) {
                 removed.push((*id, file));
             }
@@ -109,6 +126,8 @@ impl WalFiles {
         (
             Self {
                 base_path: self.base_path.clone(),
+                #[cfg(feature = "experimental-distributed")]
+                read_pins,
                 files,
                 deletions: self.deletions.clone(),
             },
@@ -125,8 +144,16 @@ impl WalFiles {
             files.insert(id, file).is_none(),
             "wal file {id:?} already in registry",
         );
+        #[cfg(feature = "experimental-distributed")]
+        let mut read_pins = self.read_pins.clone();
+        #[cfg(feature = "experimental-distributed")]
+        if let Some(pins) = &mut read_pins {
+            pins.insert(id, Arc::new(AtomicUsize::new(0)));
+        }
         Self {
             base_path: self.base_path.clone(),
+            #[cfg(feature = "experimental-distributed")]
+            read_pins,
             files,
             deletions: self.deletions.clone(),
         }

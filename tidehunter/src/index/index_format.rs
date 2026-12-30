@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 use super::levels::INLINE_LEVELS;
 use super::lookup_header::LookupHeaderIndex;
 use super::uniform_lookup::UniformLookupIndex;
+use crate::index::position::{IndexPosition, PositionIndexFormat};
 use crate::metrics::{Metrics, TimerExt};
 use crate::wal::position::WalPosition;
 use crate::{index::index_table::IndexTable, key_shape::KeySpaceDesc, lookup::RandomRead};
@@ -141,19 +142,72 @@ pub enum IndexFormatType {
     Uniform(UniformLookupIndex),
 }
 
-impl IndexFormat for IndexFormatType {
-    fn serialize_index(&self, table: &IndexTable, ks: &KeySpaceDesc) -> Bytes {
+impl PositionIndexFormat for IndexFormatType {
+    fn serialize_index_for<P: IndexPosition>(
+        &self,
+        table: &IndexTable<P>,
+        ks: &KeySpaceDesc,
+    ) -> Bytes {
         match self {
-            IndexFormatType::Header => LookupHeaderIndex.serialize_index(table, ks),
-            IndexFormatType::Uniform(index) => index.serialize_index(table, ks),
+            IndexFormatType::Header => LookupHeaderIndex.serialize_index_for(table, ks),
+            IndexFormatType::Uniform(index) => index.serialize_index_for(table, ks),
         }
     }
 
-    fn deserialize_index(&self, ks: &KeySpaceDesc, b: Bytes) -> IndexTable {
+    fn deserialize_index_for<P: IndexPosition>(
+        &self,
+        ks: &KeySpaceDesc,
+        b: Bytes,
+    ) -> IndexTable<P> {
         match self {
-            IndexFormatType::Header => LookupHeaderIndex.deserialize_index(ks, b),
-            IndexFormatType::Uniform(index) => index.deserialize_index(ks, b),
+            IndexFormatType::Header => LookupHeaderIndex.deserialize_index_for(ks, b),
+            IndexFormatType::Uniform(index) => index.deserialize_index_for(ks, b),
         }
+    }
+
+    fn lookup_unloaded_for<P: IndexPosition>(
+        &self,
+        ks: &KeySpaceDesc,
+        reader: &impl RandomRead,
+        key: &[u8],
+        metrics: &Metrics,
+    ) -> Option<P> {
+        match self {
+            IndexFormatType::Header => {
+                LookupHeaderIndex.lookup_unloaded_for(ks, reader, key, metrics)
+            }
+            IndexFormatType::Uniform(index) => index.lookup_unloaded_for(ks, reader, key, metrics),
+        }
+    }
+
+    fn next_entry_unloaded_for<P: IndexPosition>(
+        &self,
+        ks: &KeySpaceDesc,
+        reader: &impl RandomRead,
+        prev: Option<&[u8]>,
+        direction: Direction,
+        metrics: &Metrics,
+        position: WalPosition,
+        cache: &mut Option<IndexIterCache>,
+    ) -> Option<(Bytes, P)> {
+        match self {
+            IndexFormatType::Header => LookupHeaderIndex
+                .next_entry_unloaded_for(ks, reader, prev, direction, metrics, position, cache),
+            IndexFormatType::Uniform(index) => {
+                index.next_entry_unloaded_for(ks, reader, prev, direction, metrics, position, cache)
+            }
+        }
+    }
+}
+
+/// The native instance of every format.
+impl<T: PositionIndexFormat> IndexFormat for T {
+    fn serialize_index(&self, table: &IndexTable, ks: &KeySpaceDesc) -> Bytes {
+        self.serialize_index_for(table, ks)
+    }
+
+    fn deserialize_index(&self, ks: &KeySpaceDesc, b: Bytes) -> IndexTable {
+        self.deserialize_index_for(ks, b)
     }
 
     fn lookup_unloaded(
@@ -163,10 +217,7 @@ impl IndexFormat for IndexFormatType {
         key: &[u8],
         metrics: &Metrics,
     ) -> Option<WalPosition> {
-        match self {
-            IndexFormatType::Header => LookupHeaderIndex.lookup_unloaded(ks, reader, key, metrics),
-            IndexFormatType::Uniform(index) => index.lookup_unloaded(ks, reader, key, metrics),
-        }
+        self.lookup_unloaded_for(ks, reader, key, metrics)
     }
 
     fn next_entry_unloaded(
@@ -179,13 +230,7 @@ impl IndexFormat for IndexFormatType {
         position: WalPosition,
         cache: &mut Option<IndexIterCache>,
     ) -> Option<(Bytes, WalPosition)> {
-        match self {
-            IndexFormatType::Header => LookupHeaderIndex
-                .next_entry_unloaded(ks, reader, prev, direction, metrics, position, cache),
-            IndexFormatType::Uniform(index) => {
-                index.next_entry_unloaded(ks, reader, prev, direction, metrics, position, cache)
-            }
-        }
+        self.next_entry_unloaded_for(ks, reader, prev, direction, metrics, position, cache)
     }
 }
 
@@ -234,6 +279,17 @@ pub fn binary_search(
     key_size: usize,
     metrics: &Metrics,
 ) -> (Option<usize>, usize, Option<WalPosition>) {
+    binary_search_for(buffer, key, element_size, key_size, metrics)
+}
+
+/// [`binary_search`] for any position type.
+pub(crate) fn binary_search_for<P: IndexPosition>(
+    buffer: &[u8],
+    key: &[u8],
+    element_size: usize,
+    key_size: usize,
+    metrics: &Metrics,
+) -> (Option<usize>, usize, Option<P>) {
     if buffer.is_empty() {
         return (None, 0, None);
     }
@@ -269,7 +325,7 @@ pub fn binary_search(
     let position = found_pos.map(|pos| {
         let entry_start = pos * element_size;
         let pos_slice = &buffer[(entry_start + key_size)..(entry_start + element_size)];
-        WalPosition::from_slice(pos_slice)
+        P::read_blob_exact(pos_slice)
     });
 
     (found_pos, left, position)

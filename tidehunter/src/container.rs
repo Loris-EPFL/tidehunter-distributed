@@ -1,4 +1,5 @@
 use crate::cell::CellId;
+use crate::index::position::IndexCut;
 use crate::key_shape::{KeyShape, KeySpaceDesc, KeyType};
 use crate::large_table::SnapshotEntryData;
 use crate::wal::position::WalPosition;
@@ -52,7 +53,7 @@ impl<T> LargeTableContainer<T> {
     }
 }
 
-impl LargeTableContainer<SnapshotEntryData> {
+impl<C: IndexCut> LargeTableContainer<SnapshotEntryData<C>> {
     /// Iterates every on-disk index-blob position across every cell, in
     /// keyspace-then-cell order. Level-generic: a multi-level cell yields
     /// one position per level.

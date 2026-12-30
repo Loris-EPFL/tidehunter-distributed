@@ -3,5 +3,6 @@ pub mod index_table;
 pub mod levels;
 pub mod lookup_header;
 pub mod pending_table;
+pub(crate) mod position;
 pub mod uniform_lookup;
 pub mod utils;

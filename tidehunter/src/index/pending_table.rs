@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
+
 /// PendingTable stores key-value pairs that can be committed at once via Transaction.
 ///
 /// PendingTable::add_pending(key, transaction) can be used to insert pending value into this table.
@@ -18,10 +21,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// If transaction is committed via Transaction::Commit(values), corresponding values will be returned via PendingTable::take_committed()
 ///
 /// See pending_table_tests for ane example.
-#[derive(Default)]
-pub struct PendingTable {
-    data: HashMap<Bytes, Vec<PendingUpdate>>,
+pub struct PendingTable<V = WalPosition> {
+    data: HashMap<Bytes, Vec<PendingUpdate<V>>>,
     len: usize,
+}
+
+// One impl, for the native value, so that `PendingTable::default()` needs no
+// type annotation; other values use [`PendingTable::new`].
+impl Default for PendingTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Smallest capacity [`PendingTable::shrink_if_sparse`] acts on. Everyday
@@ -36,18 +46,18 @@ pub struct Transaction {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CommittedChange {
+pub struct CommittedChange<V = WalPosition> {
     pub key: Bytes,
     /// True if change was modification, false if change was deletion
     pub is_modified: bool,
-    pub value: WalPosition,
+    pub value: V,
     /// `(full_key, value)` for LRU cache updates. None for deletions or if LRU is not configured.
     pub lru_update: Option<(Bytes, Bytes)>,
 }
 
 #[derive(Clone)]
-struct PendingUpdateInner {
-    update: WalPosition,
+struct PendingUpdateInner<V> {
+    update: V,
     lru_update: Option<(Bytes, Bytes)>,
 }
 
@@ -61,24 +71,31 @@ const TRANSACTION_STATUS_COMMITTED: usize = 1;
 const TRANSACTION_STATUS_REVERTED: usize = 2;
 
 #[derive(Clone)]
-struct PendingUpdate {
+struct PendingUpdate<V> {
     transaction_status: TransactionStatus,
     is_modified: bool,
-    inner: PendingUpdateInner,
+    inner: PendingUpdateInner<V>,
 }
 
-impl PendingTable {
+impl<V: Copy> PendingTable<V> {
+    pub(crate) fn new() -> Self {
+        Self {
+            data: HashMap::new(),
+            len: 0,
+        }
+    }
+
     pub fn insert(
         &mut self,
         key: Bytes,
-        position: WalPosition,
+        position: V,
         lru_update: Option<(Bytes, Bytes)>,
         transaction: &Transaction,
     ) {
         self.insert_pending(key, true, position, lru_update, transaction);
     }
 
-    pub fn remove(&mut self, key: Bytes, position: WalPosition, transaction: &Transaction) {
+    pub fn remove(&mut self, key: Bytes, position: V, transaction: &Transaction) {
         self.insert_pending(key, false, position, None, transaction);
     }
 
@@ -86,7 +103,7 @@ impl PendingTable {
         &mut self,
         key: Bytes,
         is_modified: bool,
-        position: WalPosition,
+        position: V,
         lru_update: Option<(Bytes, Bytes)>,
         transaction: &Transaction,
     ) {
@@ -100,7 +117,7 @@ impl PendingTable {
         self.data.entry(key).or_default().push(update);
     }
 
-    pub fn take_committed_for(&mut self, key: &Bytes) -> (Vec<CommittedChange>, usize) {
+    pub fn take_committed_for(&mut self, key: &Bytes) -> (Vec<CommittedChange<V>>, usize) {
         let Some(updates) = self.data.get_mut(key) else {
             return (vec![], 0);
         };
@@ -114,7 +131,7 @@ impl PendingTable {
         (committed, removed)
     }
 
-    pub fn take_committed(&mut self) -> (Vec<CommittedChange>, usize) {
+    pub fn take_committed(&mut self) -> (Vec<CommittedChange<V>>, usize) {
         let mut committed = Vec::with_capacity(self.len);
         let mut total_removed = 0;
         self.data.retain(|key, updates| {
@@ -150,8 +167,8 @@ impl PendingTable {
     /// some transactions might be reverted.
     fn do_take_committed(
         key: &Bytes,
-        updates: &mut Vec<PendingUpdate>,
-        committed: &mut Vec<CommittedChange>,
+        updates: &mut Vec<PendingUpdate<V>>,
+        committed: &mut Vec<CommittedChange<V>>,
     ) -> usize {
         let mut removed = 0;
         updates.retain(|update| {
@@ -203,11 +220,11 @@ impl Drop for Transaction {
     }
 }
 
-impl PendingUpdate {
+impl<V> PendingUpdate<V> {
     fn new(
         transaction_status: TransactionStatus,
         is_modified: bool,
-        position: WalPosition,
+        position: V,
         lru_update: Option<(Bytes, Bytes)>,
     ) -> Self {
         let inner = PendingUpdateInner {

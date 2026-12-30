@@ -1,15 +1,16 @@
 use crate::index::index_format::Direction;
+use crate::index::position::IndexPosition;
 use crate::wal::position::WalPosition;
 use minibytes::Bytes;
 use std::cmp::Ordering;
 
 /// Represents the possible outcomes when looking for the next entry
 #[derive(Debug, PartialEq)]
-pub enum NextEntryResult {
+pub enum NextEntryResult<P = WalPosition> {
     /// No entry was found
     NotFound,
     /// A valid entry was found with its key and position
-    Found(Bytes, WalPosition),
+    Found(Bytes, P),
     /// A deleted entry was found that should be skipped
     SkipDeleted(Bytes),
 }
@@ -32,7 +33,18 @@ pub fn merge_levels_next_entry<I>(candidates: I, direction: Direction) -> NextEn
 where
     I: IntoIterator<Item = Option<(Bytes, WalPosition)>>,
 {
-    let mut winner: Option<(Bytes, WalPosition)> = None;
+    merge_levels_next_entry_for(candidates, direction)
+}
+
+/// [`merge_levels_next_entry`] for any position type.
+pub(crate) fn merge_levels_next_entry_for<P: IndexPosition, I>(
+    candidates: I,
+    direction: Direction,
+) -> NextEntryResult<P>
+where
+    I: IntoIterator<Item = Option<(Bytes, P)>>,
+{
+    let mut winner: Option<(Bytes, P)> = None;
     for candidate in candidates {
         let Some((key, pos)) = candidate else {
             continue;

@@ -1,7 +1,11 @@
+#[cfg(feature = "experimental-distributed")]
+use super::external::ExternalPreparation;
 use super::layout::WalLayout;
 use super::position::{MapId, WalFileId};
 use super::tracking_mmap::TrackingMMapMut;
 use super::{Map, Wal, WalFiles};
+#[cfg(feature = "experimental-distributed")]
+use crate::background_health::{BackgroundHealth, BackgroundThread};
 use crate::metrics::{MetricIntCounter, MetricIntGauge, Metrics, TimerExt};
 use crate::wal::syncer::WalSyncer;
 use arc_swap::ArcSwap;
@@ -13,15 +17,56 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "experimental-distributed")]
+mod external_files;
+#[cfg(feature = "experimental-distributed")]
+pub(super) use external_files::MapperOwner;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use external_files::{DetachReply, ExternalFilePreparer};
+
+/// How the fragments of one WAL are mapped.
+#[derive(Clone, Copy)]
+pub(crate) struct MapPolicy {
+    /// Pre-fault the pages with `MAP_POPULATE`.
+    pub(crate) populate: bool,
+    /// Advise `MADV_RANDOM`, so that a page fault reads the faulted page and no
+    /// more. Whole frames are then copied with `pread`.
+    pub(crate) random: bool,
+}
+
+impl MapPolicy {
+    /// The policy of a single-node database.
+    pub(crate) const NATIVE: Self = Self {
+        populate: true,
+        random: false,
+    };
+}
+
 pub(crate) enum WalMapperMessage {
     MapFinalized(MapId),
     MinWalPositionUpdated(u64, mpsc::SyncSender<()>),
     DeleteFiles(Vec<WalFileId>, mpsc::SyncSender<()>),
+    #[cfg(feature = "experimental-distributed")]
+    EnsureExternalFile(WalFileId, mpsc::SyncSender<std::io::Result<()>>),
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    PauseMap(
+        MapId,
+        mpsc::SyncSender<()>,
+        mpsc::Receiver<()>,
+        mpsc::SyncSender<()>,
+    ),
+    /// Remove retired distributed files from the maps and the file registry
+    /// and return their handles; no I/O. The caller unlinks and syncs.
+    #[cfg(feature = "experimental-distributed")]
+    DetachRetiredFiles(Vec<WalFileId>, WalFileId, mpsc::SyncSender<DetachReply>),
 }
 
 pub(crate) struct WalMapper {
     jh: Option<JoinHandle<()>>,
     sender: Option<mpsc::SyncSender<WalMapperMessage>>,
+    /// What the owner of a distributed WAL takes from its mapper.
+    #[cfg(feature = "experimental-distributed")]
+    pub(super) owner: external_files::MapperOwner,
 }
 
 struct WalMapperThread {
@@ -33,6 +78,13 @@ struct WalMapperThread {
     syncer: WalSyncer,
     metrics: Arc<Metrics>,
     unlinker: UnlinkWorker,
+    policy: MapPolicy,
+    #[cfg(feature = "experimental-distributed")]
+    external_preparation: Arc<ExternalPreparation>,
+    #[cfg(feature = "experimental-distributed")]
+    prewrite_buffer: Vec<u8>,
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    map_pause: Option<(MapId, mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 }
 /// Number of fragments past the writer's current one that the mapper keeps
 /// mmapped ahead of time so the writer never waits for a map to appear.
@@ -58,7 +110,11 @@ struct UnlinkMessage {
 }
 
 impl UnlinkWorker {
-    fn start(metrics: Arc<Metrics>, label: String) -> Self {
+    fn start(
+        metrics: Arc<Metrics>,
+        label: String,
+        #[cfg(feature = "experimental-distributed")] health: Arc<BackgroundHealth>,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel::<UnlinkMessage>();
         let time_mcs = metrics
             .wal_unlinker_time_mcs
@@ -66,17 +122,20 @@ impl UnlinkWorker {
         let retry_count = metrics
             .wal_unlinker_close_retry_count
             .with_label_values(&[label.as_str()]);
+        let run = move || {
+            for msg in receiver {
+                let _timer = time_mcs.clone().mcs_timer();
+                drop_arc_file(msg.file, &msg.path, &retry_count);
+                if msg.path.exists() {
+                    std::fs::remove_file(&msg.path).expect("Failed to remove wal file");
+                }
+            }
+        };
+        #[cfg(feature = "experimental-distributed")]
+        let run = move || health.run(BackgroundThread::WalUnlinker, run);
         let jh = thread::Builder::new()
             .name(format!("{label}-unlinker"))
-            .spawn(move || {
-                for msg in receiver {
-                    let _timer = time_mcs.clone().mcs_timer();
-                    drop_arc_file(msg.file, &msg.path, &retry_count);
-                    if msg.path.exists() {
-                        std::fs::remove_file(&msg.path).expect("Failed to remove wal file");
-                    }
-                }
-            })
+            .spawn(run)
             .expect("failed to start wal-unlinker thread");
         Self {
             sender: Some(sender),
@@ -85,6 +144,10 @@ impl UnlinkWorker {
     }
 
     fn unlink(&self, path: PathBuf, file: Arc<File>) {
+        #[cfg(feature = "experimental-distributed")]
+        if self.sender.is_none() {
+            return external_files::unlink_inline(path, file);
+        }
         // The receiver is only dropped when the worker thread exits, which
         // only happens after this struct is dropped. `send` cannot fail in
         // normal operation.
@@ -160,6 +223,8 @@ impl WalMapper {
         layout: WalLayout,
         syncer: WalSyncer,
         metrics: Arc<Metrics>,
+        policy: MapPolicy,
+        #[cfg(feature = "experimental-distributed")] owner: external_files::MapperOwner,
     ) -> Self {
         let maps = maps_arc.load();
         assert!(
@@ -174,7 +239,23 @@ impl WalMapper {
         }
         let maps = WalMaps::clone(&maps);
         let (sender, receiver) = mpsc::sync_channel(5);
-        let unlinker = UnlinkWorker::start(metrics.clone(), layout.label.clone());
+        let start_unlinker = || {
+            UnlinkWorker::start(
+                metrics.clone(),
+                layout.label.clone(),
+                #[cfg(feature = "experimental-distributed")]
+                owner.health.clone(),
+            )
+        };
+        // An owner stream has no unlink worker: see `UnlinkWorker::inline`.
+        #[cfg(feature = "experimental-distributed")]
+        let unlinker = if owner.external_preparation.is_live_owner() {
+            UnlinkWorker::inline()
+        } else {
+            start_unlinker()
+        };
+        #[cfg(not(feature = "experimental-distributed"))]
+        let unlinker = start_unlinker();
         let mapper_thread_name = format!("{}-mapper", layout.label);
         let this = WalMapperThread {
             maps,
@@ -185,14 +266,32 @@ impl WalMapper {
             metrics,
             syncer,
             unlinker,
+            policy,
+            #[cfg(feature = "experimental-distributed")]
+            external_preparation: owner.external_preparation.clone(),
+            #[cfg(feature = "experimental-distributed")]
+            prewrite_buffer: Vec::new(),
+            #[cfg(all(test, feature = "experimental-distributed"))]
+            map_pause: None,
+        };
+        let run = move || this.run();
+        #[cfg(feature = "experimental-distributed")]
+        let run = {
+            let health = owner.health.clone();
+            move || health.run(BackgroundThread::WalMapper, run)
         };
         let jh = thread::Builder::new()
             .name(mapper_thread_name)
-            .spawn(move || this.run())
+            .spawn(run)
             .expect("failed to start wal-mapper thread");
         let sender = Some(sender);
         let jh = Some(jh);
-        Self { jh, sender }
+        Self {
+            jh,
+            sender,
+            #[cfg(feature = "experimental-distributed")]
+            owner,
+        }
     }
 
     /// Returns `true` while the mapper thread is still running. Flips
@@ -212,6 +311,8 @@ impl WalMapper {
             Self {
                 jh: None,
                 sender: Some(sender),
+                #[cfg(feature = "experimental-distributed")]
+                owner: external_files::MapperOwner::unstarted(),
             },
             receiver,
         )
@@ -263,6 +364,10 @@ impl Drop for WalMapper {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(jh) = self.jh.take() {
+            #[cfg(feature = "experimental-distributed")]
+            if self.owner.strict_join {
+                return crate::wal::distributed::join_thread_strict(jh, "wal-mapper");
+            }
             crate::thread_util::join_thread_with_timeout(jh, "wal-mapper", 10);
         }
     }
@@ -317,6 +422,19 @@ impl WalMapperThread {
                 WalMapperMessage::DeleteFiles(to_delete, _cb) => {
                     self.delete_files(&to_delete);
                     // dropping _cb to release receiver
+                }
+                #[cfg(feature = "experimental-distributed")]
+                WalMapperMessage::EnsureExternalFile(id, reply) => {
+                    let _ = reply.send(self.ensure_external_file(id));
+                }
+                #[cfg(all(test, feature = "experimental-distributed"))]
+                WalMapperMessage::PauseMap(map, entered, resume, ack) => {
+                    self.map_pause = Some((map, entered, resume));
+                    let _ = ack.send(());
+                }
+                #[cfg(feature = "experimental-distributed")]
+                WalMapperMessage::DetachRetiredFiles(ids, passed, reply) => {
+                    self.detach_and_refill(&ids, passed, reply, &mut map_id);
                 }
             }
         }
@@ -405,6 +523,8 @@ impl WalMapperThread {
     }
 
     fn make_map(&mut self, map_id: MapId) {
+        #[cfg(all(test, feature = "experimental-distributed"))]
+        self.wait_if_paused(map_id);
         let file_id = self.layout.file_for_map(map_id);
         let mut files = self.files.load();
         if file_id > files.current_file_id() {
@@ -416,6 +536,15 @@ impl WalMapperThread {
             self.files.store(Arc::new(new_wal_files));
             files = self.files.load();
         }
+        #[cfg(feature = "experimental-distributed")]
+        if self.external_preparation.prewrite {
+            // Lookahead must prepare before publishing a writable map, too:
+            // mixing owner writes and later leases cannot erase earlier bytes.
+            drop(files);
+            self.ensure_external_file(file_id)
+                .expect("Failed to prepare wal file");
+            files = self.files.load();
+        }
         let file = files.get(file_id);
         Wal::extend_to_map_id(&self.layout, file, map_id).expect("Failed to extend wal file");
         self.maps.map(
@@ -423,6 +552,7 @@ impl WalMapperThread {
             &self.layout,
             map_id,
             self.metrics.wal_mmap_bytes.clone(),
+            self.policy,
         );
 
         self.publish_maps();
@@ -460,8 +590,9 @@ impl WalMaps {
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        policy: MapPolicy,
     ) -> &Map {
-        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes);
+        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes, policy);
         assert!(self.maps.insert(map_id, map).is_none());
         if self.maps.len() > layout.max_maps {
             self.maps.pop_first();
@@ -487,13 +618,18 @@ impl WalMaps {
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        policy: MapPolicy,
     ) {
         assert!(
             self.maps.len() < layout.max_maps,
             "map_readonly would exceed max_maps {}",
             layout.max_maps
         );
-        let map = Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, false, false);
+        let policy = MapPolicy {
+            populate: false,
+            ..policy
+        };
+        let map = Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, policy, false);
         assert!(self.maps.insert(map_id, map).is_none());
     }
 
@@ -505,8 +641,9 @@ impl WalMaps {
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        policy: MapPolicy,
     ) -> Map {
-        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, true, true)
+        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, policy, true)
     }
 
     fn create_map_impl(
@@ -514,7 +651,7 @@ impl WalMaps {
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
-        populate: bool,
+        policy: MapPolicy,
         writeable: bool,
     ) -> Map {
         let range = layout.map_range(map_id);
@@ -523,16 +660,20 @@ impl WalMaps {
             options
                 .offset(layout.offset_in_wal_file(range.start))
                 .len(layout.frag_size as usize);
-            if populate {
+            if policy.populate {
                 options.populate();
             }
             let mmap = options.map_mut(file).expect("Failed to mmap on wal file");
+            if policy.random {
+                mmap.advise(memmap2::Advice::Random)
+                    .expect("Failed to advise a wal mapping");
+            }
             TrackingMMapMut::new(mmap, wal_mmap_bytes).into()
         };
         Map {
             id: map_id,
             writeable,
-            populated: populate,
+            populated: policy.populate && !policy.random,
             data,
         }
     }
