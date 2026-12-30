@@ -1068,11 +1068,6 @@ fn leased_rotation_profile_native_geometry() {
     });
     let counts = fixture.metrics.counts();
     println!("leased_rotation_profile counters: {counts:#?}");
-    let largest_close = worker.client.lock().leased_test_largest_close_profile();
-    println!(
-        "leased_rotation_profile largest_close: frames={}, adopt_ns={}",
-        largest_close.frames, largest_close.adopt_ns,
-    );
     calls.sort_unstable_by_key(|(_, ns)| std::cmp::Reverse(*ns));
     for (rank, (sequence, ns)) in calls.into_iter().take(20).enumerate() {
         println!(

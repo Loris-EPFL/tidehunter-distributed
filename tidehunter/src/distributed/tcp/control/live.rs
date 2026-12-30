@@ -97,12 +97,12 @@ impl ControlContext {
         // The repeat check and the grant share the owner's state lock, so two
         // sessions cannot both pass the check before one grants.
         let authority = RequestAuthority { epoch };
-        let (extent, mut profile) = match grant {
+        let extent = match grant {
             LiveGrant::Lease { request } => log.lease_live_extent_or_repeated(authority, request),
             LiveGrant::Prelease { after } => log.prelease_live_extent_or_repeated(authority, after),
         }
         .map_err(|error| self.map_lease_error(error))?;
-        let publish_started = Instant::now();
+        timing.granted();
         // Prepared file: answer from its published binding with only the
         // inventory mutex. No reap, no target work, no lifecycle gate, so a
         // seal, retirement revoke or tombstone removal never delays it.
@@ -123,13 +123,7 @@ impl ControlContext {
                 Ok(Some(binding)) => {
                     drop(inventory);
                     timing.record(&log);
-                    profile.publish_ns =
-                        publish_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    return Ok(LiveLeased {
-                        extent,
-                        binding,
-                        profile,
-                    });
+                    return Ok(LiveLeased { extent, binding });
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -150,7 +144,7 @@ impl ControlContext {
         // completions on the other workers never wait for them.
         let mut lifecycle = self.lifecycle.lock();
         let mut inventory = self.inventory.lock();
-        timing.gate_acquired(publish_started);
+        timing.gate_acquired();
         let binding = (|| {
             let current = inventory.active(epoch)?;
             // Acquire observes terminal authority published during unlocked I/O.
@@ -178,7 +172,6 @@ impl ControlContext {
         timing.published();
         drop(inventory);
         drop(lifecycle);
-        profile.publish_ns = publish_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         timing.record(&log);
         let binding = binding.map_err(|error| {
             log.poison_writer();
@@ -187,11 +180,7 @@ impl ControlContext {
                 "live target publication failed; outcome unknown: {error}"
             ))
         })?;
-        Ok(LiveLeased {
-            extent,
-            binding,
-            profile,
-        })
+        Ok(LiveLeased { extent, binding })
     }
     pub(super) fn handle_live_extent(&self, request: Request) -> Result<Response, TcpError> {
         // Acquire observes a terminal authority published after queue admission.
@@ -214,7 +203,7 @@ impl ControlContext {
                 close,
             } => {
                 let log = self.active_log(epoch)?;
-                let (adoption, profile) = log
+                let adoption = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
                         // A close is executing for this extent and its reply is
@@ -235,7 +224,7 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
-                Ok(Response::LiveAdopted(LiveAdopted { adoption, profile }))
+                Ok(Response::LiveAdopted(LiveAdopted { adoption }))
             }
             _ => Err(TcpError::new("not a live extent control request")),
         }

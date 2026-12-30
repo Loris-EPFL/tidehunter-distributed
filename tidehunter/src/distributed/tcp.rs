@@ -69,9 +69,9 @@ pub use live_client::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };
 pub use live_wire::{
-    AdoptProfile, ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim,
-    FencePrepareReport, LeaseProfile, LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased,
-    LiveRecordLocation, LiveRecordLocations,
+    ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim, FencePrepareReport,
+    LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased, LiveRecordLocation,
+    LiveRecordLocations,
 };
 pub use node::StorageNode;
 pub use transport::Transport;
@@ -135,10 +135,6 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use tests::{encode_frame, read_frame, write_frame};
 use wire::*;
-
-fn elapsed_ns(started: Instant) -> u64 {
-    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
-}
 
 /// Bounded milliseconds of a duration for a diagnostic line.
 fn millis(duration: Duration) -> u64 {

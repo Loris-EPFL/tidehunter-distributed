@@ -161,10 +161,7 @@ fn marker_present(node: &StorageNode, segment: &LiveWalSegment) -> bool {
 fn trimmable_generation(node: &StorageNode, lookahead_files: u64) -> LiveWalSegment {
     fence(node, 1);
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
-    let segment = log
-        .lease_live_extent(RequestAuthority { epoch: 1 })
-        .unwrap()
-        .0
+    let segment = log.lease_live_extent(RequestAuthority { epoch: 1 }).unwrap()
         .segment;
     node.with_live_target(|target| {
         let name = crate::distributed::nvmeof::live_storage::wal_export_name(

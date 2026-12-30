@@ -39,7 +39,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         request: [u8; 16],
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         self.lease_live_extent_impl(authority, None, false, Some(request))
     }
 
@@ -49,7 +49,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         self.lease_live_extent_impl(authority, Some(after), true, None)
     }
 
@@ -65,8 +65,7 @@ impl PartitionLog {
         after: Option<[u8; 16]>,
         allow_repeated: bool,
         request: Option<[u8; 16]>,
-    ) -> Option<Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError>>
-    {
+    ) -> Option<Result<nvmeof::live_storage::LiveWriteExtent, StorageError>> {
         if let Some(after) = after {
             if !allow_repeated {
                 return None;
@@ -96,7 +95,7 @@ impl PartitionLog {
                 && open.adoption.adopted_end == open.extent.start
         });
         Some(match answer {
-            Some(open) => Ok((open.extent.clone(), open.lease)),
+            Some(open) => Ok(open.extent.clone()),
             None => Err(StorageError::Invalid(
                 "live lease request was already granted",
             )),
@@ -116,7 +115,7 @@ impl PartitionLog {
         state: &State,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Option<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile)> {
+    ) -> Option<nvmeof::live_storage::LiveWriteExtent> {
         let config = self.config();
         if authority.epoch != config.inventory.epoch
             || state.poison.is_some()
@@ -139,7 +138,7 @@ impl PartitionLog {
         {
             return None;
         }
-        Some((next.extent.clone(), next.lease))
+        Some(next.extent.clone())
     }
 
     /// Prepare the next file before the next grant exposes it.
@@ -231,7 +230,7 @@ impl PartitionLog {
         after: Option<[u8; 16]>,
         allow_repeated: bool,
         request: Option<[u8; 16]>,
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         let state_timer = Stopwatch::start();
         let mut state = self.state.lock();
         if let Some(answer) =
@@ -403,7 +402,7 @@ impl PartitionLog {
         range: std::ops::Range<u64>,
         prelease: bool,
         request: Option<[u8; 16]>,
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         use nvmeof::live_storage::{LiveAdoption, LiveWalSegment, LiveWriteExtent};
         let config = self.config();
         let start = range.start;
@@ -423,14 +422,12 @@ impl PartitionLog {
             return Err(StorageError::Invalid("live extent file is not prepared"));
         }
         state.poison = Some(WriterPoison::Fatal);
-        let reserve_started = Instant::now();
         let allocation = state
             .writer
             .as_ref()
             .ok_or(StorageError::Sealed)?
             .reserve_external((end - start) as u32)
             .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
-        let reserve_ns = duration_ns(reserve_started.elapsed());
         let metadata = allocation
             .file
             .metadata()
@@ -470,12 +467,7 @@ impl PartitionLog {
             allocation,
             buffer: Vec::new(),
             round: Arc::new(Mutex::new(AdoptionRound::default())),
-            lease: tcp::LeaseProfile {
-                reserve_ns,
-                publish_ns: 0,
-            },
         };
-        let profile = open.lease;
         state.prepared_file = state.prepared_file.max(Some(file));
         if let Some(request) = request {
             state.plain_lease = Some((request, extent.token));
@@ -486,6 +478,6 @@ impl PartitionLog {
             state.open_live_extent = Some(open);
         }
         state.poison = None;
-        Ok((extent, profile))
+        Ok(extent)
     }
 }

@@ -4,17 +4,14 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 #[test]
 fn leased_round_publishes_the_contiguous_prefix_under_one_state_acquisition() {
     let (_temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     for sequence in 0..4 {
         let (_, frame) = encoded(&config, vec![batch(&config, sequence)], end);
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
-    let adoption = log
-        .adopt_live_extent(authority(&config), extent.token, end, false)
-        .unwrap()
-        .0;
+    let adoption = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
     assert_eq!(
         adoption.adopted_end, end,
         "the whole declared prefix is adopted"
@@ -33,7 +30,7 @@ fn leased_round_publishes_the_contiguous_prefix_under_one_state_acquisition() {
 #[test]
 fn leased_crc_failure_mid_round_keeps_only_the_validated_prefix() {
     let (_temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     let mut valid_end = 0;
     for sequence in 0..3 {
@@ -78,7 +75,7 @@ fn leased_crc_failure_mid_round_keeps_only_the_validated_prefix() {
 fn leased_partial_round_stops_at_a_torn_frame_and_stays_retryable() {
     let (_temp, config, log) = fixture();
     let frontier = log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     let first_end = first.len() as u64;
     let (_, second) = encoded(&config, vec![batch(&config, 1)], first_end);
@@ -106,7 +103,7 @@ fn leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing() {
     use crate::distributed::storage::LivePausePoint;
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let adopted = frame.len() as u64;
     write(&extent, 0, &frame);
@@ -135,7 +132,7 @@ fn leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing() {
     assert_eq!(log.appended_frontier(), adopted);
     assert!(log.state.lock().poison.is_none());
     resume.send(()).unwrap();
-    let closed = close.join().unwrap().unwrap().0;
+    let closed = close.join().unwrap().unwrap();
     assert!(closed.closed);
     assert_eq!(closed.adopted_end, adopted);
     assert_eq!(log.receipt_count(), 1);
@@ -156,14 +153,11 @@ fn leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing() {
 fn adopted_prefix_probe_answers_above_a_held_round_gate() {
     let (_temp, config, log) = fixture();
     let log = std::sync::Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
     let first_end = first.len() as u64;
-    let adopted = log
-        .adopt_live_extent(authority(&config), extent.token, first_end, false)
-        .unwrap()
-        .0;
+    let adopted = log.adopt_live_extent(authority(&config), extent.token, first_end, false).unwrap();
     assert_eq!(adopted.adopted_end, first_end);
     // A second frame gives a background round work. The pause lands after that
     // round took the extent gate and while it validates the frame.
@@ -176,15 +170,13 @@ fn adopted_prefix_probe_answers_above_a_held_round_gate() {
     std::thread::scope(|scope| {
         let round = scope.spawn(|| {
             log.adopt_live_extent(authority(&config), token, end, false)
-                .map(|(summary, _)| summary)
         });
         entered
             .recv_timeout(PROGRESS_CAP)
             .expect("the background round holds the extent gate");
         scope.spawn(|| {
-            let result = log
-                .adopt_live_extent(authority(&config), token, adopted.adopted_end, false)
-                .map(|(summary, _)| summary);
+            let result =
+                log.adopt_live_extent(authority(&config), token, adopted.adopted_end, false);
             let _ = probe_reply.send(result);
         });
         let probe = probe_done.recv_timeout(PROGRESS_CAP);

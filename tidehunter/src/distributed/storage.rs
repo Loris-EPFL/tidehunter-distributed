@@ -11,7 +11,7 @@ use super::durability::frontier::FrontierError;
 use super::frame::{self, Kind, Stream};
 use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
-use super::{durability, nvmeof, tcp};
+use super::{durability, nvmeof};
 use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
@@ -119,6 +119,7 @@ use lifecycle::Lifecycle;
 #[cfg(test)]
 pub(crate) use test_access::member_address_of_reference;
 
+#[cfg(test)]
 fn duration_ns(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -131,10 +132,6 @@ struct OpenLiveExtent {
     // Independent scratch for close and the revoked-tail seal scan.
     buffer: Vec<u8>,
     round: Arc<Mutex<AdoptionRound>>,
-    /// The lease timings this grant was answered with. A repeated prelease
-    /// answers from them, so its reply repeats the grant instead of measuring
-    /// a new one.
-    lease: super::tcp::LeaseProfile,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

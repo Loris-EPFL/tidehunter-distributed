@@ -6,7 +6,7 @@ use super::{
     BreakKind, Extent, LeasedSubmit, LeasedWriter, PendingClose, PendingTarget, Receipts, Slot,
     SlotRing,
 };
-use crate::distributed::tcp::{AdoptProfile, Client, DurableBatch, LiveLeased, TcpError};
+use crate::distributed::tcp::{Client, DurableBatch, LiveLeased, TcpError};
 
 impl SlotRing {
     /// The frame `offset` places behind the release front.
@@ -188,9 +188,6 @@ impl Client {
     /// The prelease reply a test lost, if one was lost.
     pub(crate) fn leased_test_lost_prelease(&self) -> Option<LiveLeased> {
         self.live_leased.hooks.lost_prelease.clone()
-    }
-    pub(crate) fn leased_test_largest_close_profile(&self) -> AdoptProfile {
-        self.live_leased.hooks.largest_close_profile
     }
     pub(crate) fn leased_test_packed_seal_withhelds(&self) -> u64 {
         self.live_leased.hooks.packed_seal_withhelds

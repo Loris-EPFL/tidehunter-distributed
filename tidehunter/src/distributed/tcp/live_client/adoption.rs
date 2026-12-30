@@ -67,11 +67,6 @@ impl super::Client {
                 self.live_leased.resume_consecutive = 0;
             }
         }
-        if result.is_ok() {
-            self.live_leased
-                .hooks
-                .close_profile(pending.close, reply.profile);
-        }
         result
     }
 

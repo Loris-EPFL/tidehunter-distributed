@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::super::{LeasedWriter, PendingTarget, test_holds::TestHolds};
 use crate::distributed::nvmeof::live_io::LiveIo;
 use crate::distributed::tcp::{
-    AdoptProfile, Client, LiveClientConfig, LiveLeased, TcpError, namespace_open_error,
+    Client, LiveClientConfig, LiveLeased, TcpError, namespace_open_error,
 };
 
 /// The resume announces a step, then waits for the test.
@@ -98,7 +98,6 @@ pub(in super::super) struct WriterHooks {
     pub(in super::super) skip_wait_spin: bool,
     /// Whether the ring watches the worker wake.
     pub(in super::super) worker_wake_registered: bool,
-    pub(in super::super) largest_close_profile: AdoptProfile,
     /// Discard the next prelease reply, as a session break loses it.
     pub(in super::super) drop_prelease_reply: bool,
     pub(in super::super) lost_prelease: Option<LiveLeased>,
@@ -152,13 +151,6 @@ impl WriterHooks {
             return None;
         }
         Some(leased)
-    }
-
-    pub(in super::super) fn close_profile(&mut self, close: bool, profile: AdoptProfile) {
-        let largest = &self.largest_close_profile;
-        if close && (profile.frames, profile.adopt_ns) > (largest.frames, largest.adopt_ns) {
-            self.largest_close_profile = profile;
-        }
     }
 
     pub(in super::super) fn coalesce_frames(&self) -> Option<usize> {

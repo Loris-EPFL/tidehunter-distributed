@@ -339,12 +339,6 @@ fn live_adopted_bytes_are_frozen() {
             receipt_digest: 0x0405_0607,
             closed: true,
         },
-        profile: super::AdoptProfile {
-            frames: 8,
-            adopt_ns: 9,
-            close_scan_ns: 10,
-            close_scan_bytes: 11,
-        },
     });
     let bytes = wire_codec(HARD_FRAME_LIMIT)
         .serialize(&reply)
@@ -355,9 +349,6 @@ fn live_adopted_bytes_are_frozen() {
     golden.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
     golden.extend_from_slice(&[7, 6, 5, 4]);
     golden.push(1);
-    for field in [8u64, 9, 10, 11] {
-        golden.extend_from_slice(&field.to_le_bytes());
-    }
     assert_eq!(bytes, golden);
 }
 

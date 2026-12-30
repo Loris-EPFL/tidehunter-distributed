@@ -110,7 +110,7 @@ fn lease_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
         !wal_path(&log, last).exists(),
         "the last allowed file does not exist before the lease"
     );
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(
         extent.segment.file_index, last,
         "the last allowed file is accepted"

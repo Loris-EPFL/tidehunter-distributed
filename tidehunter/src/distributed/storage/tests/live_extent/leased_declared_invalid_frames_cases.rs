@@ -5,7 +5,7 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
     for defect in ["middle", "crc", "epoch", "database", "version"] {
         let (_temp, config, log) = fixture();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
         let first_end = first.len() as u64;
         write(&extent, 0, &first);
@@ -69,7 +69,7 @@ fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
 #[test]
 fn a_key_the_schema_refuses_is_recovered_as_adopted() {
     let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let wider = KeyShape::new_single(8, 1, KeyType::uniform(1));
     let refused = CompleteBatch::new(
         &wider,
@@ -123,7 +123,7 @@ fn a_key_the_schema_refuses_is_recovered_as_adopted() {
 #[test]
 fn leased_repeated_version_cuts_the_same_prefix_live_and_after_reopen() {
     let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     // Version 0 again, with other members.
     let repeated = CompleteBatch::new(
         &shape(),
@@ -162,7 +162,7 @@ fn leased_repeated_version_cuts_the_same_prefix_live_and_after_reopen() {
 fn leased_recovered_replay_page_leases_the_stored_frames() {
     for persisted in [false, true] {
         let (temp, config, log) = fixture();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let items = [batch(&config, 0), batch(&config, 1), batch(&config, 2)];
         let mut end = 0;
         for item in &items {
@@ -222,7 +222,7 @@ fn leased_frame_behind_the_seal_is_not_recovered() {
     for synced_above in [false, true] {
         let (temp, config, log) = fixture();
         let path = temp.path().join("stream");
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
         write(&extent, 0, &first);
         log.adopt_live_extent(authority(&config), extent.token, first.len() as u64, false)
@@ -264,7 +264,7 @@ fn leased_close_validates_skip_and_suffix_and_releases_tracker() {
             metrics(),
         )
         .unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let item = if full {
             // A frame that fills the extent: no close marker fits or is needed.
             let empty = sized_batch(&config, 0, 0).encoded().len();
@@ -279,21 +279,18 @@ fn leased_close_validates_skip_and_suffix_and_releases_tracker() {
         if !full {
             skip(&extent, through);
         }
-        let (closed, profile) = log
+        let closed = log
             .adopt_live_extent(authority(&config), extent.token, through, true)
             .unwrap();
-        assert_eq!(profile.frames, 1);
-        assert_eq!(profile.close_scan_bytes, extent.end - through);
-        assert!(profile.adopt_ns >= profile.close_scan_ns);
+        assert_eq!(closed.receipt_count, 1);
         assert!(closed.closed);
         assert_eq!(closed.adopted_end, through);
         assert_eq!(
             log.adopt_live_extent(authority(&config), extent.token, through, true)
-                .unwrap()
-                .0,
+                .unwrap(),
             closed
         );
-        let next = log.lease_live_extent(authority(&config)).unwrap().0;
+        let next = log.lease_live_extent(authority(&config)).unwrap();
         assert_eq!(next.start, extent.end);
         assert_eq!(next.end, extent.end + config.fragment_bytes);
         let (_, frame) = encoded(&config, vec![batch(&config, 10)], next.start);
@@ -304,7 +301,7 @@ fn leased_close_validates_skip_and_suffix_and_releases_tracker() {
             .unwrap();
         // A third extent enters the next file. This cannot finish if the held
         // external guard did not unblock the native fragment tracker.
-        let third = log.lease_live_extent(authority(&config)).unwrap().0;
+        let third = log.lease_live_extent(authority(&config)).unwrap();
         assert_eq!(third.start, 2 * config.fragment_bytes);
         assert_eq!(third.segment.file_index, 1);
     }
@@ -314,7 +311,7 @@ fn leased_close_validates_skip_and_suffix_and_releases_tracker() {
 fn leased_close_rejects_missing_marker_and_nonzero_suffix() {
     for nonzero in [false, true] {
         let (_temp, config, log) = fixture();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
         let through = frame.len() as u64;
         write(&extent, 0, &frame);
@@ -335,7 +332,7 @@ fn leased_close_rejects_missing_marker_and_nonzero_suffix() {
 fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames() {
     let (_temp, config, log) = fixture();
     let frontier = log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (group, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let receipt = expected(&config, &group, 0, frame.len())[0];
     let reference = group.batches()[0]
@@ -373,7 +370,7 @@ fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames(
 fn leased_sealed_recovery_accepts_gap_free_frames_and_stops_at_first_torn_frame() {
     for torn in [None, Some(0u64), Some(1), Some(2)] {
         let (temp, config, log) = fixture();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let mut end = 0;
         for n in 0..3 {
             let (_, mut frame) = encoded(&config, vec![batch(&config, n)], end);
@@ -406,7 +403,7 @@ fn leased_sealed_recovery_accepts_gap_free_frames_and_stops_at_first_torn_frame(
 fn leased_recovery_crosses_skip_and_retains_fatal_root_corruption() {
     for rooted_defect in [false, true] {
         let (temp, config, log) = fixture();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
         let mut end = 0;
         for n in 0..2 {
             let (_, frame) = encoded(&config, vec![batch(&config, n)], end);
@@ -416,7 +413,7 @@ fn leased_recovery_crosses_skip_and_retains_fatal_root_corruption() {
         skip(&first, end);
         log.adopt_live_extent(authority(&config), first.token, end, true)
             .unwrap();
-        let second = log.lease_live_extent(authority(&config)).unwrap().0;
+        let second = log.lease_live_extent(authority(&config)).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 2)], second.start);
         write(&second, second.start, &frame);
         let mut start = ScanStart::default();
@@ -446,7 +443,7 @@ fn leased_recovery_crosses_skip_and_retains_fatal_root_corruption() {
 fn leased_recovery_reports_a_hole_only_below_a_later_valid_frame() {
     for damaged in [false, true] {
         let (temp, config, log) = fixture();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
         let mut end = 0;
         let mut second_frame = 0;
         for n in 0..2 {
@@ -458,7 +455,7 @@ fn leased_recovery_reports_a_hole_only_below_a_later_valid_frame() {
         skip(&first, end);
         log.adopt_live_extent(authority(&config), first.token, end, true)
             .unwrap();
-        let second = log.lease_live_extent(authority(&config)).unwrap().0;
+        let second = log.lease_live_extent(authority(&config)).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 2)], second.start);
         write(&second, second.start, &frame);
         if damaged {
@@ -522,7 +519,7 @@ fn leased_recovery_scan_header_io_error_at_a_skip_marker_fails() {
 #[test]
 fn leased_seal_adopts_and_persists_complete_frames_after_revocation() {
     let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &frame);
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
@@ -552,7 +549,7 @@ fn leased_metadata_pressure_finishes_declared_range() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     for n in 0..4 {
         let (_, frame) = encoded(&config, vec![batch(&config, n)], end);
@@ -560,10 +557,7 @@ fn leased_metadata_pressure_finishes_declared_range() {
         end += frame.len() as u64;
     }
     let synced_before = log.synced_frontier();
-    let adopted = log
-        .adopt_live_extent(authority(&config), extent.token, end, false)
-        .unwrap()
-        .0;
+    let adopted = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
     assert_eq!(adopted.receipt_count, 4);
     assert_eq!(adopted.adopted_end, end);
     // OnDisk history persisted a pressure spill (synced ≥ 8192); WAL-replay
@@ -575,7 +569,7 @@ fn leased_metadata_pressure_finishes_declared_range() {
 #[test]
 fn leased_recovery_refuses_uncertain_revocation_before_opening_wal() {
     let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
     drop(log);
@@ -606,7 +600,7 @@ fn leased_large_fragment_skip_does_not_charge_an_unadoptable_gap_as_metadata_pre
         config.wal_file_bytes = 2 * config.fragment_bytes;
         let path = temp.path().join("stream");
         let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         let first_end = first.start + frame.len() as u64;
@@ -615,7 +609,7 @@ fn leased_large_fragment_skip_does_not_charge_an_unadoptable_gap_as_metadata_pre
             .unwrap();
         log.adopt_live_extent(authority(&config), first.token, first_end, true)
             .unwrap();
-        let next = log.lease_live_extent(authority(&config)).unwrap().0;
+        let next = log.lease_live_extent(authority(&config)).unwrap();
         assert_eq!(next.start, first.end);
         assert_eq!(next.start, 128 * 1024 * 1024);
         let mut end = next.start;
@@ -623,10 +617,7 @@ fn leased_large_fragment_skip_does_not_charge_an_unadoptable_gap_as_metadata_pre
             let (_, frame) = encoded(&config, vec![batch(&config, n)], end);
             write(&next, end, &frame);
             end += frame.len() as u64;
-            let adoption = log
-                .adopt_live_extent(authority(&config), next.token, end, false)
-                .unwrap()
-                .0;
+            let adoption = log.adopt_live_extent(authority(&config), next.token, end, false).unwrap();
             assert_eq!(adoption.adopted_end, end);
             assert_eq!(adoption.receipt_count, n);
             assert!(log.state.lock().poison.is_none());
@@ -646,7 +637,7 @@ fn leased_bytes_changed_after_the_round_read_never_publish_a_different_tail_crc(
     for declared in [false, true] {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
         let through = frame.len() as u64;
         let mut unfinished = frame.clone();
@@ -703,7 +694,7 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
         let frontier = log.attach_frontier().unwrap();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
         let through = frame.len() as u64;
         write(&first, 0, &frame);
@@ -717,7 +708,7 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
         log.adopt_live_extent(authority(&config), first.token, through, true)
             .unwrap();
         for _ in 0..rollovers {
-            let next = log.lease_live_extent(authority(&config)).unwrap().0;
+            let next = log.lease_live_extent(authority(&config)).unwrap();
             skip(&next, next.start);
             log.adopt_live_extent(authority(&config), next.token, next.start, true)
                 .unwrap();
@@ -737,7 +728,7 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
 fn leased_whole_batch_reads_keep_the_synchronous_owner_barrier() {
     let (_temp, config, log) = fixture();
     log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (group, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let receipt = expected(&config, &group, 0, frame.len())[0];
     write(&extent, 0, &frame);
@@ -763,7 +754,7 @@ fn leased_large_close_releases_state_and_excludes_other_extent_mutations() {
         )
         .unwrap(),
     );
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let through = frame.len() as u64;
     write(&extent, 0, &frame);
@@ -797,9 +788,9 @@ fn leased_large_close_releases_state_and_excludes_other_extent_mutations() {
     log.self_adopt_live_extent().unwrap();
     assert!(log.state.lock().poison.is_none());
     resume.send(()).unwrap();
-    assert!(close.join().unwrap().unwrap().0.closed);
+    assert!(close.join().unwrap().unwrap().closed);
     assert_eq!(
-        log.lease_live_extent(authority(&config)).unwrap().0.start,
+        log.lease_live_extent(authority(&config)).unwrap().start,
         extent.end
     );
 }
@@ -807,7 +798,7 @@ fn leased_large_close_releases_state_and_excludes_other_extent_mutations() {
 #[test]
 fn leased_close_rejects_a_valid_unadopted_frame_at_the_marker_cursor() {
     let (_temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
     // A frame where the close marker belongs: the next page boundary.
@@ -825,7 +816,7 @@ fn leased_close_rejects_a_valid_unadopted_frame_at_the_marker_cursor() {
 #[test]
 fn leased_crash_after_reference_publication_recovers_the_same_complete_prefix() {
     let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (group, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let receipts = expected(&config, &group, 0, frame.len());
     write(&extent, 0, &frame);
@@ -855,7 +846,7 @@ fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_dige
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
         log.attach_frontier().unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let mut receipts = Vec::new();
         let mut crcs = Vec::new();
         let mut reference = None;
@@ -892,7 +883,7 @@ fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_dige
             });
             barrier.wait();
             read.join().unwrap().unwrap();
-            let adoption = adopt.join().unwrap().unwrap().0;
+            let adoption = adopt.join().unwrap().unwrap();
             assert_eq!(adoption.receipt_count, 3);
             assert_eq!(adoption.receipt_digest, independent);
         });
@@ -907,7 +898,7 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
         log.attach_frontier().unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let mut reference = None;
         let mut end = 0;
         for n in 0..2 {
@@ -962,7 +953,7 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
 fn leased_seal_refuses_an_unlocked_close_without_poisoning_it() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let through = frame.len() as u64;
     write(&extent, 0, &frame);
@@ -982,7 +973,7 @@ fn leased_seal_refuses_an_unlocked_close_without_poisoning_it() {
     assert!(log.state.lock().poison.is_none());
     assert!(!log.state.lock().is_sealing());
     resume.send(()).unwrap();
-    assert!(close.join().unwrap().unwrap().0.closed);
+    assert!(close.join().unwrap().unwrap().closed);
     log.persist_appended().unwrap();
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
 }
@@ -994,7 +985,7 @@ fn leased_seal_refuses_an_unlocked_close_without_poisoning_it() {
 fn leased_close_in_progress_is_typed_and_retryable() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let through = frame.len() as u64;
     write(&extent, 0, &frame);
@@ -1020,10 +1011,7 @@ fn leased_close_in_progress_is_typed_and_retryable() {
         log.adopt_live_extent(authority(&config), token, 8192, false),
         Err(StorageError::LiveCloseInProgress)
     ));
-    let summary = log
-        .adopt_live_extent(authority(&config), token, through, false)
-        .unwrap()
-        .0;
+    let summary = log.adopt_live_extent(authority(&config), token, through, false).unwrap();
     assert_eq!(
         summary.adopted_end, through,
         "the frontier is still readable"
@@ -1034,14 +1022,11 @@ fn leased_close_in_progress_is_typed_and_retryable() {
         "an in-progress close is not a poison"
     );
     resume.send(()).unwrap();
-    let closed = close.join().unwrap().unwrap().0;
+    let closed = close.join().unwrap().unwrap();
     assert!(closed.closed);
     // A coordinator whose reply was lost retries the close and is answered from
     // the closed summary.
-    let retried = log
-        .adopt_live_extent(authority(&config), token, through, true)
-        .unwrap()
-        .0;
+    let retried = log.adopt_live_extent(authority(&config), token, through, true).unwrap();
     assert!(retried.closed, "the retry reads the completed close");
     assert_eq!(retried.adopted_end, through);
     assert!(
@@ -1057,9 +1042,9 @@ fn leased_close_in_progress_is_typed_and_retryable() {
 #[test]
 fn leased_repeated_prelease_answers_only_the_same_reservation() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     let after = first.token;
-    let (reserved, profile) = log
+    let reserved = log
         .prelease_live_extent(authority(&config), after)
         .expect("the owner reserves the successor");
     assert_eq!(
@@ -1067,14 +1052,10 @@ fn leased_repeated_prelease_answers_only_the_same_reservation() {
         "the reservation continues the open extent"
     );
     let position = log.state.lock().writer.as_ref().unwrap().position();
-    let (again, same) = log
+    let again = log
         .repeated_prelease(authority(&config), after)
         .expect("the repeated prelease names its own reservation");
     assert_eq!(again, reserved, "the repeat answers the same extent");
-    assert_eq!(
-        same.reserve_ns, profile.reserve_ns,
-        "the repeat answers the same timings"
-    );
     assert_eq!(
         log.state.lock().writer.as_ref().unwrap().position(),
         position,
@@ -1176,7 +1157,7 @@ fn leased_native_geometry_adopts_several_64k_batch_frames_in_one_extent() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(
         extent.end - extent.start,
         config.fragment_bytes,
@@ -1200,7 +1181,7 @@ fn leased_native_geometry_adopts_several_64k_batch_frames_in_one_extent() {
         write(&extent, at, &frame);
     }
     let through = 3 * frame_bytes;
-    let (adoption, _) = log
+    let adoption = log
         .adopt_live_extent(authority(&config), extent.token, through, false)
         .unwrap();
     assert_eq!(
@@ -1211,12 +1192,11 @@ fn leased_native_geometry_adopts_several_64k_batch_frames_in_one_extent() {
     assert!(log.state.lock().poison.is_none());
     // The close after the last frame scans the remaining ~122 MiB tail.
     skip(&extent, through);
-    let (closed, profile) = log
+    let closed = log
         .adopt_live_extent(authority(&config), extent.token, through, true)
         .unwrap();
     assert!(closed.closed);
-    assert_eq!(profile.close_scan_bytes, extent.end - through);
-    let next = log.lease_live_extent(authority(&config)).unwrap().0;
+    let next = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(
         next.start, extent.end,
         "the switch lands at the fragment end"
@@ -1235,7 +1215,7 @@ fn leased_native_geometry_close_rejects_a_crash_style_tail() {
             metrics(),
         )
         .unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let frame_bytes = encoded(&config, vec![batch_64k(&config, 0)], 0).1.len() as u64;
         for sequence in 0..2 {
             let at = sequence * frame_bytes;
@@ -1275,9 +1255,9 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
     let (_temp, config, log) = fixture();
     let log = std::sync::Arc::new(log);
     let auth = authority(&config);
-    let first = log.lease_live_extent(auth).unwrap().0;
+    let first = log.lease_live_extent(auth).unwrap();
     close_for_preparation(&log, &config, &first, 0);
-    let current = log.lease_live_extent(auth).unwrap().0;
+    let current = log.lease_live_extent(auth).unwrap();
     let (preparing, release_preparing) = log.pause_live(LivePausePoint::LeasePreparingFile);
     let owner = log.clone();
     let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
@@ -1319,10 +1299,10 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
         .expect("the repeated prelease succeeds");
     first_thread.join().unwrap();
     second_thread.join().unwrap();
-    assert_eq!(first.0, second.0, "both requests receive the same extent");
+    assert_eq!(first, second, "both requests receive the same extent");
     assert_eq!(
         log.state.lock().writer.as_ref().unwrap().position(),
-        first.0.end,
+        first.end,
         "the repeat takes nothing"
     );
 }
@@ -1336,9 +1316,9 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
     let (_temp, config, log) = fixture();
     let log = std::sync::Arc::new(log);
     let auth = authority(&config);
-    let first = log.lease_live_extent(auth).unwrap().0;
+    let first = log.lease_live_extent(auth).unwrap();
     close_for_preparation(&log, &config, &first, 0);
-    let current = log.lease_live_extent(auth).unwrap().0;
+    let current = log.lease_live_extent(auth).unwrap();
     let (preparing, release_preparing) = log.pause_live(LivePausePoint::LeasePreparingFile);
     let owner = log.clone();
     let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
@@ -1360,11 +1340,11 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
     preparer
         .ensure(crate::wal::position::WalFileId::from_u64(1))
         .unwrap();
-    let (second, _profile) = log
+    let second = log
         .prelease_live_extent_or_repeated(auth, current.token)
         .expect("the second prelease reserves the ready successor");
     release_preparing.send(()).unwrap();
-    let (first, _profile) = first_rx
+    let first = first_rx
         .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease finishes")
         .expect("the first prelease answers the existing reservation");

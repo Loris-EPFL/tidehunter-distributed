@@ -4,7 +4,7 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 #[test]
 fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
     let (_temp, config, log) = split_block_fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = extent.start;
     let mut high_water = 0;
     let mut digest = 0;
@@ -21,10 +21,7 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
         high_water = high_water.max(frame.len());
         digest = chain(digest, &frame);
         receipts.push(receipt);
-        let adopted = log
-            .adopt_live_extent(authority(&config), extent.token, end, false)
-            .unwrap()
-            .0;
+        let adopted = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
         assert_eq!(adopted.receipt_count, sequence as u64 + 1);
         assert_eq!(adopted.receipt_digest, digest);
         assert_eq!(adopted.adopted_end, end);
@@ -41,7 +38,7 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
 fn leased_split_block_reads_reject_short_declarations_and_corrupt_suffixes() {
     for defect in ["short", "torn", "value", "padding"] {
         let (_temp, config, log) = split_block_fixture();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (first, prefix) = encoded(&config, vec![sized_batch(&config, 0, 64)], extent.start);
         write(&extent, extent.start, &prefix);
         let (_, mut suffix) = encoded(
@@ -101,17 +98,14 @@ fn prelease_requires_open_extent_and_is_single() {
             "prelease requires the open live extent"
         ))
     ));
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     assert!(matches!(
         log.prelease_live_extent(authority(&config), [1; 16]),
         Err(StorageError::Invalid(
             "prelease requires the open live extent"
         ))
     ));
-    let next = log
-        .prelease_live_extent(authority(&config), first.token)
-        .unwrap()
-        .0;
+    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
     assert_eq!(next.start, first.end);
     assert!(matches!(
         log.prelease_live_extent(authority(&config), first.token),
@@ -126,11 +120,8 @@ fn prelease_requires_open_extent_and_is_single() {
 #[test]
 fn close_promotes_preleased_extent() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
-    let next = log
-        .prelease_live_extent(authority(&config), first.token)
-        .unwrap()
-        .0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
+    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
     skip(&first, first.start);
     log.adopt_live_extent(authority(&config), first.token, first.start, true)
         .unwrap();
@@ -145,7 +136,7 @@ fn close_promotes_preleased_extent() {
 #[test]
 fn leased_recovery_with_empty_preleased_extent_keeps_all_frames() {
     let (temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
     log.persist_appended().unwrap();
@@ -170,11 +161,8 @@ fn leased_recovery_with_empty_preleased_extent_keeps_all_frames() {
 fn leased_recovery_after_crash_between_skip_marker_and_first_frame_of_next_extent() {
     for next_written in [false, true] {
         let (temp, config, log) = fixture();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
-        let next = log
-            .prelease_live_extent(authority(&config), first.token)
-            .unwrap()
-            .0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
+        let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         log.persist_appended().unwrap();
@@ -211,11 +199,8 @@ fn leased_recovery_after_crash_between_skip_marker_and_first_frame_of_next_exten
 #[test]
 fn seal_with_open_and_preleased_extents_adopts_across_the_skip_marker() {
     let (temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
-    let next = log
-        .prelease_live_extent(authority(&config), first.token)
-        .unwrap()
-        .0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
+    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
     skip(&first, first.start + frame.len() as u64);
@@ -245,7 +230,7 @@ fn seal_with_open_and_preleased_extents_adopts_across_the_skip_marker() {
 fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
     let (temp, config, log) = fixture();
     let frontier = log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
     // inventory::seal_epoch retires the syncer before seal_live_epoch, so the
@@ -279,7 +264,7 @@ fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
 fn seal_fails_when_its_persist_cannot_cover_an_adopted_frame() {
     let (temp, config, log) = fixture();
     let frontier = log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
     frontier.stop();
@@ -310,11 +295,8 @@ fn seal_fails_when_its_persist_cannot_cover_an_adopted_frame() {
 #[test]
 fn seal_rejects_live_frames_beyond_a_torn_extent_tail() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
-    let next = log
-        .prelease_live_extent(authority(&config), first.token)
-        .unwrap()
-        .0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
+    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
     // No valid skip bridges the unwritten old tail into the next frame.
@@ -335,11 +317,8 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
         let (_temp, config, log) = fixture();
         log.attach_frontier().unwrap();
         let log = Arc::new(log);
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
-        let next = log
-            .prelease_live_extent(authority(&config), first.token)
-            .unwrap()
-            .0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
+        let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         let first_end = first.start + frame.len() as u64;
@@ -398,7 +377,7 @@ fn position_root_does_not_authorize_an_above_cut_read() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
     log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
     let cut = first.len() as u64;
@@ -434,7 +413,7 @@ fn position_root_does_not_authorize_an_above_cut_read() {
 #[test]
 fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
     let (_temp, config, log) = adoption_fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![sized_batch(&config, 0, 600 * 1024)], 0);
     write(&extent, 0, &frame);
     write(
@@ -468,7 +447,7 @@ fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
         adopt.join().unwrap().unwrap();
         panic!("prelease waited for unlocked adoption validation");
     }
-    assert_eq!(granted.unwrap().unwrap().0.start, extent.end);
+    assert_eq!(granted.unwrap().unwrap().start, extent.end);
     grant.join().unwrap();
     let (snapshot, resume_snapshot) = log.pause_live(LivePausePoint::ScanSnapshot);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -488,7 +467,7 @@ fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
     result.unwrap();
     assert_eq!(count, 2);
     scan.join().unwrap();
-    assert_eq!(adopt.join().unwrap().unwrap().0.receipt_count, 2);
+    assert_eq!(adopt.join().unwrap().unwrap().receipt_count, 2);
 }
 
 #[test]
@@ -502,8 +481,8 @@ fn leased_round_publication_matches_frame_by_frame_authority() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let other = serial.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
+    let other = serial.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     let mut receipts = Vec::new();
     let mut serial_summary = None;
@@ -518,16 +497,10 @@ fn leased_round_publication_matches_frame_by_frame_authority() {
         write(&other, end, &frame);
         end += frame.len() as u64;
         serial_summary = Some(
-            serial
-                .adopt_live_extent(authority(&config), other.token, end, false)
-                .unwrap()
-                .0,
+            serial.adopt_live_extent(authority(&config), other.token, end, false).unwrap(),
         );
     }
-    let adopted = log
-        .adopt_live_extent(authority(&config), extent.token, end, false)
-        .unwrap()
-        .0;
+    let adopted = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
     let serial_summary = serial_summary.unwrap();
     assert_eq!(adopted.adopted_end, serial_summary.adopted_end);
     assert_eq!(adopted.receipt_count, serial_summary.receipt_count);
@@ -557,7 +530,7 @@ fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
     for entry_defect in [false, true] {
         for opportunistic in [false, true] {
             let (_temp, config, log) = adoption_fixture();
-            let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+            let extent = log.lease_live_extent(authority(&config)).unwrap();
             let mut end = 0;
             let mut corrupt_start = 0;
             let mut prefix = Vec::new();
@@ -638,7 +611,7 @@ fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
 #[test]
 fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
     let (_temp, config, log) = adoption_fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     for sequence in 0..4 {
         let (_, frame) = encoded(
@@ -670,8 +643,8 @@ fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
     barrier.wait();
     resume.send(()).unwrap();
     assert_eq!(
-        first.join().unwrap().unwrap().0,
-        second.join().unwrap().unwrap().0
+        first.join().unwrap().unwrap(),
+        second.join().unwrap().unwrap()
     );
     assert_eq!(maximum.load(Ordering::Relaxed), 1);
     assert_eq!(active.load(Ordering::Relaxed), 0);
@@ -683,7 +656,7 @@ fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
 fn leased_close_during_validation_discards_the_stale_round() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let adopted = frame.len() as u64;
     write(&extent, 0, &frame);
@@ -702,7 +675,6 @@ fn leased_close_during_validation_discards_the_stale_round() {
         closer.close_live_extent(
             token,
             adopted,
-            &mut crate::distributed::tcp::AdoptProfile::default(),
         )
     });
     closing.recv_timeout(PROGRESS_CAP).unwrap();
@@ -716,7 +688,7 @@ fn leased_close_during_validation_discards_the_stale_round() {
     ));
     close_resume.send(()).unwrap();
     assert!(close.join().unwrap().unwrap().closed);
-    assert_eq!(log.lease_live_extent(auth).unwrap().0.start, extent.end);
+    assert_eq!(log.lease_live_extent(auth).unwrap().start, extent.end);
     resume.send(()).unwrap();
     assert!(matches!(
         adopt.join().unwrap(),
@@ -730,7 +702,7 @@ fn leased_close_during_validation_discards_the_stale_round() {
 fn leased_seal_during_validation_discards_the_stale_round() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     for sequence in 0..2 {
         let (_, frame) = encoded(&config, vec![batch(&config, sequence)], end);
@@ -767,7 +739,7 @@ fn leased_seal_during_validation_discards_the_stale_round() {
 fn leased_crash_after_validation_before_publication_recovers_acknowledged_bytes() {
     let (temp, config, log) = adoption_fixture();
     log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     let mut receipts = Vec::new();
     for sequence in 0..3 {

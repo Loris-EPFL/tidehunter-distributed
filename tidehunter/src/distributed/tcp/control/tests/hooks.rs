@@ -126,7 +126,6 @@ struct GrantProfile {
     envelope_id: u64,
     file_index: u64,
     new_file: bool,
-    profile: LeaseProfile,
     prepared: u64,
     published: u64,
     timing: LiveTestLeaseTiming,
@@ -266,7 +265,6 @@ impl OwnerHooks {
                 envelope_id: id,
                 file_index,
                 new_file,
-                profile: leased.profile,
                 prepared: stats.live_files_prepared,
                 published: stats.live_files_published,
                 timing: log.live_test_lease_timing(),
@@ -347,6 +345,7 @@ pub(in crate::distributed::tcp) struct LeaseTiming {
     started: Instant,
     lookup_ns: u64,
     inventory_wait_ns: u64,
+    granted: Option<Instant>,
     publishing: Option<Instant>,
     publication_ns: u64,
 }
@@ -357,6 +356,7 @@ impl LeaseTiming {
             started: Instant::now(),
             lookup_ns: 0,
             inventory_wait_ns: 0,
+            granted: None,
             publishing: None,
             publication_ns: 0,
         }
@@ -366,10 +366,14 @@ impl LeaseTiming {
         self.lookup_ns = nanos_since(self.started);
     }
 
-    /// The lifecycle gate and the inventory are held; `since` started the
-    /// publication.
-    pub(in crate::distributed::tcp) fn gate_acquired(&mut self, since: Instant) {
-        self.inventory_wait_ns = nanos_since(since);
+    /// The extent is granted: its publication starts.
+    pub(in crate::distributed::tcp) fn granted(&mut self) {
+        self.granted = Some(Instant::now());
+    }
+
+    /// The lifecycle gate and the inventory are held.
+    pub(in crate::distributed::tcp) fn gate_acquired(&mut self) {
+        self.inventory_wait_ns = self.granted.map_or(0, nanos_since);
         self.publishing = Some(Instant::now());
     }
 

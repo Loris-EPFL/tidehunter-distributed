@@ -11,7 +11,6 @@ impl PartitionLog {
         &self,
         token: [u8; 16],
         through: u64,
-        profile: &mut tcp::AdoptProfile,
     ) -> Result<nvmeof::live_storage::LiveAdoption, StorageError> {
         let (file, start, end, bytes, mut buffer) = {
             let mut state = self.state.lock();
@@ -47,7 +46,6 @@ impl PartitionLog {
             )
         };
         self.hooks.close_suffix();
-        let scan_started = Instant::now();
         // A never-bound extent closes with through=start and no coordinator
         // skip frame, but the WAL still needs its [255; 8] boundary marker for
         // sealing and replay. The owner has the file open and writes and syncs
@@ -65,8 +63,6 @@ impl PartitionLog {
                 self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
             })
         };
-        profile.close_scan_ns = duration_ns(scan_started.elapsed());
-        profile.close_scan_bytes = end - through;
         let mut state = self.state.lock();
         let open = state
             .open_live_extent
