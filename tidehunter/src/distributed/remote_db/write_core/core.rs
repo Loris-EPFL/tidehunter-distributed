@@ -11,6 +11,8 @@ use super::hooks::CoreHooks;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::sequencer::{Resolution, Sequencer};
+use crate::distributed::hybrid::location::MAX_LOCATIONS;
+use crate::distributed::hybrid::position::{MAX_EPOCH, SEQUENCE_LIMIT};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::distributed::remote_db::owner_sessions::OwnerConnections;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
@@ -256,7 +258,7 @@ impl WriteCore {
             live_pool: open.live_pool,
             live_metrics: open.live_metrics,
             test_hooks: CoreHooks::default(),
-            sequencer: Sequencer::new(capacity),
+            sequencer: Sequencer::with_next(capacity, published_next),
             publisher,
         });
         // The actor exists before open returns, so the first admitted write
@@ -293,6 +295,26 @@ impl WriteCore {
         }
         self.admission.close();
         Some(self.sequencer.next())
+    }
+
+    /// The largest share of a limit that this open or database used, in
+    /// percent: the batch sequences and the stream bytes of this open, the
+    /// fencing generations and location IDs of the database.
+    pub(in crate::distributed::remote_db) fn limit_used_percent(&self) -> u64 {
+        let sequences = self.sequencer.next() / (SEQUENCE_LIMIT / 100);
+        let streams = self
+            .clients
+            .iter()
+            // Relaxed: a gauge.
+            .map(|owner| {
+                self.room
+                    .used_percent(owner.granted_end.load(Ordering::Relaxed))
+            })
+            .max()
+            .unwrap_or(0);
+        let generations = self.epoch * 100 / MAX_EPOCH;
+        let locations = self.table.locations().len() as u64 * 100 / MAX_LOCATIONS as u64;
+        sequences.max(streams).max(generations).max(locations)
     }
 
     pub(in crate::distributed::remote_db) fn ensure_healthy(&self) -> Result<(), LocalDbError> {

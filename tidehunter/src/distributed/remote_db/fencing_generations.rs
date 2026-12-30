@@ -25,10 +25,12 @@
 use super::durable_cut::CutRecord;
 use super::write_core::core::WriteCore;
 use super::*;
+use crate::distributed::hybrid::position::MAX_EPOCH;
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::tcp::{
     InventoryGeneration, NodeStatus, OwnerGenerationState, TrimReadiness, host_identity,
 };
+use std::time::Duration;
 
 mod hooks;
 pub(super) use hooks::TrimHooks;
@@ -42,14 +44,18 @@ pub(super) use hooks::{ACK_STALL, TrimCrash};
 /// checkpoint that this one cannot read. The open refuses every earlier manifest
 /// before any fence, and an older binary refuses this format by its own ceiling.
 /// Raising the constant is the only gate: a database must never open with such a
-/// checkpoint ignored.
-pub(super) const AUTHORITY_FORMAT: u32 = 11;
+/// checkpoint ignored. Format 12 has index rows with 59-bit offsets, 25-bit
+/// length codes, 18-bit epochs and 49-bit sequences.
+pub(super) const AUTHORITY_FORMAT: u32 = 12;
+
+/// Unserved reservations in a row before an open waits (see [`reopen_wait`]).
+const FREE_RETRIES: u64 = 8;
 
 /// The authority manifest formats of the Exact-index engine:
 /// 6 (unlimited fencing generations), 7 (`DropCells`), 8 (asynchronous
 /// relocation), 9 (multi-database owner host). Format 5 is the removed per-cell
-/// mode (`PER_CELL_MANIFEST_FORMAT`). Formats below 5 and above 11 get the
-/// generic refusal.
+/// mode (`PER_CELL_MANIFEST_FORMAT`). Formats below 5, 10, 11 and above the
+/// current one get the generic refusal.
 const EXACT_ERA_FORMATS: std::ops::RangeInclusive<u32> = 6..=9;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -95,7 +101,9 @@ pub(super) fn read_authority_manifest(path: &Path) -> Result<AuthorityManifest, 
             .mark_exact_era_manifest());
         }
         return Err(LocalDbError::new(format!(
-            "unsupported distributed authority manifest format {} (expected {AUTHORITY_FORMAT})",
+            "unsupported distributed authority manifest format {} (expected {AUTHORITY_FORMAT}): \
+             a build with another index layout wrote this database; load it again into a new \
+             directory",
             probe.format
         )));
     }
@@ -150,18 +158,22 @@ pub(super) fn reserve(
     database: [u8; 16],
 ) -> Result<u64, LocalDbError> {
     let generation = manifest.next_generation;
-    let next = generation.checked_add(1).ok_or_else(|| {
-        LocalDbError::new(format!(
-            "fencing generation exhausted for database {}",
-            host_identity::database_hex(&database)
-        ))
-    })?;
-    if generation > u64::from(u32::MAX) {
+    // The index keeps the generation of each version in 18 bits.
+    if generation > MAX_EPOCH {
         return Err(LocalDbError::new(format!(
-            "fencing generation {generation} exceeds the u32 position cap for database {}",
+            "database {} used all {MAX_EPOCH} fencing generations of its life (one per open) and \
+             cannot be opened again: load it into a new database",
             host_identity::database_hex(&database)
         )));
     }
+    if generation >= MAX_EPOCH / 10 * 9 {
+        eprintln!(
+            "warning: database {} used {generation} of the {MAX_EPOCH} fencing generations of its \
+             life (one per open); load it into a new database before it uses them all",
+            host_identity::database_hex(&database)
+        );
+    }
+    let next = generation + 1;
     manifest
         .generations
         .retain(|entry| entry.state == GenerationState::Served);
@@ -171,6 +183,29 @@ pub(super) fn reserve(
     });
     manifest.next_generation = next;
     Ok(generation)
+}
+
+/// Reservations since the newest generation that served.
+pub(super) fn unserved_reservations(manifest: &AuthorityManifest) -> u64 {
+    let served = manifest
+        .generations
+        .iter()
+        .rev()
+        .find(|entry| entry.state == GenerationState::Served)
+        .map_or(0, |entry| entry.generation);
+    manifest.next_generation - 1 - served
+}
+
+/// How long an open waits before it reserves a generation: nothing for the
+/// first [`FREE_RETRIES`] that did not serve in a row, then a second that
+/// doubles up to a minute. A service that restarts a refused open for months
+/// then stays far below [`MAX_EPOCH`].
+pub(super) fn reopen_wait(manifest: &AuthorityManifest) -> Duration {
+    unserved_reservations(manifest)
+        .checked_sub(FREE_RETRIES)
+        .map_or(Duration::ZERO, |over| {
+            Duration::from_secs((1 << over.min(6)).min(60))
+        })
 }
 
 /// Record that `generation` may serve. Persisted after the open-time cut

@@ -328,6 +328,12 @@ impl ConcurrentRemoteDatabase {
             .load(Ordering::Relaxed)
     }
 
+    /// The largest share of a limit of the open or the database used, in
+    /// percent; exported as the `open_limit_used_percent` gauge.
+    pub(crate) fn limit_used_percent(&self) -> u64 {
+        self.write_core().limit_used_percent()
+    }
+
     /// Older-generation rows stored without a known durable end; exported as
     /// the `older_rows_without_end` gauge. Zero unless an invariant broke.
     pub(crate) fn older_rows_without_end(&self) -> u64 {

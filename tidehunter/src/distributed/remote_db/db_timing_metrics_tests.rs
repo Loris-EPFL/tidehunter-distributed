@@ -54,6 +54,7 @@ fn fallible_scrape_exports_every_infallible_counter() {
     // gauge the visitor forwards to its own sink.
     for name in [
         "relocation_files_left",
+        "open_limit_used_percent",
         "older_rows_without_end",
         "retained_streams",
         "retained_stream_pressure",

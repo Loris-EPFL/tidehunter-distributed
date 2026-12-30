@@ -360,7 +360,7 @@ fn a_flushed_blob_carries_the_v5_tag_and_load_strips_it() {
         ..WalEntry::INDEX_PREFIX_SIZE + crate::distributed::hybrid::loader::BLOB_TAG_LEN];
     assert_eq!(
         tag,
-        blob_tag_bytes(6, u16::try_from(VersionPosition::LENGTH).expect("len"), 0).as_slice(),
+        blob_tag_bytes(7, u16::try_from(VersionPosition::LENGTH).expect("len"), 0).as_slice(),
         "the blob carries the format tag after the WAL entry prefix"
     );
     let loaded = table.loader().load(desc, at).expect("load strips the tag");
@@ -488,8 +488,9 @@ fn a_wrong_format_or_position_length_tag_is_refused() {
     let wrong_len = good_len + 1;
     let cases: Vec<(u32, u16, u16, String)> = vec![
         (4, good_len, 0, "format tag is 4".to_owned()),
-        (6, wrong_len, 0, format!("position length is {wrong_len}")),
-        (6, good_len, 1, "reserved bytes are nonzero".to_owned()),
+        (6, good_len, 0, "format tag is 6".to_owned()),
+        (7, wrong_len, 0, format!("position length is {wrong_len}")),
+        (7, good_len, 1, "reserved bytes are nonzero".to_owned()),
     ];
     for (format, position_len, reserved, needle) in cases {
         let mut tagged = blob_tag_bytes(format, position_len, reserved);

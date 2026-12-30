@@ -357,7 +357,12 @@ impl WriteCore {
 
     /// `owner`, or the next owner whose stream has room. `cold` batches
     /// (relocation copies, cell drops) free space and keep a smaller reserve.
+    /// Refuses every batch once the open used its sequences: a batch past the
+    /// caps of an index position must not become durable.
     fn owner_with_room(&self, owner: usize, cold: bool) -> Result<usize, LocalDbError> {
+        if self.sequencer.exhausted() {
+            return Err(sequences_exhausted(cold));
+        }
         let owners = self.clients.len();
         let mut hit = Full::Bytes;
         (0..owners)
@@ -628,6 +633,17 @@ impl WriteCore {
             return Ok(queued);
         }
     }
+}
+
+/// The refusal of a batch after the open drew its last sequence. Nothing of it
+/// is durable.
+fn sequences_exhausted(cold: bool) -> LocalDbError {
+    let full = LocalDbError::with_kind(
+        std::io::ErrorKind::StorageFull,
+        "this open used all its batch sequences; close and open the database again",
+    );
+    // A refused copy ends the relocation pass, not the database.
+    if cold { full.defer_relocation() } else { full }
 }
 
 /// Preserve the exact message and uncertain version of a fail-stop cause.

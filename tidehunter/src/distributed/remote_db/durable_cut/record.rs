@@ -143,6 +143,35 @@ impl CutRecord {
 /// failure path so that an open that recovers less says so. It decides nothing.
 const CONFIRMED: &str = "confirmed-at-fail-stop.v1";
 
+/// The loss for which an open was refused, so that the next one refuses before
+/// it fences and reserves no generation, until the configuration names that
+/// loss. An open that names it fences and recovers again.
+pub(in crate::distributed::remote_db) const REFUSED: &str = "refused-lost-writes.v1";
+
+pub(in crate::distributed::remote_db) fn mark_refused(
+    path: &Path,
+    lost: LostWrites,
+) -> Result<(), LocalDbError> {
+    let bytes = encode_metadata(&lost).map_err(LocalDbError::component)?;
+    install_metadata(path, REFUSED, &bytes).map_err(LocalDbError::component)
+}
+
+/// `None` when no open was refused for lost writes, or the mark cannot be read.
+pub(in crate::distributed::remote_db) fn refused_mark(path: &Path) -> Option<LostWrites> {
+    read_mark(&path.join(REFUSED))
+}
+
+fn read_mark<T: serde::de::DeserializeOwned>(file: &Path) -> Option<T> {
+    match read_metadata(file) {
+        Ok(mark) => Some(mark),
+        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!("unreadable {}: {error}", file.display());
+            None
+        }
+    }
+}
+
 pub(in crate::distributed::remote_db) fn mark_confirmed(
     path: &Path,
     version: BatchVersion,
@@ -153,24 +182,19 @@ pub(in crate::distributed::remote_db) fn mark_confirmed(
 
 /// `None` when no fail-stop left a mark, or it cannot be read.
 pub(in crate::distributed::remote_db) fn confirmed_mark(path: &Path) -> Option<BatchVersion> {
-    let file = path.join(CONFIRMED);
-    match read_metadata(&file) {
-        Ok(version) => Some(version),
-        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            eprintln!("unreadable {}: {error}", file.display());
-            None
-        }
-    }
+    read_mark(&path.join(CONFIRMED))
 }
 
-/// The next open need not report the same loss again.
+/// The next open need not report the same loss again: removes the mark of the
+/// fail-stop and that of a refused open.
 pub(in crate::distributed::remote_db) fn clear_confirmed_mark(path: &Path) {
-    let file = path.join(CONFIRMED);
-    if let Err(error) = std::fs::remove_file(&file)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("cannot remove {}: {error}", file.display());
+    for name in [CONFIRMED, REFUSED] {
+        let file = path.join(name);
+        if let Err(error) = std::fs::remove_file(&file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cannot remove {}: {error}", file.display());
+        }
     }
 }
 

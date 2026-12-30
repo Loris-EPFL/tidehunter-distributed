@@ -6,6 +6,7 @@ use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::Client;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// What steers one open.
 #[derive(Default)]
@@ -42,6 +43,18 @@ impl OpenHooks {
     pub(in crate::distributed::remote_db) fn resource_budget(
         &mut self,
     ) -> Option<ControllerResourceBudget> {
+        None
+    }
+
+    /// Opens that reserved a generation and did not serve came in a row.
+    #[inline]
+    pub(in crate::distributed::remote_db) fn wait_before_reservation(&self, wait: Duration) {
+        std::thread::sleep(wait);
+    }
+
+    /// The epoch whose sequences start above 0, and where (test opens).
+    #[inline]
+    pub(in crate::distributed::remote_db) fn first_sequence(&self) -> Option<(u64, u64)> {
         None
     }
 

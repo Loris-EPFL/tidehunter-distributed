@@ -387,7 +387,7 @@ impl HybridIterSource {
         let mut walked = 0;
         let mut bytes: u64 = rows
             .iter()
-            .map(|(_, position)| u64::from(position.len()))
+            .map(|(_, position)| u64::from(position.max_len()))
             .sum();
         while walked < limit && bytes < PAGE_BYTES {
             let found = self.walk_one(step, cell, Some(prev_key), &mut cache);
@@ -396,7 +396,7 @@ impl HybridIterSource {
             };
             walked += 1;
             if let ResolvedValue::Position(position) = found.value {
-                bytes += u64::from(position.len());
+                bytes += u64::from(position.max_len());
                 rows.push((found.key.clone(), position));
             }
             let Some(next_cell) = found.cell else {

@@ -79,6 +79,8 @@ pub(in crate::distributed::remote_db) struct RecoveryPlan {
     /// Epoch whose cross-epoch check already ran. Versions arrive in ascending
     /// order, so no earlier epoch's end can change after a newer one starts.
     checked_epoch: Option<u64>,
+    /// An epoch whose first sequence is not 0, which only a test open makes.
+    first: Option<(u64, u64)>,
     pub discarded: u64,
 }
 
@@ -103,6 +105,7 @@ impl RecoveryPlan {
             epochs: BTreeMap::new(),
             global_stop: None,
             checked_epoch: None,
+            first: None,
             discarded: 0,
         };
         // Seed every epoch the record names at or above the cut with its start.
@@ -118,11 +121,23 @@ impl RecoveryPlan {
         plan
     }
 
+    /// The sequences of `epoch` started at `sequence` (test opens).
+    pub(in crate::distributed::remote_db) fn starting(mut self, first: Option<(u64, u64)>) -> Self {
+        self.first = first;
+        if let Some((epoch, _)) = first {
+            let start = self.start(epoch);
+            if let Some(progress) = self.epochs.get_mut(&epoch) {
+                progress.expected = start;
+            }
+        }
+        self
+    }
+
     fn start(&self, epoch: u64) -> u64 {
-        if epoch == self.cut.epoch {
-            self.cut.sequence
-        } else {
-            0
+        match self.first {
+            _ if epoch == self.cut.epoch => self.cut.sequence,
+            Some((first, sequence)) if first == epoch => sequence,
+            _ => 0,
         }
     }
 
@@ -139,23 +154,14 @@ impl RecoveryPlan {
     /// already below that end. Returns true when a batch of `epoch` must be
     /// rejected for that reason.
     fn stop_from_older_epoch(&mut self, epoch: u64) -> bool {
-        let cut_epoch = self.cut.epoch;
-        let cut_sequence = self.cut.sequence;
-        let epochs = &self.epochs;
         let found = self
             .recorded
-            .range(cut_epoch..epoch)
+            .range(self.cut.epoch..epoch)
             .find_map(|(&earlier, &next)| {
-                let expected = epochs.get(&earlier).map_or_else(
-                    || {
-                        if earlier == cut_epoch {
-                            cut_sequence
-                        } else {
-                            0
-                        }
-                    },
-                    |progress| progress.expected,
-                );
+                let expected = self
+                    .epochs
+                    .get(&earlier)
+                    .map_or_else(|| self.start(earlier), |progress| progress.expected);
                 (expected < next).then_some((earlier, expected))
             });
         if let Some((earlier, expected)) = found {

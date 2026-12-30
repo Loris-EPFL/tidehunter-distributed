@@ -32,8 +32,8 @@
 //! prefix.
 
 use super::super::storage::{
-    LocalDbError, StorageError, decode_metadata, encode_metadata, install_metadata, read_metadata,
-    read_metadata_payload,
+    LocalDbError, LostWrites, StorageError, decode_metadata, encode_metadata, install_metadata,
+    read_metadata, read_metadata_payload,
 };
 use super::super::tcp::{
     Client, DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport, TcpError, WakeFd,
@@ -703,7 +703,8 @@ mod recovery;
 #[cfg(test)]
 pub(super) use record::RECORD;
 pub(super) use record::{
-    CutRecord, clear_confirmed_mark, confirmed_mark, mark_confirmed, reject_commit_ledgers,
+    CutRecord, REFUSED, clear_confirmed_mark, confirmed_mark, mark_confirmed, mark_refused,
+    refused_mark, reject_commit_ledgers,
 };
 use record::{EpochCut, FORMAT};
 #[cfg(test)]

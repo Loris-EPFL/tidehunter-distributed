@@ -234,6 +234,7 @@ impl Db {
             set("retained_streams", pressure.streams as u64);
             set("retained_stream_pressure", u64::from(pressure.is_soft()));
             set("relocation_files_left", remote.db.relocation_files_left());
+            set("open_limit_used_percent", remote.db.limit_used_percent());
             remote.db.visit_retirement_gauges(&mut set);
             set(
                 "retirement_busy_replies",

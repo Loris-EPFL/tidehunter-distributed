@@ -339,7 +339,7 @@ impl HybridRegionStore {
         let found = read_u32(&bytes, 8);
         let expected = <BatchVersion as IndexCut>::CONTROL_REGION_VERSION;
         if found != expected {
-            let reason = if matches!(found, 5..=8) {
+            let reason = if matches!(found, 5..=9) {
                 "an older hybrid format is refused without migration; load the database \
                  again into a new directory"
             } else {
@@ -509,6 +509,28 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
     let mut raw = [0u8; 4];
     raw.copy_from_slice(&bytes[at..at + 4]);
     u32::from_le_bytes(raw)
+}
+
+impl HybridControlRegion {
+    /// Refuses, as the table open would, `streams` that need more location IDs
+    /// than the database has left, and warns when 90 percent are used.
+    pub(crate) fn check_location_room(
+        &self,
+        streams: impl Iterator<Item = (u32, u64)>,
+    ) -> Result<(), LocalDbError> {
+        let mut builder = LocationTableBuilder::new(self.locations.clone())?;
+        for (partition, generation) in streams {
+            builder.allocate(partition, generation)?;
+        }
+        let used = builder.len();
+        if used >= MAX_LOCATIONS / 10 * 9 {
+            eprintln!(
+                "warning: the database used {used} of the {MAX_LOCATIONS} location IDs of its \
+                 life (one per owner and open); load it into a new database before it uses them all"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Native root trigger: `written > snapshot_written_bytes` (strictly greater),

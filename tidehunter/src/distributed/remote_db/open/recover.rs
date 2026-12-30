@@ -105,7 +105,8 @@ pub(super) fn recover(
     // Recovery stops at the first missing batch in version order; epochs below
     // the loaded region cut are already in the stored index.
     let mut cut_plan =
-        durable_cut::RecoveryPlan::new(loaded_record, config.storage.database, table.opened_cut());
+        durable_cut::RecoveryPlan::new(loaded_record, config.storage.database, table.opened_cut())
+            .starting(hooks.first_sequence());
     let (pending_fronts, pending_streams) = pending_replay(&table, &partitions, fenced);
     let page_limit = config
         .recovery_page_limit()
@@ -244,6 +245,10 @@ fn report_cut(
             last: confirmed.sequence,
         };
         if accepted != Some(lost) {
+            // The next open of this configuration refuses before it fences.
+            if let Err(error) = durable_cut::mark_refused(path, lost) {
+                eprintln!("cannot record the refused open: {error}");
+            }
             return Err(LocalDbError::refuse_lost_writes(lost));
         }
         stats.cut_below_confirmed = confirmed.sequence - cut.recovered_end + 1;

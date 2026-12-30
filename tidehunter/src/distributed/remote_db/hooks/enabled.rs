@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, PoisonError};
+use std::time::Duration;
 
 /// Where an open stops with an injected error.
 #[derive(Clone, Copy)]
@@ -44,6 +45,11 @@ pub(in crate::distributed::remote_db) struct OpenHooks {
     /// Every owner applies this open's fence, then its session breaks before
     /// the open sees the reply.
     pub(in crate::distributed::remote_db) lose_fence_replies: bool,
+    /// The waits an open asked for; a test open records them and does not
+    /// sleep.
+    pub(in crate::distributed::remote_db) waits: Arc<Mutex<Vec<Duration>>>,
+    /// The epoch whose sequences start above 0, and where.
+    pub(in crate::distributed::remote_db) first_sequence: Option<(u64, u64)>,
 }
 
 impl OpenHooks {
@@ -79,6 +85,15 @@ impl OpenHooks {
             return Err(LocalDbError::new(message));
         }
         Ok(())
+    }
+
+    pub(in crate::distributed::remote_db) fn first_sequence(&self) -> Option<(u64, u64)> {
+        self.first_sequence
+    }
+
+    /// Opens that reserved a generation and did not serve came in a row.
+    pub(in crate::distributed::remote_db) fn wait_before_reservation(&self, wait: Duration) {
+        self.waits.lock().push(wait);
     }
 
     /// The new fencing generation is durable; no owner is fenced.

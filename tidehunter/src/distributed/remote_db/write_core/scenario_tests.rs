@@ -9,6 +9,7 @@ mod actor;
 mod crash_cut;
 mod fast_path;
 mod lost_writes;
+mod open_limits;
 mod owner_death;
 mod visibility;
 
