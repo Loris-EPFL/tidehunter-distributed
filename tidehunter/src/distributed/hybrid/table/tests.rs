@@ -23,6 +23,11 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 mod access;
+mod parallel_insert;
+mod parallel_insert_anchor;
+mod parallel_insert_drop;
+mod parallel_insert_promotion;
+mod same_key_order;
 
 fn shape() -> Arc<KeyShape> {
     Arc::new(KeyShape::new_single(4, 1, KeyType::uniform(1)))
