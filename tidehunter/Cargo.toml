@@ -3,6 +3,18 @@ name = "tidehunter"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "tidehunter-storage-node"
+required-features = ["experimental-distributed"]
+
+[[test]]
+name = "storage_node"
+required-features = ["experimental-distributed"]
+
+[[test]]
+name = "kernel_nvme_tcp"
+required-features = ["experimental-distributed"]
+
 [dependencies]
 tidehunter-sync-core = { path = "../tidehunter-sync-core", optional = true }
 arc-swap = "1.6.0"
