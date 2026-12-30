@@ -62,6 +62,8 @@ pub(crate) struct LiveWriteQueue {
     // Only a failed, admitted leased write owns this snapshot. Detachment moves
     // it with the DMA queue; terminal counts are published once, without timing.
     failed_accounting: Option<FailedWriteAccounting>,
+    /// The stalled time of `io` for which the flights already got a new window.
+    retimed: std::time::Duration,
     /// Write-EIO counters of `io` already published to `live_counters`. A page
     /// rewrite spans harvest passes and may end in a drained queue, so the
     /// baseline outlives one pass and every increment is published once.
@@ -363,9 +365,6 @@ pub(super) struct LeasedWriter {
     /// expires while it is set proves the queue does not progress: a data
     /// break, which stops the database.
     probe_unhealed: bool,
-    /// The stalled time of the queue for which the flights already got a new
-    /// window.
-    stalled: std::time::Duration,
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
     resume_failed: bool,

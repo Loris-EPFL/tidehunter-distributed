@@ -53,6 +53,19 @@ fn a_sleep_that_was_asked_for_is_no_stall() {
     assert!(matches!(finish(&mut io).result, Ok(LiveIoResult::Written)));
 }
 
+/// The process can stand still between its last look and a sleep: that time
+/// counts, however short the sleep is.
+#[test]
+fn a_stall_before_a_sleep_counts() {
+    let (_dir, mut io) = fixture();
+    submit(&mut io, 1, Instant::now() + Duration::from_secs(10));
+    io.stand_still(DRAIN_TIMEOUT);
+    let now = Instant::now();
+    io.slept(now, Duration::from_millis(1), now);
+    assert!(io.stalled() >= DRAIN_TIMEOUT);
+    assert!(matches!(finish(&mut io).result, Ok(LiveIoResult::Written)));
+}
+
 /// Without a stall a late write stays unknown: the deadline still judges the
 /// device.
 #[test]

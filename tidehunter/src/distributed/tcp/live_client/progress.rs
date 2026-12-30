@@ -171,9 +171,8 @@ impl super::Client {
             return false;
         };
         writer.io.look(now);
-        // A new queue starts at zero, which is no stall.
         let total = writer.io.stalled();
-        let stalled = total > std::mem::replace(&mut self.live_leased.stalled, total);
+        let stalled = total > std::mem::replace(&mut writer.retimed, total);
         if stalled {
             self.retime_leased_work();
         }

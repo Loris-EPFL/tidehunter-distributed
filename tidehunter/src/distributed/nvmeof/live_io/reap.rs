@@ -111,6 +111,8 @@ impl LiveIo {
     /// `timeout`, and woke at `woke` did not stand still for that sleep: the
     /// last look moves to its end, and only the time beyond it can be a stall.
     pub(crate) fn slept(&mut self, started: Instant, timeout: Duration, woke: Instant) {
+        // A stall before the sleep counts, however short the sleep is.
+        self.look(started);
         let end = started
             .checked_add(timeout)
             .map_or(woke, |end| woke.min(end));

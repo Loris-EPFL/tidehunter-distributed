@@ -172,6 +172,7 @@ impl super::Client {
         io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
             .map_err(super::TcpError::component)?;
         Ok(LiveWriteQueue {
+            retimed: std::time::Duration::ZERO,
             target,
             io,
             lease,
