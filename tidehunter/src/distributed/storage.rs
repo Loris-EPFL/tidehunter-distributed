@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
