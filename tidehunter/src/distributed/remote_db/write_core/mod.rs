@@ -25,6 +25,8 @@ pub(super) mod owner_queue;
 pub(super) mod owner_sender;
 pub(in crate::distributed::remote_db) mod publisher_actor;
 mod range;
+#[cfg(test)]
+mod scenario_tests;
 mod sequencer;
 mod stop_writes;
 pub(super) mod stream_room;
