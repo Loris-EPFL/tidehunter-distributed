@@ -35,7 +35,7 @@ fn fixture_limits(bytes: u64, slots: usize, budget: usize) -> (tempdir::TempDir,
 fn completion(io: &mut LiveIo) -> LiveCompletion {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(c) = io.progress().unwrap().pop() {
+        if let Some(c) = io.progress().pop() {
             return c;
         }
         assert!(

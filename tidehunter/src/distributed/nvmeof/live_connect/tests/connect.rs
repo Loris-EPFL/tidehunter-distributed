@@ -147,7 +147,6 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             controller_root: controllers,
             block_root: PathBuf::from("/sys/class/block"),
             udev_queue: queue,
-            keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             disks: Mutex::default(),
             inline: Default::default(),
             hooks: Default::default(),

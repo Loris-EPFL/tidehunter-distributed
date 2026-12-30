@@ -11,22 +11,17 @@ use std::fmt;
 use std::io;
 use std::net::IpAddr;
 
-/// Injectable owner archive budget: the target NIC limits and the device
-/// reserves.
+/// Injectable owner archive budget: the limits of the target NIC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ArchiveBudget {
     pub max_mr: u64,
     pub max_qp: u64,
-    pub reserve_mr: u64,
-    pub reserve_qp: u64,
 }
 
 impl ArchiveBudget {
     const UNLIMITED: Self = Self {
         max_mr: u64::MAX,
         max_qp: u64::MAX,
-        reserve_mr: 0,
-        reserve_qp: 0,
     };
 
     /// The budget of an owner exporting over `transport` at `address`. TCP, and
@@ -46,8 +41,6 @@ impl ArchiveBudget {
         Ok(Self {
             max_mr: device.max_mr,
             max_qp: device.max_qp,
-            reserve_mr: 0,
-            reserve_qp: 0,
         })
     }
 }
@@ -112,17 +105,15 @@ impl ArchiveBudget {
             .saturating_mul(write_qp)
             .saturating_add(archive_shards.saturating_mul(archive_qp))
             .saturating_add(reconn_qp);
-        let max_mr = self.max_mr.saturating_sub(self.reserve_mr);
-        let max_qp = self.max_qp.saturating_sub(self.reserve_qp);
-        if used_mr > max_mr || used_qp > max_qp {
+        if used_mr > self.max_mr || used_qp > self.max_qp {
             return Err(ControllerBudgetExhausted {
                 geometry: archive_geometry,
                 used_mr,
                 used_qp,
                 requested_mr: archive_mr,
                 requested_qp: archive_qp,
-                max_mr,
-                max_qp,
+                max_mr: self.max_mr,
+                max_qp: self.max_qp,
             });
         }
         Ok(())

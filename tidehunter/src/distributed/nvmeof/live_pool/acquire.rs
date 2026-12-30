@@ -55,38 +55,53 @@ pub(super) fn resource_bound_error(
     )
 }
 
-pub(super) fn state_resource_usage(state: &State) -> (u64, u64) {
-    state
-        .entries
-        .values()
-        .map(|entry| match entry {
-            Entry::Pending(identity)
-            | Entry::Closing { identity, .. }
-            | Entry::Ready { identity, .. }
-            | Entry::Quarantined { identity, .. } => controller_resources(identity.target.geometry),
-        })
-        .fold((0u64, 0u64), |(mr, qp), (add_mr, add_qp)| {
-            (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
-        })
+fn resources_of<'a>(identities: impl Iterator<Item = &'a Identity>) -> (u64, u64) {
+    identities
+        .map(|identity| controller_resources(identity.target.geometry))
+        .fold((0, 0), add_resources)
 }
 
-/// The least recently acquired idle non-serving controller, if one exists.
-pub(super) fn idle_non_serving_lru(state: &State) -> Option<PoolKey> {
+pub(super) fn state_resource_usage(state: &State) -> (u64, u64) {
+    resources_of(state.entries.values().map(|entry| match entry {
+        Entry::Pending(identity)
+        | Entry::Closing { identity, .. }
+        | Entry::Ready { identity, .. }
+        | Entry::Quarantined { identity, .. } => identity,
+    }))
+}
+
+/// What deleting every usable idle controller would free. One whose delete
+/// failed is not counted: it may not be freeable.
+fn idle_resource_usage(state: &State) -> (u64, u64) {
+    resources_of(state.entries.values().filter_map(|entry| match entry {
+        Entry::Ready {
+            identity,
+            lease,
+            usable: true,
+            ..
+        } if idle(lease) => Some(identity),
+        _ => None,
+    }))
+}
+
+/// The least recently acquired idle controller, if one exists. One whose delete
+/// failed is taken only when no other is idle: it would otherwise be tried
+/// again before every other one.
+pub(super) fn idle_lru(state: &State) -> Option<PoolKey> {
     state
         .entries
         .iter()
         .filter_map(|(name, entry)| match entry {
             Entry::Ready {
-                identity,
                 lease,
-                usable: true,
+                usable,
                 last_used,
                 ..
-            } if !identity.serving && idle(lease) => Some((*last_used, name.clone())),
+            } if idle(lease) => Some(((!usable, *last_used), name)),
             _ => None,
         })
-        .min_by_key(|(last_used, _)| *last_used)
-        .map(|(_, name)| name)
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, name)| name.clone())
 }
 
 impl LiveControllerPool {
@@ -116,74 +131,11 @@ impl LiveControllerPool {
         )
     }
 
-    /// File grant: tag the subsystem controller with the WAL subsystem it
-    /// serves, so a retirement evicts the controller of its victims.
-    /// `adoption` is explicit at each call: a recovery acquisition adopts only
-    /// a controller whose intent records the owner incarnation this reopen sees.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn acquire_file(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        access: LiveNamespaceAccess,
-        owner_incarnation: Option<[u8; 16]>,
-        deadline: Instant,
-        file: (u32, u64, u64),
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            owner_incarnation,
-            deadline,
-            Some(file),
-        )
-    }
-
-    pub(crate) fn acquire_shared(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        access: LiveNamespaceAccess,
-        owner_incarnation: Option<[u8; 16]>,
-        deadline: Instant,
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            owner_incarnation,
-            deadline,
-            None,
-        )
-    }
-
     /// The initiator device budget for `transport`, or `None` when the
     /// transport has no MR/QP limit (TCP). The archive open uses the same
     /// budget and accounting as the live controller pool. The device is the
     /// one that serves the route to the first target asked about, `peer`.
     pub(crate) fn resource_budget(
-        &self,
-        transport: NvmeofTransport,
-        peer: (&str, u16),
-    ) -> io::Result<Option<ControllerResourceBudget>> {
-        self.resolve_resource_budget(transport, peer)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn resolve_resource_budget(
         &self,
         transport: NvmeofTransport,
         peer: (&str, u16),
@@ -228,8 +180,11 @@ impl LiveControllerPool {
         Ok(())
     }
 
+    /// The cached lease of the target's subsystem, or a new controller for it.
+    /// A recovery acquisition adopts only a controller whose intent records the
+    /// owner incarnation this reopen sees.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn acquire_inner(
+    pub(crate) fn acquire_shared(
         &self,
         target: &LiveConnectTarget,
         host_nqn: &str,
@@ -237,23 +192,14 @@ impl LiveControllerPool {
         access: LiveNamespaceAccess,
         owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
-        file: Option<(u32, u64, u64)>,
-    ) -> io::Result<(
-        Arc<LiveControllerLease>,
-        LivePoolAcquisition,
-        LivePoolTimings,
-    )> {
+    ) -> io::Result<(Arc<LiveControllerLease>, LivePoolAcquisition)> {
         let resource_budget =
-            self.resolve_resource_budget(target.transport, (&target.address, target.service))?;
+            self.resource_budget(target.transport, (&target.address, target.service))?;
         self.enforce_adopt_budget(resource_budget)?;
-        let identity = Identity::of_subsystem(target, host_nqn, host_id, file);
-        let mut timings = LivePoolTimings::default();
-        if let Some(lease) =
-            self.reserve_entry(target, &identity, resource_budget, deadline, &mut timings)?
-        {
-            return Ok((lease, LivePoolAcquisition::Reused, timings));
+        let identity = Identity::of_subsystem(target, host_nqn, host_id);
+        if let Some(lease) = self.reserve_entry(target, &identity, resource_budget, deadline)? {
+            return Ok((lease, LivePoolAcquisition::Reused));
         }
-        let started = Instant::now();
         let result = self.connect(
             target,
             host_nqn,
@@ -262,10 +208,8 @@ impl LiveControllerPool {
             owner_incarnation,
             deadline,
         );
-        let connect_time = started.elapsed();
         let lease = self.settle_connect(target, identity, result)?;
-        timings.connect = Some(connect_time);
-        Ok((lease, LivePoolAcquisition::Connected, timings))
+        Ok((lease, LivePoolAcquisition::Connected))
     }
 
     /// Decide under the pool lock, waiting for and evicting other controllers
@@ -277,7 +221,6 @@ impl LiveControllerPool {
         identity: &Identity,
         resource_budget: Option<ControllerResourceBudget>,
         deadline: Instant,
-        timings: &mut LivePoolTimings,
     ) -> io::Result<Option<Arc<LiveControllerLease>>> {
         let key = &identity.target.nqn;
         let mut state = self
@@ -347,10 +290,8 @@ impl LiveControllerPool {
                             .insert(key.clone(), Entry::Pending(identity.clone()));
                         return Ok(None);
                     };
-                    let started = Instant::now();
                     let (next, result) = self.delete_entry(state, &victim, deadline)?;
                     state = next;
-                    timings.disconnect = Some(started.elapsed());
                     result?;
                     // The freed slot may have been taken, or the wanted key
                     // created, while the lock was released: decide again.
@@ -378,7 +319,6 @@ impl LiveControllerPool {
         if current != identity {
             return Err(invalid("controller identity conflicts with cached target"));
         }
-        current.serving |= identity.serving;
         *last_used = now;
         let lease = lease.clone();
         state.clock = now;
@@ -433,36 +373,36 @@ impl LiveControllerPool {
                 &identity.host_nqn,
                 identity.host_id,
             )?;
-            let state_used = state_resource_usage(state);
-            let used = (
-                state_used
-                    .0
-                    .saturating_add(reserved.0.saturating_sub(matching.0)),
-                state_used
-                    .1
-                    .saturating_add(reserved.1.saturating_sub(matching.1)),
+            let used = add_resources(
+                state_resource_usage(state),
+                (
+                    reserved.0.saturating_sub(matching.0),
+                    reserved.1.saturating_sub(matching.1),
+                ),
             );
-            if used.0.saturating_add(requested.0) > budget.max_mr
-                || used.1.saturating_add(requested.1) > budget.max_qp
-            {
-                return idle_non_serving_lru(state).map(Some).ok_or_else(|| {
-                    resource_bound_error(budget, used, requested, identity.target.geometry)
-                });
+            if !budget.fits(add_resources(used, requested)) {
+                // Idle controllers make room, one at a time, if together they
+                // hold enough: otherwise none is disconnected for nothing.
+                let idle = idle_resource_usage(state);
+                let busy = (used.0.saturating_sub(idle.0), used.1.saturating_sub(idle.1));
+                if budget.fits(add_resources(busy, requested))
+                    && let Some(victim) = idle_lru(state)
+                {
+                    return Ok(Some(victim));
+                }
+                return Err(resource_bound_error(
+                    budget,
+                    used,
+                    requested,
+                    identity.target.geometry,
+                ));
             }
         }
         // Relaxed: see `raise_capacity`.
         if state.entries.len() < self.capacity.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        state
-            .entries
-            .iter()
-            .find_map(|(name, entry)| match entry {
-                Entry::Ready { lease, .. } if idle(lease) => Some(name.clone()),
-                _ => None,
-            })
-            .map(Some)
-            .ok_or_else(full)
+        idle_lru(state).map(Some).ok_or_else(full)
     }
 
     /// Replace the caller's `Pending` entry by the outcome of its connect.
@@ -482,7 +422,6 @@ impl LiveControllerPool {
                 let lease = Arc::new(LiveControllerLease {
                     binding,
                     pin: Arc::new(()),
-                    instance: controller.instance(),
                     resolver: controller.resolver(),
                     namespaces: Mutex::new(HashMap::new()),
                     fixture: self.fixture.lease(target)?,

@@ -14,7 +14,7 @@ impl ReadRing {
     pub(super) fn record_stats(&mut self, counters: Option<&Arc<LiveNvmeCounters>>) {
         if let Some(counters) = counters {
             let delta = self.io.fold_read_stats(&mut self.recorded);
-            record_read_io_delta(counters, delta, false);
+            record_read_io_delta(counters, delta);
         }
     }
 }

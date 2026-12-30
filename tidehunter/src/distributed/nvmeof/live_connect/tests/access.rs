@@ -26,7 +26,6 @@ pub(crate) fn resolve_namespace_fixture_for_test(
         controller_root,
         block_root,
         udev_queue: PathBuf::from("/nonexistent-udev-queue"),
-        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
         hooks: ResolverHooks {

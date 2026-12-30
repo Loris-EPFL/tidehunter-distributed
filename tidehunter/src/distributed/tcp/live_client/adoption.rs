@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 /// Frames one asynchronous adoption request coalesces before submission. One
 /// owner round validates and publishes this many, so the request and the round
@@ -28,9 +30,6 @@ impl super::Client {
             return Err(super::TcpError::new(
                 "leased extent geometry or identity differs",
             ));
-        }
-        if let Some(counters) = &self.live_counters {
-            counters.record_lease_profile(leased.profile);
         }
         self.live_leased.install(leased, &self.expected);
         // Ask for the successor now, ahead of the switch.
@@ -66,9 +65,6 @@ impl super::Client {
                 // A frame the owner adopted proves the last resume healed the
                 // path, so a later flap starts from a fresh budget.
                 self.live_leased.resume_consecutive = 0;
-            }
-            if let Some(counters) = &self.live_counters {
-                counters.record_adopt_profile(reply.profile);
             }
         }
         if result.is_ok() {
@@ -161,10 +157,8 @@ impl super::Client {
                         "preleased extent identity or continuity differs",
                     ));
                 }
-                if let Some(counters) = &self.live_counters {
-                    counters.record_lease_profile(leased.profile);
-                    counters.record_extent_prelease();
-                }
+                #[cfg(test)]
+                observe(&self.live_counters, |c| &c.extent_preleases, 1);
                 let Some(leased) = self.live_leased.hooks.keep_prelease(leased) else {
                     return Ok(());
                 };
@@ -180,20 +174,14 @@ impl super::Client {
             reply.and_then(|reply| self.check_leased_adoption(pending, &reply))
         };
         self.live_leased.pending = None;
-        let started = self.live_leased.pending_started.take();
         if result.is_err() {
             self.live_write_failed = true;
         }
         if result.is_ok() {
             WriterHooks::adoption(pending.target != PendingTarget::Prelease, false);
-            if pending.target != PendingTarget::Prelease
-                && let (Some(started), Some(counters)) = (started, &self.live_counters)
-            {
-                counters.record_timing(
-                    LiveTimingStage::AdoptionAsync,
-                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                    1,
-                );
+            #[cfg(test)]
+            if pending.target != PendingTarget::Prelease {
+                observe(&self.live_counters, |c| &c.adoption_async_samples, 1);
             }
             if pending.target == PendingTarget::Closing && pending.close {
                 self.recycle_closing()?;
@@ -221,17 +209,10 @@ impl super::Client {
     pub(crate) fn submit_leased_adoption(&mut self, flush: bool) -> Result<(), super::TcpError> {
         self.ensure_leased_healthy()?;
         let Some(target) = self.adoption_target(flush) else {
-            // Nothing is unadopted, so a queued intent is stale.
-            self.live_leased.pending_intent = None;
             return Ok(());
         };
         if self.live_leased.pending.is_some() {
-            // Adoption work is ready but the previous round still owns the
-            // control slot: this request waits behind that owner round. A
-            // prelease is a lease request, not an adoption, and is not counted.
-            if target != PendingTarget::Prelease {
-                self.arm_adoption_intent();
-            }
+            // The previous round still owns the control slot.
             return Ok(());
         }
         let extent = match target {
@@ -244,6 +225,7 @@ impl super::Client {
         // proven: `written_end` is that contiguous proven prefix.
         let through = extent.written_end;
         let (epoch, token) = (extent.lease.extent.segment.epoch, extent.lease.extent.token);
+        #[cfg(test)]
         let frames = if target == PendingTarget::Current {
             extent.adoption_backlog().0
         } else {
@@ -257,11 +239,6 @@ impl super::Client {
         match result {
             Ok(true) => {
                 WriterHooks::adoption(target != PendingTarget::Prelease, true);
-                let intent = self.live_leased.pending_intent.take();
-                if let (Some(intent), Some(counters)) = (intent, &self.live_counters) {
-                    counters.record_adoption_queue_wait(super::elapsed_ns(intent));
-                }
-                self.live_leased.pending_started = Some(Instant::now());
                 self.live_leased.pending = Some(PendingAdoption {
                     through,
                     close,
@@ -276,27 +253,26 @@ impl super::Client {
                     .ok_or_else(|| super::TcpError::new("submitted extent missing"))?;
                     extent.declared_through = through;
                 }
-                if let Some(counters) = &self.live_counters {
-                    counters.record_metadata_request();
-                    if target != PendingTarget::Prelease {
-                        counters.record_adoption(false);
-                    }
-                    if frames != 0 {
-                        counters.record_adoption_frontier(frames);
-                    }
-                }
-                Ok(())
-            }
-            Ok(false) => {
-                // The exclusive control slot is busy. Keep one intent per
-                // adoption request, so the wait starts at the first refusal.
+                #[cfg(test)]
+                observe(&self.live_counters, |c| &c.metadata_requests, 1);
+                #[cfg(test)]
                 if target != PendingTarget::Prelease {
-                    self.arm_adoption_intent();
+                    observe(&self.live_counters, |c| &c.adoption_async_exchanges, 1);
+                }
+                #[cfg(test)]
+                if frames != 0 {
+                    observe(
+                        &self.live_counters,
+                        |c| &c.adoption_frontier_frames,
+                        frames as u64,
+                    );
+                    observe(&self.live_counters, |c| &c.adoption_frontier_samples, 1);
                 }
                 Ok(())
             }
+            // The exclusive control slot is busy; a later pass submits.
+            Ok(false) => Ok(()),
             Err(error) => {
-                self.live_leased.pending_intent = None;
                 self.live_write_failed = true;
                 Err(error)
             }
@@ -336,18 +312,6 @@ impl super::Client {
             .hooks
             .coalesce_frames()
             .unwrap_or(ADOPTION_COALESCE_FRAMES)
-    }
-
-    /// Starts the queue wait of one adoption request at its first refusal,
-    /// whether the refusal came from an in-flight round or a busy control slot.
-    pub(super) fn arm_adoption_intent(&mut self) {
-        if self.live_leased.pending_intent.is_some() {
-            return;
-        }
-        self.live_leased.pending_intent = Some(Instant::now());
-        if let Some(counters) = &self.live_counters {
-            counters.record_adoption_queue_deferral();
-        }
     }
 
     pub(super) fn wait_leased_adoption(&mut self) -> Result<(), super::TcpError> {
@@ -426,10 +390,10 @@ impl super::Client {
                 through,
             });
         }
-        if let Some(counters) = &self.live_counters {
-            counters.record_metadata_request();
-            counters.record_adoption(true);
-        }
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.metadata_requests, 1);
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.adoption_sync_exchanges, 1);
         let reply = self.adopt_live_extent(epoch, token, through, close)?;
         self.check_leased_adoption(pending, &reply)?;
         WriterHooks::boundary("leased_adoption_completed");

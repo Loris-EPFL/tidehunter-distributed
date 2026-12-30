@@ -88,10 +88,6 @@ impl Client {
             .pending
             .is_some_and(|pending| pending.target == PendingTarget::Prelease);
         self.live_leased.pending = None;
-        self.live_leased.pending_started = None;
-        // The break is not adoption queue time: a request armed before it
-        // submits after the resume without charging the resume to its wait.
-        self.live_leased.pending_intent = None;
         self.live_leased.hooks.resume_step_done();
         // Step 3: the owner is the oracle for each extent's real frontier. The
         // probe declares `through = adopted.end`, which is always at or below
@@ -121,22 +117,15 @@ impl Client {
         Ok(())
     }
 
-    /// Name the step a failed attempt was in and count it by step. The suffix
-    /// is stable, so two attempts that fail in the same step with the same
+    /// Name the step a failed attempt was in. The suffix is stable, so two attempts that fail in the same step with the same
     /// cause still dedup into one message.
     fn resume_step<T>(&self, step: ResumeStep, result: Result<T, TcpError>) -> Result<T, TcpError> {
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                if let Some(counters) = &self.live_counters {
-                    counters.record_resume_failed_step(step.index());
-                }
-                Err(TcpError::with_kind(
-                    error.kind(),
-                    format!("{error}; resume step {}", step.name()),
-                ))
-            }
-        }
+        result.map_err(|error| {
+            TcpError::with_kind(
+                error.kind(),
+                format!("{error}; resume step {}", step.name()),
+            )
+        })
     }
 
     /// The episode numbers a resume failure reports once, on the error that

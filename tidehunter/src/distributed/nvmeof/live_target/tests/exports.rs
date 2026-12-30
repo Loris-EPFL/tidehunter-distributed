@@ -19,7 +19,7 @@ fn permanent_namespaces_share_subsystem_and_revoke_independently() {
     let sub = f.configfs.join("subsystems").join(&first.nqn);
     assert!(sub.join("namespaces/1").is_dir());
     assert!(sub.join("namespaces/2").is_dir());
-    assert_eq!(manager.stats().unwrap().namespaces_exposed, 2);
+    assert_eq!(manager.hooks.namespaces_exposed, 2);
     manager.revoke(&first).unwrap();
     assert!(!sub.join("namespaces/1").exists());
     assert!(sub.join("namespaces/2").is_dir());

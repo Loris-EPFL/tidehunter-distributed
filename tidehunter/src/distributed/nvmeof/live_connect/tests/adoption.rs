@@ -34,12 +34,13 @@ fn adopt_reuses_the_live_controller_and_keeps_its_intent() {
         7,
         "adoption must reuse the existing controller, never create one"
     );
-    let evidence = controller
+    let (queue_count, _) = *controller
         .resolver()
-        .evidence()
+        .queue
+        .get()
         .expect("adoption records the geometry it verified");
     assert_eq!(
-        evidence.queue_count,
+        queue_count,
         target.geometry.io_queues + 1,
         "the adopted controller's observed queue count is recorded"
     );

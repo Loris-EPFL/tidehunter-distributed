@@ -11,25 +11,7 @@ impl LiveIo {
         deadline: Instant,
         now: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, now, false)
-    }
-
-    pub(super) fn submit_planned(
-        &mut self,
-        id: u64,
-        plan: ReadPlan,
-        deadline: Instant,
-        now: Instant,
-        submit_now: bool,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let outcome = self.submit(id, plan.reads, None, deadline, now)?;
-        if submit_now && outcome == LiveSubmitOutcome::Submitted {
-            // Start the I/O now: a lane keeps several requests in flight and
-            // must not wait for its next progress call to submit. A deferred
-            // caller leaves the SQE for its waiting enter instead.
-            let _ = self.flush_submissions();
-        }
-        Ok(outcome)
+        self.submit(id, plan.reads, None, deadline, now)
     }
 
     /// Re-admits blocks that dropped member slices returned. Lent blocks left
@@ -141,10 +123,9 @@ impl LiveIo {
                 .is_some_and(|bytes| bytes <= self.max_bytes)
     }
 
-    /// Takes one owned aligned write buffer of at least `len` bytes, or returns
-    /// Full without waiting. On a queue with a configured pool the buffer holds
-    /// one maximum frame; otherwise it holds exactly `len` bytes under the
-    /// queue's byte budget. Bytes are initialized but may hold a prior write.
+    /// Takes one owned aligned write buffer for a frame of `len` bytes, or
+    /// returns Full without waiting. It holds one maximum frame of the
+    /// configured pool. Bytes are initialized but may hold a prior write.
     /// Callers must fill the whole frame, including padding, before submitting.
     ///
     /// The value owns its allocation and does not borrow this queue, so a filler
@@ -286,7 +267,6 @@ impl LiveIo {
         read: PlannedRead,
         data: &mut Option<WriteData<'_>>,
         token: u64,
-        now: Instant,
     ) -> Result<(Sqe, u64), LiveIoError> {
         let PlannedRead {
             direct_fd,
@@ -338,7 +318,6 @@ impl LiveIo {
                 buffer,
                 write,
                 owned: matches!(data, Some(WriteData::Owned(_))),
-                queued: now,
                 submitted: None,
                 retry: Retry {
                     target,
@@ -368,12 +347,11 @@ impl LiveIo {
             .checked_add(ranges.len() as u64)
             .ok_or(LiveIoError::Invalid("token exhausted"))?;
         let members: usize = ranges.iter().map(|read| read.members.len()).sum();
-        let read_bytes: u64 = ranges.iter().map(|read| read.len as u64).sum();
         let operations = ranges.len();
         // Scalar reads and writes keep all transient SQE metadata inline.
         let mut entries = SmallVec::<[(Sqe, u64); 1]>::with_capacity(ranges.len());
         for (token, read) in (self.next_token..end).zip(ranges) {
-            match self.stage(id, read, &mut data, token, now) {
+            match self.stage(id, read, &mut data, token) {
                 Ok(entry) => entries.push(entry),
                 Err(error) => {
                     self.unstage(&entries);
@@ -413,17 +391,8 @@ impl LiveIo {
         self.used_bytes += charge;
         self.queued.extend(self.next_token..end);
         self.next_token = end;
-        if write {
-            self.stats.write_requests += 1;
-            self.stats.write_operations += operations as u64;
-            self.stats.requested_write_bytes += read_bytes;
-        } else {
-            self.stats.read_requests += 1;
-            self.stats.read_operations += operations as u64;
-            self.stats.requested_read_bytes += read_bytes;
-            self.stats.merged_members += (members - operations) as u64;
-            self.stats.read_sqes_saved += (members - operations) as u64;
-        }
+        self.stats
+            .note_request(write, operations as u64, members as u64);
         Ok(LiveSubmitOutcome::Submitted)
     }
 }

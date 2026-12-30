@@ -61,17 +61,11 @@ fn parallel_writes_publish_settle_and_drain() {
         .live_metrics
         .as_ref()
         .expect("the open registers the live metrics")
-        .snapshot()
-        .counts;
+        .counts();
     assert!(
-        counts.parallel_publish_one_samples >= 1,
-        "sequence 0 of {writes} writes samples its publish time: {}",
-        counts.parallel_publish_one_samples
-    );
-    assert!(
-        counts.parallel_tracker_lag_samples > 0,
-        "the tracker sampled its lag: {}",
-        counts.parallel_tracker_lag_samples
+        counts.parallel_tracker_passes > 0,
+        "the tracker ran a pass: {}",
+        counts.parallel_tracker_passes
     );
     db.shutdown().expect("the database shuts down");
 }
@@ -424,14 +418,12 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let before = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
-        .parallel_tracker_lag_samples;
+        .parallel_tracker_passes;
     thread::sleep(Duration::from_millis(50));
     let after = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
-        .parallel_tracker_lag_samples;
+        .parallel_tracker_passes;
     assert_eq!(
         after, before,
         "the idle database with a hole woke periodically"
@@ -444,8 +436,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let woken = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
-        .parallel_tracker_lag_samples;
+        .parallel_tracker_passes;
     assert_eq!(woken, before, "a write above the hole woke the tracker");
     // Release the hole and clean up.
     let _ = resume.send(());

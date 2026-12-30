@@ -49,9 +49,7 @@ impl NodeInventory {
             // A pin on a victim file defers the request: a cached read-lane
             // connection or an in-flight read is transient, and the next pass
             // asks again (the same `Busy` the serving path answers). Pins on
-            // other files never block it (`victims_pinned`). The coordinator
-            // disconnects its own idle pool controllers of the victims before
-            // it asks (`Client::evict_retirement_files`).
+            // other files never block it (`victims_pinned`).
             if inventory.victims_pinned(epoch, &files) {
                 inventory.sealed_retirement_pinned(&log, epoch, &files);
                 inventory.file_maintenance.busy_retirements += 1;

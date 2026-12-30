@@ -59,9 +59,6 @@ impl Client {
         {
             return Err(TcpError::new("invalid retained WAL retirement decision"));
         }
-        if self.evict_retirement_files(epoch, &files)? == RetirementResult::Busy {
-            return Ok(RetirementResult::Busy);
-        }
         let request = Request::RetireWalFiles {
             authority_epoch,
             epoch,
@@ -105,9 +102,6 @@ impl Client {
             return Err(TcpError::new("invalid sealed WAL retirement decision"));
         }
         let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
-        if self.evict_retirement_files(authority_epoch, &files)? == RetirementResult::Busy {
-            return Ok(RetirementResult::Busy);
-        }
         let outcome = self.retirement_reply(Request::RetireWalFiles {
             authority_epoch,
             epoch: authority_epoch,
@@ -142,25 +136,6 @@ impl Client {
             );
             (name.nqn, name.nsid)
         }));
-    }
-
-    /// Disconnect only pinned controllers of the exact files; busy ones defer.
-    fn evict_retirement_files(
-        &self,
-        epoch: u64,
-        files: &[u64],
-    ) -> Result<RetirementResult, TcpError> {
-        let Some(pool) = &self.live_pool else {
-            return Ok(RetirementResult::Completed);
-        };
-        pool.evict_files(
-            self.expected.partition,
-            epoch,
-            self.expected.wal_file_bytes,
-            files,
-            Instant::now() + self.timeout,
-        )
-        .map_err(TcpError::component)
     }
 
     fn retirement_reply(&mut self, request: Request) -> Result<RetirementResult, TcpError> {

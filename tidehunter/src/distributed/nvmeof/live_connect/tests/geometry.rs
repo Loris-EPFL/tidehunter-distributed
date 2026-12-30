@@ -241,12 +241,13 @@ fn fewer_granted_queues_are_kept_down_to_the_floor() {
             kept,
             "floor {floor:?}, granted {granted}: {checked:?}"
         );
-        // The evidence shows the queues the controller has, not those asked.
+        // The record holds the queues the controller has, not those asked.
         assert_eq!(
             controller
                 .resolver()
-                .evidence()
-                .map(|evidence| evidence.queue_count),
+                .queue
+                .get()
+                .map(|&(queue_count, _)| queue_count),
             kept.then_some(granted + 1),
             "floor {floor:?}, granted {granted}"
         );
@@ -254,8 +255,8 @@ fn fewer_granted_queues_are_kept_down_to_the_floor() {
 }
 
 #[test]
-fn controller_evidence_is_the_geometry_the_check_observed_and_is_recorded_once() {
-    let temp = tempdir::TempDir::new("controller-evidence").unwrap();
+fn queue_geometry_is_recorded_once_and_only_when_it_matches() {
+    let temp = tempdir::TempDir::new("queue-geometry").unwrap();
     let registry =
         LiveConnectionRegistry::open(&temp.path().join("registry"), RegistryMode::Retire).unwrap();
     let target = LiveConnectTarget {
@@ -271,61 +272,18 @@ fn controller_evidence_is_the_geometry_the_check_observed_and_is_recorded_once()
     };
     let controller = LiveController::deleted_for_test(&registry, temp.path(), &target).unwrap();
     let resolver = controller.resolver();
-    assert!(resolver.evidence().is_none());
+    assert!(resolver.queue.get().is_none());
     // A geometry that differs from the configured one records nothing.
     std::fs::write(temp.path().join("queue_count"), "7\n").unwrap();
     std::fs::write(temp.path().join("sqsize"), "127\n").unwrap();
     assert!(controller.record_queue_geometry(temp.path()).is_err());
-    assert!(resolver.evidence().is_none());
+    assert!(resolver.queue.get().is_none());
     std::fs::write(temp.path().join("queue_count"), "5\n").unwrap();
     controller.record_queue_geometry(temp.path()).unwrap();
-    let directory = std::fs::metadata(temp.path()).unwrap();
-    let evidence = resolver.evidence().unwrap();
-    assert_eq!(
-        (
-            evidence.queue_count,
-            evidence.sqsize,
-            evidence.keep_alive_tmo,
-            evidence.sysfs_device,
-            evidence.sysfs_inode
-        ),
-        (
-            5,
-            127,
-            KEEP_ALIVE_TMO_SECS,
-            directory.dev(),
-            directory.ino()
-        )
-    );
+    assert_eq!(resolver.queue.get(), Some(&(5, 127)));
     // A second record would replace what the client verified: it must fail.
     assert!(controller.record_queue_geometry(temp.path()).is_err());
-    assert_eq!(resolver.evidence(), Some(evidence));
-    let json = serde_json::to_value(evidence).unwrap();
-    let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
-    keys.sort();
-    assert_eq!(
-        keys,
-        [
-            "keep_alive_tmo",
-            "queue_count",
-            "sqsize",
-            "sysfs_device",
-            "sysfs_inode"
-        ]
-    );
-}
-
-#[test]
-fn namespace_identity_without_a_controller_record_deserializes_as_none() {
-    let uuid = vec![1u8; 16];
-    let json = serde_json::json!({
-        "namespace_path": "/dev/nvme0n1", "controller_instance": 0,
-        "nqn": "nqn.2026-01.test:wal", "uuid": uuid, "nsid": 1,
-        "bytes": 4096, "block_size": 4096
-    });
-    let identity: crate::distributed::nvmeof::live_metrics::LiveNamespaceIdentity =
-        serde_json::from_value(json).unwrap();
-    assert_eq!(identity.controller, None);
+    assert_eq!(resolver.queue.get(), Some(&(5, 127)));
 }
 
 /// Identify Namespace Identification Descriptor List: a 4-byte descriptor

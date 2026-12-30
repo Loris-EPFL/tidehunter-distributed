@@ -3,13 +3,13 @@
 //! not a durability or authorization receipt.
 pub use super::LiveQueueGeometry;
 use super::NvmeofTransport;
-use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::passthru;
 use super::live_namespace::{
     BLKROSET, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, attr,
     controller_lost_error, controller_name, identity_error, lost_if_vanished, transport_name,
-    uuid_string, vanished,
+    vanished,
 };
+use super::live_storage::uuid_text;
 use crate::distributed::sys;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -48,7 +48,6 @@ pub(crate) use errors::*;
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
 pub(crate) use retry::*;
-pub(crate) use sysfs::namespace_rescan_requests_total;
 pub(super) use teardown::*;
 pub(crate) use watch::{NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total};
 
@@ -74,6 +73,18 @@ pub struct LiveConnectTarget {
     pub transport: NvmeofTransport,
     #[serde(default)]
     pub geometry: LiveQueueGeometry,
+}
+
+impl LiveConnectTarget {
+    /// Whether both connect one controller the same way; their members may
+    /// differ.
+    fn same_controller(&self, other: &Self) -> bool {
+        self.nqn == other.nqn
+            && self.address == other.address
+            && self.service == other.service
+            && self.transport == other.transport
+            && self.geometry == other.geometry
+    }
 }
 
 /// The controller keep-alive timeout this engine requests, in seconds.
@@ -150,8 +161,6 @@ pub(crate) struct LiveNamespaceResolver {
     block_root: PathBuf,
     /// systemd-udevd queue path; `/run/udev/queue` in production.
     udev_queue: PathBuf,
-    /// The keep-alive the connect requested for this controller.
-    keep_alive_tmo: u32,
     /// Disks of this controller found by earlier scans.
     disks: Mutex<DiskIndex>,
     /// No writable namespace is handed out before its proof of in-capsule writes.

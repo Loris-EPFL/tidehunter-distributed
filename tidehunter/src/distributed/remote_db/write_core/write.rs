@@ -530,9 +530,6 @@ impl WriteCore {
                     self.epoch,
                     charge,
                 );
-                self.clients[plan.owner]
-                    .queue
-                    .announce(allocation.owner_sequence);
             }
             self.test_hooks.after_initialise();
             match allocated {

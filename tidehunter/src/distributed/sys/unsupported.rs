@@ -42,11 +42,6 @@ pub(crate) fn signal_eventfd(_fd: RawFd) -> io::Result<()> {
     Err(unsupported())
 }
 
-/// No kernel io_uring exists here, so no timed wait is supported.
-pub(crate) fn timed_wait_supported() -> bool {
-    false
-}
-
 /// Empty: never equal to a sysfs `major:minor` value.
 pub(crate) fn device_number(_rdev: u64) -> String {
     String::new()
@@ -98,10 +93,6 @@ impl Ring {
     }
 
     pub(crate) fn queued(&mut self) -> usize {
-        match *self {}
-    }
-
-    pub(crate) fn submit_and_wait_timeout(&mut self, _timeout: Duration) -> io::Result<usize> {
         match *self {}
     }
 

@@ -100,26 +100,10 @@ pub(super) fn run_reaper(shared: &ReaperShared) {
         }
         let mut keep = Vec::with_capacity(jobs.len());
         for mut job in jobs.drain(..) {
-            let progress = job.ring.io.progress();
-            match progress {
-                Ok(_) => {
-                    if job.ring.io.outstanding() == 0 {
-                        finish_job(shared, job);
-                        continue;
-                    }
-                }
-                Err(error) if job.ring.io.outstanding() == 0 => {
-                    super::super::record_first_failure(
-                        &shared.state.first_failure,
-                        None,
-                        None,
-                        "live_read_reaper",
-                        &error,
-                    );
-                    finish_job(shared, job);
-                    continue;
-                }
-                Err(_) => {}
+            job.ring.io.progress();
+            if job.ring.io.outstanding() == 0 {
+                finish_job(shared, job);
+                continue;
             }
             // With only entries the kernel never took left, no completion can
             // arrive: drop them now instead of keeping them to the drain bound.

@@ -78,11 +78,7 @@ impl LiveIo {
         } else {
             None
         };
-        self.stats.completions += 1;
-        if let Some(started) = op.submitted {
-            let in_flight = clock().saturating_duration_since(started).as_nanos();
-            self.stats.submit_to_cq_ns += in_flight;
-        }
+        self.stats.note_completion();
         // A retry never outlives the request: past its deadline or after a
         // cancel the error path decides. An abandoned write queue issues no new
         // command: the reaper drains it while a resume may already rewrite the
@@ -167,7 +163,6 @@ impl LiveIo {
         self.operations.insert(
             token,
             Operation {
-                queued: Instant::now(),
                 submitted: None,
                 retry,
                 ..op
@@ -201,13 +196,12 @@ impl LiveIo {
         };
         let complete = usize::try_from(result).is_ok_and(|n| n == buffer.len);
         if !complete {
-            self.stats.errors += 1;
+            self.stats.note_error();
             if write {
                 if result < 0 {
                     self.stats.failed_write_ops += 1;
                 } else if usize::try_from(result).is_ok_and(|n| n < buffer.len) {
                     self.stats.short_write_ops += 1;
-                    self.stats.short_write_bytes += result as u64;
                 }
             }
             if req.error.is_none() {
@@ -242,7 +236,7 @@ impl LiveIo {
                 lane: self.lane.clone(), // Shared return lane outlives retained slices.
             });
             for member in members {
-                self.stats.copy_bytes_avoided += member.len as u64;
+                self.stats.note_lent(member.len as u64);
                 req.records[member.index] =
                     Some(whole.slice(member.start..member.start + member.len));
             }
@@ -283,12 +277,14 @@ impl LiveIo {
         // not the data. Writes keep the late rule because an acknowledgement
         // time is part of their contract.
         let read_complete = !req.write && req.error.is_none() && req.cancelled_at.is_none();
-        let timed_out = !read_complete && clock() >= req.deadline;
+        // One reading: the instant judged is the instant reported.
+        let completed_at = clock();
+        let timed_out = !read_complete && completed_at >= req.deadline;
         if timed_out {
             self.stats.timeouts += 1;
         }
         if req.cancelled_at.is_some() {
-            self.stats.cancellations += 1;
+            self.stats.note_cancellation();
         }
         let failed_fd = req.failed_fd;
         let result = if let Some(e) = req.error.take() {
@@ -309,7 +305,7 @@ impl LiveIo {
         };
         let completion = LiveCompletion {
             id,
-            completed_at: clock(),
+            completed_at,
             result,
             errno,
             failed_fd,

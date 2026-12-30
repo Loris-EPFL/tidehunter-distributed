@@ -168,7 +168,7 @@ fn an_owner_storage_stall_heals_but_a_takeover_fail_stops() {
         let (owner_entered, owner_release) = install_adoption_stall(&fixture);
         let attempts_before = db
             .live_nvmeof_stats()
-            .map_or(0, |stats| stats.counts.resume_attempts);
+            .map_or(0, |stats| stats.resume_attempts);
         let (stalled_kind, retry_started, written) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| on_owner(1, || db.write_batch(vec![put(50, 7)])));
             // The session probe is answered inline, so the first attempt
@@ -184,7 +184,7 @@ fn an_owner_storage_stall_heals_but_a_takeover_fail_stops() {
                 }
                 let attempts = db
                     .live_nvmeof_stats()
-                    .map_or(0, |stats| stats.counts.resume_attempts);
+                    .map_or(0, |stats| stats.resume_attempts);
                 if attempts >= attempts_before + 2 {
                     retry_started = true;
                     break;

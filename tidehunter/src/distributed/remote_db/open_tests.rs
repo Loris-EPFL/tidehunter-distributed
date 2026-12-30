@@ -464,10 +464,7 @@ fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64)> {
         .nodes
         .iter()
         .map(|node| {
-            let exposed = node
-                .with_live_target(|target| target.stats())
-                .expect("target statistics")
-                .namespaces_exposed;
+            let exposed = node.with_live_target(|target| target.hooks.namespaces_exposed);
             let inline = node.live_inline_export_stats();
             (exposed, inline.resolve)
         })

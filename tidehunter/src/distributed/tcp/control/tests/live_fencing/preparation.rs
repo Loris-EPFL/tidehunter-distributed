@@ -85,10 +85,7 @@ fn prepared_permanent_export_is_reused_and_identity_checked() {
         log.live_file_preparation_stats().live_files_published,
         published
     );
-    let exports = node
-        .with_live_target(|target| target.stats())
-        .unwrap()
-        .namespaces_exposed;
+    let exports = node.with_live_target(|target| target.hooks.namespaces_exposed);
     let mut changed = segment.clone();
     changed.inode += 1;
     assert_eq!(
@@ -149,9 +146,7 @@ fn prepared_permanent_export_is_reused_and_identity_checked() {
     // Call the same grant handler directly to exclude a later preparation
     // from the export-count assertion.
     assert_eq!(
-        node.with_live_target(|target| target.stats())
-            .unwrap()
-            .namespaces_exposed,
+        node.with_live_target(|target| target.hooks.namespaces_exposed),
         exports
     );
     drop(log);
@@ -222,7 +217,10 @@ fn final_target_shutdown_joins_a_preparer_parked_on_the_lifecycle_gate() {
     let stats = shutdown.join().unwrap().unwrap();
     assert_eq!(node.control.preparer_count(), 0);
     assert_eq!(log.live_file_preparation_stats().live_files_published, 0);
-    assert_eq!(stats.namespaces_exposed, 0);
+    assert_eq!(
+        node.with_live_target(|target| target.hooks.namespaces_exposed),
+        0
+    );
     assert_eq!(stats.owned_namespace_count, 0);
 }
 
@@ -269,9 +267,7 @@ fn final_target_shutdown_drains_preparers_after_a_join_error() {
     assert_eq!(node.control.preparer_count(), 0);
     assert_eq!(log.live_file_preparation_stats().live_files_published, 0);
     assert_eq!(
-        node.with_live_target(|target| target.stats())
-            .unwrap()
-            .namespaces_exposed,
+        node.with_live_target(|target| target.hooks.namespaces_exposed),
         0
     );
 }

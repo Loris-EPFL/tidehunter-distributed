@@ -4,11 +4,8 @@ use super::live_connect::{
     DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget, LiveConnectionRegistry,
     LiveController, LiveNamespaceResolver, run_side_by_side,
 };
-use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
-use super::live_storage::FILES_PER_SUBSYSTEM;
 use super::{LiveQueueGeometry, NvmeofTransport};
-use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,7 +28,8 @@ pub(crate) use acquire::{ControllerBudgetExhausted, controller_budget_exhausted}
 mod local_fixture;
 mod rdma;
 pub(crate) use rdma::{
-    ControllerResourceBudget, controller_resources, local_address_to, probe_rdma_budget,
+    ControllerResourceBudget, add_resources, controller_resources, local_address_to,
+    probe_rdma_budget,
 };
 
 #[cfg(test)]
@@ -50,54 +48,29 @@ fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "live controller pool deadline")
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct Identity {
     target: LiveConnectTarget,
     host_nqn: String,
     host_id: [u8; 16],
     access: LiveNamespaceAccess,
-    /// Whether this controller serves the current serving generation's full
-    /// geometry. Non-serving (sealed/read-only) generations are evictable
-    /// first when the RDMA MR/QP budget is tight.
-    serving: bool,
-    // Retirement routing only, not part of the controller's transport identity:
-    // partition, source epoch and WAL subsystem of the files it serves.
-    file: Option<(u32, u64, u64)>,
 }
 impl Identity {
     /// One controller serves every namespace of a subsystem, so the identity
     /// names the subsystem, not the member that triggered an acquisition; the
-    /// member resolves through `LiveControllerLease::namespace`. `file` is the
-    /// partition, source epoch and file index of a file grant.
-    fn of_subsystem(
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        file: Option<(u32, u64, u64)>,
-    ) -> Self {
+    /// member resolves through `LiveControllerLease::namespace`.
+    fn of_subsystem(target: &LiveConnectTarget, host_nqn: &str, host_id: [u8; 16]) -> Self {
         let mut identity = Self {
             target: target.clone(),
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
-            serving: file.is_none(),
-            file: file
-                .map(|(partition, epoch, file)| (partition, epoch, file / FILES_PER_SUBSYSTEM)),
         };
         identity.target.nsid = 0;
         identity.target.uuid = [0; 16];
         identity
     }
 }
-impl PartialEq for Identity {
-    fn eq(&self, other: &Self) -> bool {
-        self.target == other.target
-            && self.host_nqn == other.host_nqn
-            && self.host_id == other.host_id
-            && self.access == other.access
-    }
-}
-impl Eq for Identity {}
 
 /// Members opened through one shared controller, keyed by NSID and write
 /// access. Each handle keeps the binding it was resolved and verified from.
@@ -110,7 +83,6 @@ type LeaseNamespaces = HashMap<(u32, bool), (Arc<LiveNamespace>, LiveNamespaceBi
 pub struct LiveControllerLease {
     binding: LiveNamespaceBinding,
     pin: Arc<()>,
-    instance: u32,
     resolver: Arc<LiveNamespaceResolver>,
     // Cold-path lock only, never held while a member is resolved or opened.
     // In-flight reads hold an Arc and never take this lock.
@@ -123,15 +95,6 @@ pub struct LiveControllerLease {
 pub enum LivePoolAcquisition {
     Connected,
     Reused,
-}
-/// Blocking work one acquisition performed, for evidence. Both are `None` when
-/// the acquisition was a cache hit.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LivePoolTimings {
-    /// Kernel fabrics connect and namespace verification of a new controller.
-    pub connect: Option<Duration>,
-    /// Deletion of an idle controller evicted to make room.
-    pub disconnect: Option<Duration>,
 }
 /// One controller per subsystem NQN: a permanent export shares its subsystem
 /// NQN across up to 1024 files, and the kernel groups every controller of a
@@ -204,8 +167,7 @@ fn settle_returned(state: &mut State) {
 struct State {
     entries: HashMap<PoolKey, Entry>,
     clock: u64,
-    // One cold metadata connection per configured owner, independent of entry
-    // count. Entry creation/eviction never borrows a caller's Client lock.
+    /// A shutdown started: no entry is added.
     closing: bool,
     hooks: hooks::StateHooks,
 }

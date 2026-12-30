@@ -5,19 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tidehunter_sync_core::wake::{ParkedAt, WaitAt};
 
-const ALLOCATED: u64 = 1;
 const READY: u64 = 2;
-
-/// Owner-queue head state after a drain that rejected no batch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HeadStop {
-    /// The head is at or past the ordered control or snapshot bound.
-    Fence,
-    /// The head entry is not allocated yet.
-    Empty,
-    /// The head entry is allocated and not READY yet.
-    Allocated,
-}
 
 struct OwnerEntry {
     state: AtomicU64,
@@ -105,19 +93,6 @@ impl OwnerQueue {
         (owner_sequence, sequence)
     }
 
-    /// Marks a reserved entry ALLOCATED; its reserver calls this before
-    /// [`Self::ready`]. Until then the worker finds the head not allocated and
-    /// stops there, as it does at an ALLOCATED one: only a READY entry is
-    /// taken, so no incomplete frame precedes a later one and a control
-    /// waiting behind it keeps waiting.
-    pub(super) fn announce(&self, owner_sequence: u64) {
-        let entry = self.entry(owner_sequence);
-        *entry.batch.lock() = None;
-        entry
-            .state
-            .store((owner_sequence << 2) | ALLOCATED, Ordering::Release);
-    }
-
     /// Every reserved owner sequence is below this.
     pub(crate) fn allocated_below(&self) -> u64 {
         self.allocated_below.load(Ordering::Acquire)
@@ -138,6 +113,9 @@ impl OwnerQueue {
         &self.entries[sequence as usize % self.entries.len()]
     }
 
+    /// Makes a reserved entry READY. The worker takes READY entries in owner
+    /// order only, so a reserved entry holds back every later one, and a control
+    /// fenced behind it, until this.
     pub(crate) fn ready(
         &self,
         owner_sequence: u64,
@@ -179,38 +157,6 @@ impl OwnerQueue {
         let batch = batch.take();
         self.head.store(head + 1, Ordering::Release);
         batch
-    }
-
-    /// Diagnostic classification of the head after a drain stopped without a
-    /// rejected batch. A concurrent READY store can race with this read; a
-    /// READY head here was not READY when the drain looked.
-    pub(crate) fn head_stop(&self, before_owner_seq: u64) -> HeadStop {
-        // Only this owner worker changes head; Acquire matches take_ready_before.
-        let head = self.head.load(Ordering::Acquire);
-        if head >= before_owner_seq {
-            return HeadStop::Fence;
-        }
-        let state = self.entry(head).state.load(Ordering::Acquire);
-        if state >> 2 == head {
-            HeadStop::Allocated
-        } else {
-            HeadStop::Empty
-        }
-    }
-
-    /// Consecutive READY entries at the head before `before_owner_seq`, at most
-    /// `limit`. Packing evidence only: callers may make more entries READY.
-    pub(crate) fn ready_run(&self, before_owner_seq: u64, limit: usize) -> usize {
-        // Only this owner worker changes head; Acquire matches take_ready_before.
-        let head = self.head.load(Ordering::Acquire);
-        let mut run = 0;
-        for sequence in head..before_owner_seq.min(head.saturating_add(limit as u64)) {
-            if self.entry(sequence).state.load(Ordering::Acquire) != (sequence << 2) | READY {
-                break;
-            }
-            run += 1;
-        }
-        run
     }
 
     /// True means the worker may block at `at`: a READY entry published from

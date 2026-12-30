@@ -215,11 +215,7 @@ impl LiveConnectionRegistry {
             // this open. Retiring it is recovery of our own failure, not
             // evidence that a previous incarnation left a controller behind.
             let own = self.own_intent(&path);
-            let compatible = intent.target.nqn == target.nqn
-                && intent.target.address == target.address
-                && intent.target.service == target.service
-                && intent.target.transport == target.transport
-                && intent.target.geometry == target.geometry;
+            let compatible = intent.target.same_controller(target);
             let counts =
                 self.reconcile_retire_intent(&path, &intent, deadline, !own, compatible)?;
             if !own {
@@ -333,7 +329,7 @@ impl LiveConnectionRegistry {
             let Some(host_id) = controller_attribute(&path, &directory, "hostid")? else {
                 continue;
             };
-            if host_nqn != intent.host_nqn || host_id != uuid_string(intent.host_id) {
+            if host_nqn != intent.host_nqn || host_id != uuid_text(intent.host_id) {
                 continue;
             }
             let Some(state) = controller_attribute(&path, &directory, "state")? else {
@@ -383,7 +379,6 @@ impl LiveConnectionRegistry {
                 controller_root: self.inner.controller_root.clone(),
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: self.inner.udev_queue.clone(),
-                keep_alive_tmo: self.inner.keep_alive_tmo,
                 disks: Mutex::default(),
                 inline: InlineGate::new(self.inner.write_capped.clone()),
                 hooks: Default::default(),
