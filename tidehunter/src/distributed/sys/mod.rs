@@ -13,6 +13,12 @@ mod imp;
 
 pub(crate) use imp::*;
 
+#[cfg(test)]
+#[path = "tests/poll.rs"]
+mod poll;
+#[cfg(test)]
+pub(crate) use poll::poll_reported_readable;
+
 /// One submission of the live data plane. Raw buffer pointers must stay valid
 /// until the operation's completion (see [`Ring::push`]).
 #[derive(Clone, Copy, Debug)]

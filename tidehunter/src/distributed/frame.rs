@@ -16,6 +16,7 @@
 //! schema: a reader that accepted a frame before a schema change still accepts
 //! it after.
 
+use crate::distributed::MAX_FRAME_BYTES;
 use bytes::{BufMut, BytesMut};
 use crc32fast::Hasher;
 use std::fmt;

@@ -7,6 +7,10 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "tests/ring.rs"]
+mod tests;
+
 /// `None`: Linux runs the leased live NVMe-oF route.
 pub(crate) fn route_unavailable() -> Option<String> {
     None
