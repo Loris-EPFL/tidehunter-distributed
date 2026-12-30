@@ -38,7 +38,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg_attr(test, path = "region/tests/hooks.rs")]
 mod hooks;
 mod index;
 

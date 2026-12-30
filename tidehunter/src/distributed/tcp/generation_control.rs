@@ -124,3 +124,94 @@ pub(super) fn check_page(
         Some(_) => Ok(()),
     }
 }
+
+impl Client {
+    /// Read the owner's complete retained ledger frozen at `(incarnation,
+    /// revision)` from a `Status` or `Fence` reply. A partial sweep is never
+    /// returned: any changed revision or malformed page fails the sweep.
+    pub fn inventory_sweep(
+        &mut self,
+        incarnation: [u8; 16],
+        revision: u64,
+    ) -> Result<Vec<InventoryGeneration>, TcpError> {
+        let limit = u16::try_from(page_capacity(self.frame_limit))
+            .map_err(|_| TcpError::new("inventory page capacity overflow"))?;
+        if limit == 0 {
+            return Err(TcpError::new(
+                "negotiated frame cannot carry an inventory page",
+            ));
+        }
+        let mut entries: Vec<InventoryGeneration> = Vec::new();
+        let mut after = None;
+        loop {
+            let request = InventoryPageRequest {
+                incarnation,
+                revision,
+                after,
+                limit,
+            };
+            let reply = match self.request(Request::InventoryPage(request))? {
+                Response::InventoryPage(reply) => reply,
+                response => {
+                    return self.wrong_variant("InventoryPage", &response, "InventoryPage");
+                }
+            };
+            if let Err(detail) = check_page(&request, &reply) {
+                let partition = self.expected.partition;
+                return self
+                    .wrong_response("InventoryPage", format_args!("owner {partition} {detail}"));
+            }
+            entries.extend_from_slice(&reply.entries);
+            match reply.next {
+                Some(next) => after = Some(next),
+                None => return Ok(entries),
+            }
+        }
+    }
+
+    pub fn check_trim_generation(
+        &mut self,
+        authority_generation: u64,
+        generation: u64,
+    ) -> Result<TrimReadiness, TcpError> {
+        if generation == 0 || generation >= authority_generation {
+            return Err(TcpError::new(
+                "trim check requires an older nonzero generation",
+            ));
+        }
+        match self.request(Request::CheckTrimGeneration(CheckTrimRequest {
+            authority_generation,
+            generation,
+        }))? {
+            Response::CheckTrimGeneration(reply) if reply.generation == generation => {
+                Ok(reply.result)
+            }
+            response => self.wrong_variant(
+                "CheckTrimGeneration",
+                &response,
+                "CheckTrimGeneration for the requested generation",
+            ),
+        }
+    }
+
+    pub fn trim_generation(
+        &mut self,
+        authority_generation: u64,
+        generation: u64,
+    ) -> Result<(), TcpError> {
+        if generation == 0 || generation >= authority_generation {
+            return Err(TcpError::new("trim requires an older nonzero generation"));
+        }
+        match self.request(Request::TrimGeneration(TrimRequest {
+            authority_generation,
+            generation,
+        }))? {
+            Response::TrimGeneration(reply) if reply.generation == generation => Ok(()),
+            response => self.wrong_variant(
+                "TrimGeneration",
+                &response,
+                "TrimGeneration for the requested generation",
+            ),
+        }
+    }
+}

@@ -11,10 +11,6 @@ use std::collections::BTreeMap;
 
 mod archive_map;
 #[path = "live_control/no_local_fixture.rs"]
-#[cfg_attr(
-    any(test, feature = "test-utils"),
-    path = "live_control/local_fixture.rs"
-)]
 pub(crate) mod local_fixture;
 
 pub(crate) use archive_map::ClientLiveArchive;

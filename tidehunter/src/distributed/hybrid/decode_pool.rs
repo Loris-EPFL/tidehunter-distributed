@@ -53,7 +53,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
-#[cfg_attr(test, path = "decode_pool/tests/hooks.rs")]
 mod hooks;
 
 /// A page decodes on the pool only at or above this payload.

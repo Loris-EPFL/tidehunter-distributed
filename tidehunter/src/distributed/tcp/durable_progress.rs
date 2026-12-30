@@ -353,3 +353,47 @@ fn fail_all_stopped(waiters: &mut Vec<Waiter>, reason: &str) {
         waiter.answer(Err(TcpError::owner_stopped(reason)));
     }
 }
+
+impl Client {
+    /// Long-poll the owner's durable progress of stream `epoch` (see
+    /// [`DurableProgressReport`]). Without `sync`, the reply comes when the owner's
+    /// generation exceeds `after`, or after `max_wait` (capped at
+    /// [`DURABLE_PROGRESS_MAX_WAIT`]) with the current report. With `sync` (a nudge), the
+    /// owner raises a barrier demand its log syncer serves by adopting leased frames
+    /// and syncing everything appended now; the reply comes when that round completes,
+    /// or after `max_wait` with the current report. A failed or stopped sync, a stale or
+    /// fenced `authority_epoch`, an abandoned epoch, or a fence, seal or shutdown during
+    /// the wait is an error. Use a dedicated connection: the wait occupies it.
+    pub fn durable_progress(
+        &mut self,
+        authority_epoch: u64,
+        epoch: u64,
+        after: u64,
+        max_wait: Duration,
+        sync: bool,
+    ) -> Result<DurableProgressReport, TcpError> {
+        let max_wait_ms =
+            u32::try_from(max_wait.min(DURABLE_PROGRESS_MAX_WAIT).as_millis()).unwrap_or(u32::MAX);
+        match self.request(Request::DurableProgress {
+            authority_epoch,
+            epoch,
+            after,
+            max_wait_ms,
+            sync,
+        })? {
+            Response::DurableProgress(report)
+                if report.database == self.expected.inventory.database
+                    && report.partition == self.expected.partition
+                    && report.authority_epoch == authority_epoch
+                    && report.epoch == epoch =>
+            {
+                Ok(report)
+            }
+            response => self.wrong_variant(
+                "DurableProgress",
+                &response,
+                "DurableProgress with matching database, partition, authority_epoch and epoch",
+            ),
+        }
+    }
+}

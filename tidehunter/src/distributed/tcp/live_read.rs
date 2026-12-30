@@ -333,7 +333,6 @@ impl LiveReadCache {
 mod connect;
 mod grant;
 #[path = "live_read/hooks.rs"]
-#[cfg_attr(test, path = "live_read/tests/hooks.rs")]
 mod hooks;
 mod open;
 mod pins;
