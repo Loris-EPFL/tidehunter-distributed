@@ -579,3 +579,12 @@ pub(crate) fn provision_for_test(
     })
     .map(drop)
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod e2e_tests;
+
+#[cfg(test)]
+mod schema_tests;

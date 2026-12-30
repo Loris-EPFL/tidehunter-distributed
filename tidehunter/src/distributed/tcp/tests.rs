@@ -14,6 +14,8 @@ mod node;
 pub(super) use frames::*;
 #[path = "reactor/tests/multiplexed.rs"]
 pub(in crate::distributed::tcp) mod multiplexed;
+#[path = "wal_replay_tests.rs"]
+mod wal_replay;
 
 /// One owner fixture target for a node partition on loopback TCP.
 pub(super) fn live_fixture_target_config(
