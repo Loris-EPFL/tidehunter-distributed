@@ -62,7 +62,9 @@ pub struct NativeStoreConfig {
     pub relocation_interval_secs: u64,
     /// Whether a write waits for the disk, as with the storage servers. By
     /// default it returns, as single-node TideHunter does, once it is in the
-    /// page cache.
+    /// page cache. The wait is the engine's benchmark barrier, which syncs the
+    /// log files without grouping and writes many times the value: not for
+    /// measurements.
     #[serde(default)]
     pub sync_every_write: bool,
 }

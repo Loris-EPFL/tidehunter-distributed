@@ -2,7 +2,8 @@
 # Desktop wrapper of compare.sh (run it through the measurement slot): builds
 # walrus-store-lab, then runs the arms as root in the host namespaces under a
 # memory cap, killed first under memory pressure.
-# usage: WALRUS_BIN=<test binary> [NOBUILD=1 MEMORY=6g EPOCHS=.. BLOBS=..] desktop-compare.sh <tag> <arm>...
+# usage: WALRUS_BIN=<test binary> [NOBUILD=1 MEMORY=6g EPOCHS=.. BLOBS=..
+#        TUNED_INTERVAL=.. TUNED_PERCENT=..] desktop-compare.sh <tag> <arm>...
 set -u
 R=$(cd "$(dirname "$0")" && pwd)
 TAG=$1
@@ -30,4 +31,4 @@ mkdir -p "$OUT"
 docker run --rm --name th-walrus-cmp --privileged --pid=host --cgroup-parent th-lab.slice \
   --memory "$MEMORY" --memory-swap "$MEMORY" --oom-score-adj 1000 tidehunter-rehearsal:latest \
   nsenter -t 1 -m -u -i -n -p -- sh -c \
-  "MEMORY_CAP=$MEMORY EPOCHS='${EPOCHS:-24}' BLOBS='${BLOBS:-24000}' IMAGE_GIB='${IMAGE_GIB:-120}' timeout -s INT 28800 bash $R/compare.sh '$WALRUS_BIN' $T/release/walrus-store-lab $IMAGES $OUT $*"
+  "MEMORY_CAP=$MEMORY EPOCHS='${EPOCHS:-24}' BLOBS='${BLOBS:-24000}' IMAGE_GIB='${IMAGE_GIB:-120}' TUNED_INTERVAL='${TUNED_INTERVAL:-10}' TUNED_PERCENT='${TUNED_PERCENT:-10}' timeout -s INT 28800 bash $R/compare.sh '$WALRUS_BIN' $T/release/walrus-store-lab $IMAGES $OUT $*"
