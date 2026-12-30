@@ -21,10 +21,8 @@
 //! drops the victim's stale writeable fragment map with the file. An idle
 //! owner therefore unlinks a dead file without waiting for a new lease. If a
 //! later request presents an unpassed file, the pass returns no entries with
-//! `cleanup_pending` still set, counted in
-//! `FileMaintenanceStats::deferred_retirements`, and a later pass (or recovery
-//! at open) repeats it. The count is exported through `PartitionStats`.
-//! The pending set is bounded by the
+//! `cleanup_pending` still set, and a later pass (or recovery at open) repeats
+//! it. The pending set is bounded by the
 //! files of one pass (at most 256 per request, `retire_active_files`) and by
 //! `MAX_PENDING_RETIREMENTS`, which blocks new authorizations (`Busy`) before
 //! it can grow.

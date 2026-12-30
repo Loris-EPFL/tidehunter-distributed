@@ -24,9 +24,9 @@ use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
 use super::nvmeof::MAX_ARCHIVE_IO_QUEUES;
 use super::storage::{
-    DurableBatch, PartitionConfig, PartitionStats, ScanStart, StaticInventory,
-    WAL_REPLAY_WINDOW_BATCHES, check_frame_capacity, decode_metadata, encode_metadata,
-    install_metadata, read_metadata_payload,
+    DurableBatch, PartitionConfig, ScanStart, StaticInventory, WAL_REPLAY_WINDOW_BATCHES,
+    check_frame_capacity, decode_metadata, encode_metadata, install_metadata,
+    read_metadata_payload,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig, LostWrites};
 use super::tcp::{
@@ -127,9 +127,6 @@ pub(crate) struct RemoteDatabase {
     /// The one DMA reaper of detached live write queues, joined by
     /// `Drop::drop`.
     resume_reaper: super::tcp::ResumeReaper,
-    /// The sessions of the owner counter reads, opened at the first read and
-    /// dropped by the engine close.
-    stats_sessions: Mutex<Option<owner_sessions::OwnerSessions<Arc<write_core::core::WriteCore>>>>,
     // The shared core joins every worker before this directory lock is dropped.
     _lock: DbLock,
 }
@@ -208,48 +205,6 @@ impl RemoteDatabase {
 
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
-    }
-    pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
-        let mut total = PartitionStats::default();
-        for (_, stats) in self.storage_stats_by_partition()? {
-            total.appended_groups += stats.appended_groups;
-            total.persistence_barriers += stats.persistence_barriers;
-            total.namespace_syncs += stats.namespace_syncs;
-            total.wal_file_syncs += stats.wal_file_syncs;
-            total.deferred_retirements += stats.deferred_retirements;
-            total.registered_records += stats.registered_records;
-            total.reference_metadata_bytes += stats.reference_metadata_bytes;
-        }
-        Ok(total)
-    }
-
-    /// Owner persistence counters of each owner, in endpoint order.
-    fn storage_stats_by_partition(&self) -> Result<Vec<(u32, PartitionStats)>, LocalDbError> {
-        // Sessions of their own: a counter read never waits for the frames and
-        // adoptions in flight on the write workers. The set is taken out, so no
-        // lock is held during the requests; a concurrent read opens its own.
-        let kept = self.stats_sessions.lock().take();
-        let mut sessions =
-            kept.unwrap_or_else(|| owner_sessions::OwnerSessions::new(Arc::clone(&self.core)));
-        let read = self
-            .core
-            .config
-            .endpoints
-            .iter()
-            .enumerate()
-            .map(|(node, endpoint)| {
-                let stats = sessions.get(node)?.stats();
-                match stats {
-                    Ok(stats) => Ok((endpoint.partition, stats)),
-                    Err(error) => {
-                        sessions.close(node);
-                        Err(LocalDbError::component(error))
-                    }
-                }
-            })
-            .collect();
-        let _replaced = self.stats_sessions.lock().replace(sessions);
-        read
     }
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
         self.close_engine(|core| core.shutdown())

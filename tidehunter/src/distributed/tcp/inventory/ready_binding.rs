@@ -13,7 +13,7 @@ impl NodeInventory {
     /// fallback, which reports any identity mismatch. Errors only for a lost
     /// authority: the caller's log is no longer the active one.
     pub(in crate::distributed::tcp) fn ready_permanent_binding(
-        &mut self,
+        &self,
         epoch: u64,
         log: &Arc<PartitionLog>,
         segment: &super::super::super::nvmeof::live_storage::LiveWalSegment,
@@ -34,8 +34,6 @@ impl NodeInventory {
         if !Arc::ptr_eq(&self.active(epoch)?, log) {
             return Err(TcpError::new("live lease authority changed"));
         }
-        self.file_maintenance.ready_binding_grants =
-            self.file_maintenance.ready_binding_grants.saturating_add(1);
         Ok(Some(binding))
     }
 
@@ -58,23 +56,5 @@ impl NodeInventory {
             && (*access == BindingAccess::Writable
                 || matches!(self.live_segment_writable(epoch, segment), Ok(false)));
         usable.then(|| binding.clone())
-    }
-
-    /// Account one grant that waited for the lifecycle gate. `published`
-    /// tells whether its file already had a binding when the grant began.
-    pub(in crate::distributed::tcp) fn record_grant_gate_wait(&mut self, published: bool, ns: u64) {
-        let stats = &mut self.file_maintenance;
-        if published {
-            stats.prepared_gate_waits = stats.prepared_gate_waits.saturating_add(1);
-            stats.prepared_gate_wait_ns = stats.prepared_gate_wait_ns.saturating_add(ns);
-        } else {
-            stats.unprepared_gate_waits = stats.unprepared_gate_waits.saturating_add(1);
-            stats.unprepared_gate_wait_ns = stats.unprepared_gate_wait_ns.saturating_add(ns);
-        }
-    }
-
-    /// Whether `(epoch, file)` has any installed binding.
-    pub(in crate::distributed::tcp) fn has_live_binding(&self, epoch: u64, file: u64) -> bool {
-        self.live_bindings.contains_key(&(epoch, file))
     }
 }

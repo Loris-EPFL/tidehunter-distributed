@@ -30,14 +30,14 @@ pub(crate) mod tombstone;
 mod tests;
 pub use catalog::{DatabaseLiveTarget, DatabaseProvisionSpec, LiveTargetPool};
 
-use super::{LiveInlineExportStats, NodeConfig, StorageNode, TcpError, TcpLimits, TlsFiles};
+use super::{NodeConfig, StorageNode, TcpError, TcpLimits, TlsFiles};
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -465,30 +465,6 @@ impl OwnerHost {
             None => Ok(finished),
         }
     }
-
-    /// Preparation totals summed over routed databases.
-    pub fn wal_prewrite_stats(&self) -> (u64, u64, u64) {
-        self.core
-            .routes
-            .read()
-            .values()
-            .map(|node| node.wal_prewrite_stats())
-            .fold((0, 0, 0), |sum, next| {
-                (sum.0 + next.0, sum.1 + next.1, sum.2 + next.2)
-            })
-    }
-
-    /// Inline live export counts summed over routed databases.
-    pub fn live_inline_export_stats(&self) -> LiveInlineExportStats {
-        let mut total = LiveInlineExportStats::default();
-        for node in self.core.routes.read().values() {
-            let next = node.live_inline_export_stats();
-            total.lease += next.lease;
-            total.prelease += next.prelease;
-            total.resolve += next.resolve;
-        }
-        total
-    }
 }
 
 impl Drop for OwnerHost {
@@ -619,12 +595,6 @@ fn trust_principal(tls: &TlsFiles, trusted: Option<[u8; 32]>) -> Result<[u8; 32]
             )
         });
     }
-    let file = File::open(&tls.ca)?;
-    let mut anchor = Vec::new();
-    file.take(1024 * 1024 + 1).read_to_end(&mut anchor)?;
-    if anchor.len() > 1024 * 1024 {
-        return Err(TcpError::new("TLS material exceeds size bound"));
-    }
-    identity::principal_from_anchors(&[anchor])
+    identity::principal_from_anchors(&[TlsFiles::bounded(&tls.ca)?])
         .map_err(|reason| TcpError::with_kind(io::ErrorKind::InvalidInput, reason))
 }

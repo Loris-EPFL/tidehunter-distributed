@@ -381,7 +381,7 @@ fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
 fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> ServerPending {
     ServerPending {
         deadline,
-        kind: 8,
+        kind: "status",
         timeout: Duration::from_secs(2),
         charge,
         response_queued,
@@ -630,7 +630,6 @@ fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
             &mut pending,
             TcpLimits::default(),
             &replay_page::ReplayStages::new(),
-            None,
         );
         if expired {
             assert!(queued.is_err());
@@ -673,7 +672,10 @@ fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
     let lease = Request::lease(1);
     assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
     // A reply that can fill a frame reserves one.
-    assert_eq!(request_charge(&Request::PartitionStats, 64, max), max + 512);
+    assert_eq!(
+        request_charge(&Request::LiveTargetStats, 64, max),
+        max + 512
+    );
     // A request larger than its reply is charged its own frame.
     let large = 2 * SPARE_OUTPUT_BYTES;
     assert_eq!(request_charge(&lease, large, max), large + 512);

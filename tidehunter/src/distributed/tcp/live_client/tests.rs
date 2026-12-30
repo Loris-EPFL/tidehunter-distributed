@@ -60,24 +60,22 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     assert!(config.validate().is_ok());
     let mut old = serde_json::to_value(&config).unwrap();
     old.as_object_mut().unwrap().remove("queue_geometry");
-    let mut native = serde_json::to_value(&config).unwrap();
-    native["leased_durability"] = serde_json::json!("native");
-    assert!(serde_json::from_value::<LiveClientConfig>(native).is_ok());
     for (key, value) in [
-        ("leased_durability", "synchronous"),
+        ("leased_durability", "native"),
         ("leased_sync", "native"),
         ("leased_flush_min_frame_bytes", "native"),
+        ("export_mode", "per_owner"),
     ] {
-        let mut removed = serde_json::to_value(&config).unwrap();
-        removed[key] = serde_json::json!(value);
-        let error = serde_json::from_value::<LiveClientConfig>(removed)
+        let mut unknown = serde_json::to_value(&config).unwrap();
+        unknown[key] = serde_json::json!(value);
+        let error = serde_json::from_value::<LiveClientConfig>(unknown)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("was removed"), "{key}: {error}");
+        assert!(
+            error.contains(&format!("unknown field `{key}`")),
+            "{key}: {error}"
+        );
     }
-    let mut removed = serde_json::to_value(&config).unwrap();
-    removed["export_mode"] = serde_json::json!("per_owner");
-    assert!(serde_json::from_value::<LiveClientConfig>(removed).is_err());
     old.as_object_mut().unwrap().remove("leased_write_window");
     assert!(!old.as_object().unwrap().contains_key("owner_identities"));
     let restored: LiveClientConfig = serde_json::from_value(old).unwrap();

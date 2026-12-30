@@ -153,15 +153,6 @@ impl Db {
         }
     }
 
-    /// Owner persistence counters summed over owners (appends, WAL and namespace
-    /// syncs). `None` for the native backend.
-    pub fn owner_storage_stats(&self) -> Result<Option<super::storage::PartitionStats>> {
-        match &self.backend {
-            Backend::Remote(remote) => remote.db.storage_stats().map(Some).map_err(remote_error),
-            Backend::Native(_) => Ok(None),
-        }
-    }
-
     /// Boundary snapshot of the remote coordinator's durable-cut diagnostics.
     pub fn durable_cut_stats(&self) -> Option<super::remote_db::DurableCutStats> {
         match &self.backend {

@@ -57,9 +57,11 @@ enum RoundEnd {
     /// The cursor moved during validation: plan again.
     Stale,
     /// The validated prefix is published. `incomplete` is the summary with
-    /// which an opportunistic scan stops at a frame it cannot read yet.
+    /// which an opportunistic scan stops at a frame it cannot read yet;
+    /// `adopted` tells whether this round adopted a frame.
     Published {
         incomplete: Option<nvmeof::live_storage::LiveAdoption>,
+        adopted: bool,
     },
 }
 
@@ -83,7 +85,7 @@ impl PartitionLog {
         token: [u8; 16],
         through: u64,
         close: bool,
-    ) -> Result<(nvmeof::live_storage::LiveAdoption, tcp::AdoptProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveAdoption, StorageError> {
         self.adopt_live_extent_impl(authority, token, through, close, None)
     }
 
@@ -126,141 +128,127 @@ impl PartitionLog {
         through: u64,
         close: bool,
         opportunistic: Option<nvmeof::live_storage::LiveAdoption>,
-    ) -> Result<(nvmeof::live_storage::LiveAdoption, tcp::AdoptProfile), StorageError> {
-        let started = Instant::now();
-        let mut profile = tcp::AdoptProfile::default();
-        let result = (|| {
-            if authority.epoch != self.config().inventory.epoch {
-                return Err(StorageError::Fenced);
-            }
-            // A round publishes up to 32 frames. Larger rounds reduce
-            // attempts; each successful frame still advances by at least 4 KiB.
-            // Retain three attempts per minimum-size frame for rechecks,
-            // including stale rounds, and the fatal loop bound.
-            let steps = self.config().fragment_bytes / BLOCK_BYTES * 3 + 3;
-            for _ in 0..steps {
-                let gate = {
-                    let state = self.state.lock();
-                    if let Some(summary) = Self::adoption_status(
-                        &state,
-                        token,
-                        through,
-                        close,
-                        opportunistic.as_ref(),
-                    )? {
-                        return Ok(summary);
-                    }
-                    // A probe of a prefix the owner already adopted is answered
-                    // from memory under this lock, before the extent's round
-                    // gate: a background round can hold that gate across a
-                    // stalled read. `adopted_end` is prefix-monotone and only
-                    // published under this lock, and a round only publishes
-                    // above its own cursor, so this snapshot is the same answer
-                    // the gated path returns when nothing is left to publish
-                    // below `through`.
-                    if !close
-                        && let Some(open) = state.open_live_extent.as_ref()
-                        && through <= open.adoption.adopted_end
-                    {
-                        return Ok(open.adoption.clone());
-                    }
-                    Arc::clone(
-                        &state
-                            .open_live_extent
-                            .as_ref()
-                            .ok_or(StorageError::Poisoned)?
-                            .round,
-                    )
-                };
-                // Callers enter without state or persistence. The extent gate
-                // preserves complete-prefix scans for reads and maintenance.
-                let mut round = gate.lock();
-                let (file, cursor, end, file_bytes) = {
-                    let state = self.state.lock();
-                    if let Some(summary) = Self::adoption_status(
-                        &state,
-                        token,
-                        through,
-                        close,
-                        opportunistic.as_ref(),
-                    )? {
-                        return Ok(summary);
-                    }
-                    let open = state
-                        .open_live_extent
-                        .as_ref()
-                        .ok_or(StorageError::Poisoned)?;
-                    if through <= open.adoption.adopted_end {
-                        let summary = open.adoption.clone();
-                        drop(state);
-                        drop(round);
-                        return if close {
-                            self.close_live_extent(token, through, &mut profile)
-                        } else {
-                            Ok(summary)
-                        };
-                    }
-                    (
-                        Arc::clone(&open.allocation.file),
-                        open.adoption.adopted_end,
-                        open.extent.end,
-                        open.extent.segment.bytes,
-                    )
-                };
-                // One reusable read buffer, 64 MiB maximum capacity. The round
-                // reads its window into it once and hands it to the decoders as
-                // the owner of its frames, so at most 32 validated groups slice
-                // that allocation instead of holding detached copies of it.
-                let wall_timer = Stopwatch::start();
-                round.hooks.entered();
-                self.hooks.validate_unlocked();
-                // The buffer must not be refilled while decoded slices live, so
-                // it is returned here and reclaimed after publication drops
-                // those slices.
-                let (frames, prepared) = self.prepare_adoption_round(
-                    &file,
-                    std::mem::take(&mut round.buffer),
-                    cursor,
-                    through,
-                    end,
-                    file_bytes,
-                );
-                self.hooks
-                    .round_validated(&self.state, &round.hooks, wall_timer);
-                self.hooks.validated_before_publish();
-                let frames_before = profile.frames;
-                let published = self.publish_round(
-                    token,
-                    through,
-                    close,
-                    opportunistic.as_ref(),
-                    cursor,
-                    prepared,
-                    &mut profile,
-                );
-                // The publish consumed every prepared frame, so no decoded slice
-                // pins the read buffer and taking it back copies nothing.
-                round.buffer = retained(frames.into_vec());
-                let incomplete = match published? {
-                    RoundEnd::Done(summary) => return Ok(summary),
-                    RoundEnd::Stale => continue,
-                    RoundEnd::Published { incomplete } => incomplete,
-                };
-                drop(round);
-                if profile.frames > frames_before {
-                    self.hooks.after_frame();
-                }
-                if let Some(summary) = incomplete {
+    ) -> Result<nvmeof::live_storage::LiveAdoption, StorageError> {
+        if authority.epoch != self.config().inventory.epoch {
+            return Err(StorageError::Fenced);
+        }
+        // A round publishes up to 32 frames. Larger rounds reduce attempts; each
+        // successful frame still advances by at least 4 KiB. Retain three
+        // attempts per minimum-size frame for rechecks, including stale rounds,
+        // and the fatal loop bound.
+        let steps = self.config().fragment_bytes / BLOCK_BYTES * 3 + 3;
+        for _ in 0..steps {
+            let gate = {
+                let state = self.state.lock();
+                if let Some(summary) =
+                    Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
+                {
                     return Ok(summary);
                 }
+                // A probe of a prefix the owner already adopted is answered from
+                // memory under this lock, before the extent's round gate: a
+                // background round can hold that gate across a stalled read.
+                // `adopted_end` is prefix-monotone and only published under this
+                // lock, and a round only publishes above its own cursor, so this
+                // snapshot is the same answer the gated path returns when
+                // nothing is left to publish below `through`.
+                if !close
+                    && let Some(open) = state.open_live_extent.as_ref()
+                    && through <= open.adoption.adopted_end
+                {
+                    return Ok(open.adoption.clone());
+                }
+                Arc::clone(
+                    &state
+                        .open_live_extent
+                        .as_ref()
+                        .ok_or(StorageError::Poisoned)?
+                        .round,
+                )
+            };
+            // Callers enter without state or persistence. The extent gate
+            // preserves complete-prefix scans for reads and maintenance.
+            let mut round = gate.lock();
+            let (file, cursor, end, file_bytes) = {
+                let state = self.state.lock();
+                if let Some(summary) =
+                    Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
+                {
+                    return Ok(summary);
+                }
+                let open = state
+                    .open_live_extent
+                    .as_ref()
+                    .ok_or(StorageError::Poisoned)?;
+                if through <= open.adoption.adopted_end {
+                    let summary = open.adoption.clone();
+                    drop(state);
+                    drop(round);
+                    return if close {
+                        self.close_live_extent(token, through)
+                    } else {
+                        Ok(summary)
+                    };
+                }
+                (
+                    Arc::clone(&open.allocation.file),
+                    open.adoption.adopted_end,
+                    open.extent.end,
+                    open.extent.segment.bytes,
+                )
+            };
+            // One reusable read buffer, 64 MiB maximum capacity. The round reads
+            // its window into it once and hands it to the decoders as the owner
+            // of its frames, so at most 32 validated groups slice that
+            // allocation instead of holding detached copies of it.
+            let wall_timer = Stopwatch::start();
+            round.hooks.entered();
+            self.hooks.validate_unlocked();
+            // The buffer must not be refilled while decoded slices live, so it
+            // is returned here and reclaimed after publication drops those
+            // slices.
+            let (frames, prepared) = self.prepare_adoption_round(
+                &file,
+                std::mem::take(&mut round.buffer),
+                cursor,
+                through,
+                end,
+                file_bytes,
+            );
+            self.hooks
+                .round_validated(&self.state, &round.hooks, wall_timer);
+            self.hooks.validated_before_publish();
+            let published = self.publish_round(
+                token,
+                through,
+                close,
+                opportunistic.as_ref(),
+                cursor,
+                prepared,
+            );
+            // The publish consumed every prepared frame, so no decoded slice
+            // pins the read buffer and taking it back copies nothing.
+            round.buffer = retained(frames.into_vec());
+            let (incomplete, adopted) = match published? {
+                RoundEnd::Done(summary) => return Ok(summary),
+                RoundEnd::Stale => continue,
+                RoundEnd::Published {
+                    incomplete,
+                    adopted,
+                } => (incomplete, adopted),
+            };
+            drop(round);
+            if adopted {
+                self.hooks.after_frame();
             }
-            self.state.lock().poison = Some(WriterPoison::Fatal);
-            Err(StorageError::Invalid(
-                "live adoption exceeded bounded progress",
-            ))
-        })();
-        profile.adopt_ns = duration_ns(started.elapsed());
-        result.map(|adoption| (adoption, profile))
+            if let Some(summary) = incomplete {
+                return Ok(summary);
+            }
+        }
+        self.state.lock().poison = Some(WriterPoison::Fatal);
+        Err(StorageError::Invalid(
+            "live adoption exceeded bounded progress",
+        ))
     }
 
     /// Publish the whole contiguous validated prefix of a round under ONE state
@@ -283,7 +271,6 @@ impl PartitionLog {
         opportunistic: Option<&nvmeof::live_storage::LiveAdoption>,
         cursor: u64,
         prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES],
-        profile: &mut tcp::AdoptProfile,
     ) -> Result<RoundEnd, StorageError> {
         let publish_timer = Stopwatch::start();
         let mut state = self.state.lock();
@@ -309,6 +296,7 @@ impl PartitionLog {
             .take()
             .ok_or(StorageError::Poisoned)?;
         let mut incomplete = None;
+        let mut adopted = false;
         let mut failure = None;
         for PreparedLiveFrame {
             start,
@@ -323,7 +311,7 @@ impl PartitionLog {
                 state.hooks.frame_adopted(len);
             }
             match result {
-                Ok(LiveFrameStep::Adopted) => profile.frames += 1,
+                Ok(LiveFrameStep::Adopted) => adopted = true,
                 Err(StorageError::IncompleteLiveFrame) if opportunistic.is_some() => {
                     incomplete = Some(open.adoption.clone());
                     break;
@@ -350,7 +338,10 @@ impl PartitionLog {
             return Err(error);
         }
         state.hooks.round_published(publish_timer);
-        Ok(RoundEnd::Published { incomplete })
+        Ok(RoundEnd::Published {
+            incomplete,
+            adopted,
+        })
     }
 
     fn adoption_status(
@@ -802,7 +793,10 @@ impl PartitionLog {
             let start = position.offset() - position.offset() % size;
             state.file_last_sequences.insert(start, last);
         }
-        state.stats.appended_groups += 1;
+        #[cfg(test)]
+        {
+            state.stats.appended_groups += 1;
+        }
         adoption.receipt_digest = receipt_digest;
         adoption.receipt_count = receipt_count;
         Ok(())

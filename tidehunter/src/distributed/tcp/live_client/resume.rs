@@ -37,7 +37,8 @@ use super::{Extent, LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget
 use crate::distributed::nvmeof::live_io::LiveIoError;
 
 use super::super::{
-    Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, wall_clock_ms,
+    Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, millis,
+    wall_clock_ms,
 };
 
 /// One reconnect after the first break. A link that flaps twice inside one
@@ -76,11 +77,6 @@ impl ResumeStep {
             Self::Bound => "bound",
         }
     }
-}
-
-/// Bounded milliseconds of a duration for a diagnostic record.
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Which side of the write path lost its transport. It decides one thing: a

@@ -16,8 +16,8 @@ const ADOPTION_LANE_DEPTH: usize = 4;
 
 pub(super) struct ServerPending {
     pub(super) deadline: Instant,
-    /// Request kind code and owner timeout, kept only to name an expired deadline.
-    pub(super) kind: u64,
+    /// Request kind name and owner timeout, kept only to name an expired deadline.
+    pub(super) kind: &'static str,
     pub(super) timeout: Duration,
     pub(super) charge: usize,
     pub(super) response_queued: bool,
@@ -29,19 +29,14 @@ impl ServerPending {
     /// Names the owner deadline that ends the session: which request, at which
     /// stage, after how long. The owner logs it and sends it to the peer before
     /// closing, so the peer does not see only a TLS teardown. `detail` is the
-    /// replay-page stage note, empty for every other kind. The close is counted
-    /// by request kind, so a stalled storage path names the control that fired.
+    /// replay-page stage note, empty for every other kind.
     pub(super) fn deadline_error(
         &self,
-        control: Option<&super::control::ControlContext>,
         id: u64,
         stage: &str,
         now: Instant,
         detail: String,
     ) -> TcpError {
-        if let Some(control) = control {
-            control.record_deadline_close(self.kind);
-        }
         let age = self
             .deadline
             .checked_sub(self.timeout)
@@ -181,7 +176,6 @@ impl SessionLoop<'_> {
     /// `io_timeout` bounds the initial `Status`, partial frames and accepted
     /// work; a healthy established connection may remain idle indefinitely.
     fn check_deadlines(&self, now: Instant) -> Result<(), TcpError> {
-        let control = &self.node.control_context;
         let timeout = self.limits.io_timeout;
         if let Some((&id, request)) = self.pending.iter().find(|(_, read)| now >= read.deadline) {
             let stage = if request.response_queued {
@@ -192,7 +186,6 @@ impl SessionLoop<'_> {
                 "was still executing"
             };
             return Err(request.deadline_error(
-                Some(control),
                 id,
                 stage,
                 now,
@@ -208,8 +201,7 @@ impl SessionLoop<'_> {
             .as_ref()
             .filter(|(_, _, deadline)| now >= *deadline)
         {
-            let kind = request_kind_code(&envelope.body);
-            control.record_deadline_close(kind);
+            let kind = request_kind_name(&envelope.body);
             return Err(TcpError::new(format!(
                 "owner request deadline expired: request {} (kind {kind}) was still waiting \
                  for session byte credits; the session is closed",
@@ -217,7 +209,6 @@ impl SessionLoop<'_> {
             )));
         }
         if self.stream.partial_expired(now, timeout) {
-            control.record_deadline_close(0);
             return Err(TcpError::new(format!(
                 "owner I/O deadline expired: a request frame stayed incomplete for {timeout:?}; \
                  the session is closed"
@@ -227,7 +218,6 @@ impl SessionLoop<'_> {
             && self.pending.is_empty()
             && now.duration_since(self.idle_since) >= timeout
         {
-            control.record_deadline_close(0);
             return Err(TcpError::new(format!(
                 "owner I/O deadline expired: no Status request within {timeout:?} of connect; \
                  the session is closed"
@@ -348,7 +338,7 @@ impl SessionLoop<'_> {
             envelope.id,
             ServerPending {
                 deadline,
-                kind: request_kind_code(&envelope.body),
+                kind: request_kind_name(&envelope.body),
                 timeout: envelope.body.timeout(self.limits.io_timeout),
                 charge,
                 response_queued: false,
@@ -493,7 +483,6 @@ impl SessionLoop<'_> {
             &mut self.pending,
             self.limits,
             &self.replay_stages,
-            Some(&self.node.control_context),
         )?;
         if queued {
             self.stream.progress_output()?;

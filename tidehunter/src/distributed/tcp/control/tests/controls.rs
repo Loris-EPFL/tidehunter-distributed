@@ -249,7 +249,7 @@ fn diagnostics_reply_while_the_owner_flush_barrier_is_blocked() {
         .set_flush_barrier_cap_for_test(Duration::from_millis(200));
     let (completed, completions) = mpsc::sync_channel(8);
     let barriers = node.flush_barriers_sent();
-    assert!(command(&node, 1, Request::PartitionStats, 1, &completed).is_ok());
+    assert!(command(&node, 1, Request::LiveTargetStats, 1, &completed).is_ok());
     let response = receive(&completions, 1).response;
     assert!(
         response.is_ok(),
@@ -312,26 +312,6 @@ fn a_fence_barrier_waits_for_the_write_back_of_its_unsynced_bytes() {
         Ok(Response::Status(_))
     ));
     live_fencing::shutdown(&node, 2);
-}
-
-/// The owner's deferred-retirement counter crosses the `PartitionStats`
-/// payload, so a coordinator sum sees the same count as the owner.
-#[test]
-fn partition_stats_exports_deferred_retirements() {
-    let temp = tempdir::TempDir::new("partition-stats-deferred").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config, metrics()).unwrap();
-    node.inventory.lock().file_maintenance.deferred_retirements = 7;
-    let (completed, completions) = mpsc::sync_channel(1);
-    assert!(command(&node, 1, Request::PartitionStats, 1, &completed).is_ok());
-    let response = receive(&completions, 1).response;
-    let Response::PartitionStats(reply) = response.expect("partition stats reply") else {
-        panic!("expected PartitionStats response");
-    };
-    assert_eq!(
-        reply.partition.deferred_retirements, 7,
-        "owner deferred retirement count must cross the stats reply"
-    );
 }
 
 /// A live pin release overlaps stream work. As an exclusive control it waited
@@ -599,7 +579,6 @@ fn concurrent_prelease_sessions_share_one_reservation() {
             LiveGrant::Lease {
                 request: rand::random(),
             },
-            inventory::InlineExport::Lease,
         )
         .expect("the open extent is granted");
     let log = node.inventory.lock().active(1).expect("the active log");
@@ -608,22 +587,13 @@ fn concurrent_prelease_sessions_share_one_reservation() {
     let (first_reply, second_reply) = std::thread::scope(|scope| {
         let context = &node.control_context;
         let token = first.extent.token;
-        let worker = scope.spawn(move || {
-            context.lease_live_published(
-                1,
-                LiveGrant::Prelease { after: token },
-                inventory::InlineExport::Prelease,
-            )
-        });
+        let worker = scope
+            .spawn(move || context.lease_live_published(1, LiveGrant::Prelease { after: token }));
         entered
             .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease waits in the cold persistence path");
         let second = context
-            .lease_live_published(
-                1,
-                LiveGrant::Prelease { after: token },
-                inventory::InlineExport::Prelease,
-            )
+            .lease_live_published(1, LiveGrant::Prelease { after: token })
             .expect("the concurrent prelease answers the existing reservation");
         resume.send(()).expect("release the first prelease");
         let first_reply = worker

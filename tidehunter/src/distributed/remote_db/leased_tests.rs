@@ -547,7 +547,7 @@ fn leased_worker_control_closes_extent_but_a_drain_does_not() {
     drain_nothing(&worker);
     assert!(worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.counts().leased_skip_markers, 0);
-    worker.control(|client| client.stats()).unwrap();
+    worker.control(|client| client.status()).unwrap();
     assert!(!worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.counts().leased_skip_markers, 1);
     let receipt = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
@@ -1068,11 +1068,6 @@ fn leased_rotation_profile_native_geometry() {
     });
     let counts = fixture.metrics.counts();
     println!("leased_rotation_profile counters: {counts:#?}");
-    let largest_close = worker.client.lock().leased_test_largest_close_profile();
-    println!(
-        "leased_rotation_profile largest_close: frames={}, adopt_ns={}",
-        largest_close.frames, largest_close.adopt_ns,
-    );
     calls.sort_unstable_by_key(|(_, ns)| std::cmp::Reverse(*ns));
     for (rank, (sequence, ns)) in calls.into_iter().take(20).enumerate() {
         println!(

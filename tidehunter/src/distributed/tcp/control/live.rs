@@ -7,21 +7,12 @@ impl ControlContext {
     /// One bounded seal kick on the file preparer thread. A storage-detected
     /// corruption below the durable position has already poisoned the log;
     /// readers follow it. An I/O error only leaves the file unsealed until a
-    /// later kick. Takes the inventory only to count, never the gate.
+    /// later kick. Takes neither the inventory nor the gate.
     pub(super) fn seal_ready_files(&self, log: &Arc<PartitionLog>) {
-        let result = log.seal_ready_files();
-        if matches!(result, Ok(0)) {
-            return;
-        }
-        if let Err(error) = &result
+        if let Err(error) = log.seal_ready_files()
             && !matches!(error, StorageError::Io(_))
         {
             self.poison_readers();
-            return;
-        }
-        if let Ok(sealed) = result {
-            let stats = &mut self.inventory.lock().file_maintenance;
-            stats.sealed_files = stats.sealed_files.saturating_add(sealed as u64);
         }
     }
     /// The preparer never waits for the lifecycle gate: fence, seal and final
@@ -93,13 +84,10 @@ impl ControlContext {
             error => TcpError::component(error),
         }
     }
-    /// `kind` names the request (lease, prelease or rollover) that counts an
-    /// export created inline here.
     pub(in crate::distributed::tcp) fn lease_live_published(
         &self,
         epoch: u64,
         grant: LiveGrant,
-        kind: super::inventory::InlineExport,
     ) -> Result<LiveLeased, TcpError> {
         let mut timing = LeaseTiming::start();
         let log = self.active_log(epoch)?;
@@ -109,17 +97,17 @@ impl ControlContext {
         // The repeat check and the grant share the owner's state lock, so two
         // sessions cannot both pass the check before one grants.
         let authority = RequestAuthority { epoch };
-        let (extent, mut profile) = match grant {
+        let extent = match grant {
             LiveGrant::Lease { request } => log.lease_live_extent_or_repeated(authority, request),
             LiveGrant::Prelease { after } => log.prelease_live_extent_or_repeated(authority, after),
         }
         .map_err(|error| self.map_lease_error(error))?;
-        let publish_started = Instant::now();
+        timing.granted();
         // Prepared file: answer from its published binding with only the
         // inventory mutex. No reap, no target work, no lifecycle gate, so a
         // seal, retirement revoke or tombstone removal never delays it.
-        let published = {
-            let mut inventory = self.inventory.lock();
+        {
+            let inventory = self.inventory.lock();
             let ready = (|| {
                 // Acquire observes terminal authority published during unlocked I/O.
                 if self.poison_pending.load(Ordering::Acquire)
@@ -135,15 +123,9 @@ impl ControlContext {
                 Ok(Some(binding)) => {
                     drop(inventory);
                     timing.record(&log);
-                    profile.publish_ns =
-                        publish_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    return Ok(LiveLeased {
-                        extent,
-                        binding,
-                        profile,
-                    });
+                    return Ok(LiveLeased { extent, binding });
                 }
-                Ok(None) => inventory.has_live_binding(epoch, extent.segment.file_index),
+                Ok(None) => {}
                 Err(error) => {
                     // Same contract as the gated path: the granted extent
                     // has no usable binding, so its outcome is unknown.
@@ -160,12 +142,9 @@ impl ControlContext {
         // gate. Lock order: lifecycle gate, then inventory. The reap and the
         // export release the inventory across their syncs, so appends and live
         // completions on the other workers never wait for them.
-        let gate_started = Instant::now();
         let mut lifecycle = self.lifecycle.lock();
-        let gate_wait_ns = gate_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let mut inventory = self.inventory.lock();
-        inventory.record_grant_gate_wait(published, gate_wait_ns);
-        timing.gate_acquired(publish_started);
+        timing.gate_acquired();
         let binding = (|| {
             let current = inventory.active(epoch)?;
             // Acquire observes terminal authority published during unlocked I/O.
@@ -182,22 +161,17 @@ impl ControlContext {
             let target = lifecycle
                 .as_mut()
                 .ok_or_else(|| TcpError::new("live target not configured"))?;
-            let (binding, created) = NodeInventory::publish_permanent_segment(
+            let (binding, _) = NodeInventory::publish_permanent_segment(
                 &mut inventory,
                 target,
                 &extent.segment,
                 false,
             )?;
-            if created {
-                // Background preparation had not published this file yet.
-                inventory.record_inline_export(kind);
-            }
             Ok(binding)
         })();
         timing.published();
         drop(inventory);
         drop(lifecycle);
-        profile.publish_ns = publish_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         timing.record(&log);
         let binding = binding.map_err(|error| {
             log.poison_writer();
@@ -206,11 +180,7 @@ impl ControlContext {
                 "live target publication failed; outcome unknown: {error}"
             ))
         })?;
-        Ok(LiveLeased {
-            extent,
-            binding,
-            profile,
-        })
+        Ok(LiveLeased { extent, binding })
     }
     pub(super) fn handle_live_extent(&self, request: Request) -> Result<Response, TcpError> {
         // Acquire observes a terminal authority published after queue admission.
@@ -221,18 +191,10 @@ impl ControlContext {
         }
         match request {
             Request::LeaseLiveExtent { epoch, request } => self
-                .lease_live_published(
-                    epoch,
-                    LiveGrant::Lease { request },
-                    super::inventory::InlineExport::Lease,
-                )
+                .lease_live_published(epoch, LiveGrant::Lease { request })
                 .map(Response::LiveLeased),
             Request::PreleaseLiveExtent { epoch, after } => self
-                .lease_live_published(
-                    epoch,
-                    LiveGrant::Prelease { after },
-                    super::inventory::InlineExport::Prelease,
-                )
+                .lease_live_published(epoch, LiveGrant::Prelease { after })
                 .map(Response::LiveLeased),
             Request::AdoptLiveExtent {
                 epoch,
@@ -241,7 +203,7 @@ impl ControlContext {
                 close,
             } => {
                 let log = self.active_log(epoch)?;
-                let (adoption, profile) = log
+                let adoption = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
                         // A close is executing for this extent and its reply is
@@ -262,7 +224,7 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
-                Ok(Response::LiveAdopted(LiveAdopted { adoption, profile }))
+                Ok(Response::LiveAdopted(LiveAdopted { adoption }))
             }
             _ => Err(TcpError::new("not a live extent control request")),
         }

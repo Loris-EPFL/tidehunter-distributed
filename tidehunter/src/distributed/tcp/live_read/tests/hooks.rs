@@ -2,7 +2,6 @@
 
 use super::local_fixture::FixturePath;
 use super::{Client, OwnerPins, PinKey, PinLocation, Pinned, TcpError};
-use crate::distributed::nvmeof::NvmeofTransport;
 use std::io;
 use std::sync::Arc;
 
@@ -27,17 +26,12 @@ impl CacheHooks {
         client: &Client,
         pins: &Arc<OwnerPins>,
         key: PinKey,
-        file_bytes: u64,
     ) -> Option<Pinned> {
         if !client.synthetic_permanent_pin {
             return None;
         }
         let location = PinLocation {
-            bytes: file_bytes,
             block_size: 4096,
-            address: String::new(),
-            service: 0,
-            transport: NvmeofTransport::Tcp,
             path: FixturePath::default(),
         };
         let lease = pins.acquire_synthetic(key, location.clone());

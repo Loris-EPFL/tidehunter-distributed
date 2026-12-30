@@ -140,19 +140,14 @@ fn read_grants_per_owner_defaults_and_validates_bounds() {
 }
 
 #[test]
-fn the_removed_inline_route_selector_fails_at_parse() {
+fn an_unknown_live_nvme_key_fails_at_parse_by_name() {
     let fixture = Fixture::new();
     let mut nested = serde_json::to_value(&fixture.config).unwrap();
     nested["live_nvme"]["inline_reads"] = serde_json::json!(true);
     let error = serde_json::from_value::<RemoteDatabaseConfig>(nested)
-        .expect_err("the removed inline route selector must fail at parse")
+        .expect_err("an unknown live NVMe-oF key must fail at parse")
         .to_string();
-    assert!(
-        error.contains("inline_reads") && error.contains("was removed"),
-        "{error}"
-    );
-    let serialized = serde_json::to_value(&fixture.config).unwrap();
-    assert!(serialized["live_nvme"].get("inline_reads").is_none());
+    assert!(error.contains("unknown field `inline_reads`"), "{error}");
 }
 
 #[test]
@@ -552,7 +547,14 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_joins_the_workers() {
     assert!(first.stored, "the first flush stores a control region");
     let region = db.core.table.region().lock().path().to_path_buf();
     let stored_bytes = fs::read(&region).unwrap();
-    let barriers = db.storage_stats().unwrap().persistence_barriers;
+    let owner_barriers = || {
+        fixture
+            .nodes
+            .iter()
+            .map(|node| node.log_for_test(db.epoch()).stats().persistence_barriers)
+            .sum::<u64>()
+    };
+    let barriers = owner_barriers();
     let again = db.core.flush_index().unwrap();
     assert!(!again.stored, "an unchanged flush stores no root");
     assert_eq!(
@@ -560,7 +562,7 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_joins_the_workers() {
         stored_bytes,
         "an unchanged flush leaves the control region byte-identical"
     );
-    assert_eq!(db.storage_stats().unwrap().persistence_barriers, barriers);
+    assert_eq!(owner_barriers(), barriers);
     db.shutdown().unwrap();
     assert!(db.core.stopped.load(std::sync::atomic::Ordering::Acquire));
     assert!(

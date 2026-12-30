@@ -291,7 +291,6 @@ impl RemoteDatabase {
             reader,
             holder_watch,
             resume_reaper,
-            stats_sessions: Mutex::new(None),
             _lock: lock,
         };
         // Offline fencing-generation maintenance: no handle escaped, no write

@@ -17,7 +17,6 @@
 
 use super::local_fixture::FixturePath;
 use super::*;
-use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_storage::{LIVE_PIN_CAPACITY, NON_LANE_LIVE_PIN_RESERVE};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,11 +32,7 @@ pub(crate) type PinKey = (u64, u32, u64, u64);
 
 #[derive(Clone, Debug)]
 pub(crate) struct PinLocation {
-    pub bytes: u64,
     pub block_size: u32,
-    pub address: String,
-    pub service: u16,
-    pub transport: NvmeofTransport,
     pub path: FixturePath,
 }
 
@@ -129,14 +124,6 @@ impl OwnerPins {
     /// session owns every shared token). Without one, pins are resolved through
     /// the caller's client.
     pub(crate) fn new(capacity: usize, client: Option<Client>) -> Self {
-        Self::build(capacity, client)
-    }
-
-    pub(super) fn new_without_client(capacity: usize) -> Self {
-        Self::build(capacity, None)
-    }
-
-    fn build(capacity: usize, client: Option<Client>) -> Self {
         let active_session = client.as_ref().map_or(0, Client::read_session);
         let shards = (0..PIN_SHARDS)
             .map(|_| Mutex::new(HashMap::new()))
@@ -346,11 +333,7 @@ impl OwnerPins {
         };
         let (token, location, session) = if let Some(entry) = entry {
             let location = Arc::new(PinLocation {
-                bytes: entry.binding.bytes,
                 block_size: entry.binding.block_size,
-                address: entry.binding.address,
-                service: entry.binding.service,
-                transport: entry.binding.transport,
                 path: FixturePath::of(entry.segment.path),
             });
             (token, location, session)
@@ -676,85 +659,46 @@ impl OwnerPins {
         file_bytes: u64,
         files: &[u64],
     ) -> Result<bool, TcpError> {
-        let mut removed = Vec::new();
         let mut remaining = false;
-        for shard in self.shards.iter() {
-            let Ok(mut entries) = shard.lock() else {
-                continue;
-            };
-            let keys: Vec<PinKey> = entries
-                .iter()
-                .filter_map(|(key, entry)| {
-                    let file = key.3;
-                    let offset = file.saturating_mul(file_bytes);
-                    if key.2 == generation && files.contains(&offset) {
-                        if entry.refs == 0 {
-                            Some(*key)
-                        } else {
-                            remaining = true;
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for key in keys {
-                if let Some(entry) = entries.remove(&key) {
-                    removed.push((key, entry));
-                }
-            }
-        }
-        let mut queued = Vec::new();
-        for (key, entry) in removed {
-            if entry.token == [0; 16] {
-                self.count.fetch_sub(1, Ordering::AcqRel);
-                continue;
-            }
-            queued.push(UnreleasedPin {
-                authority: key.0,
-                session: entry.session,
-                token: entry.token,
-            });
-        }
-        for pin in queued {
-            self.enqueue_unreleased(pin);
-        }
-        let _ = self.flush_unreleased_until(lane_client, Instant::now() + PIN_RELEASE_DEADLINE);
+        self.release_where(lane_client, |key, entry| {
+            let retired = key.2 == generation && files.contains(&key.3.saturating_mul(file_bytes));
+            remaining |= retired && entry.refs != 0;
+            retired && entry.refs == 0
+        });
         Ok(!remaining)
     }
 
     /// Release every unreferenced cached entry. A release that fails stays
     /// queued for the next flush.
     pub(super) fn release_unreferenced(&self, lane_client: &mut Client) {
+        self.release_where(lane_client, |_, entry| entry.refs == 0);
+    }
+
+    /// Remove every entry `release` selects and release its token.
+    fn release_where(
+        &self,
+        lane_client: &mut Client,
+        mut release: impl FnMut(&PinKey, &PinEntry) -> bool,
+    ) {
         let mut removed = Vec::new();
         for shard in self.shards.iter() {
             let Ok(mut entries) = shard.lock() else {
                 continue;
             };
-            let keys: Vec<PinKey> = entries
-                .iter()
-                .filter_map(|(key, entry)| (entry.refs == 0).then_some(*key))
-                .collect();
-            for key in keys {
-                if let Some(entry) = entries.remove(&key) {
-                    removed.push((key, entry));
+            entries.retain(|key, entry| {
+                let gone = release(key, entry);
+                if gone {
+                    removed.push(UnreleasedPin {
+                        authority: key.0,
+                        session: entry.session,
+                        token: entry.token,
+                    });
                 }
-            }
-        }
-        let mut queued = Vec::new();
-        for (key, entry) in removed {
-            if entry.token == [0; 16] {
-                self.count.fetch_sub(1, Ordering::AcqRel);
-                continue;
-            }
-            queued.push(UnreleasedPin {
-                authority: key.0,
-                session: entry.session,
-                token: entry.token,
+                !gone
             });
         }
-        for pin in queued {
+        // No shard lock is held here; a zero token only gives back its count.
+        for pin in removed {
             self.enqueue_unreleased(pin);
         }
         let _ = self.flush_unreleased_until(lane_client, Instant::now() + PIN_RELEASE_DEADLINE);

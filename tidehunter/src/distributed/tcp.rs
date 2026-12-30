@@ -54,7 +54,6 @@ mod wire_tag_tests;
 
 pub use super::nvmeof::LiveQueueGeometry;
 pub use client::Client;
-pub use client_profile::{ClientConnectProfile, LiveInlineExportStats};
 pub use config::{LIFECYCLE_TIMEOUT, NodeConfig, ServeShutdown, TcpLimits, TlsFiles};
 pub use durable_progress::{DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport};
 pub use error::TcpError;
@@ -63,18 +62,20 @@ pub use host::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostStatus, LiveTargetPool, OwnerHost,
     OwnerHostConfig,
 };
-pub use inventory::{FileMaintenanceStats, NodeInventory};
+#[cfg(test)]
+pub(crate) use inventory::FileMaintenanceStats;
+pub use inventory::NodeInventory;
 pub use live_client::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };
 pub use live_wire::{
-    AdoptProfile, ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim,
-    FencePrepareReport, LeaseProfile, LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased,
-    LiveRecordLocation, LiveRecordLocations,
+    ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim, FencePrepareReport,
+    LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased, LiveRecordLocation,
+    LiveRecordLocations,
 };
 pub use node::StorageNode;
 pub use transport::Transport;
-pub use wire::{ControlStats, NodeStatus, PartitionStatsReply, RecoveryPage};
+pub use wire::{NodeStatus, RecoveryPage};
 
 pub(crate) use client_profile::ClientTlsConfig;
 pub(crate) use config::{CONTROLLER_LOSS_REPROBE, STALE_AUTHORITY, controller_teardown_deadline};
@@ -107,7 +108,7 @@ pub(crate) use tests::client::OwnerFault;
 use super::codec::Mutation;
 use super::codec::{CompleteBatch, ReplayBatch};
 use super::storage::StorageError;
-use super::storage::{DurableBatch, PartitionConfig, PartitionStats, ScanStart};
+use super::storage::{DurableBatch, PartitionConfig, ScanStart};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
 use crate::key_shape::KeyShape;
 use crate::metrics::Metrics;
@@ -126,15 +127,18 @@ use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use tests::{encode_frame, read_frame, write_frame};
 use wire::*;
 
-fn elapsed_ns(started: Instant) -> u64 {
-    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+/// Bounded milliseconds of a duration for a diagnostic line.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Wall clock in epoch milliseconds for diagnostic log lines. Zero if the

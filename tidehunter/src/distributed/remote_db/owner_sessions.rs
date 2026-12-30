@@ -63,13 +63,6 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
         self.connections
     }
 
-    /// Drops the session of the owner at `node`; its next use opens a new one.
-    pub(super) fn close(&mut self, node: usize) {
-        if let Some(slot) = self.connections.sessions.get_mut(node) {
-            *slot = None;
-        }
-    }
-
     /// The sessions of the owners `wanted` names, in endpoint order, opened one
     /// by one as needed: one borrow per owner, so that each runs on its own
     /// thread. An owner that cannot be reached is left out, and the first such

@@ -16,17 +16,24 @@ use crate::distributed::tcp::live_wire::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The persisted retirement ledger, or `None` when there is none.
+pub(super) fn read_archive_retirement_ledger(
+    path: &Path,
+) -> Result<Option<ArchiveRetirementLedger>, TcpError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(Some(read_metadata(path).map_err(TcpError::component)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(TcpError::component(error)),
+    }
+}
+
 fn write_archive_retirement_ledger<H: InventoryAccess>(
     inventory: &mut H,
     victims: &[(u64, u64)],
 ) -> Result<(), TcpError> {
     let root = inventory.config.root.clone();
     let path = root.join(ARCHIVE_RETIREMENT_PENDING);
-    let mut ledger = match fs::symlink_metadata(&path) {
-        Ok(_) => read_metadata::<ArchiveRetirementLedger>(&path).map_err(TcpError::component)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => ArchiveRetirementLedger::default(),
-        Err(error) => return Err(TcpError::component(error)),
-    };
+    let mut ledger = read_archive_retirement_ledger(&path)?.unwrap_or_default();
     for victim in victims {
         if !ledger.victims.contains(victim) {
             ledger.victims.push(*victim);
@@ -44,10 +51,8 @@ fn remove_archive_retirement_ledger_victims<H: InventoryAccess>(
 ) -> Result<(), TcpError> {
     let root = inventory.config.root.clone();
     let path = root.join(ARCHIVE_RETIREMENT_PENDING);
-    let mut ledger = match fs::symlink_metadata(&path) {
-        Ok(_) => read_metadata::<ArchiveRetirementLedger>(&path).map_err(TcpError::component)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(TcpError::component(error)),
+    let Some(mut ledger) = read_archive_retirement_ledger(&path)? else {
+        return Ok(());
     };
     ledger.victims.retain(|victim| !removed.contains(victim));
     if ledger.victims.is_empty() {
@@ -100,13 +105,8 @@ impl NodeInventory {
                 .retired
                 .get(&key)
                 .is_some_and(|(entry, _)| entry.state == ArchiveRetirementState::Removed)
+                || archive.entry(key).is_none()
             {
-                return Err(TcpError::with_kind(
-                    io::ErrorKind::NotFound,
-                    "archive retirement identity has no archive state left",
-                ));
-            }
-            if archive.entry(key).is_none() {
                 return Err(TcpError::with_kind(
                     io::ErrorKind::NotFound,
                     "archive retirement identity has no archive state left",
@@ -331,6 +331,12 @@ impl NodeInventory {
         identities: &[(u64, u64)],
         map_revision: u64,
     ) -> Result<ArchiveRetirementAcked, TcpError> {
+        // The bound of one retirement request; the scans below are quadratic.
+        if identities.len() > 256 {
+            return Err(TcpError::new(
+                "archive retirement identity count exceeds bound",
+            ));
+        }
         let archive = inventory
             .live_archive
             .as_ref()

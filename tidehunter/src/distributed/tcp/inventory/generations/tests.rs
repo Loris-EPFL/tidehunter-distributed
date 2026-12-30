@@ -557,8 +557,7 @@ fn trim_live_gap(next_fragment: bool) {
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
     let extent = log
         .lease_live_extent(RequestAuthority { epoch: 1 })
-        .unwrap()
-        .0;
+        .unwrap();
     let shape = crate::key_shape::KeyShape::from_yaml(&config.shape_yaml).unwrap();
     let item = batch(&config, 1, 1);
     let group = CompleteGroup::new(
@@ -688,8 +687,7 @@ fn a_restarted_owner_reports_the_bytes_of_its_unrecovered_stream() {
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
     let extent = log
         .lease_live_extent(RequestAuthority { epoch: 1 })
-        .unwrap()
-        .0;
+        .unwrap();
     drop(log);
     drop(node);
     let node = open();
@@ -840,7 +838,6 @@ fn trim_lookahead_marker_survives_each_crash_boundary() {
         let segment = log
             .lease_live_extent(RequestAuthority { epoch: 1 })
             .unwrap()
-            .0
             .segment;
         if std::env::var_os("TH_TRIM_CONTROL_CRASH").is_none() {
             node.with_live_target(|target| {
@@ -945,8 +942,7 @@ fn trim_refuses_an_outstanding_generation_snapshot() {
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
     let extent = log
         .lease_live_extent(RequestAuthority { epoch: 1 })
-        .unwrap()
-        .0;
+        .unwrap();
     node.with_live_target(|target| {
         let name = crate::distributed::nvmeof::live_storage::wal_export_name(
             crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
@@ -1013,8 +1009,7 @@ fn detached_generation_is_unavailable_to_new_reader_snapshots() {
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
     let extent = log
         .lease_live_extent(RequestAuthority { epoch: 1 })
-        .unwrap()
-        .0;
+        .unwrap();
     drop(log);
     node.with_lifecycle(|inventory, slot| {
         NodeInventory::fence(inventory, slot, 2, &[], false, |_| Ok(()))

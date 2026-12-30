@@ -10,7 +10,6 @@ pub(super) struct Output {
     pub(super) id: u64,
     pub(super) bytes: Vec<u8>,
     pub(super) offset: usize,
-    pub(super) len: usize,
     pub(super) retained_bytes: usize,
 }
 
@@ -103,28 +102,7 @@ impl Session {
         limit: usize,
     ) -> Result<(), TcpError> {
         let size = self.queue_size(id, body, limit)?;
-        self.queue_inner(id, body, limit, size).map(|_| ())
-    }
-
-    /// Queues one frame of `size` bytes, which [`Self::queue_size`] returned
-    /// for the same `id`, `body` and `limit`.
-    pub(super) fn queue_sized<T: Serialize>(
-        &mut self,
-        id: u64,
-        body: &T,
-        limit: usize,
-        size: usize,
-    ) -> Result<(), TcpError> {
-        self.queue_inner(id, body, limit, size).map(|_| ())
-    }
-
-    pub(super) fn queue_response(
-        &mut self,
-        id: u64,
-        response: Response,
-        limit: usize,
-    ) -> Result<(), TcpError> {
-        self.queue(id, &response, limit)
+        self.queue_sized(id, body, limit, size)
     }
     pub(super) fn queue_size<T: Serialize>(
         &self,
@@ -158,14 +136,15 @@ impl Session {
         self.output.len() < SESSION_REQUESTS
             && self.output_fits(self.spare_output.capacity().max(size.saturating_add(4)))
     }
-    /// Queues one frame and returns its length, for the encode statistics.
-    pub(super) fn queue_inner<T: Serialize>(
+    /// Queues one frame of `size` bytes, which [`Self::queue_size`] returned
+    /// for the same `id`, `body` and `limit`.
+    pub(super) fn queue_sized<T: Serialize>(
         &mut self,
         id: u64,
         body: &T,
         limit: usize,
         size: usize,
-    ) -> Result<usize, TcpError> {
+    ) -> Result<(), TcpError> {
         if self.closed {
             return Err(TcpError::new("session is closed"));
         }
@@ -180,7 +159,6 @@ impl Session {
         }
         let mut bytes = std::mem::take(&mut self.spare_output);
         encode_sized_frame_into(&message, limit, size, &mut bytes)?;
-        let len = bytes.len();
         // The allocator may return more than the exact request that the check
         // above assumed. Charge, and re-check, the capacity actually retained;
         // an over-allocation is dropped here, before it joins the queue.
@@ -192,11 +170,10 @@ impl Session {
         self.output.push_back(Output {
             id,
             bytes,
-            len,
             retained_bytes: retained,
             offset: 0,
         });
-        Ok(len)
+        Ok(())
     }
     /// Tells a TCP peer why this side ends the session before `abort` closes it:
     /// one unsolicited `Response::Error` frame with ID 0. Best effort and never
@@ -380,7 +357,7 @@ impl Session {
             || self
                 .output
                 .front()
-                .is_none_or(|output| output.offset != output.len)
+                .is_none_or(|output| output.offset != output.bytes.len())
         {
             return false;
         }

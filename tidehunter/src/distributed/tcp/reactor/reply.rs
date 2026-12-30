@@ -66,64 +66,41 @@ pub(super) fn answer_session_probe(
     Ok(true)
 }
 
-// Stable diagnostic codes, independent of bincode enum discriminants and
-// features; codes of removed requests are never reused. The macro defines the
-// match, the code list and the diagnostic names from one source, so a test can
-// check every slot of the owner's deadline-close array against it.
-macro_rules! request_kind_codes {
-    ($($pattern:pat => ($code:expr, $name:literal)),+ $(,)?) => {
-        pub(super) fn request_kind_code(request: &Request) -> u64 {
-            match request {
-                $($pattern => $code,)+
-            }
-        }
-
-        /// Stable diagnostic name of a request kind, for the owner's control
-        /// request log.
-        pub(in crate::distributed::tcp) fn request_kind_name(request: &Request) -> &'static str {
-            match request {
-                $($pattern => $name,)+
-            }
-        }
-
-        #[cfg(test)]
-        pub(super) const REQUEST_KIND_CODES: &[u64] = &[$($code),+];
-    };
-}
-
-request_kind_codes! {
-    Request::RetirementFiles { .. } => (2, "retirement_files"),
-    Request::Status { .. } => (5, "status"),
-    Request::Fence { .. } => (6, "fence"),
-    Request::Seal { .. } => (10, "seal"),
-    Request::RetireWalFiles { .. } => (20, "retire_wal_files"),
-    Request::ReleaseLiveEpochPin { .. } => (26, "release_live_epoch_pin"),
-    Request::ResolveLiveRecords { .. } => (29, "resolve_live_records"),
-    Request::LiveTargetStats => (31, "live_target_stats"),
-    Request::ShutdownLiveTarget { .. } => (32, "shutdown_live_target"),
-    Request::LeaseLiveExtent { .. } => (33, "lease_live_extent"),
-    Request::AdoptLiveExtent { .. } => (34, "adopt_live_extent"),
-    Request::OpenLiveExports { .. } => (35, "open_live_exports"),
-    Request::PreleaseLiveExtent { .. } => (36, "prelease_live_extent"),
-    Request::ReplayLiveWal { .. } => (37, "replay_live_wal"),
-    Request::DurableProgress { .. } => (44, "durable_progress"),
-    Request::PartitionStats => (45, "partition_stats"),
-    Request::InventoryPage(_) => (46, "inventory_page"),
-    Request::CheckTrimGeneration(_) => (47, "check_trim_generation"),
-    Request::TrimGeneration(_) => (48, "trim_generation"),
-    Request::FileInventoryPage { .. } => (49, "file_inventory_page"),
-    Request::RelocationPage { .. } => (50, "relocation_page"),
-    Request::ProvisionDatabase { .. } => (51, "provision_database"),
-    Request::DropDatabase { .. } => (52, "drop_database"),
-    Request::CheckHolder { .. } => (53, "check_holder"),
-    Request::SessionProbe { .. } => (54, "session_probe"),
-    Request::OpenLiveArchive { .. } => (55, "open_live_archive"),
-    Request::LiveArchiveMapPage { .. } => (56, "live_archive_map_page"),
-    Request::RetireArchiveFiles { .. } => (57, "retire_archive_files"),
-    Request::LiveArchiveRetirementStatus { .. } => (58, "live_archive_retirement_status"),
-    Request::AckArchiveRetirement { .. } => (59, "ack_archive_retirement"),
-    Request::DeleteArchiveShard { .. } => (60, "delete_archive_shard"),
-    Request::WaitLiveArchiveRetirementStatus { .. } => (61, "wait_live_archive_retirement_status"),
+/// Name of a request kind, for the owner's logs and errors.
+pub(in crate::distributed::tcp) fn request_kind_name(request: &Request) -> &'static str {
+    match request {
+        Request::RetirementFiles { .. } => "retirement_files",
+        Request::Status { .. } => "status",
+        Request::Fence { .. } => "fence",
+        Request::Seal { .. } => "seal",
+        Request::RetireWalFiles { .. } => "retire_wal_files",
+        Request::ReleaseLiveEpochPin { .. } => "release_live_epoch_pin",
+        Request::ResolveLiveRecords { .. } => "resolve_live_records",
+        Request::LiveTargetStats => "live_target_stats",
+        Request::ShutdownLiveTarget { .. } => "shutdown_live_target",
+        Request::LeaseLiveExtent { .. } => "lease_live_extent",
+        Request::AdoptLiveExtent { .. } => "adopt_live_extent",
+        Request::OpenLiveExports { .. } => "open_live_exports",
+        Request::PreleaseLiveExtent { .. } => "prelease_live_extent",
+        Request::ReplayLiveWal { .. } => "replay_live_wal",
+        Request::DurableProgress { .. } => "durable_progress",
+        Request::InventoryPage(_) => "inventory_page",
+        Request::CheckTrimGeneration(_) => "check_trim_generation",
+        Request::TrimGeneration(_) => "trim_generation",
+        Request::FileInventoryPage { .. } => "file_inventory_page",
+        Request::RelocationPage { .. } => "relocation_page",
+        Request::ProvisionDatabase { .. } => "provision_database",
+        Request::DropDatabase { .. } => "drop_database",
+        Request::CheckHolder { .. } => "check_holder",
+        Request::SessionProbe { .. } => "session_probe",
+        Request::OpenLiveArchive { .. } => "open_live_archive",
+        Request::LiveArchiveMapPage { .. } => "live_archive_map_page",
+        Request::RetireArchiveFiles { .. } => "retire_archive_files",
+        Request::LiveArchiveRetirementStatus { .. } => "live_archive_retirement_status",
+        Request::AckArchiveRetirement { .. } => "ack_archive_retirement",
+        Request::DeleteArchiveShard { .. } => "delete_archive_shard",
+        Request::WaitLiveArchiveRetirementStatus { .. } => "wait_live_archive_retirement_status",
+    }
 }
 
 /// Bytes a request reserves in its session and in the owner queue until its
@@ -169,7 +146,6 @@ pub(super) fn flush_responses(
     pending: &mut HashMap<u64, ServerPending>,
     limits: TcpLimits,
     replay_stages: &super::replay_page::ReplayStages,
-    control: Option<&super::super::control::ControlContext>,
 ) -> Result<bool, TcpError> {
     let mut progressed = false;
     for (&id, request) in pending.iter_mut() {
@@ -183,7 +159,6 @@ pub(super) fn flush_responses(
         let now = Instant::now();
         if now >= request.deadline {
             return Err(request.deadline_error(
-                control,
                 id,
                 "had a response ready to send",
                 now,
@@ -193,7 +168,7 @@ pub(super) fn flush_responses(
         let Some(response) = request.ready_response.take() else {
             continue;
         };
-        stream.queue_response(id, response, limits.max_frame_bytes)?;
+        stream.queue(id, &response, limits.max_frame_bytes)?;
         request.response_queued = true;
         progressed = true;
     }

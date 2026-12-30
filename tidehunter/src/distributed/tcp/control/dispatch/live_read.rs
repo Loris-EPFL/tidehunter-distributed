@@ -143,12 +143,7 @@ impl ControlContext {
             );
         }
         self.hooks.before_publish_live_leases();
-        let (token, locations) = self.publish_live_leases(
-            authority_epoch,
-            session,
-            plans,
-            super::inventory::InlineExport::Resolve,
-        )?;
+        let (token, locations) = self.publish_live_leases(authority_epoch, session, plans)?;
         let entries = members
             .into_iter()
             .zip(locations)

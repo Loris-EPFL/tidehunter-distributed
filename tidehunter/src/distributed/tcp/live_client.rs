@@ -254,10 +254,14 @@ struct PackedPages {
     token: [u8; 16],
     /// Page-aligned absolute start of `buffer`.
     start: u64,
-    /// `buffer[..filled]` holds the page bytes. The rest is initialized memory
-    /// of earlier frames, kept so that an append writes it once, and is never
-    /// read.
+    /// `buffer[head..filled]` holds the page bytes from `start` on. The rest
+    /// is initialized memory of earlier frames, kept so that an append writes
+    /// it once, and is never read.
     buffer: Vec<u8>,
+    /// Bytes at the front of `buffer` that a trim passed. A trim compacts once
+    /// they are as long as the bytes behind them, so `head` stays below the
+    /// most bytes ever buffered and `filled` below twice that.
+    head: usize,
     filled: usize,
     /// Large frames a page write may still need, in offset order. `buffer`
     /// skips their bytes: each write encodes the part it covers straight into

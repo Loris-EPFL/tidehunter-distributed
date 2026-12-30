@@ -68,6 +68,7 @@ impl Client {
 
     /// Validate extent authority and geometry. The caller must compare `tier`
     /// with its required write policy before issuing any namespace write.
+    #[cfg(test)]
     pub fn lease_live_extent(&mut self, epoch: u64) -> Result<LiveLeased, TcpError> {
         self.lease_live_extent_as(epoch, rand::random())
     }

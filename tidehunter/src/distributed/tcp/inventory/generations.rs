@@ -32,7 +32,7 @@ use super::*;
 use crate::distributed::shape_compat;
 
 /// Owner inventory record format. 2 replaces `max_epochs` with the monotone
-/// high-water and the pending trim intent (number assigned at merge).
+/// high-water and the pending trim intent.
 pub(super) const FORMAT: u32 = 2;
 
 /// Live target registry of a trim, when the owner has one.

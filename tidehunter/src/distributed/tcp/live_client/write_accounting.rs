@@ -1,9 +1,6 @@
 //! Frame budget and allocation accounting for the leased writer.
 //!
 //! Both answer "what may one leased frame carry, and what did it allocate".
-//! Keeping them out of `live_client.rs` holds that file under its length ratchet
-//! without changing the writer's surface: the methods stay inherent on `Client`
-//! and keep their `pub(crate)` visibility.
 
 use super::super::*;
 
