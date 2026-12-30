@@ -83,7 +83,8 @@ const REQUEST_ID: u64 = 1;
 
 mod actor;
 mod call;
-#[path = "direct/hooks.rs"]
+#[cfg_attr(not(test), path = "direct/hooks.rs")]
+#[cfg_attr(test, path = "direct/tests/hooks.rs")]
 mod hooks;
 mod mailbox;
 mod read;
@@ -464,3 +465,9 @@ impl DirectReads {
 fn had_time(asked: Instant, until: Instant, bound: Duration) -> bool {
     until.saturating_duration_since(asked) >= bound / 2
 }
+
+#[cfg(test)]
+#[path = "direct/tests/access.rs"]
+mod access;
+#[cfg(test)]
+pub(super) mod tests;

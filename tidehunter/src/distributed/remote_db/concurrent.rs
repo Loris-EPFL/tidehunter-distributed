@@ -13,7 +13,8 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod admission;
-
+#[cfg(test)]
+pub(in crate::distributed::remote_db) use admission::AdmissionCharges;
 pub(in crate::distributed::remote_db) use admission::{
     Admission, OwnerCharge, WriteBounds, WriteCredit, WriteGrant,
 };
@@ -223,6 +224,12 @@ impl ConcurrentRemoteDatabase {
         &self,
         copies: &[(KeySpace, Bytes, Bytes, BatchVersion)],
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
+        #[cfg(test)]
+        if let Some(fault) = self.write_core().test_hooks.lock().owner_fault.clone()
+            && fault.exchange == "copy"
+        {
+            return Err(LocalDbError::component(fault.fire()));
+        }
         let limits = self.config.storage.batch_limits;
         let mutations: Vec<Mutation> = copies
             .iter()
@@ -406,6 +413,9 @@ impl Drop for ConcurrentRemoteDatabase {
         let _ = self.stop();
     }
 }
+
+#[cfg(test)]
+mod test_access;
 
 /// Where one relocation copy landed: the member frame address and the CRC-32 of
 /// its payload, which the pass compares with the indexed CRC of the source.

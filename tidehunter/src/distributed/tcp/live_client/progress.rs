@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::distributed::nvmeof::live_io::{LiveCompletion, LiveIoError, LiveIoResult, WriteStats};
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 /// EWMA shift of one leased write span: alpha is 1/8.
 ///
@@ -425,7 +427,14 @@ impl super::Client {
                 continue;
             }
             let id = slot.id;
-
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.leased_frames, 1);
+            #[cfg(test)]
+            observe(
+                &self.live_counters,
+                |c| &c.leased_bytes,
+                slot.frame_len as u64,
+            );
             released.push((id, std::mem::take(&mut slot.receipts)));
             if !slot.members.is_empty() {
                 released_members.push((id, std::mem::take(&mut slot.members)));

@@ -434,3 +434,6 @@ impl Sequencer {
 fn resolved(state: u64) -> bool {
     matches!(state & RESOLUTION, n if n == Resolution::Published as u64)
 }
+
+#[cfg(test)]
+mod test_access;

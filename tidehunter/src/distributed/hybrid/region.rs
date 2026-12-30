@@ -38,6 +38,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg_attr(test, path = "region/tests/hooks.rs")]
 mod hooks;
 mod index;
 
@@ -547,3 +548,6 @@ pub(super) fn snapshot_due(current: u64, stored: u64, snapshot_written_bytes: u6
 pub(super) fn stale_threshold(current: u64, snapshot_unload_threshold: u64) -> u64 {
     current.saturating_sub(snapshot_unload_threshold)
 }
+
+#[cfg(test)]
+mod tests;

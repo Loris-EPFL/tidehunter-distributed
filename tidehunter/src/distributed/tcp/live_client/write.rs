@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 impl super::Client {
     /// Submit one assembled frame. A queue that cannot be opened for a transient
@@ -256,7 +258,8 @@ impl super::Client {
         if self.live_leased.slots.len() == 1 {
             self.drain_leased_flights(&mut Vec::new())?;
         }
-
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.leased_skip_markers, 1);
         Ok(())
     }
 

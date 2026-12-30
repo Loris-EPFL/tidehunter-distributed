@@ -1,10 +1,14 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 impl super::Client {
     pub(crate) fn settle_leased_extent(
         &mut self,
         released: &mut Vec<(u64, Receipts)>,
     ) -> Result<(), super::TcpError> {
+        #[cfg(test)]
+        let has_extent = self.live_leased.current.is_some();
         // The sequence is idempotent, so a transient break resumes once and
         // runs it again from the owner's real frontier.
         let result = self.leased_step(BreakKind::Session, "settle_extent", |client| {
@@ -16,7 +20,10 @@ impl super::Client {
         if result.is_err() {
             self.live_write_failed = true;
         }
-
+        #[cfg(test)]
+        if result.is_ok() && has_extent {
+            observe(&self.live_counters, |c| &c.adoption_settle_samples, 1);
+        }
         result
     }
 

@@ -34,6 +34,8 @@ use std::time::Duration;
 
 mod hooks;
 pub(super) use hooks::TrimHooks;
+#[cfg(test)]
+pub(super) use hooks::{ACK_STALL, TrimCrash};
 
 /// The authority manifest format: a native index with log frames, a provisioned
 /// identity and owner lifecycle metadata.
@@ -335,8 +337,12 @@ pub(super) fn owner_history(
 pub(super) fn maintain(
     core: &Arc<WriteCore>,
     record: &mut Option<CutRecord>,
+    #[cfg(test)] crash: Option<TrimCrash>,
 ) -> Result<(), LocalDbError> {
-    let hooks = TrimHooks::new();
+    let hooks = TrimHooks::new(
+        #[cfg(test)]
+        crash,
+    );
     let pending = core
         .publisher
         .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?

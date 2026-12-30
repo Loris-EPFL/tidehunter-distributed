@@ -73,3 +73,13 @@ fn native_flush_command_keeps_upstream_layout() {
         "native FlushKind alignment matches upstream"
     );
 }
+
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn version_entry_extra_carries_three_fields() {
+    assert!(
+        std::mem::size_of::<
+            crate::index::position::CadenceEntryExtra<crate::distributed::types::BatchVersion>,
+        >() >= std::mem::size_of::<u64>() + std::mem::size_of::<Option<u64>>()
+    );
+}

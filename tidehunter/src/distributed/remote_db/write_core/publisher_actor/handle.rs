@@ -43,7 +43,8 @@ impl PublisherHandle {
             floor,
             range,
             epochs,
-
+            #[cfg(test)]
+            counters: None,
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),

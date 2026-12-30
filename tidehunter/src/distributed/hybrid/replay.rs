@@ -48,7 +48,8 @@ mod driver;
 mod merge;
 mod producer;
 mod report;
-
+#[cfg(test)]
+pub(crate) use driver::hooks;
 pub(crate) use merge::HybridReplaySource;
 pub(crate) use report::{ReplayOutcome, ReplayReport, ReplaySourceError};
 

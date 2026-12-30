@@ -16,6 +16,11 @@ impl LiveReadCache {
         // grows with the files.
         timeout: Duration,
     ) {
+        // The local fixture has no kernel controller to warm.
+        #[cfg(any(test, feature = "test-utils"))]
+        if client.live_write_local_fixture {
+            return;
+        }
         let Some((_, info, count)) = client.live_exports.as_ref() else {
             return;
         };

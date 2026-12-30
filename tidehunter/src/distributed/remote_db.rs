@@ -66,7 +66,8 @@ pub use config::{RemoteDatabaseConfig, RemoteEndpoint};
 use manifest::*;
 pub use stats::RecoveryStats;
 mod callback_starts;
-
+#[cfg(any(test, feature = "test-utils"))]
+mod fixtures;
 mod stream_positions;
 use stream_positions::{OwnerTail, check_stream_bound, seed_positions};
 mod failure;
@@ -88,13 +89,16 @@ pub(crate) use relocation::RelocationReport;
 pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
 pub use durable_cut::DurableCutStats;
-
+#[cfg(test)]
+use durable_cut::RecoveredCut;
 use durable_cut::RecoveryReason;
 mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
 use fencing_generations::AuthorityGeneration;
-
+#[cfg(test)]
+#[path = "remote_db/test_access/checkpoint_read.rs"]
+mod checkpoint_read;
 pub(crate) mod pending_read;
 pub(crate) mod write_core;
 use write_core::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
@@ -265,3 +269,8 @@ fn endpoint_map<T: Send, R: Send>(
     }
     Ok(output)
 }
+
+#[cfg(test)]
+mod test_access;
+#[cfg(test)]
+use test_access::prelude::*;

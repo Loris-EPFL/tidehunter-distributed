@@ -257,6 +257,8 @@ impl CacheTable {
     /// Admit and place one prepared entry in one hold of the table.
     pub(super) fn insert(&mut self, entry: PreparedEntry) -> bool {
         let Some(fingerprint) = self.admit(&entry) else {
+            #[cfg(test)]
+            bump(&self.counters.decisions.bypass_admission);
             return false;
         };
         self.insert_entry(entry, fingerprint)
@@ -303,9 +305,13 @@ impl CacheTable {
                 (u8::from(entry.protected), entry.benefit)
             });
             let Some(slot) = slot else {
+                #[cfg(test)]
+                bump(&self.counters.decisions.bypass_admission);
                 return false;
             };
             if seen < 2 && self.slots[slot].as_ref().expect("occupied slot").benefit != 0 {
+                #[cfg(test)]
+                bump(&self.counters.decisions.bypass_admission);
                 return false;
             }
             slot
@@ -343,6 +349,8 @@ impl CacheTable {
             }
         }
         if !self.can_fit_replacing(payload_bytes, protected, slot) {
+            #[cfg(test)]
+            bump(&self.counters.decisions.bypass_eviction_limit);
             return false;
         }
         let allocation = self.remove_entry(slot);
@@ -369,7 +377,8 @@ impl CacheTable {
         } else {
             self.regular_retained_bytes += charge;
         }
-
+        #[cfg(test)]
+        bump(&self.counters.decisions.inserts);
         true
     }
 
@@ -428,7 +437,8 @@ impl CacheTable {
         } else {
             self.regular_retained_bytes -= charge;
         }
-
+        #[cfg(test)]
+        bump(&self.counters.decisions.evictions);
         Some(entry)
     }
 }

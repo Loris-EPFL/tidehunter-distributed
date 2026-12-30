@@ -8,7 +8,8 @@ mod client;
 mod close;
 mod config;
 mod extent;
-
+#[cfg(any(test, feature = "test-utils"))]
+mod fixture;
 mod flush;
 mod hooks;
 mod open;
@@ -25,11 +26,15 @@ mod write;
 pub use config::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };
-
+#[cfg(test)]
+mod test_access;
+#[cfg(test)]
+mod test_holds;
 mod write_accounting;
 pub(crate) use resume::BreakKind;
 pub(crate) use resume_reaper::ResumeReaper;
-
+#[cfg(test)]
+pub(crate) use test_holds::{CompletionHold, HeldWrite};
 pub(crate) use write_accounting::LiveGroupBudget;
 
 use super::{
@@ -38,7 +43,8 @@ use super::{
 };
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use extent::extent_mut;
-
+#[cfg(any(test, feature = "test-utils"))]
+use fixture::bench_open_local_file;
 use hooks::{QueueHooks, WriterHooks};
 use packed::{packed_write_deadline, slot_has_flight};
 use queue::{connect_target, lost_controller};

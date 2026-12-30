@@ -36,6 +36,17 @@ pub(super) struct KeyspaceCounters {
     pub(super) misses: AtomicU64,
 }
 
+/// What admission decided, for the tests of the admission rules.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Decisions {
+    pub(super) inserts: AtomicU64,
+    pub(super) evictions: AtomicU64,
+    pub(super) rejected_oversize: AtomicU64,
+    pub(super) bypass_admission: AtomicU64,
+    pub(super) bypass_eviction_limit: AtomicU64,
+}
+
 /// Counters of one shard, outside the table mutex and in their own cache line.
 ///
 /// Every update is `Relaxed`: the values are independent statistics and
@@ -46,6 +57,8 @@ pub(super) struct ShardCounters {
     pub(super) misses: AtomicU64,
     pub(super) resident_bytes: AtomicUsize,
     pub(super) per_keyspace: Box<[KeyspaceCounters]>,
+    #[cfg(test)]
+    pub(super) decisions: Decisions,
 }
 
 pub(super) fn bump(counter: &AtomicU64) {
@@ -65,6 +78,8 @@ impl ShardCounters {
             per_keyspace: (0..KEYSPACE_COUNTER_COUNT)
                 .map(|_| KeyspaceCounters::default())
                 .collect(),
+            #[cfg(test)]
+            decisions: Decisions::default(),
         }
     }
 

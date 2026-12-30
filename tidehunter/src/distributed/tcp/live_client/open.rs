@@ -41,7 +41,12 @@ impl super::Client {
     /// open the namespace itself.
     pub(super) fn attach_next_file(&mut self) {
         use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-
+        // The local fixture has no kernel controller to connect ahead, and a
+        // failed connect would remove the controller its writer cached.
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.live_write_local_fixture {
+            return;
+        }
         let Some(next) = &self.live_leased.next else {
             return;
         };
@@ -97,7 +102,10 @@ impl super::Client {
         }
         // The owner exports the generation's first file on this request.
         self.open_live_exports(epoch)?;
-
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.live_write_local_fixture {
+            return Ok(());
+        }
         let (Some(config), Some((_, info, exported))) = (&self.live_config, &self.live_exports)
         else {
             return Err(super::TcpError::new("live exports unavailable"));
@@ -362,7 +370,30 @@ impl super::Client {
             .as_ref()
             .ok_or_else(|| super::TcpError::new("live NVMe is not configured"))?;
         let target = connect_target(binding, config.queue_geometry);
-
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.live_write_local_fixture {
+            if let Some(pool) = &self.live_pool {
+                pool.cache_local_shared_namespace(
+                    &target,
+                    &config.host_nqn,
+                    config.host_id,
+                    &leased.extent.segment.path,
+                )
+                .map_err(super::TcpError::component)?;
+            }
+            let namespace = bench_open_local_file(
+                &leased.extent.segment.path,
+                binding.bytes,
+                binding.block_size,
+                LiveNamespaceAccess::ReadWrite,
+            )
+            .map_err(super::TcpError::component)?;
+            self.live_writer = Some(self.queue_for(previous, target, Arc::new(namespace), None)?);
+            if !reused {
+                self.register_leased_worker_wake();
+            }
+            return Ok(());
+        }
         let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
         // A close retries no longer than its own deadline.
         let retry_end = self
@@ -370,7 +401,12 @@ impl super::Client {
             .close_deadline
             .map_or(deadline, |close| deadline.min(close));
         let lease = self.acquire_write_controller(&target, deadline, retry_end)?;
-
+        // The field is the client's, so the hook cannot take it while the pool
+        // and the configuration are borrowed.
+        #[cfg(test)]
+        if let Some(wait) = self.late_namespace_wait.take() {
+            wait(deadline)?;
+        }
         let (namespace, _) = lease
             .namespace(
                 binding.nsid,

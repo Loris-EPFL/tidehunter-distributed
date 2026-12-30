@@ -41,6 +41,11 @@ impl IndexRegion {
         self.last_position
     }
 
+    #[cfg(test)]
+    pub(super) fn keyspace_names(&self) -> &[String] {
+        &self.keyspace_names
+    }
+
     /// Adds an empty cell map for every keyspace declared after the region was
     /// stored, as the native control region does.
     pub(super) fn extend_snapshot_if_needed(&mut self, key_shape: &KeyShape) {

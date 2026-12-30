@@ -200,3 +200,6 @@ impl LocationTableBuilder {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

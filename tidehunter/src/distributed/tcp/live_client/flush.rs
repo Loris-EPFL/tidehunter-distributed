@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 impl super::Client {
     /// Largest page write. It may not exceed the queue's owned write-buffer
@@ -98,7 +100,8 @@ impl super::Client {
         let offset = base % segment_bytes;
         let (id, deadline, submitted_at) =
             self.submit_leased_frame(offset, write_len, &mut FrameSeal::Page { base })?;
-
+        #[cfg(test)]
+        let overlapped = !self.live_leased.packed.inflight.is_empty();
         self.live_leased.packed.inflight.push(PackedPendingWrite {
             id,
             start: base,
@@ -113,7 +116,22 @@ impl super::Client {
                 slot.deadline = deadline;
             }
         }
-
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.leased_pages, 1);
+        #[cfg(test)]
+        observe(
+            &self.live_counters,
+            |c| &c.leased_page_bytes,
+            write_len as u64,
+        );
+        #[cfg(test)]
+        if overlapped {
+            observe(
+                &self.live_counters,
+                |c| &c.leased_packed_overlapped_writes,
+                1,
+            );
+        }
         // No trim here: the submission's own bytes are not on disk yet. The
         // completion that advances the contiguous frontier trims.
         Ok(())

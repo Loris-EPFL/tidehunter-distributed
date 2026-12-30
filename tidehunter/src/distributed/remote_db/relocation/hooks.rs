@@ -1,6 +1,7 @@
 //! Points at which a test interrupts, pauses, damages or observes a relocation
 //! pass. Empty outside tests.
 
+#[cfg(not(test))]
 mod disabled {
     use super::super::RelocatedValue;
     use crate::distributed::remote_db::write_core::core::WriteCore;
@@ -25,3 +26,7 @@ mod disabled {
         pub(in super::super) fn relocation_listed<T>(&self, _parts: &mut [(u64, Vec<T>)]) {}
     }
 }
+
+#[cfg(test)]
+#[path = "tests/hooks.rs"]
+mod enabled;

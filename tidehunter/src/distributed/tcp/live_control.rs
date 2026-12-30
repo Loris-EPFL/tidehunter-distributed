@@ -10,8 +10,17 @@ use crate::distributed::tcp::live_wire::{ArchiveShardState, LiveArchiveEntry, Li
 use std::collections::BTreeMap;
 
 mod archive_map;
-#[path = "live_control/no_local_fixture.rs"]
+#[cfg_attr(
+    not(any(test, feature = "test-utils")),
+    path = "live_control/no_local_fixture.rs"
+)]
+#[cfg_attr(
+    any(test, feature = "test-utils"),
+    path = "live_control/local_fixture.rs"
+)]
 pub(crate) mod local_fixture;
+#[cfg(test)]
+mod test_access;
 
 pub(crate) use archive_map::ClientLiveArchive;
 
@@ -26,6 +35,12 @@ pub(super) struct ReplayAssembly {
 
 impl Client {
     pub(crate) fn open_live_exports(&mut self, authority_epoch: u64) -> Result<(), TcpError> {
+        #[cfg(test)]
+        crate::distributed::nvmeof::live_metrics::observe(
+            &self.live_counters,
+            |c| &c.metadata_requests,
+            1,
+        );
         let response = self.request(Request::OpenLiveExports { authority_epoch })?;
         let Response::LiveExports(info) = response else {
             return self.wrong_variant("OpenLiveExports", &response, "LiveExports");
@@ -49,6 +64,13 @@ impl Client {
         let count = info.exported_files;
         self.live_exports = Some((authority_epoch, info, count));
         Ok(())
+    }
+
+    /// Validate extent authority and geometry. The caller must compare `tier`
+    /// with its required write policy before issuing any namespace write.
+    #[cfg(test)]
+    pub fn lease_live_extent(&mut self, epoch: u64) -> Result<LiveLeased, TcpError> {
+        self.lease_live_extent_as(epoch, rand::random())
     }
 
     /// Lease as the call `request`, which a retry after a lost reply repeats.

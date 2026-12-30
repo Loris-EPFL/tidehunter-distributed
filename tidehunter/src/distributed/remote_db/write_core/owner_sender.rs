@@ -299,3 +299,6 @@ impl Drop for OwnerReceiver {
         self.capacity.changed.notify_all();
     }
 }
+
+#[cfg(test)]
+mod test_access;

@@ -131,7 +131,10 @@ impl RemoteDatabase {
         let epoch = fenced.epoch;
         let (config, archives) =
             archive::plan_archives(config, &live_pool, &mut clients, &fenced.reports, epoch)?;
-
+        #[cfg(test)]
+        {
+            recovery_stats.archive_geometry = archives.plans.first().map(|plan| plan.geometry);
+        }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
         // substitute for complete inventory or evidence of absent records.
@@ -271,8 +274,14 @@ impl RemoteDatabase {
         // Every owner answers that this open holds the generation before the
         // database accepts a write. Each write worker's client reads its owner's
         // takeover flag, so nothing runs on the submission path.
-        let holder_watch =
-            holder_watch::HolderWatch::start(watch_targets, epoch, holder, core.clone())?;
+        let holder_watch = holder_watch::HolderWatch::start(
+            watch_targets,
+            epoch,
+            holder,
+            core.clone(),
+            #[cfg(test)]
+            hooks.check_hook.take(),
+        )?;
         for (owner, worker) in core.clients.iter().enumerate() {
             worker
                 .client
@@ -289,7 +298,12 @@ impl RemoteDatabase {
         };
         // Offline fencing-generation maintenance: no handle escaped, no write
         // was admitted and the durable-cut actor has not started.
-        fencing_generations::maintain(&database.core, &mut cut_record)?;
+        fencing_generations::maintain(
+            &database.core,
+            &mut cut_record,
+            #[cfg(test)]
+            hooks.trim_crash(),
+        )?;
         let cut = durable_cut::DurableCut::start(
             epoch,
             durable_cut_targets,

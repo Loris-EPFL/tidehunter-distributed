@@ -695,15 +695,19 @@ fn run_actor(shared: &Shared, mut tracker: Tracker) {
 }
 
 mod hooks;
-
+#[cfg(test)]
+pub(super) use hooks::truncation_count_for_test;
 mod record;
 mod recovery;
 
+#[cfg(test)]
+pub(super) use record::RECORD;
 pub(super) use record::{
     CutRecord, REFUSED, clear_confirmed_mark, confirmed_mark, mark_confirmed, mark_refused,
     refused_mark, reject_commit_ledgers,
 };
 use record::{EpochCut, FORMAT};
-
+#[cfg(test)]
+pub use recovery::RecoveredCut;
 pub use recovery::RecoveryReason;
 pub(super) use recovery::{RecoveryPlan, RecoveryResult};

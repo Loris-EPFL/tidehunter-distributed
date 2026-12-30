@@ -524,14 +524,16 @@ impl OwnerPins {
                         }
                     }
                 }
-
+                #[cfg(test)]
+                observe(&client.live_counters, |c| &c.metadata_requests, 1);
                 client.release_live_epoch_pin(pin.authority, pin.token)
             } else {
                 if lane_client.broken || pin.session != lane_client.read_session() {
                     self.count.fetch_sub(1, Ordering::AcqRel);
                     continue;
                 }
-
+                #[cfg(test)]
+                observe(&lane_client.live_counters, |c| &c.metadata_requests, 1);
                 lane_client.release_live_epoch_pin(pin.authority, pin.token)
             };
             match result {
@@ -612,11 +614,14 @@ impl OwnerPins {
                 if entry.session != client.read_session() {
                     return Ok(());
                 }
-
+                #[cfg(test)]
+                observe(&client.live_counters, |c| &c.metadata_requests, 1);
                 client.release_live_epoch_pin(key.0, entry.token)
             } else if lane_client.broken || entry.session != lane_client.read_session() {
                 Ok(())
             } else {
+                #[cfg(test)]
+                observe(&lane_client.live_counters, |c| &c.metadata_requests, 1);
                 lane_client.release_live_epoch_pin(key.0, entry.token)
             }
         })();
@@ -716,3 +721,6 @@ impl OwnerPins {
         self.count.fetch_sub(removed, Ordering::AcqRel);
     }
 }
+
+#[cfg(test)]
+mod test_access;

@@ -21,16 +21,15 @@ pub(super) mod core;
 mod drop_cells;
 mod floor;
 pub(crate) mod hooks;
-
 pub(super) mod owner_queue;
 pub(super) mod owner_sender;
 pub(in crate::distributed::remote_db) mod publisher_actor;
 mod range;
-
 mod sequencer;
 mod stop_writes;
 pub(super) mod stream_room;
-
+#[cfg(test)]
+pub(super) mod test_completion;
 pub(super) mod transport_budget;
 mod worker;
 pub(super) mod worker_group;

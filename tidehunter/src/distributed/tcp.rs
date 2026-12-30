@@ -39,6 +39,8 @@ mod transport;
 mod wire;
 
 #[cfg(test)]
+pub(crate) mod test_replies;
+#[cfg(test)]
 mod tests;
 
 pub use super::nvmeof::LiveQueueGeometry;
@@ -84,7 +86,11 @@ pub(crate) use wire::{HARD_FRAME_LIMIT, HolderState, StatusReply};
 #[cfg(test)]
 pub(crate) use generation_control::tests::OwnerTrimCrash;
 #[cfg(test)]
+pub(crate) use live_client::{CompletionHold, HeldWrite};
+#[cfg(test)]
 pub(crate) use live_control::ClientLiveArchive;
+#[cfg(test)]
+pub(crate) use test_replies::TestRequestSummary;
 #[cfg(test)]
 pub(crate) use tests::client::OwnerFault;
 

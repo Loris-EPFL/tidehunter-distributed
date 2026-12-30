@@ -121,6 +121,18 @@ pub(crate) fn drop_db(path: &Path, native: impl FnOnce(&Path) -> io::Result<()>)
     drop_locked(namespace.target(), lock, manifest, &namespace)
 }
 
+/// Remote-only drop (tests and tooling): a directory without an authority
+/// marker is `NotFound`, never removed natively.
+#[cfg(test)]
+pub(crate) fn drop_remote(path: &Path) -> io::Result<()> {
+    drop_db(path, |path| {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no remote database at {}", path.display()),
+        ))
+    })
+}
+
 fn local_error(error: LocalDbError) -> io::Error {
     io::Error::new(error.kind(), error.to_string())
 }

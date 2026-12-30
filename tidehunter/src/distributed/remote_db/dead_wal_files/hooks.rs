@@ -1,5 +1,6 @@
 //! Points at which a test disturbs a retirement. Empty outside tests.
 
+#[cfg(not(test))]
 mod disabled {
     use crate::distributed::remote_db::write_core::core::WriteCore;
 
@@ -11,3 +12,7 @@ mod disabled {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/hooks.rs"]
+mod enabled;

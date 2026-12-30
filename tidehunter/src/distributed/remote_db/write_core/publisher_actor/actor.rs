@@ -174,6 +174,12 @@ impl PublisherActor {
                     core.begin_failure(&error);
                     core.finish_failure();
                 }
+                #[cfg(test)]
+                crate::distributed::nvmeof::live_metrics::observe(
+                    &self.shared.counters,
+                    |c| &c.parallel_tracker_passes,
+                    1,
+                );
             }
             // The Capture replies deferred in the drain loop are answered here,
             // after this turn's tracker pass, so a checkpoint records the cut

@@ -358,3 +358,5 @@ mod pass;
 mod scan;
 
 use scan::{Cursor, stream_reports};
+#[cfg(test)]
+use scan::{StreamScan, at_or_above_cut};

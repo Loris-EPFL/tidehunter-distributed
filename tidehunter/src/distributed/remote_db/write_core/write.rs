@@ -652,3 +652,9 @@ pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> Loc
     copy.uncertain_version = error.uncertain_version;
     copy
 }
+
+/// Test-only owner choice for the batches the current thread plans.
+#[cfg(test)]
+pub(in crate::distributed::remote_db) mod owner_pin;
+#[cfg(test)]
+mod test_access;

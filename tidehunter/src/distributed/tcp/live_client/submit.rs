@@ -4,7 +4,8 @@
 use super::*;
 use crate::distributed::frame;
 use crate::distributed::group::LiveFrame;
-
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use crate::distributed::nvmeof::live_storage::extend_live_receipt_digest;
 
 /// What preparing the extent for one frame decided.
@@ -131,6 +132,8 @@ impl super::Client {
             if let Err(error) = settled {
                 return Ok(ExtentStep::Refused(error));
             }
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.adoption_history_full_settles, 1);
         }
         let Some(current) = &self.live_leased.current else {
             return Ok(match self.lease_first_extent(epoch) {
@@ -151,6 +154,10 @@ impl super::Client {
     }
 
     fn lease_first_extent(&mut self, epoch: u64) -> Result<(), super::TcpError> {
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.metadata_requests, 1);
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.lease_exchanges, 1);
         // One identity for the call: the retry after a lost reply gets the
         // extent the owner already granted.
         let request: [u8; 16] = rand::random();
@@ -162,7 +169,8 @@ impl super::Client {
         self.leased_step(BreakKind::Session, "install_extent", |client| {
             client.install_leased_extent(leased.clone())
         })?;
-
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.extents_leased, 1);
         Ok(())
     }
 
@@ -191,6 +199,8 @@ impl super::Client {
             return Ok(self.defer_extent_switch());
         }
         if self.live_leased.closing.is_some() || self.live_leased.next.is_none() {
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.extent_switch_waits, 1);
             // With no frame in flight this thread can drive the prelease or
             // the previous close itself. With slots in flight the same step
             // would need a harvest this thread cannot do, so it defers and the
@@ -242,7 +252,8 @@ impl super::Client {
             }
         }
         self.live_leased.install(next, &self.expected);
-
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.extents_leased, 1);
         WriterHooks::boundary("leased_extent_switched");
         // The tail marker took the last free slot of the window. The new grant
         // is installed, so the retry only needs the next harvest; submitting
@@ -256,6 +267,8 @@ impl super::Client {
     }
 
     fn defer_extent_switch(&self) -> ExtentStep {
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.extent_switch_waits, 1);
         ExtentStep::Defer
     }
 
@@ -360,7 +373,12 @@ impl super::Client {
             released: false,
             frame_len,
         })?;
-
+        #[cfg(test)]
+        crate::distributed::nvmeof::live_metrics::observe_peak(
+            &self.live_counters,
+            |c| &c.max_leased_in_flight,
+            self.live_leased.slots.len() as u64,
+        );
         self.flush_or_defer_page(queue_empty)?;
         self.live_leased.corrupt_adoption_token();
         Ok(id)

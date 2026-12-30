@@ -221,7 +221,9 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<P> + Sy
     // serves both as the `finish` rewind argument and as the apply-time cutoff
     // if replay terminates with a partial batch.
     let mut batch_start_position: Option<P> = None;
-
+    // Spills before this one; reported to the test hook only.
+    #[cfg(test)]
+    let mut spills: usize = 0;
     let spill_budget = large_table.replay_buffer_budget().min(spill_cap);
 
     loop {
@@ -234,7 +236,15 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<P> + Sy
             large_table
                 .spill_replay_buffer(full, &loader)
                 .map_err(ReplayError::Index)?;
-
+            #[cfg(test)]
+            {
+                spills += 1;
+                hooks::after_spill(hooks::Spill {
+                    ordinal: spills,
+                    buffered,
+                    budget: spill_budget,
+                });
+            }
             buffered = 0;
         }
         let Some(frame) = source.next().map_err(ReplayError::Source)? else {
@@ -397,3 +407,6 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<P> + Sy
         .finish(batch_start_position)
         .map_err(ReplayError::Source)
 }
+
+#[cfg(test)]
+pub(crate) mod hooks;

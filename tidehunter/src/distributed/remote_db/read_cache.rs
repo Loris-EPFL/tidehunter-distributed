@@ -270,6 +270,11 @@ impl ReadCache {
         shards * CacheTable::metadata_bytes(budget_bytes / shards)
     }
 
+    #[cfg(test)]
+    pub fn new(budget_bytes: usize) -> Self {
+        Self::new_with_policy(budget_bytes, ReadCachePolicy::default())
+    }
+
     pub(super) fn new_with_policy(budget_bytes: usize, policy: ReadCachePolicy) -> Self {
         Self::build(budget_bytes, policy, Self::shard_count_for(budget_bytes))
     }
@@ -374,6 +379,8 @@ impl ReadCache {
                     // table would admit it now; insertion decides again.
                     let refused = shard.lock().admit(&entry).is_none();
                     if refused {
+                        #[cfg(test)]
+                        bump(&shard.counters.decisions.bypass_admission);
                         return false;
                     }
                     entry.value = detach(&entry.value);
@@ -381,7 +388,11 @@ impl ReadCache {
                 }
                 shard.lock().insert(entry)
             }
-            InsertPreparation::Oversize => false,
+            InsertPreparation::Oversize => {
+                #[cfg(test)]
+                bump(&shard.counters.decisions.rejected_oversize);
+                false
+            }
             InsertPreparation::Disabled => false,
         }
     }
@@ -479,11 +490,16 @@ impl ReadCache {
     }
 }
 
-#[path = "read_cache/hooks.rs"]
+#[cfg_attr(not(test), path = "read_cache/hooks.rs")]
 mod hooks;
 mod stats;
 mod table;
 use stats::ShardCounters;
-
+#[cfg(test)]
+use stats::bump;
 pub use stats::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use table::{AccessHistory, CacheKey, CacheTable, Entry, InsertPreparation, detach};
+
+#[cfg(test)]
+#[path = "read_cache/test_access.rs"]
+mod test_access;

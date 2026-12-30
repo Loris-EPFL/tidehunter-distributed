@@ -219,3 +219,6 @@ pub(super) enum Deferred {
 pub(super) fn overflow_error() -> LocalDbError {
     LocalDbError::new("publication barrier deferred set exceeded its window")
 }
+
+#[cfg(test)]
+mod test_access;
