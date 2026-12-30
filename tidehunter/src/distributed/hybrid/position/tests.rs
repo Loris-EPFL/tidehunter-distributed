@@ -128,8 +128,8 @@ fn below_none_is_false_and_invalid_is_never_below_a_real_cut() {
 
 #[test]
 fn flat_round_trip_is_24_bytes_for_every_kind() {
-    assert_eq!(std::mem::size_of::<VersionPosition>(), 32);
-    assert_eq!(std::mem::size_of::<TaggedVersionPosition>(), 40);
+    assert_eq!(std::mem::size_of::<VersionPosition>(), 24);
+    assert_eq!(std::mem::size_of::<TaggedVersionPosition>(), 32);
     assert_eq!(<VersionPosition as IndexPosition>::LENGTH, 24);
 
     let original = VersionPosition::from_parts(

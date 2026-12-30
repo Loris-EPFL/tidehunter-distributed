@@ -40,7 +40,9 @@
 //! new batches before a byte of them is durable
 //! ([`SEQUENCE_LIMIT`], the stream room of each owner). Epochs and location IDs
 //! bound the life of the database and an open refuses them before it serves.
-//! The in-memory position is 32 B; the tagged form is 40 B.
+//! The in-memory position is the four words of its row (24 B, 32 B tagged):
+//! a lookup loads them and computes nothing; each field is decoded where it is
+//! asked for.
 
 use super::location::{LocationTable, MAX_LOCATION_ID, MAX_OFFSET, OFFSET_BITS};
 use crate::distributed::storage::LocalDbError;
@@ -56,6 +58,9 @@ use std::hash::{Hash, Hasher};
 
 /// Bits reserved for the entry kind in the length word.
 const KIND_SHIFT: u32 = 30;
+/// The length word of the sentinel in memory: no row has these bits under the
+/// kind, and its operation bits are zero.
+const SENTINEL_LENGTH: u32 = u32::MAX << OPERATION_HIGH_BITS;
 /// Records of at least this many bytes have their length stored in units of
 /// `1 << LARGE_LEN_SHIFT` bytes, rounded up.
 pub(crate) const LARGE_LEN: u32 = 1 << LARGE_FLAG_BIT;
@@ -63,8 +68,6 @@ const LARGE_FLAG_BIT: u32 = 24;
 const LARGE_LEN_SHIFT: u32 = 6;
 /// Bytes a position's length can be above its record's.
 pub(crate) const LEN_SLACK: u32 = (1 << LARGE_LEN_SHIFT) - 1;
-/// Mask of the length code, the flag included.
-const LEN_CODE_MASK: u32 = (1 << (LARGE_FLAG_BIT + 1)) - 1;
 /// Largest length a position holds; above every record of a frame.
 const MAX_LEN: u32 = (LARGE_LEN - 1) << LARGE_LEN_SHIFT;
 const _: () = assert!(MAX_LEN as usize >= crate::distributed::MAX_FRAME_BYTES);
@@ -122,24 +125,40 @@ const fn len_of_code(code: u32) -> u32 {
 }
 
 /// A value position in the hybrid index: logical version plus member address.
-///
+/// Its fields are the words of its row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VersionPosition {
-    /// The member frame's byte offset in its owner stream.
-    offset: u64,
-    /// Logical batch sequence.
-    sequence: u64,
-    /// The owner stream.
-    location_id: u32,
-    /// [`held_len`] of the member frame's length.
-    len: u32,
-    /// Logical batch epoch (fencing generation).
+    /// `location_id:19 | offset bits 0..45`.
+    address: u64,
+    /// `operation_index bits 0..15 | sequence:49`.
+    version: u64,
+    /// `length code:25 | operation_index bits 15..20:5` under the two kind
+    /// bits, which are zero here; [`SENTINEL_LENGTH`] in the sentinel.
+    length: u32,
+    /// `offset bits 45..59:14 | epoch:18`.
     epoch: u32,
-    /// The member's logical index inside its batch; orders repeated keys.
-    operation_index: u32,
 }
 
 impl VersionPosition {
+    /// A position of checked fields; `len` is a held length.
+    #[inline]
+    const fn packed(
+        location_id: u32,
+        offset: u64,
+        len: u32,
+        epoch: u64,
+        sequence: u64,
+        operation_index: u32,
+    ) -> Self {
+        Self {
+            address: ((location_id as u64) << OFFSET_LOW_BITS) | (offset & OFFSET_LOW_MASK),
+            // The shift drops the upper operation bits, which `length` has.
+            version: ((operation_index as u64) << SEQUENCE_BITS) | sequence,
+            length: (len_code(len) << OPERATION_HIGH_BITS)
+                | (operation_index >> OPERATION_LOW_BITS),
+            epoch: (((offset >> OFFSET_LOW_BITS) as u32) << EPOCH_BITS) | epoch as u32,
+        }
+    }
     /// Fails closed on either cap of an address.
     #[inline]
     fn check_address(location_id: u32, offset: u64) -> Result<(), LocalDbError> {
@@ -170,7 +189,7 @@ impl VersionPosition {
     /// The owner stream location ID.
     #[inline]
     pub(crate) fn location_id(&self) -> u32 {
-        self.location_id
+        (self.address >> OFFSET_LOW_BITS) as u32
     }
 
     /// The location ID of an address ([`Self::address`]).
@@ -183,60 +202,76 @@ impl VersionPosition {
     /// by offset.
     #[inline]
     pub(crate) fn address(&self) -> u128 {
-        (u128::from(self.location_id) << OFFSET_BITS) | u128::from(self.offset)
+        (u128::from(self.location_id()) << OFFSET_BITS) | u128::from(self.offset())
     }
 
     /// This version at another address, one that [`Self::address`] returned,
     /// with the [`Self::max_len`] of the record there.
     #[inline]
     pub(crate) fn with_address(self, address: u128, len: u32) -> Self {
-        Self {
-            location_id: Self::location_of(address),
-            offset: address as u64 & MAX_OFFSET,
+        self.moved(Self::location_of(address), address as u64 & MAX_OFFSET, len)
+    }
+
+    /// This version at the checked address, with the held length `len`.
+    #[inline]
+    fn moved(self, location_id: u32, offset: u64, len: u32) -> Self {
+        // A longer one would reach into the kind bits of the row.
+        debug_assert!(len <= MAX_LEN, "member length {len}");
+        Self::packed(
+            location_id,
+            offset,
             len,
-            ..self
-        }
+            self.batch().epoch,
+            self.batch().sequence,
+            self.operation_index(),
+        )
     }
 
     /// The member frame's byte offset in its owner stream.
     #[inline]
     pub(crate) fn offset(&self) -> u64 {
-        self.offset
+        (self.address & OFFSET_LOW_MASK) | (((self.epoch >> EPOCH_BITS) as u64) << OFFSET_LOW_BITS)
     }
 
     /// The member frame's length, if the position holds it exactly: always
     /// below [`LARGE_LEN`].
     #[inline]
     pub(crate) fn exact_len(&self) -> Option<u32> {
-        (self.len < LARGE_LEN).then_some(self.len)
+        let len = self.max_len();
+        (len < LARGE_LEN).then_some(len)
     }
 
     /// At least the member frame's length and at most [`LEN_SLACK`] bytes
     /// more; the exact length below [`LARGE_LEN`].
     #[inline]
     pub(crate) fn max_len(&self) -> u32 {
-        self.len
+        if self.length == SENTINEL_LENGTH {
+            u32::MAX
+        } else {
+            len_of_code(self.length >> OPERATION_HIGH_BITS)
+        }
     }
 
     /// Whether a member frame of `len` bytes is one this position's length
     /// names.
     #[inline]
     pub(crate) fn names_len(&self, len: usize) -> bool {
-        u32::try_from(len).is_ok_and(|len| len <= MAX_LEN && held_len(len) == self.len)
+        u32::try_from(len).is_ok_and(|len| len <= MAX_LEN && held_len(len) == self.max_len())
     }
 
     /// The member's logical index inside its batch.
     #[inline]
-    pub(crate) fn operation_index(&self) -> u32 {
-        self.operation_index
+    pub(crate) const fn operation_index(&self) -> u32 {
+        ((self.length & ((1 << OPERATION_HIGH_BITS) - 1)) << OPERATION_LOW_BITS)
+            | (self.version >> SEQUENCE_BITS) as u32
     }
 
     /// The logical batch version.
     #[inline]
     pub(crate) const fn batch(&self) -> BatchVersion {
         BatchVersion {
-            epoch: self.epoch as u64,
-            sequence: self.sequence,
+            epoch: self.epoch as u64 & MAX_EPOCH,
+            sequence: self.version & MAX_SEQUENCE,
         }
     }
 
@@ -260,7 +295,7 @@ impl VersionPosition {
                 partition: entry.partition,
                 segment_generation: entry.generation,
                 offset: self.offset(),
-                len: self.len,
+                len: self.max_len(),
             },
         ))
     }
@@ -292,14 +327,14 @@ impl VersionPosition {
         }
         Self::check_len(len)?;
         Self::check_address(location_id, offset)?;
-        Ok(Self {
-            offset,
+        Ok(Self::packed(
             location_id,
-            len: held_len(len),
-            epoch: batch.epoch as u32,
-            sequence: batch.sequence,
+            offset,
+            held_len(len),
+            batch.epoch,
+            batch.sequence,
             operation_index,
-        })
+        ))
     }
 
     /// The only constructor from a batch member, published or replayed; the
@@ -371,12 +406,7 @@ impl VersionPosition {
         // need the fail-closed checks.
         Self::check_len(len)?;
         Self::check_address(location_id, offset)?;
-        Ok(Self {
-            location_id,
-            offset,
-            len: held_len(len),
-            ..*self
-        })
+        Ok(self.moved(location_id, offset, held_len(len)))
     }
 
     /// Cutoff anchor for a batch (`BatchStart`/`DropCells` replay bounds).
@@ -406,9 +436,9 @@ impl VersionPosition {
     /// write always has a different address.
     #[inline]
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
-        self.offset == other.offset
-            && self.location_id == other.location_id
-            && self.len == other.len
+        self.address == other.address
+            && self.epoch >> EPOCH_BITS == other.epoch >> EPOCH_BITS
+            && self.length >> OPERATION_HIGH_BITS == other.length >> OPERATION_HIGH_BITS
     }
 
     /// Placeholder position at an exclusive cut.
@@ -430,14 +460,7 @@ impl VersionPosition {
             "published cut sequence {} exceeds the 49-bit position cap",
             cut.sequence
         );
-        Self {
-            offset: 0,
-            location_id: 0,
-            len: 1,
-            epoch: cut.epoch as u32,
-            sequence: cut.sequence,
-            operation_index: MAX_OPERATION_INDEX,
-        }
+        Self::packed(0, 0, 1, cut.epoch, cut.sequence, MAX_OPERATION_INDEX)
     }
 
     /// The write's logical identity (batch plus operation index), the version
@@ -446,7 +469,7 @@ impl VersionPosition {
     pub(crate) const fn identity(self) -> MutationVersion {
         MutationVersion {
             batch: self.batch(),
-            operation_index: self.operation_index,
+            operation_index: self.operation_index(),
         }
     }
 
@@ -454,55 +477,13 @@ impl VersionPosition {
     /// need not import the `IndexPosition` trait; the trait method delegates.
     #[inline]
     pub(crate) fn is_valid(self) -> bool {
-        self.epoch != 0 || self.sequence != 0
+        self.epoch & (MAX_EPOCH as u32) != 0 || self.version & MAX_SEQUENCE != 0
     }
 
     /// Logical identity: the order key and the equality/hash basis.
     #[inline]
     const fn key(self) -> (BatchVersion, u32) {
-        (self.batch(), self.operation_index)
-    }
-
-    /// The first word of a row.
-    #[inline]
-    const fn address_word(&self) -> u64 {
-        ((self.location_id as u64) << OFFSET_LOW_BITS) | (self.offset & OFFSET_LOW_MASK)
-    }
-
-    /// The length word of a row with entry `kind` and length code `code`.
-    #[inline]
-    const fn length_word(&self, kind: u8, code: u32) -> u32 {
-        ((kind as u32) << KIND_SHIFT)
-            | (code << OPERATION_HIGH_BITS)
-            | (self.operation_index >> OPERATION_LOW_BITS)
-    }
-
-    /// The word with the upper offset bits and the epoch.
-    #[inline]
-    const fn epoch_word(&self) -> u32 {
-        (((self.offset >> OFFSET_LOW_BITS) as u32) << EPOCH_BITS) | self.epoch
-    }
-
-    /// The word with the lower operation bits and the sequence.
-    #[inline]
-    const fn sequence_word(&self) -> u64 {
-        // The shift drops the upper operation bits, which the length word has.
-        ((self.operation_index as u64) << SEQUENCE_BITS) | self.sequence
-    }
-
-    /// The position of the words of a row, without its kind.
-    #[inline]
-    const fn decode(address: u64, length: u32, epoch: u32, sequence: u64) -> Self {
-        Self {
-            offset: (address & OFFSET_LOW_MASK)
-                | (((epoch >> EPOCH_BITS) as u64) << OFFSET_LOW_BITS),
-            sequence: sequence & MAX_SEQUENCE,
-            location_id: (address >> OFFSET_LOW_BITS) as u32,
-            len: len_of_code((length >> OPERATION_HIGH_BITS) & LEN_CODE_MASK),
-            epoch: epoch & (MAX_EPOCH as u32),
-            operation_index: ((length & ((1 << OPERATION_HIGH_BITS) - 1)) << OPERATION_LOW_BITS)
-                | (sequence >> SEQUENCE_BITS) as u32,
-        }
+        (self.batch(), self.operation_index())
     }
 
     /// The position and kind of the flat row at the head of `buf`. The file CRC
@@ -512,9 +493,14 @@ impl VersionPosition {
         let address = buf.get_u64();
         let length = buf.get_u32();
         let epoch = buf.get_u32();
-        let sequence = buf.get_u64_le();
+        let version = buf.get_u64_le();
         (
-            Self::decode(address, length, epoch, sequence),
+            Self {
+                address,
+                version,
+                length: length & (u32::MAX >> (u32::BITS - KIND_SHIFT)),
+                epoch,
+            },
             (length >> KIND_SHIFT) as u8,
         )
     }
@@ -578,7 +564,7 @@ impl TaggedVersionPosition {
     const fn key(self) -> (BatchVersion, u32, IndexEntryKind) {
         (
             self.position.batch(),
-            self.position.operation_index,
+            self.position.operation_index(),
             self.kind,
         )
     }
@@ -628,12 +614,10 @@ impl IndexPosition for VersionPosition {
 
     /// Its row has all bits of the address word set.
     const INVALID: Self = Self {
-        offset: OFFSET_LOW_MASK,
-        location_id: MAX_LOCATION_ID,
-        len: u32::MAX,
+        address: u64::MAX,
+        version: 0,
+        length: SENTINEL_LENGTH,
         epoch: 0,
-        sequence: 0,
-        operation_index: 0,
     };
     const OFFSET_END: BatchVersion = BatchVersion {
         epoch: u64::MAX,
@@ -689,33 +673,19 @@ impl IndexPosition for VersionPosition {
     #[inline]
     fn write_flat<B: BufMut>(&self, kind: u8, buf: &mut B) {
         assert!(kind < 4, "entry kind {kind} does not fit in two bits");
-        buf.put_u64(self.address_word());
-        if self.len == u32::MAX {
-            // Flat tombstone sentinel: normalise the length to 0 and keep the
-            // kind bits, as native does (`from_disk` normalises len to 0).
-            // The on-disk blob sentinel stays verbatim `u32::MAX` in
-            // `write_blob`; the flat row must not collide with it.
-            buf.put_u32(self.length_word(kind, 0));
+        // Flat tombstone sentinel: normalise the length to 0 and keep the
+        // kind bits, as native does (`from_disk` normalises len to 0). The
+        // on-disk blob sentinel stays verbatim `u32::MAX` in `write_blob`; the
+        // flat row must not collide with it.
+        let length = if self.length == SENTINEL_LENGTH {
+            0
         } else {
-            assert!(
-                self.len <= MAX_LEN,
-                "flat row length {} does not fit",
-                self.len,
-            );
-            assert!(
-                self.operation_index <= MAX_OPERATION_INDEX,
-                "operation_index {} does not fit in 20 bits",
-                self.operation_index,
-            );
-            assert!(
-                self.sequence <= MAX_SEQUENCE,
-                "sequence {} does not fit in 49 bits",
-                self.sequence,
-            );
-            buf.put_u32(self.length_word(kind, len_code(self.len)));
-        }
-        buf.put_u32(self.epoch_word());
-        buf.put_u64_le(self.sequence_word());
+            self.length
+        };
+        buf.put_u64(self.address);
+        buf.put_u32((u32::from(kind) << KIND_SHIFT) | length);
+        buf.put_u32(self.epoch);
+        buf.put_u64_le(self.version);
     }
 
     /// Direct decode of the fixed flat row into its tagged entry.
@@ -767,13 +737,13 @@ impl IndexPosition for VersionPosition {
     /// still a kind-0 flat row, and the decoder routes it through the slow path.
     #[inline]
     fn write_blob<B: BufMut>(&self, buf: &mut B) {
-        if self.len == u32::MAX {
+        if self.length == SENTINEL_LENGTH {
             // On-disk tombstone sentinel: verbatim `u32::MAX` (kind 0), as
             // native writes its tombstone row.
-            buf.put_u64(self.address_word());
+            buf.put_u64(self.address);
             buf.put_u32(u32::MAX);
-            buf.put_u32(self.epoch_word());
-            buf.put_u64_le(self.sequence_word());
+            buf.put_u32(self.epoch);
+            buf.put_u64_le(self.version);
         } else {
             self.write_flat(0, buf);
         }
@@ -784,7 +754,7 @@ impl IndexPosition for VersionPosition {
         let address = buf.get_u64();
         let length = buf.get_u32();
         let epoch = buf.get_u32();
-        let sequence = buf.get_u64_le();
+        let version = buf.get_u64_le();
         if length == u32::MAX {
             return Self::INVALID;
         }
@@ -793,14 +763,18 @@ impl IndexPosition for VersionPosition {
             0,
             "an on-disk row carries no entry kind"
         );
-        Self::decode(address, length, epoch, sequence)
+        Self {
+            address,
+            version,
+            length,
+            epoch,
+        }
     }
 }
 
-const _: () = assert!(std::mem::size_of::<VersionPosition>() == 32);
-const _: () = assert!(std::mem::size_of::<TaggedVersionPosition>() == 40);
 const _: () =
-    assert!(std::mem::size_of::<VersionPosition>() >= <VersionPosition as IndexPosition>::LENGTH);
+    assert!(std::mem::size_of::<VersionPosition>() == <VersionPosition as IndexPosition>::LENGTH);
+const _: () = assert!(std::mem::size_of::<TaggedVersionPosition>() == 32);
 
 impl TaggedPosition for TaggedVersionPosition {
     type Position = VersionPosition;

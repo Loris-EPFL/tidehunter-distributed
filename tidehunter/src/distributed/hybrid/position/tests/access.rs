@@ -8,12 +8,12 @@ use crate::distributed::types::PhysicalValueAddress;
 impl VersionPosition {
     /// The logical batch epoch (fencing generation).
     pub(crate) fn epoch(&self) -> u32 {
-        self.epoch
+        u32::try_from(self.batch().epoch).expect("an epoch of 18 bits")
     }
 
     /// The logical batch sequence.
     pub(crate) fn sequence(&self) -> u64 {
-        self.sequence
+        self.batch().sequence
     }
 
     /// Resolves the location ID to the full owner address. One array load.
