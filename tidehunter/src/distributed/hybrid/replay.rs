@@ -268,3 +268,6 @@ fn replay_pages<P: OwnerPages>(
         below_cut_skipped: outcome.below_cut_skipped,
     })
 }
+
+#[cfg(test)]
+mod tests;
