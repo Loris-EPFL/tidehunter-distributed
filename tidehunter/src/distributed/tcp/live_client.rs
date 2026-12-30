@@ -401,3 +401,6 @@ pub(super) struct LeasedWriter {
     /// frame is accepted, so a failed submission leaves none behind.
     reservations: Option<std::collections::VecDeque<(BatchVersion, PhysicalValueAddress)>>,
 }
+
+#[cfg(test)]
+pub(crate) mod leased_tests;

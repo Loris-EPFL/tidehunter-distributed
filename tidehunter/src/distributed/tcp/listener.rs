@@ -10,6 +10,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Receiver;
 
 mod hooks;
+#[cfg(test)]
+mod tests;
 
 /// Pause after a failed accept or session spawn: an exhaustion that lasts must
 /// not spin, and it logs at most ten lines a second.

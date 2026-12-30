@@ -86,7 +86,7 @@ pub(crate) use wire::{HARD_FRAME_LIMIT, HolderState, StatusReply};
 #[cfg(test)]
 pub(crate) use generation_control::tests::OwnerTrimCrash;
 #[cfg(test)]
-pub(crate) use live_client::{CompletionHold, HeldWrite};
+pub(crate) use live_client::{CompletionHold, HeldWrite, leased_tests};
 #[cfg(test)]
 pub(crate) use live_control::ClientLiveArchive;
 #[cfg(test)]
