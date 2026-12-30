@@ -331,7 +331,7 @@ fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
     let table = HybridTable::open(
         dir.path(),
         shape.clone(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         cuts,
         crate::metrics::Metrics::new(),
         &[0, 1],

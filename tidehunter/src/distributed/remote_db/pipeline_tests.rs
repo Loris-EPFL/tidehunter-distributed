@@ -14,6 +14,7 @@ use super::*;
 use crate::distributed::codec::BatchLimits;
 
 use crate::distributed::group::GroupLimits;
+use crate::distributed::hybrid::HybridIndexConfig;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::tcp::{
     CompletionHold, HeldWrite, LiveClientConfig, LiveTargetPool, NodeConfig, OwnerHost,
@@ -106,7 +107,7 @@ pub(super) fn coordinator_config(
         resume_transient_writes: true,
         accept_lost_writes: None,
         live_nvme: live_config(),
-        index: Default::default(),
+        index: HybridIndexConfig::for_tests(),
     }
 }
 

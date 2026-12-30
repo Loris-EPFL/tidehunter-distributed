@@ -196,7 +196,7 @@ fn disk_after_a_store_at_cut_3(
     let table = HybridTable::open(
         dir.path(),
         shape.clone(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         cuts.clone(),
         crate::metrics::Metrics::new(),
         &[0, 1],
@@ -218,7 +218,7 @@ fn reopen(dir: &tempdir::TempDir, cuts: &CutSources) -> HybridTable {
     HybridTable::open(
         dir.path(),
         Arc::new(shape()),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         cuts.clone(),
         crate::metrics::Metrics::new(),
         &[0, 1],
@@ -262,7 +262,7 @@ fn replay_orders_same_key_writes_of_two_owners_by_version() {
             let table = HybridTable::open(
                 dir.path(),
                 shape.clone(),
-                &HybridIndexConfig::default(),
+                &HybridIndexConfig::for_tests(),
                 cuts.clone(),
                 crate::metrics::Metrics::new(),
                 &[0, 1],
@@ -488,7 +488,7 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
         let table = HybridTable::open(
             dir.path(),
             shape.clone(),
-            &HybridIndexConfig::default(),
+            &HybridIndexConfig::for_tests(),
             cuts.clone(),
             crate::metrics::Metrics::new(),
             &[0, 1],

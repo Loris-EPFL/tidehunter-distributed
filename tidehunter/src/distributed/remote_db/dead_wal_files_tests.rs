@@ -270,7 +270,7 @@ impl Fixture {
             },
             index: HybridIndexConfig {
                 relocation_max_reclaim_pct: 100,
-                ..HybridIndexConfig::default()
+                ..HybridIndexConfig::for_tests()
             },
         };
         let host_config = trusted_owner_host_config(root.path().join("owner"));

@@ -93,7 +93,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        Self::with_config(name, HybridIndexConfig::default())
+        Self::with_config(name, HybridIndexConfig::for_tests())
     }
 
     fn with_config(name: &str, config: HybridIndexConfig) -> Self {
@@ -150,7 +150,7 @@ fn open(dir: &tempdir::TempDir, cuts: &CutSources) -> HybridTable {
     HybridTable::open(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         cuts.clone(),
         Metrics::new(),
         &[0, 1],
@@ -502,7 +502,7 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
     let first = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         cuts.clone(),
         Metrics::new(),
         &[0, 1],
@@ -520,7 +520,7 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
     let reopened = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(2),
         Metrics::new(),
         &[0, 1],
@@ -543,7 +543,7 @@ fn the_stream_fronts_follow_the_partitions_the_table_was_opened_with() {
     let table = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(1),
         Metrics::new(),
         &[7, 3],
@@ -775,7 +775,7 @@ fn a_crash_before_the_first_region_store_does_not_reuse_a_stored_location_id() {
     let first = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(1),
         Metrics::new(),
         &[0, 1],
@@ -794,7 +794,7 @@ fn a_crash_before_the_first_region_store_does_not_reuse_a_stored_location_id() {
     let reopened = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(2),
         Metrics::new(),
         &[0, 1],
@@ -816,7 +816,7 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
     let first = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(1),
         Metrics::new(),
         &[0, 1],
@@ -834,7 +834,7 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
     let second = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(2),
         Metrics::new(),
         &[0, 1],
@@ -850,7 +850,7 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
     let third = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(3),
         Metrics::new(),
         &[0, 1],

@@ -75,7 +75,7 @@ fn two_batches_on_disjoint_shards_are_both_staged_before_commit() {
     let (_dir, table, _cuts) = open(
         "hybrid-parallel-disjoint-shards",
         sharded_shape(2),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
     let a_keys = keys_for_mutex(&table, ks, 0, 2);
@@ -170,7 +170,7 @@ fn single_put_and_two_key_batch_race_on_one_shard() {
     let (_dir, table, _cuts) = open(
         "hybrid-single-put-batch-race",
         single_cell_shape(),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
     let key1 = [1u8; 4];
@@ -265,7 +265,7 @@ fn twenty_thousand_keys_in_one_cell_with_concurrent_readers() {
     let (_dir, table, _cuts) = open(
         "hybrid-20k-one-cell",
         single_cell_shape(),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
     let keys: Vec<[u8; 4]> = (0..KEYS as u32).map(|n| n.to_be_bytes()).collect();
@@ -326,7 +326,7 @@ fn a_batch_over_several_keyspaces_commits_whole() {
     let (_dir, table, _cuts) = open(
         "hybrid-batch-multi-keyspace",
         shape.clone(),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks: Vec<KeySpace> = shape.iter_ks().map(|ks| ks.id()).collect();
     let ks0 = ks[0];
@@ -420,7 +420,7 @@ fn a_batch_over_several_keyspaces_commits_whole() {
 fn snapshot_promotes_committed_batches_while_promotion_lags() {
     let config = HybridIndexConfig {
         num_pending_promotion_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _) = open("hybrid-snapshot-promotion-lag", single_cell_shape(), config);
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
@@ -510,7 +510,7 @@ fn a_live_iterator_does_not_see_an_uncommitted_batch() {
     let (_dir, table, _cuts) = open(
         "hybrid-live-iterator-pending",
         sharded_shape(2),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
     let cell0_keys = keys_for_mutex(&table, ks, 0, 2);
@@ -583,7 +583,7 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
     let (dir, table, _) = open(
         "hybrid-anchor-pending-v4-v5",
         single_cell_shape(),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
     let value = Bytes::from_static(b"fixture value");
@@ -653,7 +653,7 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
     let reopened = HybridTable::open(
         dir.path(),
         single_cell_shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         reopened_cuts.clone(),
         Metrics::new(),
         &[0, 1],
@@ -711,7 +711,7 @@ fn a_member_failure_before_commit_exposes_nothing_and_does_not_block_promotion()
     let (_dir, table, _) = open(
         "hybrid-insert-member-failure",
         sharded_shape(2),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
     let gauge = table.contexts().ks_context(ks).pending_table_len.clone();

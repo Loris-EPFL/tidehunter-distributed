@@ -449,7 +449,7 @@ fn a_hand_crafted_over_bound_region_file_is_refused_when_the_table_opens() {
     let opened = HybridTable::open(
         dir.path(),
         Arc::new(shape()),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(2),
         Metrics::new(),
         &[],

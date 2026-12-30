@@ -118,7 +118,7 @@ fn resident_index_keys_and_bytes_stay_bounded_above_the_unload_threshold() {
         snapshot_unload_threshold: 192 * 1024,
         num_flusher_threads: 1,
         num_pending_promotion_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let dir = tempdir::TempDir::new("hybrid-resident-bounded").expect("scratch directory");
     let cuts = CutSources::new(1);
@@ -338,7 +338,7 @@ fn hybrid_pass_cost(hold: bool) -> PassCost {
     let config = HybridIndexConfig {
         unload_jitter_pct: 0,
         num_flusher_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let dir = tempdir::TempDir::new("hybrid-pass-retention").expect("scratch directory");
     let metrics = Metrics::new();

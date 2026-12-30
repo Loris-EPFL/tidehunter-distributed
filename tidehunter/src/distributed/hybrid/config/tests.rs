@@ -15,6 +15,17 @@ impl HybridIndexConfig {
     pub(crate) fn native_default() -> Self {
         Self::from_native(&Config::default())
     }
+
+    /// [`Default`] with 16 MiB index fragments, for tests that open a store.
+    /// The mapper pre-faults whole fragments before it looks at a close
+    /// request; with the production 1 GiB a test that closes soon after its
+    /// open waits for that, past the join limit on a loaded host.
+    pub(crate) fn for_tests() -> Self {
+        Self {
+            frag_size: 16 * 1024 * 1024,
+            ..Self::default()
+        }
+    }
 }
 
 #[test]

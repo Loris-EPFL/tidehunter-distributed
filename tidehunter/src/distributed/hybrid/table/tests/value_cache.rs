@@ -81,7 +81,7 @@ impl Cached {
         let table = HybridTable::open(
             dir.path(),
             shape,
-            &HybridIndexConfig::default(),
+            &HybridIndexConfig::for_tests(),
             cuts,
             metrics.clone(),
             &[0],

@@ -73,7 +73,7 @@ fn config(cached: bool) -> HybridIndexConfig {
         // forced passes below rewrite blobs.
         index_min_occupancy_pct: 0,
         direct_io: false,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     if cached {
         // One blob is a few hundred bytes here; 64 KiB holds every blob and

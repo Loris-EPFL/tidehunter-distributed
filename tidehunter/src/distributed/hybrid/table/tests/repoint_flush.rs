@@ -25,7 +25,7 @@ fn a_re_point_write_drops_reclaimed_entries_as_a_flusher_does() {
     let config = HybridIndexConfig {
         l0_max_entries: Some(0),
         snapshot_unload_threshold: 0,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let table = HybridTable::open(
         dir.path(),

@@ -17,7 +17,7 @@ const WAIT: Duration = Duration::from_secs(5);
 fn a_post_commit_mark_promotes_after_an_earlier_wake_cleared_the_flag() {
     let config = HybridIndexConfig {
         num_pending_promotion_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _cuts) = open("hybrid-lost-wake", single_cell_shape(), config);
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
