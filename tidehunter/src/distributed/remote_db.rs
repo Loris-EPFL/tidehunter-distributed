@@ -274,3 +274,8 @@ fn endpoint_map<T: Send, R: Send>(
 mod test_access;
 #[cfg(test)]
 use test_access::prelude::*;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod pipeline_tests;
