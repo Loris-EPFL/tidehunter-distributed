@@ -236,3 +236,6 @@ impl LiveTargetManager {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
