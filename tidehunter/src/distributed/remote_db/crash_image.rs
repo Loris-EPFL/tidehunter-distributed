@@ -133,3 +133,6 @@ pub(super) fn copy_file(from: &Path, to: &Path) {
         Err(error) => panic!("crash image of {from:?} failed: {error}"),
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
