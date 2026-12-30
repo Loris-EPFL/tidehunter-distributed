@@ -2266,7 +2266,6 @@ fn only_a_worker_apply_counts_as_an_inline_install() {
     let installs = || {
         db.live_nvmeof_stats()
             .expect("live metrics")
-            .counts
             .inline_installs
     };
     let worker_idle = || {

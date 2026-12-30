@@ -9,12 +9,12 @@ use super::super::completion::Harvested;
 use super::super::core::WriteCore;
 use super::super::range::{Deferred, overflow_error};
 use super::super::sequencer::{Resolution, SlotData};
-use super::guards::{
-    ApplyGuard, ChargeToken, HarvesterGuard, PUBLISH_SAMPLE_STRIDE, PublishOneTimer,
-};
+use super::guards::{ApplyGuard, ChargeToken, HarvesterGuard};
 use super::{PARK_STATE_INDEFINITELY, PARK_STATE_LINGERING, PublisherHandle};
 use crate::distributed::codec::CodecError;
 use crate::distributed::native_publication;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -75,21 +75,23 @@ impl PublisherHandle {
             core.finish_failure();
             return;
         }
-        let mut worker_applied = false;
         // The frame's terminal charges return together.
         let mut returns = ChargeToken::new(core);
         for (sequence, durable) in receipts {
             match self.publish_receipt(core, owner, sequence, durable, &mut returns) {
-                Ok(applied) => worker_applied |= applied,
+                Ok(_applied) =>
+                {
+                    #[cfg(test)]
+                    if _applied {
+                        observe(&self.shared.counters, |c| &c.inline_installs, 1);
+                    }
+                }
                 Err(error) => {
                     core.begin_failure(&error);
                     core.finish_failure();
                     return;
                 }
             }
-        }
-        if worker_applied && let Some(counters) = &self.shared.counters {
-            counters.record_inline_install();
         }
     }
 
@@ -304,12 +306,7 @@ impl PublisherHandle {
         let guard = apply_guard.insert(ApplyGuard::new(core, sequence));
         let payload = match core.sequencer.claim(sequence) {
             Err(error) => Err(error),
-            Ok(false) => {
-                if let Some(counters) = &self.shared.counters {
-                    counters.record_claim_contention();
-                }
-                Ok(None)
-            }
+            Ok(false) => Ok(None),
             Ok(true) => {
                 core.test_hooks.claim_won(sequence);
                 match (data.receipt, data.publication.take()) {
@@ -384,12 +381,6 @@ impl PublisherHandle {
         source: &[Mutation],
         returns: &mut ChargeToken<'_>,
     ) -> Result<BatchVersion, LocalDbError> {
-        let _timer = self
-            .shared
-            .counters
-            .as_deref()
-            .filter(|_| sequence.is_multiple_of(PUBLISH_SAMPLE_STRIDE))
-            .map(PublishOneTimer::new);
         core.ensure_healthy()?;
         let address = durable.appended().address();
         let snapshot = self.shared.epochs.load();

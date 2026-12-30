@@ -160,25 +160,3 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     );
     Ok(GroupDrain::Ready(WorkerItem::Append(batches, result)))
 }
-
-/// Packing evidence at one leased frame submission: READY batches that this
-/// frame does not carry, in unmerged queued groups or at the owner-queue head.
-pub(in crate::distributed::remote_db) fn ready_left(
-    queue: &OwnerQueue,
-    before_owner_seq: u64,
-    policy: &WorkerPolicy,
-    queued: &std::collections::VecDeque<WorkerItem>,
-) -> u64 {
-    let queued_batches: usize = queued
-        .iter()
-        .map_while(|item| match item {
-            WorkerItem::Append(batches, _) => Some(batches.len()),
-            WorkerItem::Control(_) => None,
-        })
-        .sum();
-    let head = queue.ready_run(
-        before_owner_seq,
-        policy.storage.group_limits.max_batches as usize,
-    );
-    (queued_batches + head) as u64
-}

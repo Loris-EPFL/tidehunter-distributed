@@ -86,7 +86,7 @@ pub(super) fn revalidate_client_peer(
 
 /// Hand the adoption lane to the dispatch loop.
 ///
-/// `close_leased_extent_for_control` settles the leased route with the
+/// `close_leased_extent` settles the leased route with the
 /// synchronous `adopt_leased_sync` flush before it sends a seal or fence
 /// operation. The owner cannot rely on that order for requests that arrive
 /// from different sessions, so this lane keeps an adoption request from holding

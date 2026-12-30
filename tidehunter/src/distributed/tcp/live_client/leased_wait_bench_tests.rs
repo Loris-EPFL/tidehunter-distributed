@@ -145,7 +145,7 @@ fn leased_wait_no_wake_reaction() {
     );
     // A healthy flight: the frame's completion arrives in microseconds and
     // either the spin or the ring enter claims it.
-    let waits_before = fixture.metrics.snapshot().counts.leased_worker_waits;
+    let waits_before = fixture.metrics.counts().leased_worker_waits;
     let mut natural = Vec::with_capacity(SAMPLES);
     for sequence in 0..SAMPLES {
         assert!(
@@ -188,7 +188,7 @@ fn leased_wait_no_wake_reaction() {
             released.len()
         );
     }
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     let waits = counts.leased_worker_waits - waits_before;
     report("healthy wake", &mut natural);
     println!("healthy wake: waits={waits} for {SAMPLES} frames");

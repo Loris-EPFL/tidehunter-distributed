@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::nvmeof::live_pool::{add_resources, controller_resources};
 
 /// One adoption decision made under the admission lock. The controllers are
 /// built but not retired inside the lock, so a slow teardown cannot block a
@@ -54,23 +55,16 @@ impl LiveConnectionRegistry {
             if own.contains(&path) || adopted.contains(&path) {
                 continue;
             }
-            let resources =
-                crate::distributed::nvmeof::live_pool::controller_resources(intent.target.geometry);
+            let resources = controller_resources(intent.target.geometry);
             let fits = kept_count < capacity
-                && budget.is_none_or(|budget| {
-                    used.0.saturating_add(resources.0) <= budget.max_mr
-                        && used.1.saturating_add(resources.1) <= budget.max_qp
-                });
+                && budget.is_none_or(|budget| budget.fits(add_resources(used, resources)));
             if !fits {
                 excess.push((path, intent));
                 continue;
             }
             if self.keep_one_matching_controller(&path, &intent, self.removal_deadline())? {
                 kept_count += 1;
-                used = (
-                    used.0.saturating_add(resources.0),
-                    used.1.saturating_add(resources.1),
-                );
+                used = add_resources(used, resources);
                 kept.insert(path, KeptAdoptIntent { intent, resources });
             }
         }
@@ -99,12 +93,10 @@ impl LiveConnectionRegistry {
             .kept_adopt_intents
             .lock()
             .map_err(|_| invalid("registry lock poisoned"))?;
-        Ok(kept.values().fold((0u64, 0u64), |(mr, qp), entry| {
-            (
-                mr.saturating_add(entry.resources.0),
-                qp.saturating_add(entry.resources.1),
-            )
-        }))
+        Ok(kept
+            .values()
+            .map(|entry| entry.resources)
+            .fold((0, 0), add_resources))
     }
 
     /// Resources of kept pre-existing intents matching one controller identity.
@@ -121,17 +113,9 @@ impl LiveConnectionRegistry {
             .map_err(|_| invalid("registry lock poisoned"))?;
         Ok(kept
             .values()
-            .filter(|entry| {
-                entry.intent.target.nqn == target.nqn
-                    && entry.intent.host_nqn == host_nqn
-                    && entry.intent.host_id == host_id
-            })
-            .fold((0u64, 0u64), |(mr, qp), entry| {
-                (
-                    mr.saturating_add(entry.resources.0),
-                    qp.saturating_add(entry.resources.1),
-                )
-            }))
+            .filter(|entry| entry.intent.is_of(target, host_nqn, host_id))
+            .map(|entry| entry.resources)
+            .fold((0, 0), add_resources))
     }
 
     /// Remove and return the kept reservations matching one identity once the
@@ -149,14 +133,9 @@ impl LiveConnectionRegistry {
             .map_err(|_| invalid("registry lock poisoned"))?;
         let mut taken = (0u64, 0u64);
         kept.retain(|_, entry| {
-            let matches = entry.intent.target.nqn == target.nqn
-                && entry.intent.host_nqn == host_nqn
-                && entry.intent.host_id == host_id;
+            let matches = entry.intent.is_of(target, host_nqn, host_id);
             if matches {
-                taken = (
-                    taken.0.saturating_add(entry.resources.0),
-                    taken.1.saturating_add(entry.resources.1),
-                );
+                taken = add_resources(taken, entry.resources);
             }
             !matches
         });
@@ -184,23 +163,18 @@ impl LiveConnectionRegistry {
                 return Err(invalid("registry durability is uncertain"));
             }
             remaining(deadline)?;
-            let Some((intent_path, intent)) = self.intents()?.into_iter().find(|(_, intent)| {
-                intent.target.nqn == target.nqn
-                    && intent.host_nqn == host_nqn
-                    && intent.host_id == host_id
-            }) else {
+            let Some((intent_path, intent)) = self
+                .identity_intents(target, host_nqn, host_id)?
+                .into_iter()
+                .next()
+            else {
                 return Ok(None);
             };
             // The intent's controller-defining configuration must match the
             // caller before anything is built for a namespace. A geometry change
             // is operator configuration, not part of the authority manifest, so
             // an adopted controller would otherwise keep the old queue set.
-            let compatible = intent.target.nqn == target.nqn
-                && intent.target.address == target.address
-                && intent.target.service == target.service
-                && intent.target.transport == target.transport
-                && intent.target.geometry == target.geometry;
-            if !compatible {
+            if !intent.target.same_controller(target) {
                 let retire = self
                     .matching_controllers(&intent)?
                     .into_iter()

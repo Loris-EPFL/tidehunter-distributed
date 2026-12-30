@@ -2,7 +2,6 @@
 //! whether it is sealed now, and what happens when the writer takes, defers or
 //! refuses it.
 
-use super::super::worker_group::ready_left;
 use super::owner_loop::OwnerLoop;
 use super::{leased_failure_stage, record_lease_reservations};
 use crate::distributed::group::{FRAME_HEADER_LEN, FrameBatches};
@@ -127,21 +126,9 @@ impl OwnerLoop<'_> {
             }
         }
         let first = members[0].0;
-        // READY entries before the first ordered control.
-        let left = ready_left(
-            self.shared.queue,
-            self.controls
-                .front()
-                .map_or(u64::MAX, |control| control.before_owner_seq),
-            self.shared.policy,
-            &self.queued,
-        );
         match client.submit_leased_group(epoch, merged, self.queued.is_empty()) {
             Ok(LeasedSubmit::Submitted(id)) => {
                 record_lease_reservations(client, &mut self.allocations, self.shared.accounting);
-                if let Some(counters) = client.live_counters() {
-                    counters.record_submit_ready_left(left, frame.full);
-                }
                 self.attach_members(client, id, members)?;
                 ControlFlow::Continue(true)
             }
@@ -167,9 +154,6 @@ impl OwnerLoop<'_> {
         match client.submit_leased_group(epoch, batches, self.queued.is_empty()) {
             Ok(LeasedSubmit::Submitted(id)) => {
                 record_lease_reservations(client, &mut self.allocations, self.shared.accounting);
-                if let Some(counters) = client.live_counters() {
-                    counters.record_deferred_submit();
-                }
                 self.attach_members(client, id, members)?;
                 ControlFlow::Continue(true)
             }

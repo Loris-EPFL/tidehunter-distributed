@@ -185,9 +185,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
     node.inventory.lock().set_archive_budget(
         crate::distributed::nvmeof::target_accounting::ArchiveBudget {
             max_mr: 100,
-            max_qp: 10,
-            reserve_mr: 0,
-            reserve_qp: 1,
+            max_qp: 9,
         },
     );
     let before = node.with_live_target(|target| target.stats().unwrap().owned_namespace_count);

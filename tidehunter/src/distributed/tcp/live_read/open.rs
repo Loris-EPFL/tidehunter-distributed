@@ -131,10 +131,8 @@ impl LiveReadCache {
             // and the new grant below takes the pin again.
         }
         self.make_grant_room(client)?;
-        if let Some(counters) = &client.live_counters {
-            counters.record_grant_miss();
-            counters.record_metadata_request();
-        }
+        #[cfg(test)]
+        observe(&client.live_counters, |c| &c.metadata_requests, 1);
         let Some((location, lease)) =
             self.pin_file(client, authority, partition, address, file, deadline)?
         else {
@@ -309,14 +307,7 @@ impl LiveReadCache {
         // Entering this path means the member's address names the generation
         // being written.
         let scope = GrantScope::new(authority, partition, name.subsystem, file_bytes, None);
-        let opened =
-            self.connect_grant(client, authority, target, scope, lease, connect_deadline)?;
-        if matches!(opened, Opened::Attached)
-            && let Some(counters) = &client.live_counters
-        {
-            counters.record_grant_miss();
-        }
-        Ok(opened)
+        self.connect_grant(client, authority, target, scope, lease, connect_deadline)
     }
 
     /// The shared pin of one file and a reference to it, or `None` while the
@@ -371,12 +362,8 @@ impl LiveReadCache {
         file: u64,
         deadline: Instant,
     ) -> Result<(), TcpError> {
-        let Err(error) =
-            self.attach_grant_namespace(client, index, name, generation, file, deadline)
+        let Err(error) = self.attach_grant_namespace(index, name, generation, file, deadline)
         else {
-            if let Some(counters) = &client.live_counters {
-                counters.record_grant_miss();
-            }
             return Ok(());
         };
         if error.kind() == std::io::ErrorKind::ConnectionAborted
@@ -401,7 +388,6 @@ impl LiveReadCache {
     /// The caller has pinned the file, so the grant may serve it.
     fn attach_grant_namespace(
         &mut self,
-        client: &Client,
         index: usize,
         name: &WalExportName,
         generation: u64,
@@ -422,7 +408,6 @@ impl LiveReadCache {
             .ok_or_else(|| TcpError::new("live namespace slot mapping missing"))?;
         let key = (grant.authority, grant.scope.partition, generation, file);
         let grant_id = grant.id;
-        let _setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
         let (handle, _) = lease
             .namespace(
                 name.nsid,
@@ -475,39 +460,17 @@ impl LiveReadCache {
         let (Some(config), Some(pool)) = (&client.live_config, &client.live_pool) else {
             return Err(failed("live controller pool unavailable"));
         };
-        let setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
         let owner_incarnation = Some(client.connected_status().incarnation);
         let access = LiveNamespaceAccess::ReadShared;
         let acquire = || {
-            if scope.generation == authority_epoch || scope.archive_slots.is_some() {
-                // The serving generation uses the permanent per-owner export
-                // and an archive shard is a read-only shared controller;
-                // neither is a per-generation retirement-eviction target here.
-                pool.acquire_shared(
-                    &target,
-                    &config.host_nqn,
-                    config.host_id,
-                    access,
-                    owner_incarnation,
-                    connect_deadline,
-                )
-            } else {
-                // Older generations are tagged with their WAL subsystem so the
-                // owner's retirement eviction (`evict_files`) disconnects them.
-                pool.acquire_file(
-                    &target,
-                    &config.host_nqn,
-                    config.host_id,
-                    access,
-                    owner_incarnation,
-                    connect_deadline,
-                    (
-                        scope.partition,
-                        scope.generation,
-                        scope.subsystem * scope.files_per_subsystem,
-                    ),
-                )
-            }
+            pool.acquire_shared(
+                &target,
+                &config.host_nqn,
+                config.host_id,
+                access,
+                owner_incarnation,
+                connect_deadline,
+            )
         };
         // Only the connects of the open retry: the retry sleeps on this thread,
         // which during operation is the owner's resolver.
@@ -517,7 +480,7 @@ impl LiveReadCache {
             || retry_refused.then_some(connect_deadline),
             acquire,
         );
-        let (lease, acquisition, timings) = acquisition.map_err(|error| {
+        let (lease, _) = acquisition.map_err(|error| {
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 ConnectError::PoolFull(error)
             } else if crate::distributed::nvmeof::live_namespace::controller_lost(&error)
@@ -534,7 +497,7 @@ impl LiveReadCache {
             }
         })?;
         let for_read = matches!(purpose, ConnectFor::Read);
-        let (namespace, opened) = lease
+        let (namespace, _) = lease
             .namespace(target.nsid, target.uuid, access, connect_deadline)
             .map_err(|error| {
                 if for_read && crate::distributed::nvmeof::live_namespace::controller_lost(&error) {
@@ -547,41 +510,6 @@ impl LiveReadCache {
                 }
                 ConnectError::Failed(super::namespace_open_error(error))
             })?;
-        drop(setup);
-        if let Some(counters) = &client.live_counters {
-            let ns = |d: Duration| d.as_nanos().min(u128::from(u64::MAX)) as u64;
-            if let Some(connect) = timings.connect {
-                counters.record_timing(LiveTimingStage::ControllerConnect, ns(connect), 1);
-            }
-            if let Some(disconnect) = timings.disconnect {
-                counters.record_timing(LiveTimingStage::ControllerDisconnect, ns(disconnect), 1);
-            }
-            if matches!(acquisition, LivePoolAcquisition::Connected) {
-                counters.record_namespace_connect();
-            }
-        }
-        if let Some(metrics) = &client.live_metrics {
-            // A shared controller serves every member of its subsystem: name
-            // the member this grant opened, not the one used to connect.
-            metrics.record_route(LiveRouteEvidence {
-                transport: opened.transport,
-                address: target.address.clone(),
-                service: target.service,
-                host_nqn: config.host_nqn.clone(),
-                host_id: config.host_id,
-                writer: None,
-                namespace_identity: LiveNamespaceIdentity {
-                    namespace_path: opened.namespace_path.clone(),
-                    controller_instance: lease.controller_instance(),
-                    nqn: opened.nqn.clone(),
-                    uuid: opened.uuid,
-                    nsid: opened.nsid,
-                    bytes: opened.bytes,
-                    block_size: opened.block_size,
-                    controller: lease.evidence(),
-                },
-            });
-        }
         let id = self.next_grant;
         if for_read {
             let slot_index = (target.nsid - 1) as usize;

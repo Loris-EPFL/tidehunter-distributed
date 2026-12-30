@@ -1,6 +1,6 @@
 use super::*;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How long a wait goes without the disk before it first asks the controller
 /// to scan again.
@@ -8,12 +8,7 @@ const RESCAN_AFTER: Duration = Duration::from_millis(100);
 /// The longest pause between two such requests; the pause doubles up to it.
 const RESCAN_MAX_PAUSE: Duration = Duration::from_secs(2);
 
-static NAMESPACE_RESCANS: AtomicU64 = AtomicU64::new(0);
 static NAMESPACE_RESCAN_LOGGED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn namespace_rescan_requests_total() -> u64 {
-    NAMESPACE_RESCANS.load(Ordering::Relaxed)
-}
 
 /// The rescan requests of one wait for a namespace disk.
 ///
@@ -60,7 +55,6 @@ impl NamespaceRescan {
             self.failure = Some(error);
             return;
         }
-        NAMESPACE_RESCANS.fetch_add(1, Ordering::Relaxed);
         if !NAMESPACE_RESCAN_LOGGED.swap(true, Ordering::Relaxed) {
             eprintln!("live namespace without a disk; asking its controller to scan again");
         }

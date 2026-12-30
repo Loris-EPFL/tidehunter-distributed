@@ -212,22 +212,16 @@ impl WriteCore {
         let bounds = admission.bounds();
         let range = Arc::new(RangeGate::new(bounds.unfinished));
         let capacity = bounds.ring;
-        // The publication actor's evidence counters, registered once so both
-        // the evidence JSON and the Prometheus forwarder carry them. A refused
-        // producer leaves them absent and never fails the open.
-        let publication_counters = open
-            .live_metrics
-            .as_ref()
-            .and_then(|metrics| metrics.register().ok());
         // The state moves into the actor thread as soon as the core exists.
         let publisher_state = open.publisher;
         let publisher = PublisherHandle::new(
             &open.config,
-            publication_counters,
             Arc::clone(&floor),
             Arc::clone(&range),
             publisher_state,
         );
+        #[cfg(test)]
+        let publisher = publisher.with_test_counters(open.live_metrics.as_ref());
         // Fixed once: every caller deadline below reads this field.
         let outcome_timeout = open.config.effective_outcome_timeout();
         let core = Arc::new(Self {

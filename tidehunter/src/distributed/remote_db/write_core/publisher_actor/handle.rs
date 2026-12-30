@@ -9,7 +9,6 @@ use super::{
     CONTROL_CAPACITY, ColdWaiterGuard, ColdWaiters, ControlMsg, FencingSnapshot, LocalDbError,
     PARK_STATE_LINGERING, PendingActor, PublisherHandle, PublisherShared,
 };
-use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::sharded_counter::ShardedCounter;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -25,7 +24,6 @@ impl PublisherHandle {
     /// which needs the finished `Arc<WriteCore>` for its weak reference.
     pub(in crate::distributed::remote_db) fn new(
         config: &RemoteDatabaseConfig,
-        counters: Option<Arc<LiveNvmeCounters>>,
         floor: Arc<PublishedFloor>,
         range: Arc<RangeGate>,
         state: PublisherState,
@@ -45,7 +43,8 @@ impl PublisherHandle {
             floor,
             range,
             epochs,
-            counters,
+            #[cfg(test)]
+            counters: None,
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),

@@ -3,12 +3,10 @@
 
 use super::super::super::LocalDbError;
 use super::super::core::WriteCore;
-use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::sharded_counter::ShardedCounter;
 use crate::distributed::types::BatchVersion;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 /// Returns one `handoff_in_flight` entry once the owning caller installed its
 /// batch's outcome or gave the handoff up.
@@ -31,33 +29,6 @@ impl Drop for HandoffGuard<'_> {
         // Acquire, so observing zero orders after this caller's last slot
         // touch.
         self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// The publications that are timed: every 64th sequence, the stride of the row
-/// shards' hold samples.
-pub(super) const PUBLISH_SAMPLE_STRIDE: u64 = 64;
-
-/// Records one sampled publication's wall time on every exit path, as the
-/// actor's busy sample records one pass. Evidence only.
-pub(super) struct PublishOneTimer<'a> {
-    started: Instant,
-    counters: &'a LiveNvmeCounters,
-}
-
-impl<'a> PublishOneTimer<'a> {
-    pub(super) fn new(counters: &'a LiveNvmeCounters) -> Self {
-        Self {
-            started: Instant::now(),
-            counters,
-        }
-    }
-}
-
-impl Drop for PublishOneTimer<'_> {
-    fn drop(&mut self) {
-        self.counters
-            .record_publish_one(super::super::super::elapsed(self.started));
     }
 }
 

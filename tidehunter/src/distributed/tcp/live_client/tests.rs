@@ -1,47 +1,9 @@
 use super::*;
 use crate::distributed::tcp::LiveQueueGeometry;
 #[test]
-fn io_timings_use_retired_cq_and_submission_counts() {
-    use crate::distributed::nvmeof::{live_io::LiveIoStats, live_metrics::LiveNvmeMetrics};
-    let metrics = LiveNvmeMetrics::new();
-    let counters = metrics.register().unwrap();
-    let stats = LiveIoStats {
-        completed_write_ops: 1,
-        completed_write_bytes: 4096,
-        submissions: 1,
-        completions: 1,
-        queue_ns: 11,
-        submit_ns: 13,
-        submit_to_cq_ns: 17,
-        ..LiveIoStats::default()
-    };
-    record_write_io(&counters, &LiveIoStats::default(), &stats);
-    let second = LiveIoStats {
-        completed_write_ops: 2,
-        completed_write_bytes: 8192,
-        submissions: 2,
-        completions: 2,
-        queue_ns: 22,
-        submit_ns: 26,
-        submit_to_cq_ns: 34,
-        ..LiveIoStats::default()
-    };
-    record_write_io(&counters, &stats, &second);
-    let counts = metrics.snapshot().counts;
-    assert_eq!(
-        (counts.completed_write_ops, counts.completed_write_bytes),
-        (2, 8192)
-    );
-    assert_eq!((counts.queue_ns, counts.queue_samples), (22, 2));
-    assert_eq!((counts.submit_ns, counts.submit_samples), (26, 2));
-    assert_eq!((counts.cq_ns, counts.cq_samples), (34, 2));
-}
-
-#[test]
-fn local_file_reuses_write_queue_with_per_group_stats() {
+fn local_file_reuses_write_queue() {
     use crate::distributed::nvmeof::{
         live_io::{LiveIo, LiveIoResult, LiveSubmitOutcome},
-        live_metrics::LiveNvmeMetrics,
         live_namespace::{LiveNamespace, LiveNamespaceAccess},
     };
     use std::os::unix::fs::FileExt;
@@ -54,10 +16,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
     let namespace =
         LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadWrite).unwrap();
     let mut io = LiveIo::new(namespace, 1, 8191).unwrap();
-    let metrics = LiveNvmeMetrics::new();
-    let counters = metrics.register().unwrap();
     for index in 0..2 {
-        let before = io.stats();
         let frame = vec![index as u8 + 1; 4096];
         let deadline = Instant::now() + Duration::from_secs(10);
         assert_eq!(
@@ -65,7 +24,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
             LiveSubmitOutcome::Submitted
         );
         loop {
-            let mut completions = io.progress().unwrap();
+            let mut completions = io.progress();
             if let Some(completion) = completions.pop() {
                 assert!(matches!(completion.result, Ok(LiveIoResult::Written)));
                 break;
@@ -73,15 +32,8 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
             assert!(Instant::now() < deadline, "local write did not retire");
             std::thread::yield_now();
         }
-        record_write_io(&counters, &before, &io.stats());
     }
-    let counts = metrics.snapshot().counts;
-    assert_eq!(
-        (counts.completed_write_ops, counts.completed_write_bytes),
-        (2, 8192)
-    );
-    assert_eq!((counts.queue_samples, counts.cq_samples), (2, 2));
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
     let file = std::fs::File::open(path).unwrap();
     let mut bytes = [0u8; 8192];
     file.read_exact_at(&mut bytes, 0).unwrap();

@@ -606,14 +606,7 @@ fn one_put_is_one_coordinator_written_leased_frame() {
             .sum()
     };
     let (formed_before, admitted_before) = (formed(), db.stats().admitted_batches);
-    let leased_frames = || {
-        db.live_metrics
-            .as_ref()
-            .unwrap()
-            .snapshot()
-            .counts
-            .leased_frames
-    };
+    let leased_frames = || db.live_metrics.as_ref().unwrap().counts().leased_frames;
     let frames_before = leased_frames();
     on_owner(1, || db.write_batch(vec![put(10, 5)])).unwrap();
     assert_eq!(formed() - formed_before, 1);

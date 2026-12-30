@@ -25,7 +25,6 @@ impl LiveController {
                 controller_root: PathBuf::from("/sys/class/nvme"),
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
-                keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
                 disks: Mutex::default(),
                 inline: Default::default(),
                 hooks: Default::default(),

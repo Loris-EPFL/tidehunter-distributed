@@ -148,7 +148,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
     client
         .wait_leased_flights()
         .expect("a posted completion ends the wait");
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_worker_spin_hits, 1,
         "the spin did not claim the posted completion"
@@ -214,7 +214,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
         .wait_leased_flights()
         .expect("a wake CQE ends a flight wait");
     let waited = started.elapsed();
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_worker_spin_hits, 0,
         "the skipped spin claimed a completion"
@@ -408,11 +408,11 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     // signals it for CQEs, so the frame CQE is the only completion.
     assert_eq!(wake.take(), None, "the fixture signalled the work wake");
     client.leased_test_skip_wait_spin(true);
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     client
         .wait_leased_flights()
         .expect("a posted completion ends the wait");
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_worker_spin_hits, 0,
         "the pre-park spin was skipped, so the ring enter found the CQE"
@@ -472,7 +472,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
         .wait_leased_flights()
         .expect("a wait without a completion is not an error");
     let waited = started.elapsed();
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_worker_waits, 1,
         "the wait was not counted exactly once"
@@ -525,7 +525,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
         ),
         "the fixture frame was deferred"
     );
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     let mut released = Vec::new();
     let deadline = Instant::now() + PROGRESS_CAP;
     while released.is_empty() {
@@ -540,7 +540,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
             .progress_leased_flights(&mut released)
             .expect("the synced completion is delivered");
     }
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert!(
         counts.leased_worker_waits > before.leased_worker_waits,
         "no wait was counted for the synced write"
@@ -591,22 +591,22 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     client
         .wait_leased_flights()
         .expect("the first window is not an error");
-    let first = fixture.metrics.snapshot().counts;
+    let first = fixture.metrics.counts();
     client
         .wait_leased_flights()
         .expect("the second window is not an error");
-    let second = fixture.metrics.snapshot().counts;
+    let second = fixture.metrics.counts();
     assert!(
         second.leased_worker_waits == first.leased_worker_waits + 1,
         "the second window was not counted"
     );
     // Floor after two completed waits, so the deadline has certainly passed.
     std::thread::sleep(Duration::from_millis(3));
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     client
         .wait_leased_flights()
         .expect("a wait past its deadline is not an error");
-    let after = fixture.metrics.snapshot().counts;
+    let after = fixture.metrics.counts();
     assert_eq!(
         after.leased_worker_waits,
         before.leased_worker_waits + 1,
@@ -664,7 +664,7 @@ fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
     client.leased_test_seed_write_span(Some(10_000_000_000));
     submit_frame(&mut client, &fixture, 0);
     // The SQE is still queued, so the elapsed span is far below the estimate.
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     let mut released = Vec::new();
     let deadline = Instant::now() + PROGRESS_CAP;
     while released.is_empty() {
@@ -679,7 +679,7 @@ fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
             .progress_leased_flights(&mut released)
             .expect("the entered frame completes");
     }
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert!(
         counts.leased_worker_spin_skips > before.leased_worker_spin_skips,
         "the gate did not turn the spin off: {} skips, {} before, for a completion ten seconds away",
@@ -722,11 +722,11 @@ fn leased_wait_spins_when_the_oldest_flight_is_near_its_completion() {
         .expect("the submitted frame owns a slot")
         .submitted_at = Instant::now() - Duration::from_nanos(elapsed);
     wake.signal();
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     client
         .wait_leased_flights()
         .expect("a posted completion ends the wait");
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_worker_spin_hits,
         before.leased_worker_spin_hits + 1,
@@ -770,11 +770,11 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
     let second = submit_frame(&mut client, &fixture, 1);
     let entered = submitted_writes(&client);
     assert_eq!(entered, 1, "only frame 1 had been entered");
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     client
         .wait_leased_flights()
         .expect("a posted completion ends the wait");
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_worker_spin_hits,
         before.leased_worker_spin_hits + 1,
@@ -809,11 +809,11 @@ fn leased_wait_first_wait_without_history_does_not_spin() {
         client.live_leased.leased_write_span_ewma_ns, None,
         "the fixture produced a span estimate before the first wait"
     );
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     client
         .wait_leased_flights()
         .expect("a posted completion ends the wait");
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.leased_worker_spin_hits, before.leased_worker_spin_hits,
         "the first wait with no history spun"

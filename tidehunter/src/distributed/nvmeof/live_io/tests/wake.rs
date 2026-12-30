@@ -49,7 +49,7 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
     while io.hooks.held_completions.is_empty() {
         assert!(Instant::now() < deadline, "the write CQE was not held");
         let _ = io.wait(Duration::from_millis(10));
-        let _ = io.progress().unwrap();
+        let _ = io.progress();
     }
     assert!(
         io.operations.is_empty(),
@@ -64,7 +64,7 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
         io.wait(PROGRESS_CAP).unwrap(),
         "the wake CQE did not end the enter before its hang guard"
     );
-    let completions = io.progress().unwrap();
+    let completions = io.progress();
     assert!(
         completions.is_empty(),
         "the wake was delivered as {} frame completions",
@@ -81,14 +81,14 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
         "the wake handler did not drain the eventfd once"
     );
     io.release_held();
-    let completions = io.progress().unwrap();
+    let completions = io.progress();
     assert_eq!(
         completions.len(),
         1,
         "the held write did not retire after the wake"
     );
     io.clear_worker_wake();
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }
 
 /// A seeded alternation of silence, a data CQE, a wake and both: the one-shot
@@ -169,7 +169,7 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                 );
             }
         }
-        completed += io.progress().unwrap().len() as u64;
+        completed += io.progress().len() as u64;
         // A wake and a write can be posted together; the wake CQE may end the
         // wait first, and either CQE may still be in flight. Retire both before
         // the step is counted; a lost wake then trips the deadline.
@@ -180,7 +180,7 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                 "step {step}: a write or wake completion did not retire"
             );
             let _ = io.wait(Duration::from_millis(100));
-            completed += io.progress().unwrap().len() as u64;
+            completed += io.progress().len() as u64;
         }
         assert_eq!(
             io.wake_poll_completions(),
@@ -193,5 +193,5 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
         );
     }
     io.clear_worker_wake();
-    assert!(io.shutdown().unwrap().is_empty());
+    assert!(io.shutdown().is_empty());
 }

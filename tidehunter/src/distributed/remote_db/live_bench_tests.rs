@@ -341,13 +341,6 @@ fn delta(after: LiveNvmeCounts, before: LiveNvmeCounts) -> Value {
                     .map(|(name, value)| (name.clone(), subtract(value, &before[name])))
                     .collect(),
             ),
-            Value::Array(buckets) => Value::Array(
-                buckets
-                    .iter()
-                    .zip(before.as_array().unwrap())
-                    .map(|(bucket, prior)| subtract(bucket, prior))
-                    .collect(),
-            ),
             value => json!(value.as_u64().unwrap() - before.as_u64().unwrap()),
         }
     }
@@ -363,7 +356,7 @@ fn write_counters(
     syncer_before: Option<u64>,
 ) -> Value {
     let now = f.owner_stats();
-    let mut counts = delta(f.live.snapshot().counts, before);
+    let mut counts = delta(f.live.counts(), before);
     counts["frames"] = counts["leased_frames"].clone();
     counts["owner_explicit_persistence_barriers"] =
         json!(now.persistence_barriers - owner.persistence_barriers);
@@ -373,15 +366,6 @@ fn write_counters(
         _ => Value::Null,
     };
     counts["owner_background_only_fsync_calls"] = Value::Null;
-    for stage in ["adoption_async", "adoption_settle"] {
-        let samples = counts[format!("{stage}_samples")].as_u64().unwrap();
-        counts[format!("{stage}_mean_ns")] = if samples == 0 {
-            Value::Null
-        } else {
-            json!(counts[format!("{stage}_ns")].as_u64().unwrap() as f64 / samples as f64)
-        };
-    }
-    counts["adoption_timing_semantics"] = json!("mean, no distribution");
     // Per-partition grant profiles of the live target: the leased route keeps
     // no other row-level view of grant state.
     counts["grant_profiles"] = f.node().bench_live_grant_profiles();
@@ -447,7 +431,7 @@ fn run_write(
     let db = ConcurrentRemoteDatabase::new(fixture.open(arm)).unwrap();
     let value: Bytes = vec![0x5a; size].into();
     let (_, _warm_elapsed) = write_phase(&db, writers, 0, 512, &value);
-    let before = fixture.live.snapshot().counts;
+    let before = fixture.live.counts();
     let owner = fixture.owner_stats();
     let syncer_before = fixture.owner_syncer_calls();
     let full_count = if size == 1024 { 4096 } else { 1024 };
@@ -656,23 +640,19 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
         );
         text.push_str(&format!("| {} |\n", cells.join(" | ")));
     }
-    text.push_str("\n## C versus C-buf timings and adoptions\n\nMicroseconds. CQE timing is the existing transport submit-to-CQE aggregate mean, not device time. Leased-write timing is successful admission-to-CQE mean. Adoption async is successful submission to validated reply. Adoption settle keeps the extent open and includes the wait for pending adoption. Both report mean, no distribution. Aggregate timing cannot supply percentiles.\n\n| Case | Cache contract | p99 | p99.9 | Async adopt | Sync adopt | Mean submit-to-CQE | Mean leased write | Mean async adoption | Mean adoption settle | History-full settles |\n|---|---|---:|---:|---:|---:|---|---|---|---|---:|\n");
+    text.push_str("\n## C versus C-buf adoptions\n\nMicroseconds.\n\n| Case | Cache contract | p99 | p99.9 | Async adopt | Sync adopt | History-full settles |\n|---|---|---:|---:|---:|---:|---:|\n");
     for r in rows
         .iter()
         .filter(|r| matches!(r.arm.as_str(), "C" | "C-buf"))
     {
         text.push_str(&format!(
-            "| {} | {} | {:.3} | {:.3} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {:.3} | {:.3} | {} | {} | {} |\n",
             r.case,
             r.cache,
             r.p99_us,
             r.p999_us,
             counter(&r.counters, "adoption_async_exchanges"),
             counter(&r.counters, "adoption_sync_exchanges"),
-            counter_mean(&r.counters, "cq_ns", "cq_samples"),
-            counter_mean(&r.counters, "leased_write_ns", "leased_write_samples"),
-            counter_mean(&r.counters, "adoption_async_ns", "adoption_async_samples"),
-            counter_mean(&r.counters, "adoption_settle_ns", "adoption_settle_samples"),
             counter(&r.counters, "adoption_history_full_settles"),
         ));
     }
@@ -708,14 +688,6 @@ fn counter(c: &Value, name: &str) -> String {
         .as_u64()
         .map(|n| n.to_string())
         .unwrap_or_else(|| "n/a".into())
-}
-fn counter_mean(c: &Value, ns: &str, samples: &str) -> String {
-    match (c[ns].as_u64(), c[samples].as_u64()) {
-        (Some(ns), Some(samples)) if samples != 0 => {
-            format!("{:.3}", ns as f64 / samples as f64 / 1000.0)
-        }
-        _ => "n/a".into(),
-    }
 }
 fn selection(name: &str, default: &str, allowed: &[&str]) -> Vec<String> {
     let selected: Vec<_> = std::env::var(name)
@@ -902,7 +874,7 @@ fn small_put_multiowner_workstation() {
             "mean_api_inflight": samples.iter().map(|n| *n as u128).sum::<u128>() as f64 / elapsed.as_nanos() as f64,
             "p50_ns": quantile(50, 100), "p99_ns": quantile(99, 100),
             "p999_ns": quantile(999, 1000), "api_ns": samples,
-            "live": live.snapshot().counts, "counters": counters,
+            "live": live.counts(), "counters": counters,
             "scope": "one workstation; four owners; mTLS control; local-file io_uring; FUA; not remote hardware decision data"
         });
         fs::write(
@@ -1149,7 +1121,7 @@ fn overhead_case(
     let idle_before = probe.sample();
     thread::sleep(idle);
     let idle_after = probe.sample();
-    let live_before = live.snapshot().counts;
+    let live_before = live.counts();
     let owners_before = owner_sample(&fixture.nodes);
     let threads_before = thread_writes();
     let prewrite_bytes = || -> u64 {
@@ -1167,7 +1139,7 @@ fn overhead_case(
     let disk_before = probe.sample();
     let (samples, elapsed) = write_phase(&db, writers, warmup, calls, &value);
     let disk_end = probe.sample();
-    let live_end = live.snapshot().counts;
+    let live_end = live.counts();
     let owners_end = owner_sample(&fixture.nodes);
     // Deferred background persistence and journal work after the API window.
     thread::sleep(idle);
@@ -1200,15 +1172,6 @@ fn overhead_case(
     let total_seconds = window_seconds + idle.as_secs_f64();
     let device_window = corrected(&window, window_seconds);
     let device_total = corrected(&total, total_seconds);
-    let frames = live_delta["leased_frames"].as_u64().unwrap();
-    let ratio = |numerator: &str, denominator: &str| {
-        let d = live_delta[denominator].as_u64().unwrap();
-        if d == 0 {
-            Value::Null
-        } else {
-            json!(live_delta[numerator].as_u64().unwrap() as f64 / d as f64)
-        }
-    };
     let row = json!({
         "arm": arm, "tier": "native", "writers": writers, "repetition": repetition,
         "loadavg": fs::read_to_string("/proc/loadavg").unwrap().trim(),
@@ -1228,8 +1191,6 @@ fn overhead_case(
         "residual_per_payload_with_tail": (device_total - wal) / payload,
         "process_write_per_payload": window["process_write_bytes"].as_u64().unwrap() as f64 / payload,
         "idle_device_bytes_per_second": idle_rate,
-        "batches_per_frame": ratio("leased_frame_batches", "leased_frames"),
-        "frames_per_submit_call": if frames == 0 { Value::Null } else { ratio("leased_frames", "write_submit_calls") },
         "disk_window": window, "disk_with_tail": total,
         "owner_window": owner_delta(&owners_end, &owners_before),
         "owner_with_tail": owner_delta(&owners_tail, &owners_before),
@@ -1345,10 +1306,8 @@ fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     let value: Bytes = vec![0x5a; 512].into();
     db.write_batch(vec![put(0, &value)]).unwrap();
-    let counts = live.snapshot().counts;
+    let counts = live.counts();
     assert_eq!(counts.leased_frames, 1);
-    assert_eq!(counts.leased_frame_batches, 1);
-    assert_eq!(counts.leased_deferred_submits, 0);
     // Immediate read of the newest batch. With no per-adoption sync, a
     // synchronous owner read of it persists on demand before serving.
     assert_eq!(db.get(KeySpace(0), &key(0)).unwrap(), Some(value.clone()));

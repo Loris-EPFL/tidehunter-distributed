@@ -1,24 +1,41 @@
 use super::*;
 
-/// One failed operation with its path. The typed cause stays in the source
-/// chain, so `controller_lost` still classifies a wrapped verify error.
-#[derive(Debug)]
-struct ContextError {
-    message: String,
-    cause: io::Error,
+/// Marker types that carry a message and keep the typed cause in the source
+/// chain, so a wrapped error still classifies by it.
+macro_rules! wrapping_errors {
+    ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {$(
+        $(#[$doc])*
+        #[derive(Debug)]
+        struct $name {
+            message: String,
+            cause: io::Error,
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.message)
+            }
+        }
+
+        impl std::error::Error for $name {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.cause)
+            }
+        }
+    )+};
 }
 
-impl std::fmt::Display for ContextError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ContextError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
+wrapping_errors!(
+    /// One failed operation with its path, so `controller_lost` still
+    /// classifies a wrapped verify error.
+    ContextError,
+    /// A fabrics control write the kernel answered with an error. The marker
+    /// lets the caller resolve a definitive rejection without matching message
+    /// text.
+    FabricsWriteError,
+    /// Marker for a definitive fabrics rejection with proven controller absence.
+    DefinitiveFabricsRejection,
+);
 
 pub(super) fn with_context(operation: &str, path: &Path, error: io::Error) -> io::Error {
     io::Error::new(
@@ -93,26 +110,6 @@ pub(super) fn already_connected(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EALREADY)
 }
 
-/// A fabrics control write the kernel answered with an error. The marker lets
-/// the caller resolve a definitive rejection without matching message text.
-#[derive(Debug)]
-struct FabricsWriteError {
-    message: String,
-    cause: io::Error,
-}
-
-impl std::fmt::Display for FabricsWriteError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for FabricsWriteError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-
 /// The fabrics control write is the call that returns `-EALREADY`. Keep that
 /// errno so the bounded reconcile and the typed fail-stop can recognise it;
 /// every other failure gets a typed control-write marker and path context.
@@ -139,31 +136,12 @@ pub(super) fn fabrics_write_failed(error: &io::Error) -> bool {
     error_chain_contains::<FabricsWriteError>(error)
 }
 
-/// Marker for a definitive fabrics rejection with proven controller absence.
-#[derive(Debug)]
-struct DefinitiveFabricsRejection {
-    message: String,
-    cause: io::Error,
-}
-
-impl std::fmt::Display for DefinitiveFabricsRejection {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for DefinitiveFabricsRejection {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-
 pub(crate) fn error_chain_contains<T: 'static + std::error::Error>(error: &io::Error) -> bool {
     error_chain_find::<T>(error).is_some()
 }
 
 /// The first `T` in the source chain of `error`.
-fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option<&T> {
+pub(crate) fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option<&T> {
     let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
     loop {
         if let Some(found) = current.downcast_ref::<T>() {

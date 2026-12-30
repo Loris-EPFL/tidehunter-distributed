@@ -114,7 +114,7 @@ impl LiveTargetManager {
             readonly,
         });
         self.pins.insert((nqn.to_owned(), nsid), pin);
-        self.stats.namespaces_exposed = self.stats.namespaces_exposed.saturating_add(1);
+        self.hooks.exposed(1);
         Ok(binding)
     }
 
@@ -255,10 +255,7 @@ impl LiveTargetManager {
         for (key, pin) in pins {
             self.pins.insert(key, pin);
         }
-        self.stats.namespaces_exposed = self
-            .stats
-            .namespaces_exposed
-            .saturating_add(bindings.len() as u64);
+        self.hooks.exposed(bindings.len());
         Ok(bindings)
     }
 
@@ -306,12 +303,7 @@ impl LiveTargetManager {
                     "archive shard namespace is missing",
                 ));
             }
-            if attribute(&ns_full.join("device_uuid"))? != uuid(name.uuid)
-                || attribute(&ns_full.join("device_path"))?
-                    != file
-                        .path
-                        .to_str()
-                        .ok_or_else(|| invalid("WAL path is not UTF-8"))?
+            if !exports_file(&ns_full, name.uuid, &file.path)?
                 || optional_attribute(&ns_full.join("enable"))?.as_deref() != Some("1")
             {
                 return Err(io::Error::new(
@@ -378,6 +370,15 @@ impl LiveTargetManager {
         }
         Ok(())
     }
+}
+
+/// Whether the namespace at `ns_full` names that identity and backing file.
+pub(super) fn exports_file(ns_full: &Path, id: [u8; 16], path: &Path) -> io::Result<bool> {
+    Ok(attribute(&ns_full.join("device_uuid"))? == uuid(id)
+        && attribute(&ns_full.join("device_path"))?
+            == path
+                .to_str()
+                .ok_or_else(|| invalid("WAL path is not UTF-8"))?)
 }
 
 fn check_shard_size(items: usize) -> io::Result<()> {

@@ -1380,140 +1380,6 @@ fn pack_mode_measures_file_and_submitted_write_amplification() {
     );
 }
 
-/// One seal-shape sample per sealed frame, with the member sum equal to the
-/// values the frames carry. The frames carry fewer batches
-/// than values, so a batch count cannot pass as the member count. A second
-/// sample per packed frame would double `leased_seal_samples` and halve the
-/// reported values per frame.
-#[test]
-fn seal_shape_samples_each_frame_once() {
-    use crate::distributed::nvmeof::live_metrics::{FRAME_MEMBER_BUCKETS, LiveNvmeCounters};
-    let fixture = Fixture::native_geometry();
-    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let mut client = fixture.writer();
-
-    let before = client.live_counters().expect("live counters").counts();
-    let mut expected_members = 0u64;
-    let mut expected_batches = 0u64;
-    let mut expected_buckets = [0u64; FRAME_MEMBER_BUCKETS];
-    let mut sequence = 0u64;
-    // (values, batches) per frame: 1/1, 2/2, 3/1 and 4/2. A duplicated
-    // sample fails the sample count; a batch count recorded as the member
-    // sum fails the sum and the mean.
-    for (members, batch_count) in [(1u64, 1usize), (2, 2), (3, 1), (4, 2)] {
-        let mut batches = Vec::with_capacity(batch_count);
-        let mut remaining = members;
-        for index in 0..batch_count {
-            sequence += 1;
-            let take = remaining.div_ceil((batch_count - index) as u64);
-            remaining -= take;
-            batches.push(batch_with_values(
-                &fixture,
-                &shape,
-                &fixture.config.partition,
-                sequence,
-                take,
-            ));
-        }
-        expected_members += members;
-        expected_batches += u64::try_from(batch_count).expect("batch count fits");
-        expected_buckets[LiveNvmeCounters::frame_member_bucket(members)] += 1;
-        match client
-            .submit_test_batches(1, batches, true)
-            .expect("sealed frame")
-        {
-            LeasedSubmit::Submitted(_) => {}
-            LeasedSubmit::Deferred(_) => {
-                panic!("a {members}-value frame deferred with four free slots")
-            }
-        }
-        let mut released = Vec::new();
-        client
-            .drain_leased_flights(&mut released)
-            .expect("frame completes");
-        assert_eq!(
-            released.len(),
-            1,
-            "one frame releases per seal, got {}",
-            released.len()
-        );
-    }
-    assert_ne!(
-        expected_batches, expected_members,
-        "the frames must carry fewer batches than values"
-    );
-    let after = client.live_counters().expect("live counters").counts();
-    let samples = after.leased_seal_samples - before.leased_seal_samples;
-    let members = after.leased_seal_members - before.leased_seal_members;
-    assert_eq!(samples, 4, "one seal sample per frame, got {samples}");
-    assert_eq!(
-        members, expected_members,
-        "the member sum is the values sealed, got {members}"
-    );
-    let values_per_frame = members as f64 / samples as f64;
-    let expected_per_frame = expected_members as f64 / 4.0;
-    assert!(
-        (values_per_frame - expected_per_frame).abs() < f64::EPSILON,
-        "members per sample is {values_per_frame}, expected {expected_per_frame}"
-    );
-    for (bucket, expected) in expected_buckets.iter().enumerate() {
-        let recorded =
-            after.leased_frame_member_buckets[bucket] - before.leased_frame_member_buckets[bucket];
-        assert_eq!(
-            recorded, *expected,
-            "member histogram bucket {bucket} disagrees"
-        );
-    }
-    assert_eq!(
-        after.leased_frame_batches - before.leased_frame_batches,
-        expected_batches,
-        "the batch histogram counts every sealed batch"
-    );
-}
-
-/// One fixture batch rebuilt with `members` distinct-key puts, so one batch and
-/// one frame value are different units.
-fn batch_with_values(
-    fixture: &Fixture,
-    shape: &crate::key_shape::KeyShape,
-    config: &crate::distributed::storage::PartitionConfig,
-    sequence: u64,
-    members: u64,
-) -> CompleteBatch {
-    let base = fixture.batch(sequence);
-    let (keyspace, key) = base
-        .mutations()
-        .iter()
-        .find_map(|mutation| match mutation {
-            Mutation::Put { keyspace, key, .. } => Some((*keyspace, key.clone())),
-            _ => None,
-        })
-        .expect("the fixture batch carries a put");
-    let mutations = (0..members)
-        .map(|index| {
-            // The fixture shape fixes the key length, so replace the last byte
-            // instead of appending: key0, key1, ... are distinct fixed-length
-            // keys in one batch.
-            let mut member_key = key.to_vec();
-            let last = member_key.last_mut().expect("the fixture key is nonempty");
-            *last = b'0' + u8::try_from(index).expect("member index fits a byte");
-            Mutation::Put {
-                keyspace,
-                key: member_key.into(),
-                value: vec![7u8; 32].into(),
-            }
-        })
-        .collect();
-    CompleteBatch::new(
-        shape,
-        base.id().database,
-        base.version(),
-        mutations,
-        config.batch_limits,
-    )
-    .expect("multi-member batch")
-}
-
 fn submit_packed(
     client: &mut Client,
     fixture: &Fixture,
@@ -1954,82 +1820,6 @@ fn two_frames_two_page_writes(fixture: &Fixture, client: &mut Client) -> Vec<(u6
     ranges
 }
 
-/// A sub-page frame with a non-empty owner queue defers its page write;
-/// the flush that later submits its bytes records one deferral wait, and the
-/// wait is not counted twice.
-#[test]
-fn pack_mode_counts_accumulation_deferral_until_the_page_flushes() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer();
-    let before = client.live_counters().expect("live counters").counts();
-    assert!(
-        matches!(
-            submit_packed_batch(&mut client, fixture.batch(1), false),
-            LeasedSubmit::Submitted(_)
-        ),
-        "a small packed frame is accepted"
-    );
-    let deferred = client.live_counters().expect("live counters").counts();
-    assert_eq!(
-        deferred.leased_packed_page_deferrals, before.leased_packed_page_deferrals,
-        "the deferral is resolved when the covering page write is submitted"
-    );
-    let mut released = Vec::new();
-    client
-        .drain_leased_flights(&mut released)
-        .expect("the drain flushes the open page");
-    assert_eq!(released.len(), 1, "the deferred frame releases");
-    let after = client.live_counters().expect("live counters").counts();
-    assert_eq!(
-        after.leased_packed_page_deferrals,
-        before.leased_packed_page_deferrals + 1,
-        "one sub-page frame was deferred by accumulation"
-    );
-    assert_eq!(
-        after.leased_packed_page_overlap_waits, before.leased_packed_page_overlap_waits,
-        "an accumulation deferral is not an overlap wait"
-    );
-}
-
-/// With one page write already in flight, a second flush-due frame waits
-/// for the overlap; the rewrite that submits its bytes records the wait once.
-#[test]
-fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer();
-    client.set_packed_page_inflight(1);
-    let before = client.live_counters().expect("live counters").counts();
-    assert!(
-        matches!(
-            submit_packed_batch(&mut client, fixture.big_batch(1), true),
-            LeasedSubmit::Submitted(_)
-        ),
-        "the first large frame starts a page write"
-    );
-    assert!(
-        matches!(
-            submit_packed_batch(&mut client, fixture.big_batch(2), true),
-            LeasedSubmit::Submitted(_)
-        ),
-        "the second frame is accepted while the first page write is in flight"
-    );
-    let mut released = Vec::new();
-    client
-        .drain_leased_flights(&mut released)
-        .expect("the overlapped page writes complete and release both frames");
-    assert_eq!(released.len(), 2, "both frames release");
-    let after = client.live_counters().expect("live counters").counts();
-    assert_eq!(
-        after.leased_packed_page_overlap_waits,
-        before.leased_packed_page_overlap_waits + 1,
-        "one flush-due frame was blocked by the in-flight page-write bound"
-    );
-    assert_eq!(
-        after.leased_packed_page_deferrals, before.leased_packed_page_deferrals,
-        "an overlap wait is not an accumulation deferral"
-    );
-}
-
 /// Completion wakeup: the frame blocked behind an in-flight page write is
 /// submitted by the progress pass that harvests that write's CQE, with no
 /// further worker turn or flush trigger.
@@ -2063,11 +1853,6 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
         1,
         "the page-write bound holds the second frame"
     );
-    assert_eq!(
-        client.live_leased.packed_waits.len(),
-        1,
-        "the second frame waits for the first page write to finish"
-    );
     assert!(
         !client
             .live_leased
@@ -2091,8 +1876,12 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
         );
     }
     assert_eq!(
-        client.live_leased.packed_waits.len(),
-        1,
+        client
+            .live_counters()
+            .expect("live counters")
+            .counts()
+            .leased_pages,
+        before.leased_pages + 1,
         "waiting does not flush the blocked rewrite"
     );
     let mut released = Vec::new();
@@ -2109,15 +1898,6 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
         client.live_leased.packed.inflight.len(),
         1,
         "the blocked frame's page write was submitted in the same progress pass"
-    );
-    assert!(
-        client.live_leased.packed_waits.is_empty(),
-        "the overlap wait resolved when the completed page triggered the rewrite"
-    );
-    assert_eq!(
-        after.leased_packed_page_overlap_waits,
-        before.leased_packed_page_overlap_waits + 1,
-        "the blocked frame records exactly one overlap wait"
     );
     client
         .drain_leased_flights(&mut released)
@@ -2293,7 +2073,7 @@ fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
     let marker = crate::distributed::group::packed::page_ceil(cursor);
     let mut released = Vec::new();
     let started = std::time::Instant::now();
-    let result = client.close_leased_extent_for_control(&mut released);
+    let result = client.close_leased_extent(&mut released);
     let waited = started.elapsed();
     assert!(
         result.is_err(),

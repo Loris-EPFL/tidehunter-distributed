@@ -41,7 +41,6 @@ type LiveTargetReports = Vec<(u32, super::super::nvmeof::LiveTargetStats)>;
 
 /// Evidence collected only after the final sealed authority and initiator drain.
 pub struct LiveFinalShutdownEvidence {
-    pub metrics: super::super::nvmeof::live_metrics::LiveNvmeStats,
     pub targets: LiveTargetReports,
 }
 
@@ -395,16 +394,12 @@ impl ConcurrentRemoteDatabase {
     /// Final teardown of the owners' live targets, distinct from ordinary
     /// close and reopen.
     /// Returns only owner-reported target evidence after successful drain and seal.
-    pub fn shutdown_live_target_final(mut self) -> Result<LiveFinalShutdownEvidence, LocalDbError> {
-        let metrics = self
-            .live_metrics
-            .take()
-            .ok_or_else(|| LocalDbError::new("live NVMe is not configured"))?;
+    pub fn shutdown_live_target_final(self) -> Result<LiveFinalShutdownEvidence, LocalDbError> {
+        if self.live_metrics.is_none() {
+            return Err(LocalDbError::new("live NVMe is not configured"));
+        }
         let targets = self.database.shutdown_live_target_final()?;
-        Ok(LiveFinalShutdownEvidence {
-            metrics: metrics.snapshot(),
-            targets,
-        })
+        Ok(LiveFinalShutdownEvidence { targets })
     }
     fn stop(&mut self) -> Result<(), LocalDbError> {
         self.database.shutdown()
