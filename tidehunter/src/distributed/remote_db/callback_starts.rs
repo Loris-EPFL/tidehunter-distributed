@@ -143,3 +143,6 @@ pub(super) fn load(
     }
     Ok(starts)
 }
+
+#[cfg(test)]
+mod tests;

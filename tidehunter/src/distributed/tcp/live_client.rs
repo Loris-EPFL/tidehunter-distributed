@@ -404,8 +404,25 @@ pub(super) struct LeasedWriter {
 
 #[cfg(test)]
 mod packed_tests;
+#[cfg(test)]
+mod tests;
 
+#[cfg(test)]
+mod close_shutdown_tests;
 #[cfg(test)]
 pub(crate) mod leased_tests;
 #[cfg(test)]
+mod namespace_late_tests;
+#[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod seal_predicate_tests;
+#[cfg(test)]
+mod write_marker_tests;
+
+#[cfg(test)]
+mod leased_rollover_tests;
+#[cfg(test)]
+mod leased_wait_bench_tests;
+#[cfg(test)]
+mod leased_wait_tests;

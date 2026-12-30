@@ -206,3 +206,6 @@ pub(super) fn record_extent(
     position.last_offset = Some(position.last_offset.map_or(offset, |last| last.max(offset)));
     position.complete = true;
 }
+
+#[cfg(test)]
+mod tests;
