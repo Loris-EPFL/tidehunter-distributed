@@ -3,7 +3,18 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::atomic::AtomicUsize;
 
 pub(super) mod access;
+mod adoption;
+mod adoption_budget;
+mod connect;
+mod geometry;
+mod keep_alive;
 mod kernel;
+mod removal;
+mod resolver;
+mod retirement;
+mod retry;
+mod teardown_disks;
+mod watch;
 
 use access::retire_controller;
 #[cfg(target_os = "linux")]

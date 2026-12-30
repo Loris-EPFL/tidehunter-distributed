@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-utils"))]
 mod local_fixture;
 pub(super) mod passthru;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LiveNamespaceAccess {

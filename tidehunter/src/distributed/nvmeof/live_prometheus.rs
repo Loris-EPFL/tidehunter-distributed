@@ -7,6 +7,9 @@ use prometheus::proto::{Counter, Metric, MetricFamily, MetricType};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 /// Name without the prefix, value and help text of every exported series. All
 /// of them are counters.
 fn fields(

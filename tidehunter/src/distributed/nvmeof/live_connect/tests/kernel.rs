@@ -183,3 +183,77 @@ fn assert_no_failed_namespace_io(marker: &str) {
         "failed namespace I/O during the proof run: {failed:?}"
     );
 }
+
+/// Root-only check: connect the commissioning controller,
+/// write-protect through its admin queue, and remove it in one cycle, 200
+/// times. The kernel log after the start marker must show no
+/// `no available path` or `Buffer I/O error` line. Run with
+/// `cargo test ... real_commissioning -- --ignored --test-threads=1`.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "root only: creates the nvmet loopback export on 127.0.0.1:4421"]
+fn real_commissioning_disconnect_repeats_without_failed_block_io() {
+    let target = LoopbackTarget::create();
+    let registry = LiveConnectionRegistry::open(&target.registry, RegistryMode::Retire).unwrap();
+    let nqn = target.subsystem.clone();
+    let connect = LiveConnectTarget {
+        nqn: nqn.clone(),
+        uuid: [0x11; 16],
+        nsid: 1,
+        bytes: 128 << 20,
+        block_size: 512,
+        address: "127.0.0.1".into(),
+        service: 4421,
+        transport: NvmeofTransport::Tcp,
+        geometry: LiveQueueGeometry::default(),
+    };
+    let host_id = [0x22; 16];
+    let marker = format!("commission-race-proof-start {}", std::process::id());
+    write_kernel_log(&marker).expect("write the kernel log marker");
+    for iteration in 0..200 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut controller = registry
+            .connect_controller(&connect, &target.host_nqn, host_id, None, deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} connect: {error}"));
+        controller
+            .set_read_only_member(1, [0x11; 16], deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} write protect: {error}"));
+        controller
+            .settle_namespace(deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} settle: {error}"));
+        if iteration == 0 {
+            // The teardown must drain the visible multipath head, whose
+            // `device` link names the subsystem rather than the controller.
+            // This export has one path, so removing the controller leaves the
+            // head pathless and its deferred scan must run before the delete.
+            let mut seen = false;
+            for entry in std::fs::read_dir("/sys/class/nvme").unwrap() {
+                let path = entry.unwrap().path();
+                let host = std::fs::read_to_string(path.join("hostnqn")).unwrap_or_default();
+                if host.trim() != target.host_nqn {
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let ctrl = std::fs::canonicalize(&path).unwrap();
+                let disks =
+                    owned_visible_disks(Path::new("/sys/class/block"), &ctrl, name, |_| true)
+                        .unwrap();
+                if !disks.iter().any(|disk| disk.head && disk.pathless) {
+                    panic!(
+                        "teardown must exercise a pathless multipath head for {name}, saw {:?}",
+                        disks
+                            .iter()
+                            .map(|disk| (&disk.name, disk.head, disk.pathless))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                seen = true;
+            }
+            assert!(seen, "connected controller not found in sysfs");
+        }
+        controller
+            .disconnect(deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} disconnect: {error}"));
+    }
+    assert_no_failed_namespace_io(&marker);
+}
