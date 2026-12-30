@@ -462,9 +462,7 @@ fn owner_exports(fixture: &Fixture) -> Vec<u64> {
     fixture
         .nodes
         .iter()
-        .map(|node| {
-            node.with_live_target(|target| target.hooks.namespaces_exposed)
-        })
+        .map(|node| node.with_live_target(|target| target.hooks.namespaces_exposed))
         .collect()
 }
 

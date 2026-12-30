@@ -21,7 +21,9 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
         high_water = high_water.max(frame.len());
         digest = chain(digest, &frame);
         receipts.push(receipt);
-        let adopted = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
+        let adopted = log
+            .adopt_live_extent(authority(&config), extent.token, end, false)
+            .unwrap();
         assert_eq!(adopted.receipt_count, sequence as u64 + 1);
         assert_eq!(adopted.receipt_digest, digest);
         assert_eq!(adopted.adopted_end, end);
@@ -105,7 +107,9 @@ fn prelease_requires_open_extent_and_is_single() {
             "prelease requires the open live extent"
         ))
     ));
-    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
+    let next = log
+        .prelease_live_extent(authority(&config), first.token)
+        .unwrap();
     assert_eq!(next.start, first.end);
     assert!(matches!(
         log.prelease_live_extent(authority(&config), first.token),
@@ -121,7 +125,9 @@ fn prelease_requires_open_extent_and_is_single() {
 fn close_promotes_preleased_extent() {
     let (_temp, config, log) = fixture();
     let first = log.lease_live_extent(authority(&config)).unwrap();
-    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
+    let next = log
+        .prelease_live_extent(authority(&config), first.token)
+        .unwrap();
     skip(&first, first.start);
     log.adopt_live_extent(authority(&config), first.token, first.start, true)
         .unwrap();
@@ -162,7 +168,9 @@ fn leased_recovery_after_crash_between_skip_marker_and_first_frame_of_next_exten
     for next_written in [false, true] {
         let (temp, config, log) = fixture();
         let first = log.lease_live_extent(authority(&config)).unwrap();
-        let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
+        let next = log
+            .prelease_live_extent(authority(&config), first.token)
+            .unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         log.persist_appended().unwrap();
@@ -200,7 +208,9 @@ fn leased_recovery_after_crash_between_skip_marker_and_first_frame_of_next_exten
 fn seal_with_open_and_preleased_extents_adopts_across_the_skip_marker() {
     let (temp, config, log) = fixture();
     let first = log.lease_live_extent(authority(&config)).unwrap();
-    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
+    let next = log
+        .prelease_live_extent(authority(&config), first.token)
+        .unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
     skip(&first, first.start + frame.len() as u64);
@@ -296,7 +306,9 @@ fn seal_fails_when_its_persist_cannot_cover_an_adopted_frame() {
 fn seal_rejects_live_frames_beyond_a_torn_extent_tail() {
     let (_temp, config, log) = fixture();
     let first = log.lease_live_extent(authority(&config)).unwrap();
-    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
+    let next = log
+        .prelease_live_extent(authority(&config), first.token)
+        .unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
     // No valid skip bridges the unwritten old tail into the next frame.
@@ -318,7 +330,9 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
         log.attach_frontier().unwrap();
         let log = Arc::new(log);
         let first = log.lease_live_extent(authority(&config)).unwrap();
-        let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
+        let next = log
+            .prelease_live_extent(authority(&config), first.token)
+            .unwrap();
         let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         let first_end = first.start + frame.len() as u64;
@@ -497,10 +511,14 @@ fn leased_round_publication_matches_frame_by_frame_authority() {
         write(&other, end, &frame);
         end += frame.len() as u64;
         serial_summary = Some(
-            serial.adopt_live_extent(authority(&config), other.token, end, false).unwrap(),
+            serial
+                .adopt_live_extent(authority(&config), other.token, end, false)
+                .unwrap(),
         );
     }
-    let adopted = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
+    let adopted = log
+        .adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap();
     let serial_summary = serial_summary.unwrap();
     assert_eq!(adopted.adopted_end, serial_summary.adopted_end);
     assert_eq!(adopted.receipt_count, serial_summary.receipt_count);
@@ -671,12 +689,7 @@ fn leased_close_during_validation_discards_the_stale_round() {
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     let (closing, close_resume) = log.pause_live(LivePausePoint::CloseSuffix);
     let closer = log.clone();
-    let close = std::thread::spawn(move || {
-        closer.close_live_extent(
-            token,
-            adopted,
-        )
-    });
+    let close = std::thread::spawn(move || closer.close_live_extent(token, adopted));
     closing.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(matches!(
         log.lease_live_extent(auth),

@@ -557,7 +557,9 @@ fn leased_metadata_pressure_finishes_declared_range() {
         end += frame.len() as u64;
     }
     let synced_before = log.synced_frontier();
-    let adopted = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
+    let adopted = log
+        .adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap();
     assert_eq!(adopted.receipt_count, 4);
     assert_eq!(adopted.adopted_end, end);
     // OnDisk history persisted a pressure spill (synced ≥ 8192); WAL-replay
@@ -617,7 +619,9 @@ fn leased_large_fragment_skip_does_not_charge_an_unadoptable_gap_as_metadata_pre
             let (_, frame) = encoded(&config, vec![batch(&config, n)], end);
             write(&next, end, &frame);
             end += frame.len() as u64;
-            let adoption = log.adopt_live_extent(authority(&config), next.token, end, false).unwrap();
+            let adoption = log
+                .adopt_live_extent(authority(&config), next.token, end, false)
+                .unwrap();
             assert_eq!(adoption.adopted_end, end);
             assert_eq!(adoption.receipt_count, n);
             assert!(log.state.lock().poison.is_none());
@@ -1011,7 +1015,9 @@ fn leased_close_in_progress_is_typed_and_retryable() {
         log.adopt_live_extent(authority(&config), token, 8192, false),
         Err(StorageError::LiveCloseInProgress)
     ));
-    let summary = log.adopt_live_extent(authority(&config), token, through, false).unwrap();
+    let summary = log
+        .adopt_live_extent(authority(&config), token, through, false)
+        .unwrap();
     assert_eq!(
         summary.adopted_end, through,
         "the frontier is still readable"
@@ -1026,7 +1032,9 @@ fn leased_close_in_progress_is_typed_and_retryable() {
     assert!(closed.closed);
     // A coordinator whose reply was lost retries the close and is answered from
     // the closed summary.
-    let retried = log.adopt_live_extent(authority(&config), token, through, true).unwrap();
+    let retried = log
+        .adopt_live_extent(authority(&config), token, through, true)
+        .unwrap();
     assert!(retried.closed, "the retry reads the completed close");
     assert_eq!(retried.adopted_end, through);
     assert!(

@@ -54,8 +54,6 @@ impl WriterHooks {
     }
 
     #[inline]
-
-    #[inline]
     pub(in super::super) fn coalesce_frames(&self) -> Option<usize> {
         None
     }

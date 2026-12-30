@@ -586,7 +586,9 @@ fn late_file_preparation_does_not_republish_after_a_grant() {
     let owner = log.clone();
     let preparation = std::thread::spawn(move || owner.prepare_next_live_file());
     entered.recv_timeout(PROGRESS_CAP).unwrap();
-    let second = log.prelease_live_extent(authority(&config), first.token).unwrap();
+    let second = log
+        .prelease_live_extent(authority(&config), first.token)
+        .unwrap();
     close_for_preparation(&log, &config, &first, 0);
     close_for_preparation(&log, &config, &second, 1);
     let third = log.lease_live_extent(authority(&config)).unwrap();

@@ -140,13 +140,9 @@ impl PartitionLog {
         for _ in 0..steps {
             let gate = {
                 let state = self.state.lock();
-                if let Some(summary) = Self::adoption_status(
-                    &state,
-                    token,
-                    through,
-                    close,
-                    opportunistic.as_ref(),
-                )? {
+                if let Some(summary) =
+                    Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
+                {
                     return Ok(summary);
                 }
                 // A probe of a prefix the owner already adopted is answered from
@@ -175,13 +171,9 @@ impl PartitionLog {
             let mut round = gate.lock();
             let (file, cursor, end, file_bytes) = {
                 let state = self.state.lock();
-                if let Some(summary) = Self::adoption_status(
-                    &state,
-                    token,
-                    through,
-                    close,
-                    opportunistic.as_ref(),
-                )? {
+                if let Some(summary) =
+                    Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
+                {
                     return Ok(summary);
                 }
                 let open = state

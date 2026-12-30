@@ -32,7 +32,9 @@ fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
             write(&extent, end, &frame);
             end += frame.len() as u64;
         }
-        let adoption = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
+        let adoption = log
+            .adopt_live_extent(authority(&config), extent.token, end, false)
+            .unwrap();
         assert_eq!(adoption.receipt_count, 2);
         assert_eq!(adoption.adopted_end, end);
         let diagnostics = log.live_test_diagnostics().adoption;
@@ -163,7 +165,9 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
         end += frame.len() as u64;
     }
     assert!(end < crate::distributed::storage::adopt::ADOPTION_ROUND_BYTES);
-    let adoption = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
+    let adoption = log
+        .adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap();
     assert_eq!(adoption.adopted_end, end);
     assert_eq!(adoption.receipt_count, count as u64);
     assert_eq!(adoption.receipt_digest, digest);
@@ -235,7 +239,9 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
             close_for_preparation(&log, &config, &initial, 0);
         }
         let current = log.lease_live_extent(authority(&config)).unwrap();
-        let next = log.prelease_live_extent(authority(&config), current.token).unwrap();
+        let next = log
+            .prelease_live_extent(authority(&config), current.token)
+            .unwrap();
         assert_eq!(
             current.segment.file_index != next.segment.file_index,
             next_file
@@ -441,7 +447,9 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
     let first = log.lease_live_extent(authority(&config)).unwrap();
-    let next = log.prelease_live_extent(authority(&config), first.token).unwrap();
+    let next = log
+        .prelease_live_extent(authority(&config), first.token)
+        .unwrap();
     let (_, bytes) = cold_record(&config, &first, 0);
     skip(&first, first.start + bytes.len() as u64);
     let (reference, next_frame) = cold_record(&config, &next, 1);

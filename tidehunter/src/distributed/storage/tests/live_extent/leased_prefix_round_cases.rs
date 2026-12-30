@@ -11,7 +11,9 @@ fn leased_round_publishes_the_contiguous_prefix_under_one_state_acquisition() {
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
-    let adoption = log.adopt_live_extent(authority(&config), extent.token, end, false).unwrap();
+    let adoption = log
+        .adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap();
     assert_eq!(
         adoption.adopted_end, end,
         "the whole declared prefix is adopted"
@@ -157,7 +159,9 @@ fn adopted_prefix_probe_answers_above_a_held_round_gate() {
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
     let first_end = first.len() as u64;
-    let adopted = log.adopt_live_extent(authority(&config), extent.token, first_end, false).unwrap();
+    let adopted = log
+        .adopt_live_extent(authority(&config), extent.token, first_end, false)
+        .unwrap();
     assert_eq!(adopted.adopted_end, first_end);
     // A second frame gives a background round work. The pause lands after that
     // round took the extent gate and while it validates the frame.
@@ -168,9 +172,7 @@ fn adopted_prefix_probe_answers_above_a_held_round_gate() {
     let token = extent.token;
     let (probe_reply, probe_done) = std::sync::mpsc::sync_channel(1);
     std::thread::scope(|scope| {
-        let round = scope.spawn(|| {
-            log.adopt_live_extent(authority(&config), token, end, false)
-        });
+        let round = scope.spawn(|| log.adopt_live_extent(authority(&config), token, end, false));
         entered
             .recv_timeout(PROGRESS_CAP)
             .expect("the background round holds the extent gate");
