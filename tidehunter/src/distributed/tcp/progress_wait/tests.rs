@@ -340,6 +340,430 @@ fn both_parked(
     (owner, side, id)
 }
 
+#[test]
+fn parked_lane_waits_once_per_side_without_repeated_empty_sweeps() {
+    let mut lane = Lane::start("progress-wait-parked");
+    let ProgressClient {
+        client,
+        hook,
+        events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    // Scripted readiness: each side blocks in its first wait until released.
+    let owner_script = lane.owner.script();
+    let client_script = hook.script();
+    let exchange = park(client, g);
+    let (mut owner_seen, mut client_seen, id) = both_parked(&lane, &events);
+    // Parked phase: exactly one wait entry each, no repeated empty sweep, no
+    // durable advance.
+    assert_eq!(lane.owner.entries(), 1);
+    assert_eq!(hook.entries(), 1);
+    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+    assert_eq!(lane.generation(), g);
+
+    // Real readiness from here on: one empty sweep each, then a real wait.
+    owner_script
+        .send(ScriptStep::Finish(Woke::Spurious))
+        .unwrap();
+    client_script
+        .send(ScriptStep::Finish(Woke::Spurious))
+        .unwrap();
+    owner_seen.extend(until(&lane.owner_events, |seen| waiting(seen, 2).is_some()));
+    client_seen.extend(until(&events, |seen| waiting(seen, 2).is_some()));
+    assert_eq!(lane.generation(), g);
+
+    // One publication from a separate control path. The eventfd wakes the owner,
+    // the socket wakes the client, and the reply is the original request's.
+    lane.advance();
+    let (_progress, response) = exchange.join().unwrap();
+    let report = report(response);
+    assert_eq!(report.generation, g + 1);
+    assert_eq!(
+        (
+            report.database,
+            report.partition,
+            report.authority_epoch,
+            report.epoch
+        ),
+        (
+            lane.config.partition.inventory.database,
+            lane.config.partition.partition,
+            1,
+            1
+        )
+    );
+    owner_seen.extend(until(&lane.owner_events, |seen| {
+        seen.contains(&HookEvent::Completed(id))
+    }));
+    drain(&lane.owner_events, &mut owner_seen);
+    drain(&events, &mut client_seen);
+    assert!(owner_seen.contains(&HookEvent::Woke(Woke::Completion)));
+    assert!(client_seen.contains(&HookEvent::Woke(Woke::Transport)));
+    assert!(!owner_seen.contains(&HookEvent::Spin));
+    assert!(!client_seen.contains(&HookEvent::Spin));
+    assert_eq!(lane.owner.entries(), 2);
+    assert_eq!(hook.entries(), 2);
+    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+    assert!(!lane.owner.lost_events() && !hook.lost_events());
+}
+
+/// Negative control: the same endpoints and lane with only the readiness branch
+/// disabled. Both loops reach the fixed empty-sweep count without a wait entry.
+#[test]
+fn active_loop_control_reaches_the_spin_limit() {
+    let mut lane = Lane::start("progress-wait-active");
+    let ProgressClient {
+        client,
+        hook,
+        events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    lane.owner.disable_readiness();
+    hook.disable_readiness();
+    let exchange = park(client, g);
+    until(&lane.owner_events, |seen| seen.contains(&HookEvent::Spin));
+    until(&events, |seen| seen.contains(&HookEvent::Spin));
+    assert_eq!(lane.owner.entries(), 0);
+    assert_eq!(hook.entries(), 0);
+    assert!(lane.owner.repeated_empty_sweeps() >= SPIN_LIMIT - 1);
+    assert!(hook.repeated_empty_sweeps() >= SPIN_LIMIT - 1);
+    // The active loop still answers correctly.
+    lane.advance();
+    let (_client, response) = exchange.join().unwrap();
+    assert_eq!(report(response).generation, g + 1);
+}
+
+/// A completion published after the owner's empty-inbox check and before its
+/// `poll` (a fence answers the parked poll) leaves the eventfd readable: the
+/// wait returns at once and the reply reaches the client.
+#[test]
+fn completion_before_owner_poll_is_not_lost() {
+    let lane = Lane::start("progress-wait-owner-race");
+    let ProgressClient {
+        client,
+        hook,
+        events: _events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    let node = lane.node.clone();
+    lane.owner.inject_before_poll(move || fence(&node, 2));
+    let exchange = park(client, g);
+    let (_client, response) = exchange.join().unwrap();
+    let error = response.err().expect("a fence ends the parked poll");
+    assert!(error.to_string().contains("fence or seal"), "{error}");
+    let mut owner_seen = until(&lane.owner_events, |seen| {
+        seen.iter()
+            .any(|event| matches!(event, HookEvent::Completed(_)))
+    });
+    drain(&lane.owner_events, &mut owner_seen);
+    let woke = owner_seen
+        .iter()
+        .position(|event| *event == HookEvent::Woke(Woke::Completion));
+    let completed = owner_seen
+        .iter()
+        .position(|event| matches!(event, HookEvent::Completed(_)));
+    assert!(woke.is_some() && woke < completed, "{owner_seen:?}");
+    assert_eq!(lane.owner.entries(), 1, "{owner_seen:?}");
+    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+}
+
+/// Reply bytes that arrive in the client's socket immediately before its
+/// `poll` leave readiness pending: one wait entry, woken by transport.
+#[test]
+fn socket_data_before_client_poll_is_not_lost() {
+    let lane = Lane::start("progress-wait-client-race");
+    let ProgressClient {
+        client,
+        hook,
+        events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    let node = lane.node.clone();
+    let socket = client.stream.sock.socket.try_clone().unwrap();
+    hook.inject_before_poll(move || {
+        fence(&node, 2);
+        // Block (without consuming) until the owner's reply is in the socket.
+        let mut descriptor = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = libc::c_int::try_from(WATCHDOG.as_millis()).unwrap();
+        // SAFETY: one initialized stack pollfd for the call; `socket` keeps the fd open.
+        let ready = unsafe { libc::poll(&raw mut descriptor, 1, timeout) };
+        assert_eq!(ready, 1, "watchdog: the owner reply never arrived");
+    });
+    let exchange = park(client, g);
+    let (_client, response) = exchange.join().unwrap();
+    assert!(response.is_err());
+    let mut seen = until(&events, |seen| {
+        seen.iter().any(|event| matches!(event, HookEvent::Woke(_)))
+    });
+    drain(&events, &mut seen);
+    assert_eq!(
+        seen.iter()
+            .find(|event| matches!(event, HookEvent::Woke(_))),
+        Some(&HookEvent::Woke(Woke::Transport))
+    );
+    assert_eq!(hook.entries(), 1, "{seen:?}");
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+}
+
+#[test]
+fn fence_answers_a_parked_lane_through_the_completion_wake() {
+    let lane = Lane::start("progress-wait-fence");
+    let client = lane.connect();
+    let g = lane.generation();
+    let ProgressClient {
+        client: progress,
+        hook,
+        events,
+        stop: _stop,
+    } = client;
+    let exchange = park(progress, g);
+    let owner = until(&lane.owner_events, |seen| {
+        parked(seen).is_some() && waiting(seen, 1).is_some()
+    });
+    until(&events, |seen| waiting(seen, 1).is_some());
+    fence(&lane.node, 2);
+    let (_client, response) = exchange.join().unwrap();
+    let error = response.err().expect("fence error");
+    assert!(error.to_string().contains("fence or seal"), "{error}");
+    let mut owner_seen = owner;
+    owner_seen.extend(until(&lane.owner_events, |seen| {
+        seen.contains(&HookEvent::Woke(Woke::Completion))
+    }));
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
+}
+
+#[test]
+fn coordinator_stop_wake_ends_a_parked_client() {
+    let lane = Lane::start("progress-wait-stop");
+    let ProgressClient {
+        client,
+        stop,
+        hook,
+        events,
+    } = lane.connect();
+    let g = lane.generation();
+    let exchange = park(client, g);
+    until(&lane.owner_events, |seen| parked(seen).is_some());
+    until(&events, |seen| waiting(seen, 1).is_some());
+    stop.signal().unwrap();
+    let (client, response) = exchange.join().unwrap();
+    let error = response.err().expect("stop error");
+    assert!(error.to_string().contains("stopped"), "{error}");
+    assert!(!error.is_wait_unavailable());
+    assert_eq!(
+        client.session_present(),
+        None,
+        "a stopped lane is not reused"
+    );
+    until(&events, |seen| seen.contains(&HookEvent::Woke(Woke::Stop)));
+    assert_eq!(hook.entries(), 1);
+    assert_eq!(lane.generation(), g);
+    // The owner's disconnected waiter keeps its hub slot until its terminal
+    // outcome; the session joins it before exit. Release it for the teardown.
+    fence(&lane.node, 2);
+}
+
+/// A parked client whose readiness wait fails (the capability is lost) ends the
+/// exchange with the named error and drops the session. It never returns to an
+/// active loop and never sees a durable advance.
+#[test]
+fn lost_client_wait_fails_closed_with_the_named_error() {
+    let lane = Lane::start("progress-wait-client-lost");
+    let ProgressClient {
+        client,
+        hook,
+        events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    let script = hook.script();
+    let exchange = park(client, g);
+    until(&lane.owner_events, |seen| parked(seen).is_some());
+    let mut seen = until(&events, |seen| waiting(seen, 1).is_some());
+    script
+        .send(ScriptStep::Fail("poll: completion queue wait fd lost"))
+        .unwrap();
+    let (client, response) = exchange.join().unwrap();
+    let error = response.err().expect("a lost wait ends the exchange");
+    assert!(error.is_wait_unavailable(), "{error}");
+    assert!(error.to_string().starts_with(WAIT_UNAVAILABLE), "{error}");
+    assert_eq!(
+        client.session_present(),
+        None,
+        "a lane that lost readiness is not reused"
+    );
+    drain(&events, &mut seen);
+    assert!(!seen.contains(&HookEvent::Spin), "{seen:?}");
+    assert_eq!(hook.entries(), 1);
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+    assert_eq!(lane.generation(), g);
+    // The owner's disconnected waiter keeps its hub slot until its terminal
+    // outcome; release it for the teardown.
+    fence(&lane.node, 2);
+}
+
+/// A parked owner session whose readiness wait fails ends with the named
+/// error in its close notice; the coordinator classifies the close as a route
+/// that cannot wait (its poller stops instead of reconnecting).
+#[test]
+fn lost_owner_wait_fails_closed_and_the_client_classifies_the_close() {
+    let lane = Lane::start("progress-wait-owner-lost");
+    let ProgressClient {
+        client,
+        hook,
+        events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    let script = lane.owner.script();
+    let exchange = park(client, g);
+    let (mut owner_seen, _, _) = both_parked(&lane, &events);
+    script
+        .send(ScriptStep::Fail("poll: completion wake fd lost"))
+        .unwrap();
+    let (_client, response) = exchange.join().unwrap();
+    let error = response.err().expect("the owner closes the lane");
+    assert!(error.is_wait_unavailable(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("owner closed the session: {WAIT_UNAVAILABLE}")),
+        "{error}"
+    );
+    drain(&lane.owner_events, &mut owner_seen);
+    assert!(!owner_seen.contains(&HookEvent::Spin), "{owner_seen:?}");
+    assert_eq!(lane.owner.entries(), 1);
+    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+    assert_eq!(lane.generation(), g);
+    // The closed session joins its accepted poll before it exits.
+    fence(&lane.node, 2);
+}
+
+/// Owner shutdown wakes the parked owner session at once; the client's socket
+/// becomes readable with the close notice, without a durable advance.
+#[test]
+fn owner_shutdown_wakes_the_session_and_the_client_sees_the_close() {
+    let mut lane = Lane::start("progress-wait-shutdown");
+    let ProgressClient {
+        client,
+        hook,
+        events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    let exchange = park(client, g);
+    until(&lane.owner_events, |seen| {
+        parked(seen).is_some() && waiting(seen, 1).is_some()
+    });
+    until(&events, |seen| waiting(seen, 1).is_some());
+    lane.shutdown.stop();
+    let (_client, response) = exchange.join().unwrap();
+    let error = response.err().expect("owner close");
+    assert!(
+        error.to_string().contains("owner closed the session"),
+        "{error}"
+    );
+    until(&lane.owner_events, |seen| {
+        seen.contains(&HookEvent::Woke(Woke::Stop))
+    });
+    until(&events, |seen| {
+        seen.contains(&HookEvent::Woke(Woke::Transport))
+    });
+    assert_eq!(hook.entries(), 1);
+    assert_eq!(lane.generation(), g);
+    // The closed session joins its accepted poll before it exits.
+    fence(&lane.node, 2);
+    lane.stop_server();
+}
+
+/// The hub's own poll deadline answers with the unchanged generation through
+/// the completion wake; no extra timer runs in either loop.
+#[test]
+fn owner_deadline_replies_with_the_unchanged_generation() {
+    let lane = Lane::start("progress-wait-deadline");
+    let ProgressClient {
+        client,
+        hook,
+        events: _events,
+        stop: _stop,
+    } = lane.connect();
+    let g = lane.generation();
+    lane.node
+        .set_durable_progress_cap_for_test(Duration::from_millis(20));
+    let (_client, response) = park(client, g).join().unwrap();
+    let report = report(response);
+    assert_eq!(report.generation, g);
+    assert_eq!(lane.generation(), g);
+    assert_eq!(hook.repeated_empty_sweeps(), 0);
+    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
+}
+
+/// The hub's waiter bound: 16 lanes park, one more is answered at once with the
+/// current report through its own session's completion wake.
+#[test]
+fn sixteen_parked_lanes_and_one_immediate_reply() {
+    const LANES: usize = 17;
+    let lane = Lane::start("progress-wait-sixteen");
+    let clients: Vec<_> = (0..LANES).map(|_| lane.connect()).collect();
+    let g = lane.generation();
+    let (replied, replies) = mpsc::sync_channel(LANES);
+    let exchanges: Vec<_> = clients
+        .into_iter()
+        .map(|ProgressClient { client, .. }| {
+            let replied = replied.clone();
+            thread::spawn(move || {
+                let (client, response) = park(client, g).join().unwrap();
+                let _ = replied.send(response.is_ok());
+                (client, response)
+            })
+        })
+        .collect();
+    until(&lane.owner_events, |seen| {
+        seen.iter()
+            .filter(|event| matches!(event, HookEvent::Parked(_)))
+            .count()
+            == LANES - 1
+    });
+    // Exactly one lane replied, with the current report.
+    assert!(
+        replies
+            .recv_timeout(WATCHDOG)
+            .expect("watchdog: immediate reply")
+    );
+    assert!(replies.try_recv().is_err());
+    fence(&lane.node, 2);
+    let mut immediate = 0;
+    let mut failed = 0;
+    for exchange in exchanges {
+        let (_client, response) = exchange.join().unwrap();
+        match response {
+            Ok(Response::DurableProgress(report)) => {
+                assert_eq!(report.generation, g);
+                immediate += 1;
+            }
+            Ok(response) => panic!("unexpected {}", response.as_ref()),
+            Err(error) => {
+                assert!(error.to_string().contains("fence or seal"), "{error}");
+                failed += 1;
+            }
+        }
+    }
+    assert_eq!((immediate, failed), (1, LANES - 1));
+}
+
 fn loopback_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -349,4 +773,157 @@ fn loopback_pair() -> (TcpStream, TcpStream) {
 
 fn far() -> Instant {
     Instant::now() + WATCHDOG
+}
+
+/// A local wake ends a wait that also watches the socket, and stop wins.
+#[test]
+fn local_wakes_end_a_socket_wait_and_stop_wins() {
+    let (socket, _peer) = loopback_pair();
+    let completion = WakeFd::new().unwrap();
+    let stop = WakeFd::new().unwrap();
+    let watched = |set: &mut WaitSet| {
+        set.socket(&socket).unwrap();
+        set.completion(&completion).unwrap();
+        set.stop(&stop).unwrap();
+    };
+    let mut set = WaitSet::new(far());
+    watched(&mut set);
+    completion.signal().unwrap();
+    assert_eq!(set.wait().unwrap(), Woke::Completion);
+    assert!(completion.consume().unwrap());
+    let mut set = WaitSet::new(far());
+    watched(&mut set);
+    completion.signal().unwrap();
+    stop.signal().unwrap();
+    assert_eq!(set.wait().unwrap(), Woke::Stop);
+}
+
+/// A failed eventfd allocation (EMFILE) of a lane wake (owner completion,
+/// listener shutdown, poller stop) is the named wait error, so open and serve
+/// fail closed instead of running without the wake.
+#[test]
+fn failed_wake_allocation_is_a_named_wait_error() {
+    let created = Err(io::Error::from_raw_os_error(libc::EMFILE));
+    let Err(error) = WakeFd::named(created, "poller stop wake") else {
+        panic!("a failed allocation must be an error");
+    };
+    assert!(error.is_wait_unavailable(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("{WAIT_UNAVAILABLE}: poller stop wake eventfd: ")),
+        "{error}"
+    );
+}
+
+/// A descriptor that `poll` rejects ends a bounded wait at once with an error,
+/// which the lanes report as the named wait error; it never times out or spins.
+#[test]
+fn invalid_wait_descriptor_fails_the_wait_at_once() {
+    let mut set = WaitSet::new(far());
+    // No process has this descriptor open, so poll reports POLLNVAL.
+    set.wake_fd(libc::c_int::MAX).unwrap();
+    let error = set.wait().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    assert!(TcpError::wait_unavailable(error).is_wait_unavailable());
+}
+
+#[test]
+fn deadline_ends_one_wait_and_peer_close_is_transport_readiness() {
+    let (socket, peer) = loopback_pair();
+    let mut set = WaitSet::new(Instant::now() + Duration::from_millis(2));
+    set.socket(&socket).unwrap();
+    // The timeout rounds up: one entry ends at or past the deadline.
+    assert_eq!(set.wait().unwrap(), Woke::Deadline);
+    let mut set = WaitSet::new(Instant::now());
+    set.socket(&socket).unwrap();
+    assert_eq!(set.wait().unwrap(), Woke::Deadline);
+    drop(peer);
+    let mut set = WaitSet::new(far());
+    set.socket(&socket).unwrap();
+    assert_eq!(set.wait().unwrap(), Woke::Transport);
+}
+
+#[test]
+fn wake_fd_coalesces_and_close_notices_classify_the_route() {
+    let wake = WakeFd::new().unwrap();
+    assert!(!wake.consume().unwrap());
+    wake.signal().unwrap();
+    wake.signal().unwrap();
+    assert!(wake.consume().unwrap());
+    assert!(!wake.consume().unwrap());
+    let notice = format!("{WAIT_UNAVAILABLE}: poll: invalid argument");
+    assert!(TcpError::owner_closed(&notice).is_wait_unavailable());
+    assert!(!TcpError::owner_closed("owner node is shutting down").is_wait_unavailable());
+    assert!(!TcpError::new("peer closed the connection").is_wait_unavailable());
+    let deadline = TcpError::owner_closed(
+        "owner request deadline expired: request 7 (kind 29) was still executing",
+    );
+    assert_eq!(deadline.kind(), std::io::ErrorKind::TimedOut);
+}
+
+/// The client-visible nudge contract over a real lane: the owner caps the wait,
+/// the client gets the current report while the syncer still holds the barrier,
+/// and the next nudge reports the synced target once the barrier publishes.
+#[test]
+fn nudged_barrier_outliving_the_cap_then_reports_the_synced_target() {
+    const CAP: Duration = Duration::from_millis(300);
+    let mut lane = Lane::start("progress-wait-nudge-cap");
+    // Connect before holding the syncer: neither the handshake `status` nor a
+    // DurableProgress nudge runs an owner-wide flush barrier anymore, so the
+    // nudge below is sent while the syncer holds.
+    let mut progress = lane.connect();
+    let log = lane.node.stream_log_for_test(1);
+    let (entered, release) =
+        log.pause_live(crate::distributed::storage::LivePausePoint::SyncerBeforePersist);
+    // One appended batch, unsynced: the nudge below has a lag to cover.
+    let sequence = lane.next_sequence;
+    lane.next_sequence += 1;
+    append_frame(
+        &log,
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        vec![batch(&lane.config, 1, sequence)],
+    )
+    .unwrap();
+    lane.node.set_durable_progress_cap_for_test(CAP);
+    // The nudge waits on its own thread: the owner holds its barrier while the
+    // client waits for the capped reply.
+    let nudging = thread::spawn(move || {
+        progress
+            .client
+            .durable_progress(1, 1, 0, Duration::from_secs(30), true)
+    });
+    entered
+        .recv_timeout(WATCHDOG)
+        .expect("the nudge barrier reached the syncer");
+    // The capped reply: the held barrier published nothing, so the report still
+    // lags the appended tail. It arrived at the cap, not after the barrier.
+    let capped = nudging.join().unwrap().expect("the capped nudge reply");
+    assert_eq!(
+        capped.synced,
+        Some(crate::distributed::types::BatchVersion {
+            epoch: 1,
+            sequence: 0
+        }),
+        "the cap reply must report the last synced batch"
+    );
+    assert_eq!(
+        capped.appended,
+        Some(crate::distributed::types::BatchVersion { epoch: 1, sequence }),
+        "the cap reply must report the appended batch"
+    );
+    assert_eq!(capped.generation, 1, "the held barrier published nothing");
+    // Release the barrier: its publication advances the generation.
+    release.send(()).unwrap();
+    let synced = lane
+        .connect()
+        .client
+        .durable_progress(1, 1, capped.generation, Duration::from_secs(30), true)
+        .unwrap();
+    assert_eq!(
+        synced.synced,
+        Some(crate::distributed::types::BatchVersion { epoch: 1, sequence }),
+        "the later nudge must report the synced target"
+    );
+    assert!(synced.idle, "the barrier covered everything appended");
 }
