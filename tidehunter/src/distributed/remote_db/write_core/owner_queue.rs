@@ -1,0 +1,178 @@
+use crate::distributed::codec::CompleteBatch;
+use parking_lot::{Mutex, MutexGuard};
+use smallvec::SmallVec;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tidehunter_sync_core::wake::{ParkedAt, WaitAt};
+
+const READY: u64 = 2;
+
+struct OwnerEntry {
+    state: AtomicU64,
+    /// The sequence and the batch, from READY until the worker takes them.
+    batch: Mutex<Option<(u64, Arc<CompleteBatch>)>>,
+}
+
+/// One worker consumes this bounded ring; callers reserve while holding the
+/// owner order, then encode without a lock. Live owner entries are a
+/// subset of admitted sequencer slots, so admission also bounds this queue.
+#[repr(align(64))]
+pub(crate) struct OwnerQueue {
+    /// The increasing version of this owner's stream, one acquisition per
+    /// owner per allocation window.
+    order: Mutex<u64>,
+    /// `order`'s next sequence, stored (Release) under its lock, for the
+    /// worker's poll without it.
+    allocated_below: AtomicU64,
+    entries: Box<[OwnerEntry]>,
+    head: AtomicU64,
+    parked: ParkedAt,
+}
+
+pub(super) struct LockedOwnerOrders<'a> {
+    /// Inline for the one or two owners a put or small window locks.
+    owners: SmallVec<[(usize, &'a OwnerQueue, MutexGuard<'a, u64>); 2]>,
+}
+
+impl LockedOwnerOrders<'_> {
+    pub(super) fn reserve(
+        &mut self,
+        owner: usize,
+        allocate: impl FnOnce() -> u64,
+    ) -> Option<(u64, u64)> {
+        let position = self.owners.partition_point(|entry| entry.0 < owner);
+        let entry = self
+            .owners
+            .get_mut(position)
+            .filter(|entry| entry.0 == owner)?;
+        Some(entry.1.reserve_ordered(&mut entry.2, allocate))
+    }
+}
+
+impl OwnerQueue {
+    pub(crate) fn new(capacity: usize) -> Self {
+        assert!(capacity != 0, "validated nonzero pending capacity");
+        Self {
+            order: Mutex::new(1),
+            allocated_below: AtomicU64::new(1),
+            entries: (0..capacity)
+                .map(|_| OwnerEntry {
+                    state: AtomicU64::new(0),
+                    batch: Mutex::new(None),
+                })
+                .collect(),
+            head: AtomicU64::new(1),
+            parked: ParkedAt::default(),
+        }
+    }
+
+    /// Freezes all selected owner orders, ascending and deduplicated, so
+    /// preflight can fail without allocating any member of the window.
+    pub(super) fn with_owners<T>(
+        owners: &[(usize, &Self)],
+        allocate: impl FnOnce(&mut LockedOwnerOrders<'_>) -> T,
+    ) -> T {
+        let mut owners: SmallVec<[(usize, &Self); 2]> = SmallVec::from_slice(owners);
+        owners.sort_unstable_by_key(|entry| entry.0);
+        owners.dedup_by_key(|entry| entry.0);
+        let owners = owners
+            .into_iter()
+            .map(|(index, queue)| (index, queue, queue.order.lock()))
+            .collect();
+        allocate(&mut LockedOwnerOrders { owners })
+    }
+
+    fn reserve_ordered(&self, order: &mut u64, draw: impl FnOnce() -> u64) -> (u64, u64) {
+        let owner_sequence = *order;
+        assert!(owner_sequence < u64::MAX >> 2, "owner generation exhausted");
+        // The global sequence is drawn inside this owner lock, so each physical
+        // stream's versions rise even when independent callers encode.
+        let sequence = draw();
+        *order += 1;
+        self.allocated_below.store(*order, Ordering::Release);
+        (owner_sequence, sequence)
+    }
+
+    /// Every reserved owner sequence is below this.
+    pub(crate) fn allocated_below(&self) -> u64 {
+        self.allocated_below.load(Ordering::Acquire)
+    }
+
+    /// Control enqueue and worker snapshots share the allocation order lock.
+    /// No caller may wait for channel capacity while holding this lock.
+    pub(crate) fn capture_order<T>(&self, capture: impl FnOnce(u64) -> T) -> T {
+        capture(*self.order.lock())
+    }
+
+    pub(crate) fn head(&self) -> u64 {
+        // Acquire observes the worker's ordered consumption frontier.
+        self.head.load(Ordering::Acquire)
+    }
+
+    fn entry(&self, sequence: u64) -> &OwnerEntry {
+        &self.entries[sequence as usize % self.entries.len()]
+    }
+
+    /// Makes a reserved entry READY. The worker takes READY entries in owner
+    /// order only, so a reserved entry holds back every later one, and a control
+    /// fenced behind it, until this.
+    pub(crate) fn ready(
+        &self,
+        owner_sequence: u64,
+        sequence: u64,
+        batch: impl Into<Arc<CompleteBatch>>,
+    ) -> Option<WaitAt> {
+        // Converted before the entry lock: an owned batch allocates here.
+        let batch = batch.into();
+        let entry = self.entry(owner_sequence);
+        *entry.batch.lock() = Some((sequence, batch));
+        // Batch handoff: the batch mutex orders the payload, and the SeqCst
+        // READY store followed by the claim is the producer's Dekker half.
+        entry
+            .state
+            .store((owner_sequence << 2) | READY, Ordering::SeqCst);
+        self.parked.claim()
+    }
+
+    pub(crate) fn take_ready_before(
+        &self,
+        before_owner_seq: u64,
+        mut fits: impl FnMut(&CompleteBatch) -> bool,
+    ) -> Option<(u64, Arc<CompleteBatch>)> {
+        // Only this owner worker changes head. Acquire also supports park's
+        // independent diagnostic/readiness observation without stale data.
+        let head = self.head.load(Ordering::Acquire);
+        let entry = self.entry(head);
+        if head >= before_owner_seq {
+            return None;
+        }
+        let state = entry.state.load(Ordering::Acquire);
+        if state >> 2 != head || state & 3 != READY {
+            return None;
+        }
+        let mut batch = entry.batch.lock();
+        if !batch.as_ref().is_some_and(|(_, batch)| fits(batch)) {
+            return None;
+        }
+        let batch = batch.take();
+        self.head.store(head + 1, Ordering::Release);
+        batch
+    }
+
+    /// True means the worker may block at `at`: a READY entry published from
+    /// now on wakes that place. A control send wakes both places, and the
+    /// worker must check this queue before its next blocking wait.
+    pub(crate) fn park(&self, at: WaitAt) -> bool {
+        // Worker half of Dekker: the published place, then head state reload.
+        self.parked.publish(at, || {
+            let head = self.head.load(Ordering::Acquire);
+            let state = self.entry(head).state.load(Ordering::SeqCst);
+            state >> 2 == head && state & 3 == READY
+        })
+    }
+
+    /// Withdraws the place [`Self::park`] published, after the wait.
+    pub(crate) fn unpark(&self) {
+        self.parked.clear();
+    }
+}
