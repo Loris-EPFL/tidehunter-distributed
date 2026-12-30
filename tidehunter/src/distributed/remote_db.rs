@@ -320,6 +320,8 @@ mod retained_generation_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod model_check_tests;
+#[cfg(test)]
 mod wal_replay_tests;
 
 #[cfg(test)]
