@@ -168,12 +168,7 @@ impl LiveTargetManager {
                 }
             } else {
                 match self.commission(group, retry_until) {
-                    Ok(()) => {
-                        #[cfg(test)]
-                        {
-                            self.stats.write_protect_successes += 1;
-                        }
-                    }
+                    Ok(()) => self.hooks.write_protected(),
                     Err(error) => failure = Some(error),
                 }
             }

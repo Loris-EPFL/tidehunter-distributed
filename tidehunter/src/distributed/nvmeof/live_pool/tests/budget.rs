@@ -38,6 +38,56 @@ fn resource_budget_evicts_the_least_recently_used_idle_controller() {
 }
 
 #[test]
+fn resource_budget_does_not_count_a_controller_whose_delete_failed() {
+    let dir = tempdir::TempDir::new("live-pool-resource-stuck").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::with_resource_budget(
+        registry,
+        4,
+        2,
+        Some(ControllerResourceBudget {
+            max_mr: 128,
+            max_qp: 4,
+        }),
+    )
+    .unwrap();
+    let stuck_target = sealed_target("nqn.2026-01.test:stuck-failed");
+    let idle_target = sealed_target("nqn.2026-01.test:stuck-idle");
+    drop(acquire_local_sealed(&pool, dir.path(), &stuck_target));
+    drop(acquire_local_sealed(&pool, dir.path(), &idle_target));
+    let mut state = pool.state.lock().unwrap();
+    let controller = LiveControllerPool::begin_close(&mut state, &stuck_target.nqn).unwrap();
+    let (state, result) = pool
+        .finish_close(state, &stuck_target.nqn, controller, |_| {
+            Err(io::Error::other("delete failed"))
+        })
+        .unwrap();
+    assert!(result.is_err());
+    drop(state);
+    // It needs what both controllers hold, and one of them may stay.
+    let mut large = sealed_target("nqn.2026-01.test:stuck-large");
+    large.geometry.io_queues = 3;
+    let error = match pool.acquire_shared(
+        &large,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadOnly,
+        None,
+        Instant::now() + PROGRESS_CAP,
+    ) {
+        Ok(_) => panic!("the stuck controller leaves too little of the budget"),
+        Err(error) => error,
+    };
+    assert!(budget_exhausted(&error).is_some(), "{error}");
+    assert!(
+        pool.cached_lease(&idle_target.nqn).is_some(),
+        "the healthy controller is not disconnected for nothing"
+    );
+    pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
+}
+
+#[test]
 fn resource_budget_disconnects_nothing_when_idle_controllers_hold_too_little() {
     let dir = tempdir::TempDir::new("live-pool-resource-short").unwrap();
     let registry =

@@ -463,9 +463,7 @@ fn owner_exports(fixture: &Fixture) -> Vec<u64> {
         .nodes
         .iter()
         .map(|node| {
-            node.with_live_target(|target| target.stats())
-                .expect("target statistics")
-                .namespaces_exposed
+            node.with_live_target(|target| target.hooks.namespaces_exposed)
         })
         .collect()
 }

@@ -1008,13 +1008,8 @@ fn archive_open_owners_overlap_at_the_first_configfs_step() {
         "every owner in the wave must arrive before the first release"
     );
     for node in &fixture.nodes {
-        let stats = node
-            .with_live_target(|target| target.stats())
-            .expect("target stats");
-        assert!(
-            stats.namespaces_exposed > 0,
-            "each owner must expose its archive namespaces"
-        );
+        let exposed = node.with_live_target(|target| target.hooks.namespaces_exposed);
+        assert!(exposed > 0, "each owner must expose its archive namespaces");
     }
     db.shutdown().expect("shutdown");
 }

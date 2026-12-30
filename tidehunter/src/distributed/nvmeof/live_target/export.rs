@@ -114,10 +114,7 @@ impl LiveTargetManager {
             readonly,
         });
         self.pins.insert((nqn.to_owned(), nsid), pin);
-        #[cfg(test)]
-        {
-            self.stats.namespaces_exposed += 1;
-        }
+        self.hooks.exposed(1);
         Ok(binding)
     }
 
@@ -258,10 +255,7 @@ impl LiveTargetManager {
         for (key, pin) in pins {
             self.pins.insert(key, pin);
         }
-        #[cfg(test)]
-        {
-            self.stats.namespaces_exposed += bindings.len() as u64;
-        }
+        self.hooks.exposed(bindings.len());
         Ok(bindings)
     }
 

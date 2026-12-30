@@ -251,7 +251,7 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
             "{point:?}"
         );
         assert_eq!(
-            reopened.with_live_target(|target| target.stats().unwrap().namespaces_exposed),
+            reopened.with_live_target(|target| target.hooks.namespaces_exposed),
             0,
             "{point:?}"
         );
@@ -275,7 +275,7 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
         );
         assert!(!marker_present(&again, &segment), "{point:?}: marker");
         assert_eq!(
-            again.with_live_target(|target| target.stats().unwrap().namespaces_exposed),
+            again.with_live_target(|target| target.hooks.namespaces_exposed),
             0,
             "{point:?}"
         );

@@ -70,11 +70,15 @@ pub(super) fn state_resource_usage(state: &State) -> (u64, u64) {
     }))
 }
 
-/// What deleting every idle controller would free.
+/// What deleting every usable idle controller would free. One whose delete
+/// failed is not counted: it may not be freeable.
 fn idle_resource_usage(state: &State) -> (u64, u64) {
     resources_of(state.entries.values().filter_map(|entry| match entry {
         Entry::Ready {
-            identity, lease, ..
+            identity,
+            lease,
+            usable: true,
+            ..
         } if idle(lease) => Some(identity),
         _ => None,
     }))
