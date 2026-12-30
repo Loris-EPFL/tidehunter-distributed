@@ -403,4 +403,9 @@ pub(super) struct LeasedWriter {
 }
 
 #[cfg(test)]
+mod packed_tests;
+
+#[cfg(test)]
 pub(crate) mod leased_tests;
+#[cfg(test)]
+mod resume_tests;
