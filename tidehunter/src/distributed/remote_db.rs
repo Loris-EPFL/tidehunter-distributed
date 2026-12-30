@@ -271,6 +271,10 @@ fn endpoint_map<T: Send, R: Send>(
 }
 
 #[cfg(test)]
+mod db_adapter_tests;
+#[cfg(test)]
+mod db_write_gate_tests;
+#[cfg(test)]
 mod test_access;
 #[cfg(test)]
 use test_access::prelude::*;
@@ -295,6 +299,8 @@ mod relocation_copy_cas_tests;
 #[cfg(test)]
 mod relocation_tests;
 
+#[cfg(test)]
+mod db_timing_metrics_tests;
 #[cfg(test)]
 mod pipeline_tests;
 

@@ -78,6 +78,10 @@ fn remote_error_copy(e: &super::storage::LocalDbError) -> DbError {
 }
 
 #[cfg(test)]
+mod marker_tests;
+#[cfg(test)]
+mod read_tests;
+#[cfg(test)]
 mod test_access;
 
 /// One database of either backend behind native's calls: a native
