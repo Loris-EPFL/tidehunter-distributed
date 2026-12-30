@@ -211,3 +211,5 @@ impl ExtentQueue {
 
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+mod tests;

@@ -47,3 +47,6 @@ impl AppendByteBudget {
             && outstanding_charge <= self.append_limit
     }
 }
+
+#[cfg(test)]
+mod tests;

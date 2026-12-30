@@ -222,3 +222,5 @@ pub(super) fn overflow_error() -> LocalDbError {
 
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+mod tests;

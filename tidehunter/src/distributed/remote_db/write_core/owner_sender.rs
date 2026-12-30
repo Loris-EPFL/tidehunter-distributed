@@ -302,3 +302,5 @@ impl Drop for OwnerReceiver {
 
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+mod tests;
