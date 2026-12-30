@@ -29,7 +29,7 @@ nothing writes them.
 | `admission` | How many block bytes and ring slots the reads in flight hold, with a reserve per storage node. |
 | `ledger` | What the writes in flight hold, in total and per storage node, and when a caller must serve the queue of waiters. |
 | `floor` | The watermark below which every batch is published, and the parking of callers that wait for it. |
-| `pending` | When a batch staged in the pending table becomes visible to readers. |
+| `pending` | When a promotion thread learns of committed pending writes. |
 | `range_flag` | Whether a publication must wait for an unresolved range drop. |
 | `read` | When a retiring file may be released under readers, the checkout of private I/O rings and the count of calls in progress. |
 | `wake` | How a producer wakes a parked worker without a lost wake-up. |

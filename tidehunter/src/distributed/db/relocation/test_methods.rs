@@ -3,12 +3,10 @@
 use super::super::*;
 
 impl Db {
-    /// One named observed pass, waited for until `deadline` (the deadline
-    /// drops only the waiter). Both backends return the native report shape
-    /// (streams, ordered callbacks, copied survivors), so a native and a
-    /// leased pass compare field by field. A remote pass also returns its
-    /// [`RelocationReceipt`], the persistence evidence native has no analogue
-    /// for; it is `None` on native.
+    /// One named observed pass of a distributed database, waited for until
+    /// `deadline` (the deadline drops only the waiter). Returns the report
+    /// (streams, ordered callbacks, copied survivors) and the
+    /// [`RelocationReceipt`], the persistence evidence of the pass.
     #[cfg(feature = "test_methods")]
     pub fn start_relocation_for_test(
         &self,
@@ -20,11 +18,7 @@ impl Db {
         use crate::RelocationTestError;
         use crate::distributed::remote_db::{CallbackDecision, RelocationGate};
         let remote = match &self.backend {
-            Backend::Native(db) => {
-                return db
-                    .start_relocation_for_test(deadline)
-                    .map(|observation| (observation, None));
-            }
+            Backend::Native(_) => return Err(RelocationTestError::NativeDatabase),
             Backend::Remote(remote) => remote,
         };
         let relocator = &remote.relocator;

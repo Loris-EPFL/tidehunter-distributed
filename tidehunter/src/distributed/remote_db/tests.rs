@@ -27,6 +27,23 @@ pub(super) fn recovery_metrics() -> Arc<Metrics> {
     Metrics::new_in_enabled(&prometheus::Registry::new(), false)
 }
 
+/// One WAL-based pass of a single-node database, which has no observed pass:
+/// `DidWork` when the pass relocated a stripe. `metrics` are the database's,
+/// and enabled.
+#[cfg(feature = "test_methods")]
+pub(super) fn native_relocation_pass(
+    native: &crate::db::Db,
+    metrics: &Metrics,
+) -> crate::RelocationGate {
+    let before = metrics.relocation_stripes.get();
+    native.start_blocking_relocation_with_strategy(crate::RelocationStrategy::WalBased);
+    if metrics.relocation_stripes.get() > before {
+        crate::RelocationGate::DidWork
+    } else {
+        crate::RelocationGate::NoWork
+    }
+}
+
 /// From here on a fail-stop of `core` stands for a crash of the coordinator:
 /// its owner writers write nothing more and nothing is recorded.
 pub(super) fn crash_on_fail_stop(core: &super::write_core::core::WriteCore) {

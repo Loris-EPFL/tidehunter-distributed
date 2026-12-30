@@ -221,8 +221,8 @@ impl ConcurrentRemoteDatabase {
         let Some(mut listed) = self.list_survivors(q, targets, drop_targets, cancel)? else {
             self.write_core()
                 .table
-                .metrics()
-                .relocation_key_order_stripes
+                .relocation_counters()
+                .key_order_stripes
                 .inc();
             return Ok(None);
         };
@@ -515,7 +515,7 @@ impl ConcurrentRemoteDatabase {
                                 if std::mem::take(&mut read_again) {
                                     continue 'view;
                                 }
-                                core.table.metrics().relocation_unmet_survivors.inc();
+                                core.table.relocation_counters().unmet_survivors.inc();
                                 listed.blocked.insert(stream);
                             }
                         }

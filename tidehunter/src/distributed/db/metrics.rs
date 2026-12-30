@@ -26,6 +26,50 @@ pub(super) struct EngineOpMetrics {
     write_batch_times: MetricIntCounter,
 }
 
+/// Times a call into a histogram handle it borrows, so that a call never
+/// clones one (two `Arc` bumps on a path that records every call).
+struct HistogramTimer<'a> {
+    histogram: &'a MetricHistogram,
+    start: Instant,
+}
+
+impl<'a> HistogramTimer<'a> {
+    fn start(histogram: &'a MetricHistogram) -> Self {
+        Self {
+            histogram,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for HistogramTimer<'_> {
+    fn drop(&mut self) {
+        self.histogram
+            .observe(self.start.elapsed().as_micros() as f64);
+    }
+}
+
+/// [`HistogramTimer`] for a microsecond counter.
+struct CounterTimer<'a> {
+    counter: &'a MetricIntCounter,
+    start: Instant,
+}
+
+impl<'a> CounterTimer<'a> {
+    fn start(counter: &'a MetricIntCounter) -> Self {
+        Self {
+            counter,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for CounterTimer<'_> {
+    fn drop(&mut self) {
+        self.counter.inc_by(self.start.elapsed().as_micros() as u64);
+    }
+}
+
 /// The WAL bytes of the native record frame of `mutation`.
 pub(super) fn record_frame_bytes(mutation: &Mutation) -> u64 {
     (crate::distributed::frame::RECORD_HEADER_LEN + mutation.native_len()) as u64
@@ -117,17 +161,17 @@ impl EngineOpMetrics {
     /// the label lookup happened at open, and a per-call clone of it is a
     /// needless pair of `Arc` bumps on a path that records every call.
     pub(super) fn get_timer(&self, ks: KeySpace) -> impl Drop + '_ {
-        self.get[ks.as_usize()].mcs_timer_ref()
+        HistogramTimer::start(&self.get[ks.as_usize()])
     }
 
     pub(super) fn exists_timer(&self, ks: KeySpace) -> impl Drop + '_ {
-        self.exists[ks.as_usize()].mcs_timer_ref()
+        HistogramTimer::start(&self.exists[ks.as_usize()])
     }
 
     /// The timer of one `insert`, or of one `remove` when `delete` is set.
     pub(super) fn single_timer(&self, ks: KeySpace, delete: bool) -> impl Drop + '_ {
         let ops = if delete { &self.remove } else { &self.insert };
-        ops[ks.as_usize()].mcs_timer_ref()
+        HistogramTimer::start(&ops[ks.as_usize()])
     }
 
     /// The WAL bytes of one committed `insert` or `remove`.
@@ -151,11 +195,11 @@ impl EngineOpMetrics {
     }
 
     pub(super) fn write_batch_timer(&self) -> impl Drop + '_ {
-        self.write_batch.mcs_timer_ref()
+        HistogramTimer::start(&self.write_batch)
     }
 
     pub(super) fn write_batch_times_timer(&self) -> impl Drop + '_ {
-        self.write_batch_times.mcs_timer_ref()
+        CounterTimer::start(&self.write_batch_times)
     }
 
     /// One `get` observation per key, as native's per-key `Db::get` loop does.
@@ -182,39 +226,9 @@ impl EngineOpMetrics {
 }
 
 impl Db {
-    /// Refresh the cold memory-gauge snapshot when its configured interval
-    /// elapsed. A cold reporter thread calls this; there is no data-path work.
-    pub fn refresh_memory_stats_if_due(&self) -> bool {
-        match &self.backend {
-            Backend::Native(db) => db.refresh_memory_stats_if_due(),
-            Backend::Remote(remote) => remote.db.report_memory_stats_if_due().is_some(),
-        }
-    }
-
-    /// Publish the cold index-memory snapshot and the process allocator state
-    /// into the caller's timing-metric visitor. The caller's sampler is the
-    /// single periodic reporter: the O(cells) walk and the `mallinfo2` sample
-    /// run at most once per `memory_gauge_interval_secs` (0 disables both),
-    /// and scrapes between walks emit the cached snapshot so gauge names and
-    /// values stay stable.
-    fn visit_memory_metrics(&self, set: &mut impl FnMut(&'static str, u64)) {
-        let snapshot = match &self.backend {
-            Backend::Native(db) => db.report_memory_stats_if_due(),
-            Backend::Remote(remote) => remote.db.report_memory_stats_if_due(),
-        };
-        let Some(snapshot) = snapshot else {
-            return;
-        };
-        snapshot.stats.visit(set);
-        if let Some(allocator) = snapshot.allocator {
-            allocator.visit(set);
-        }
-    }
-
     /// Visits local counter snapshots; no owner is asked. The return value is
     /// part of the adapter's interface and is always `Some` here.
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
-        self.visit_memory_metrics(&mut set);
         if let Backend::Remote(remote) = &self.backend {
             set(
                 "write_commit_errors",

@@ -12,7 +12,7 @@ use super::super::tests::checkpoint_put;
 use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::types::BatchVersion;
-use crate::wal::position::IndexCut;
+use crate::index::position::IndexCut;
 
 /// A database with one acknowledged write and a stored control region that
 /// names the serving stream.

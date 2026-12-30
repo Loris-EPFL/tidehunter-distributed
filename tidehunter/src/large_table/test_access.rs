@@ -1,5 +1,21 @@
 use super::*;
 
+#[cfg(feature = "experimental-distributed")]
+#[path = "cadence_tests.rs"]
+mod cadence_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "cell_update_tests.rs"]
+mod cell_update_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "entry_extra_tests.rs"]
+mod entry_extra_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "flush_cut_tests.rs"]
+mod flush_cut_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "flush_stamp_tests.rs"]
+mod flush_stamp_tests;
+
 impl<P: IndexPosition> LargeTable<P> {
     /// Test-only: positions held in the in-memory overlays of all cells.
     #[cfg(all(test, feature = "experimental-distributed"))]
@@ -17,7 +33,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// Test-only view of a cell's byte cadence (`flushed_at`); `None` when the
     /// cell has no entry.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn flushed_at_for_test(&self, context: &KsContext, cell: &CellId) -> Option<u64> {
         let row = context.ks_config.mutex_for_cell(cell);
         let mut row = self
@@ -28,7 +44,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// Test-only view of a cell's durable frontier (`last_processed`); `None`
     /// when the cell has no entry.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn last_processed_for_test(
         &self,
         context: &KsContext,
@@ -84,7 +100,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn state_is_empty_for_test(&self) -> bool {
         self.state.is_empty()
     }

@@ -8,7 +8,8 @@ use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::types::{
     BatchVersion, OwnerPosition, PhysicalValueAddress, RecordDescriptor, RecordKind,
 };
-use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
+use crate::index::index_table::IndexEntryKind;
+use crate::index::position::{IndexCut, IndexPosition, TaggedPosition};
 use bytes::{BufMut, BytesMut};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -139,14 +140,13 @@ fn flat_round_trip_is_24_bytes_for_every_kind() {
         MAX_OPERATION_INDEX,
     )
     .expect("maximal fields fit");
-    for kind in 0..4u8 {
+    for kind in 0..3u8 {
         let mut buf = BytesMut::with_capacity(24);
         original.write_flat(kind, &mut buf);
         assert_eq!(buf.len(), 24, "flat row width");
-        let mut row = &buf[..];
-        let (decoded, decoded_kind) = VersionPosition::read_flat(&mut row);
-        assert!(row.is_empty(), "flat row consumed exactly");
-        assert_eq!(decoded_kind, kind);
+        let tagged = VersionPosition::read_flat_tagged_at(&buf, 0);
+        let decoded = tagged.position();
+        assert_eq!(tagged.kind() as u8, kind);
         assert_eq!(decoded.location_id(), original.location_id());
         assert_eq!(decoded.offset(), original.offset());
         assert_eq!(decoded.len(), original.len());
@@ -164,14 +164,13 @@ fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
     use minibytes::Bytes;
 
     let mut buf = BytesMut::with_capacity(24);
-    VersionPosition::INVALID.write_flat(IndexEntryKind::Removed.to_u8(), &mut buf);
-    let mut row = &buf[..];
-    let (decoded, kind) = VersionPosition::read_flat(&mut row);
-    assert!(row.is_empty(), "flat row consumed exactly");
+    VersionPosition::INVALID.write_flat(IndexEntryKind::Removed as u8, &mut buf);
+    let tagged = VersionPosition::read_flat_tagged_at(&buf, 0);
+    let (decoded, kind) = (tagged.position(), tagged.kind() as u8);
     assert!(!decoded.is_valid(), "the sentinel stays invalid");
     assert_eq!(
         kind,
-        IndexEntryKind::Removed.to_u8(),
+        IndexEntryKind::Removed as u8,
         "the kind bits survive the flat sentinel encoding"
     );
     assert_eq!(decoded.len(), 0, "the flat sentinel normalises len to 0");
@@ -280,10 +279,10 @@ fn a_row_keeps_its_bytes() {
     )
     .expect("within the caps");
     let mut row = BytesMut::new();
-    position.write_flat(IndexEntryKind::Modified.to_u8(), &mut row);
+    position.write_flat(IndexEntryKind::Modified as u8, &mut row);
     let mut expected = BytesMut::new();
     expected.put_u64((3u64 << 45) | 0x10);
-    let kind = u32::from(IndexEntryKind::Modified.to_u8());
+    let kind = u32::from(IndexEntryKind::Modified as u8);
     expected.put_u32((kind << 30) | (0x1234 << 5) | (0xA_BCDE >> 15));
     expected.put_u32((0x2001 << 18) | 0x2_0001);
     expected.put_u64_le((u64::from(0xA_BCDE_u32 & 0x7FFF) << 49) | (1 << 48) | 5);
@@ -324,7 +323,7 @@ fn random_rows_round_trip_and_keep_their_order() {
         );
 
         let mut row = BytesMut::new();
-        position.write_flat(IndexEntryKind::Clean.to_u8(), &mut row);
+        position.write_flat(IndexEntryKind::Clean as u8, &mut row);
         let (flat, _) = VersionPosition::read_flat(&mut &row[..]);
         let mut row = BytesMut::new();
         position.write_blob(&mut row);
@@ -386,29 +385,21 @@ fn tagged_same_physical_sees_a_repoint_that_tagged_equality_hides() {
     // exactly why the flat branch of `apply_update` needs the override.
     assert_eq!(a, b, "tagged equality is logical");
     assert!(
-        !<VersionPosition as IndexPosition>::tagged_same_physical(a, b),
+        !a.same_physical(&b),
         "a re-point that changes only the address is a physical change"
     );
-    assert!(<VersionPosition as IndexPosition>::tagged_same_physical(
-        a, a
-    ));
+    assert!(a.same_physical(&a));
 }
 
 #[test]
 fn tagged_same_physical_distinguishes_kind_and_address() {
     let first = position(3, 9, 5);
     let a = first.tag(IndexEntryKind::Clean);
-    assert!(!<VersionPosition as IndexPosition>::tagged_same_physical(
-        a,
-        first.tag(IndexEntryKind::Modified)
-    ));
+    assert!(!a.same_physical(&first.tag(IndexEntryKind::Modified)));
     // Physical identity is the address, not the logical version: a different
     // address is a different copy even at the same version.
     let moved = first.moved_to(4, 121, 30).expect("valid moved position");
-    assert!(!<VersionPosition as IndexPosition>::tagged_same_physical(
-        a,
-        moved.tag(IndexEntryKind::Clean)
-    ));
+    assert!(!a.same_physical(&moved.tag(IndexEntryKind::Clean)));
 }
 
 #[test]
@@ -416,10 +407,11 @@ fn a_different_address_with_the_same_version_is_not_physically_equal() {
     let first = position(4, 1, 0);
     let other = first.moved_to(9, 9, 9).expect("valid moved position");
     assert_eq!(first, other);
-    assert!(!<VersionPosition as IndexPosition>::tagged_same_physical(
-        first.tag(IndexEntryKind::Modified),
-        other.tag(IndexEntryKind::Modified)
-    ));
+    assert!(
+        !first
+            .tag(IndexEntryKind::Modified)
+            .same_physical(&other.tag(IndexEntryKind::Modified))
+    );
 }
 
 #[test]

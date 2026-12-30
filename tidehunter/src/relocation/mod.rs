@@ -1,16 +1,12 @@
 use crate::WalPosition;
 use crate::batch::RelocatedWriteBatch;
 use crate::cell::CellId;
-#[cfg(feature = "experimental-distributed")]
-use crate::db::BackgroundThread;
 use crate::db::{Db, DbResult, WalEntry};
 use crate::flusher::RelocationFlush;
 use crate::key_shape::KeySpace;
 use crate::metrics::Metrics;
 use crate::relocation::watermark::RelocationWatermarks;
 use crate::wal::WalError;
-#[cfg(feature = "test_methods")]
-use crate::wal::position::IndexCut;
 use crate::wal::position::{LastProcessed, WalFileId};
 pub use cell_reference::CellReference;
 use minibytes::Bytes;
@@ -180,13 +176,6 @@ pub enum RelocationCommand {
     Start(RelocationStrategy),
     Cancel(mpsc::Sender<()>),
     StartBlocking(RelocationStrategy, mpsc::Sender<()>),
-    // The requesting test owns only the reply receiver. Capacity one lets the
-    // worker send without waiting; a timed-out test cannot kill the worker.
-    #[cfg(feature = "test_methods")]
-    ObserveWal {
-        deadline: std::time::Instant,
-        reply: mpsc::SyncSender<Result<RelocationObservation, RelocationTestError>>,
-    },
 }
 
 #[cfg_attr(feature = "test_methods", derive(Debug, Clone, Copy, PartialEq, Eq))]
@@ -198,85 +187,6 @@ pub enum Decision {
 
 pub trait RelocationFilter: Fn(&[u8], &[u8]) -> Decision + Send + Sync + 'static {}
 impl<F> RelocationFilter for F where F: Fn(&[u8], &[u8]) -> Decision + Send + Sync + 'static {}
-
-#[cfg(feature = "test_methods")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelocationGate {
-    NoWork,
-    DidWork,
-}
-
-#[cfg(feature = "test_methods")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelocationWorkerWitness {
-    Completed,
-}
-
-#[cfg(feature = "test_methods")]
-#[derive(Debug, PartialEq, Eq)]
-pub struct RelocationCallback {
-    pub keyspace: KeySpace,
-    pub key: Bytes,
-    pub value: Bytes,
-    pub wal_position: u64,
-    pub decision: Decision,
-}
-
-#[cfg(feature = "test_methods")]
-#[derive(Debug, PartialEq, Eq)]
-pub struct RelocationStreamId {
-    pub partition: u32,
-    pub fencing_generation: u64,
-}
-
-#[cfg(feature = "test_methods")]
-#[derive(Debug, PartialEq, Eq)]
-pub struct StreamObservation {
-    pub stream_id: RelocationStreamId,
-    pub processed_upper: u64,
-    pub terminal_position: u64,
-    pub rounded_target: u64,
-}
-
-#[cfg(feature = "test_methods")]
-#[derive(Debug, PartialEq, Eq)]
-pub struct RelocationObservation {
-    pub gate: RelocationGate,
-    pub streams: Vec<StreamObservation>,
-    pub callbacks: Vec<RelocationCallback>,
-    pub copied_survivors: u64,
-    pub witness: RelocationWorkerWitness,
-}
-
-#[cfg(feature = "test_methods")]
-#[derive(Debug)]
-pub enum RelocationTestError {
-    Busy,
-    DeadlineExceeded,
-    WorkerStopped,
-    UnsupportedStrategy,
-    UnsupportedCodec,
-    Native(crate::db::DbError),
-}
-
-#[cfg(feature = "test_methods")]
-impl std::fmt::Display for RelocationTestError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy => f.write_str("observed relocation was rejected: worker busy"),
-            Self::DeadlineExceeded => f.write_str("observed relocation exceeded its deadline"),
-            Self::WorkerStopped => f.write_str("observed relocation worker stopped"),
-            Self::UnsupportedStrategy => f.write_str("observed relocation requires WalBased"),
-            Self::UnsupportedCodec => {
-                f.write_str("WalBased relocation does not support batch compression")
-            }
-            Self::Native(error) => write!(f, "observed relocation failed: {error:?}"),
-        }
-    }
-}
-
-#[cfg(feature = "test_methods")]
-impl std::error::Error for RelocationTestError {}
 
 struct CellProcessingContext {
     batch: RelocatedWriteBatch,
@@ -332,24 +242,15 @@ impl RelocationDriver {
         receiver: mpsc::Receiver<RelocationCommand>,
         metrics: Arc<Metrics>,
     ) -> JoinHandle<()> {
-        #[cfg(feature = "experimental-distributed")]
-        let health = Arc::clone(
-            &db.upgrade()
-                .expect("opener keeps the database alive")
-                .background_health,
-        );
         let driver = Self {
             db,
             path,
             receiver,
             metrics,
         };
-        let run = move || driver.run();
-        #[cfg(feature = "experimental-distributed")]
-        let run = move || health.run(BackgroundThread::Relocator, run);
         std::thread::Builder::new()
             .name("relocator".to_string())
-            .spawn(run)
+            .spawn(move || driver.run())
             .unwrap()
     }
 
@@ -357,6 +258,7 @@ impl RelocationDriver {
         while let Ok(command) = self.receiver.recv() {
             match command {
                 RelocationCommand::Start(strategy) => {
+                    // TODO: better error handling and retries
                     self.relocation_run(strategy).expect("relocation error");
                 }
                 RelocationCommand::Cancel(callback) => {
@@ -365,11 +267,6 @@ impl RelocationDriver {
                 RelocationCommand::StartBlocking(strategy, cb) => {
                     self.relocation_run(strategy).unwrap();
                     cb.send(()).unwrap()
-                }
-                #[cfg(feature = "test_methods")]
-                RelocationCommand::ObserveWal { deadline, reply } => {
-                    let result = self.observe_wal_relocation(deadline);
-                    let _ = reply.send(result);
                 }
             }
         }
@@ -423,36 +320,6 @@ impl RelocationDriver {
                 self.index_based_relocation(db, target_position)
             }
         }
-    }
-
-    #[cfg(feature = "test_methods")]
-    fn observe_wal_relocation(
-        &mut self,
-        deadline: std::time::Instant,
-    ) -> Result<RelocationObservation, RelocationTestError> {
-        if std::time::Instant::now() >= deadline {
-            return Err(RelocationTestError::DeadlineExceeded);
-        }
-        let db = self
-            .db
-            .upgrade()
-            .ok_or(RelocationTestError::WorkerStopped)?;
-        let mut observed = RelocationObservation {
-            gate: RelocationGate::NoWork,
-            streams: Vec::new(),
-            callbacks: Vec::new(),
-            copied_survivors: 0,
-            witness: RelocationWorkerWitness::Completed,
-        };
-        if let Some(target_position) = self
-            .relocate_wal_prefix_with(&db, Some(&mut observed))
-            .map_err(RelocationTestError::Native)?
-        {
-            Self::reclaim_wal_prefix(&db, target_position).map_err(RelocationTestError::Native)?;
-        }
-        // Do not send a witness until the worker has completed the gate and
-        // any writes, control-region rebuild, and GC.
-        Ok(observed)
     }
 
     fn index_based_relocation(
@@ -590,49 +457,6 @@ impl RelocationDriver {
     }
 
     fn wal_based_relocation(&mut self, db: Arc<Db>) -> DbResult<()> {
-        // The stripe loop already persists the index after every stripe and
-        // reclaims the files below it, ending with a snapshot at the target;
-        // upstream ends here too.
-        let _ = self.relocate_wal_prefix(&db)?;
-        Ok(())
-    }
-
-    /// Persists the index after `relocate_wal_prefix`, then reclaims the WAL
-    /// files below `target_position`. Only the test entry point
-    /// (`observe_wal_relocation`) needs this standalone sequence; the native
-    /// relocation run persists and reclaims inside its stripe loop.
-    #[cfg(feature = "test_methods")]
-    fn reclaim_wal_prefix(db: &Db, target_position: u64) -> DbResult<()> {
-        db.rebuild_control_region_from(target_position)?;
-        db.wal_writer.gc(std::cmp::min(
-            target_position,
-            db.control_region_store
-                .lock()
-                .last_position()
-                .byte_position(),
-        ))?;
-        Ok(())
-    }
-
-    /// Scans the WAL for the relocation terminal, then rewrites every live
-    /// entry below the whole-file target at the WAL head and re-points the
-    /// index to the copy. Returns the target, or `None` when no whole file
-    /// can be reclaimed. The caller persists the index, then reclaims the
-    /// files below the target.
-    fn relocate_wal_prefix(&self, db: &Arc<Db>) -> DbResult<Option<u64>> {
-        self.relocate_wal_prefix_with(
-            db,
-            #[cfg(feature = "test_methods")]
-            None,
-        )
-    }
-
-    /// [`Self::relocate_wal_prefix`], reporting to `observed` in tests.
-    fn relocate_wal_prefix_with(
-        &self,
-        db: &Arc<Db>,
-        #[cfg(feature = "test_methods")] mut observed: Option<&mut RelocationObservation>,
-    ) -> DbResult<Option<u64>> {
         // todo: support compressed-batch frames in the terminal_position scan
         // below. Today it only matches `WalEntry::Record(..)`, so records
         // buried inside a `CompressedBatch` never see the relocation filter
@@ -675,22 +499,11 @@ impl RelocationDriver {
                  understand its inner records (todo)",
                 position.offset()
             );
-            if let WalEntry::Record(ks, key, value, _relocated) = entry
-                && let Some(filter) = db.key_shape.ks(ks).relocation_filter()
-            {
-                let decision = filter(&key, &value);
-                #[cfg(feature = "test_methods")]
-                if let Some(observed) = &mut observed {
-                    observed.callbacks.push(RelocationCallback {
-                        keyspace: ks,
-                        // Do not keep a WAL mapping pinned across reclamation.
-                        key: Bytes::copy_from_slice(&key),
-                        value: Bytes::copy_from_slice(&value),
-                        wal_position: position.offset(),
-                        decision,
-                    });
-                }
-                if let Decision::StopRelocation = decision {
+            if let WalEntry::Record(ks, key, value, _relocated) = entry {
+                let ksd = db.key_shape.ks(ks);
+                if let Some(filter) = ksd.relocation_filter()
+                    && let Decision::StopRelocation = filter(&key, &value)
+                {
                     terminal_position = position.offset();
                     break;
                 }
@@ -704,25 +517,9 @@ impl RelocationDriver {
         self.metrics
             .relocation_terminal_position
             .set(terminal_position as i64);
-        #[cfg(feature = "test_methods")]
-        if let Some(observed) = &mut observed {
-            observed.streams.push(StreamObservation {
-                stream_id: RelocationStreamId {
-                    partition: 0,
-                    fencing_generation: 0,
-                },
-                processed_upper: upper_limit,
-                terminal_position,
-                rounded_target: target_position,
-            });
-        }
         // ensure the target position is big enough to cut
         if target_position < (db.wal.wal_file_size() + min_wal_position) {
-            return Ok(None);
-        }
-        #[cfg(feature = "test_methods")]
-        if let Some(observed) = &mut observed {
-            observed.gate = RelocationGate::DidWork;
+            return Ok(());
         }
         let stripe_range = stripe_range(db.config.relocation_stripe_bytes, db.wal.wal_file_size());
         let mut stripe_start = min_wal_position;
@@ -736,16 +533,14 @@ impl RelocationDriver {
                 .saturating_add(stripe_range)
                 .min(target_position);
             if stripe_end == target_position {
-                side_wal_live = SideWalLiveBytes::begin(db);
+                side_wal_live = SideWalLiveBytes::begin(&db);
             }
             self.relocate_stripe(
-                db,
+                &db,
                 stripe_end,
                 cutoff.take(),
                 last_processed,
                 side_wal_live.as_mut(),
-                #[cfg(feature = "test_methods")]
-                observed.as_deref_mut(),
             )?;
             // Every entry below `stripe_end` is now re-pointed or dropped in
             // the index; persist that before the WAL below it is reclaimed.
@@ -759,15 +554,15 @@ impl RelocationDriver {
                 .saturating_sub(db.config.snapshot_unload_threshold());
             db.rebuild_control_region_from(stripe_end.max(unload_threshold))?;
             let replay_from = db.control_region_store.lock().last_position();
-            db.wal_writer.gc(stripe_end.min(replay_from.as_u64()))?;
+            db.wal_writer.gc(stripe_end.min(replay_from))?;
             self.metrics.relocation_stripes.inc();
             db.large_table.fp.fp_relocation_after_stripe();
             stripe_start = stripe_end;
         }
         if let Some(side_wal_live) = side_wal_live {
-            self.reclaim_side_wal_files(db, side_wal_live)?;
+            self.reclaim_side_wal_files(&db, side_wal_live)?;
         }
-        Ok(Some(target_position))
+        Ok(())
     }
 
     /// Reclaims the side-WAL files that hold mostly dead records.
@@ -927,7 +722,6 @@ impl RelocationDriver {
         cutoff: Option<u64>,
         last_processed: LastProcessed,
         mut side_wal_live: Option<&mut SideWalLiveBytes>,
-        #[cfg(feature = "test_methods")] mut observed: Option<&mut RelocationObservation>,
     ) -> DbResult<()> {
         let mut current_cell = CellReference::first(db, KeySpace::first());
         while let Some(cell) = current_cell.take() {
@@ -940,7 +734,7 @@ impl RelocationDriver {
                         db.ks_context(cell.keyspace),
                         &cell.cell_id,
                         db.as_ref(),
-                        RelocationFlush::Cutoff(LastProcessed::new(cutoff)),
+                        RelocationFlush::Cutoff(cutoff),
                     )?;
                     db.retire_index_blobs(&dropped);
                 }
@@ -1017,10 +811,6 @@ impl RelocationDriver {
                     }
                     if batch.size_bytes() >= batch_limit {
                         let full = std::mem::replace(batch, new_batch(batch.target_generation));
-                        #[cfg(feature = "test_methods")]
-                        if let Some(observed) = &mut observed {
-                            observed.copied_survivors += full.len() as u64;
-                        }
                         db.write_relocated_batch(full)?;
                     }
                 }
@@ -1030,10 +820,6 @@ impl RelocationDriver {
             }
             // One relocation flush for both: a cell can hold records this pass
             // keeps in the main WAL and records it promotes.
-            #[cfg(feature = "test_methods")]
-            if let Some(observed) = &mut observed {
-                observed.copied_survivors += (main_batch.len() + promoted_batch.len()) as u64;
-            }
             db.write_relocated_batches([main_batch, promoted_batch])?;
         }
         Ok(())
@@ -1052,10 +838,6 @@ impl RelocationDriver {
                 Err(mpsc::TryRecvError::Empty) => return false,
                 Err(mpsc::TryRecvError::Disconnected) => return true,
                 Ok(RelocationCommand::StartBlocking(_, cb)) => cb.send(()).unwrap(),
-                #[cfg(feature = "test_methods")]
-                Ok(RelocationCommand::ObserveWal { reply, .. }) => {
-                    let _ = reply.send(Err(RelocationTestError::Busy));
-                }
             }
         }
     }
@@ -1188,6 +970,3 @@ impl RelocationDriver {
         Ok(successful_inserts)
     }
 }
-
-#[cfg(all(test, feature = "test_methods"))]
-mod observed_tests;

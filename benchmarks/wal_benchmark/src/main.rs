@@ -162,7 +162,6 @@ fn main() {
         wal_file_size: 10 * 1024 * 1024 * 1024,
         kind: WalKind::Replay,
         label: WalKind::Replay.name().to_string(),
-        random_maps: false,
     };
 
     // Create multiple WAL instances in separate subdirectories

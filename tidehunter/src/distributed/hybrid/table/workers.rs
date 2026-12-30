@@ -21,8 +21,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-impl Loader for TableInner {
-    type Position = VersionPosition;
+impl Loader<VersionPosition> for TableInner {
     type Error = LocalDbError;
 
     fn load(
@@ -53,29 +52,38 @@ impl Loader for TableInner {
         self.loader.flush(ks, data)
     }
 
-    fn last_processed(&self) -> BatchVersion {
-        self.loader.last_processed()
+    fn last_processed_wal_position(&self) -> BatchVersion {
+        self.loader.last_processed_wal_position()
     }
 
     fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
         self.loader.last_processed_with_bytes()
     }
 
-    fn current(&self) -> BatchVersion {
-        self.loader.current()
+    fn current_wal_position(&self) -> BatchVersion {
+        self.loader.current_wal_position()
     }
 
-    fn min_position(&self) -> BatchVersion {
-        self.loader.min_position()
+    fn min_wal_position(&self) -> BatchVersion {
+        self.loader.min_wal_position()
     }
 
-    fn reclaimed(&self, position: VersionPosition) -> bool {
-        self.locations
-            .below_retired_start(position.location_id(), position.offset())
-    }
-
-    fn current_position(&self) -> VersionPosition {
-        self.loader.current_position()
+    /// The hybrid has no version floor; what is reclaimed is below a retired
+    /// stream start.
+    fn retain_live_entries(
+        &self,
+        table: &mut IndexTable<VersionPosition>,
+        _ks: &KeySpaceDesc,
+        keep_tombstones: bool,
+    ) {
+        let _: bool = table.retain_positions(
+            |position| {
+                !self
+                    .locations
+                    .below_retired_start(position.location_id(), position.offset())
+            },
+            keep_tombstones,
+        );
     }
 
     fn flushed_at_bytes(&self, cut: BatchVersion) -> u64 {
@@ -119,8 +127,8 @@ impl FlusherHost<VersionPosition> for TableInner {
         self.table.fp.fp_flush_before_completion();
     }
 
-    fn background_health(&self) -> Arc<BackgroundHealth> {
-        self.health.clone()
+    fn background_health(&self) -> Option<Arc<BackgroundHealth>> {
+        Some(self.health.clone())
     }
 }
 

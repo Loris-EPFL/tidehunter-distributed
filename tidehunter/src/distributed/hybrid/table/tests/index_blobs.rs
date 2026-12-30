@@ -81,14 +81,14 @@ fn a_flushed_cell_loads_back_through_the_real_index_wal_and_agrees_with_the_read
             for (key, written) in &expected {
                 let found = desc
                     .index_format()
-                    .lookup_unloaded::<VersionPosition>(desc, &reader, key, table.metrics())
+                    .lookup_unloaded_for::<VersionPosition>(desc, &reader, key, table.metrics())
                     .expect("the reader finds the key");
                 assert!(found.same_physical(written), "{key:?}: reader {found:?}");
             }
             let absent = [0xEE; 4];
             assert!(
                 desc.index_format()
-                    .lookup_unloaded::<VersionPosition>(desc, &reader, &absent, table.metrics())
+                    .lookup_unloaded_for::<VersionPosition>(desc, &reader, &absent, table.metrics())
                     .is_none()
             );
         }
@@ -376,7 +376,7 @@ fn an_untagged_or_v4_blob_is_refused_by_load() {
     let ks = desc.id();
     let mut data = IndexTable::<VersionPosition>::default();
     data.insert(Bytes::copy_from_slice(&[7; 4]), varied(11, 1_000, 3));
-    let body = desc.index_format().serialize_index(&data, desc);
+    let body = desc.index_format().serialize_index_for(&data, desc);
     let at = write_raw_index_blob(&table, ks, body);
 
     let load_error = table
@@ -429,7 +429,7 @@ fn lookup_and_scan_readers_start_at_the_blob_body() {
         ] {
             let found = desc
                 .index_format()
-                .lookup_unloaded::<VersionPosition>(desc, &reader, &[7; 4], table.metrics())
+                .lookup_unloaded_for::<VersionPosition>(desc, &reader, &[7; 4], table.metrics())
                 .expect("the file-backed reader finds its key");
             assert_eq!(found.batch(), version(11), "{index_blob_cache_bytes:?}");
         }
@@ -482,7 +482,7 @@ fn a_wrong_format_or_position_length_tag_is_refused() {
     let ks = desc.id();
     let mut data = IndexTable::<VersionPosition>::default();
     data.insert(Bytes::copy_from_slice(&[7; 4]), varied(11, 1_000, 3));
-    let body = desc.index_format().serialize_index(&data, desc);
+    let body = desc.index_format().serialize_index_for(&data, desc);
 
     let good_len = u16::try_from(VersionPosition::LENGTH).expect("position length");
     let wrong_len = good_len + 1;

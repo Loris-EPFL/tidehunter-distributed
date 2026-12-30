@@ -652,52 +652,6 @@ fn large_put(key: u32) -> Mutation {
     }
 }
 
-#[test]
-fn hybrid_snapshot_thread_does_not_walk_the_memory_gauges() {
-    let mut fixture = Fixture::new();
-    fixture.config.index.memory_gauge_interval_secs = 30;
-    let db = Arc::new(fixture.open());
-    let metrics = db.core.table.metrics();
-    let before = get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
-        .map_or(0, |(_, count)| count);
-    let handle = spawn_snapshot_thread(
-        Arc::downgrade(&db),
-        SnapshotConfig {
-            written_bytes: 0,
-            interval: Duration::ZERO,
-            poll: Duration::from_millis(1),
-            polls_per_check: 1,
-        },
-    )
-    .expect("spawn the hybrid snapshot thread");
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let samples = get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
-            .map_or(0, |(_, count)| count);
-        if samples > before {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the snapshot thread never ran a snapshot pass: before={before}, samples={samples}"
-        );
-        std::thread::yield_now();
-    }
-    let samples = get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
-        .map_or(0, |(_, count)| count);
-    let walks = db.core.table.large_table().memory_stats_walk_count();
-    drop(db);
-    handle.join().expect("join the hybrid snapshot thread");
-    assert!(
-        samples > before,
-        "the observed histogram sample proves a snapshot pass ran: before={before}, samples={samples}"
-    );
-    assert_eq!(
-        walks, 0,
-        "the hybrid snapshot thread must not walk the memory gauges: walks={walks}"
-    );
-}
-
 /// The stored replay rows must come from the allocation view after the
 /// snapshot's owner drain, not a copy read before it: the drain is what
 /// advances each owner front past the extents the region now covers.

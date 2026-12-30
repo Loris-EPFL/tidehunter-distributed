@@ -47,7 +47,9 @@ use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{
     BatchVersion, MutationVersion, OwnerPosition, PhysicalValueAddress, RecordDescriptor,
 };
-use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
+use crate::index::index_table::IndexEntryKind;
+use crate::index::position::{CadenceEntryExtra, IndexCut, IndexPosition, TaggedPosition};
+use crate::wal::position::LastProcessed;
 use bytes::{Buf, BufMut};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -502,6 +504,20 @@ impl VersionPosition {
                 | (sequence >> SEQUENCE_BITS) as u32,
         }
     }
+
+    /// The position and kind of the flat row at the head of `buf`. The file CRC
+    /// covers integrity; the hot decoder stays branch-free.
+    #[inline]
+    fn read_flat<B: Buf>(buf: &mut B) -> (Self, u8) {
+        let address = buf.get_u64();
+        let length = buf.get_u32();
+        let epoch = buf.get_u32();
+        let sequence = buf.get_u64_le();
+        (
+            Self::decode(address, length, epoch, sequence),
+            (length >> KIND_SHIFT) as u8,
+        )
+    }
 }
 
 impl PartialEq for VersionPosition {
@@ -596,30 +612,19 @@ impl Hash for TaggedVersionPosition {
 
 impl IndexPosition for VersionPosition {
     type Cut = BatchVersion;
+    /// The hybrid has no byte floor or tail: both are versions.
+    type Offset = BatchVersion;
     type Tagged = TaggedVersionPosition;
-    type Extra = crate::wal::position::CadenceEntryExtra<BatchVersion>;
-    type RequestCut = BatchVersion;
-
-    #[inline]
-    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
-        cut
-    }
-
-    #[inline]
-    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
-        cut
-    }
-    const SEPARATE_CADENCE: bool = true;
-    const DROP_SUPERSEDED: bool = true;
-
-    const LENGTH: usize = 24;
+    type Extra = CadenceEntryExtra<BatchVersion>;
     /// The hybrid loader frontier can fall (a held latch caps it below an
     /// earlier commit), so a queued flush filters with its request-time cut.
-    const REQUEST_CUT: bool = true;
+    type RequestCut = BatchVersion;
+
+    const SEPARATE_CADENCE: bool = true;
+    const DROP_SUPERSEDED: bool = true;
+    const LENGTH: usize = 24;
     /// The hybrid index keeps the key-only fixed flat search.
     const KEY_ONLY_FLAT_SEARCH: bool = true;
-    const REPLAY_COVERED_FILTER: crate::wal::position::ReplayCoveredFilter =
-        crate::wal::position::ReplayCoveredFilter::NonEmpty;
 
     /// Its row has all bits of the address word set.
     const INVALID: Self = Self {
@@ -630,6 +635,35 @@ impl IndexPosition for VersionPosition {
         sequence: 0,
         operation_index: 0,
     };
+    const OFFSET_END: BatchVersion = BatchVersion {
+        epoch: u64::MAX,
+        sequence: u64::MAX,
+    };
+
+    #[inline]
+    fn request_cut(cut: BatchVersion) -> BatchVersion {
+        cut
+    }
+
+    #[inline]
+    fn requested_cut(cut: BatchVersion) -> Option<BatchVersion> {
+        Some(cut)
+    }
+
+    #[inline]
+    fn cut_offset(cut: BatchVersion) -> BatchVersion {
+        cut
+    }
+
+    #[inline]
+    fn offset_cut(offset: BatchVersion) -> BatchVersion {
+        offset
+    }
+
+    #[inline]
+    fn tail(offset: BatchVersion) -> Self {
+        Self::tombstone(offset)
+    }
 
     fn is_valid(self) -> bool {
         VersionPosition::is_valid(self)
@@ -684,21 +718,7 @@ impl IndexPosition for VersionPosition {
         buf.put_u64_le(self.sequence_word());
     }
 
-    #[inline]
-    fn read_flat<B: Buf>(buf: &mut B) -> (Self, u8) {
-        let address = buf.get_u64();
-        let length = buf.get_u32();
-        let epoch = buf.get_u32();
-        let sequence = buf.get_u64_le();
-        // The file CRC covers integrity; the hot decoder stays branch-free.
-        (
-            Self::decode(address, length, epoch, sequence),
-            (length >> KIND_SHIFT) as u8,
-        )
-    }
-
-    /// Direct decode of the fixed flat row into its tagged entry, avoiding the
-    /// intermediate `Buf` slice and `tag` call of the default.
+    /// Direct decode of the fixed flat row into its tagged entry.
     #[inline]
     fn read_flat_tagged_at(buf: &[u8], at: usize) -> Self::Tagged {
         let mut row = &buf[at..at + Self::LENGTH];
@@ -709,32 +729,6 @@ impl IndexPosition for VersionPosition {
     #[inline]
     fn tag(self, kind: IndexEntryKind) -> Self::Tagged {
         TaggedVersionPosition::new(self, kind)
-    }
-
-    #[inline]
-    fn untag(tagged: Self::Tagged) -> (Self, IndexEntryKind) {
-        (tagged.position(), tagged.kind())
-    }
-
-    /// Direct tagged-to-position extraction: one read of the `Tagged` fields,
-    /// not the default's two `untag` copies of the 40-byte tagged value.
-    #[inline]
-    fn tagged_into_position(tagged: Self::Tagged) -> Self {
-        match tagged.kind() {
-            IndexEntryKind::Removed => Self::INVALID,
-            IndexEntryKind::Clean | IndexEntryKind::Modified => tagged.position(),
-        }
-    }
-
-    /// Physical identity of two index entries: the same write at the same
-    /// address with the same payload checksum and the same kind, compared
-    /// exactly as relocation does ([`VersionPosition::same_physical`]). The
-    /// tagged `==` is logical (identity and kind only) and ignores the
-    /// address, so a relocation re-point that changes only the address would
-    /// otherwise look unchanged and never be applied.
-    #[inline]
-    fn tagged_same_physical(a: Self::Tagged, b: Self::Tagged) -> bool {
-        a.kind() == b.kind() && a.position().same_physical(&b.position())
     }
 
     /// A flush commit never moves a cell's frontier back. The hybrid loader's
@@ -753,9 +747,14 @@ impl IndexPosition for VersionPosition {
     /// so a lower version can reach the same cell after a higher one; every
     /// version below `applied` is already in the index, so any write still to
     /// arrive is at or above it and the anchor never sits above one.
-    /// Native positions keep `first.frontier()` and never call `bound`.
+    /// The value WAL tracker's frontier is native's bound and has no meaning
+    /// here.
     #[inline]
-    fn anchor_cut(first: Self, bound: impl FnOnce() -> BatchVersion) -> BatchVersion {
+    fn anchor_cut(
+        first: Self,
+        _tracked: LastProcessed,
+        bound: impl FnOnce() -> BatchVersion,
+    ) -> BatchVersion {
         first.batch().min(bound())
     }
 
@@ -803,6 +802,36 @@ const _: () = assert!(std::mem::size_of::<TaggedVersionPosition>() == 40);
 const _: () =
     assert!(std::mem::size_of::<VersionPosition>() >= <VersionPosition as IndexPosition>::LENGTH);
 
+impl TaggedPosition for TaggedVersionPosition {
+    type Position = VersionPosition;
+
+    #[inline]
+    fn into_update_position(self) -> VersionPosition {
+        self.position
+    }
+
+    #[inline]
+    fn kind(self) -> IndexEntryKind {
+        self.kind
+    }
+
+    #[inline]
+    fn replace_position(&mut self, position: VersionPosition) {
+        self.position = position;
+    }
+
+    /// Physical identity of two index entries: the same write at the same
+    /// address with the same payload checksum and the same kind, compared
+    /// exactly as relocation does ([`VersionPosition::same_physical`]). The
+    /// tagged `==` is logical (identity and kind only) and ignores the
+    /// address, so a relocation re-point that changes only the address would
+    /// otherwise look unchanged and never be applied.
+    #[inline]
+    fn same_physical(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.position.same_physical(&other.position)
+    }
+}
+
 impl IndexCut for BatchVersion {
     /// `(0, 0)` is reserved: fencing generations start at 1, so no real
     /// position carries it. A cut of `NONE` means "nothing is processed".
@@ -810,11 +839,6 @@ impl IndexCut for BatchVersion {
         epoch: 0,
         sequence: 0,
     };
-
-    /// Format 10 of the remote index's control region (native `LastProcessed`
-    /// keeps 3). Rows carry 59-bit offsets, 25-bit length codes, 18-bit epochs
-    /// and 49-bit sequences; `StreamFront` carries `synced_end`.
-    const CONTROL_REGION_VERSION: u32 = 10;
 
     fn saturating_lag(self, _later: Self) -> u64 {
         // Metrics only. Sequences restart per fencing generation, so a

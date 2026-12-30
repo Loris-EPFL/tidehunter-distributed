@@ -94,8 +94,8 @@ fn unmet(db: &Db) -> u64 {
     db.remote_for_test()
         .write_core()
         .table
-        .metrics()
-        .relocation_unmet_survivors
+        .relocation_counters()
+        .unmet_survivors
         .get()
 }
 
@@ -103,8 +103,8 @@ fn key_order_stripes(db: &Db) -> u64 {
     db.remote_for_test()
         .write_core()
         .table
-        .metrics()
-        .relocation_key_order_stripes
+        .relocation_counters()
+        .key_order_stripes
         .get()
 }
 

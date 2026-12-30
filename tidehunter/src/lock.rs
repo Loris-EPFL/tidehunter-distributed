@@ -9,35 +9,6 @@ use std::time::Duration;
 
 static OPEN_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
-#[cfg(all(test, feature = "experimental-distributed"))]
-static ACQUIRE_WAIT_PROBE: Mutex<Option<(PathBuf, std::sync::mpsc::SyncSender<()>)>> =
-    Mutex::new(None);
-
-#[cfg(all(test, feature = "experimental-distributed"))]
-pub(crate) fn watch_acquire_wait_for_test(
-    path: &Path,
-    entered: std::sync::mpsc::SyncSender<()>,
-) -> io::Result<()> {
-    let canonical = path.canonicalize()?;
-    *ACQUIRE_WAIT_PROBE.lock() = Some((canonical, entered));
-    Ok(())
-}
-
-#[cfg(all(test, feature = "experimental-distributed"))]
-fn notify_acquire_wait(canonical: &Path) {
-    let notify = {
-        let mut probe = ACQUIRE_WAIT_PROBE.lock();
-        if probe.as_ref().is_some_and(|(path, _)| path == canonical) {
-            probe.take().map(|(_, entered)| entered)
-        } else {
-            None
-        }
-    };
-    if let Some(entered) = notify {
-        let _ = entered.try_send(());
-    }
-}
-
 fn open_dbs() -> &'static Mutex<HashSet<PathBuf>> {
     OPEN_DBS.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -62,14 +33,8 @@ fn open_dbs() -> &'static Mutex<HashSet<PathBuf>> {
 /// [RocksDB issue #1780]: https://github.com/facebook/rocksdb/issues/1780
 #[derive(Debug)]
 pub struct DbLock {
-    // Taken and closed under the registry guard before ownership is released.
-    file: Option<File>,
+    _file: File,
     canonical_path: PathBuf,
-    #[cfg(test)]
-    after_unregister: Option<(
-        std::sync::mpsc::SyncSender<()>,
-        Mutex<std::sync::mpsc::Receiver<()>>,
-    )>,
 }
 
 impl DbLock {
@@ -100,8 +65,6 @@ impl DbLock {
                     break;
                 }
             }
-            #[cfg(all(test, feature = "experimental-distributed"))]
-            notify_acquire_wait(&canonical);
             let now = std::time::Instant::now();
             if now >= deadline {
                 return Err(io::Error::new(
@@ -149,13 +112,8 @@ impl DbLock {
         };
         let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut flock) };
         if result == -1 {
+            open_dbs().lock().remove(&canonical);
             let err = io::Error::last_os_error();
-            // Close even an unsuccessful acquisition's fd before a competing
-            // same-process opener can register/acquire a replacement lock.
-            let mut open = open_dbs().lock();
-            drop(file);
-            open.remove(&canonical);
-            drop(open);
             if err.raw_os_error() == Some(libc::EWOULDBLOCK)
                 || err.raw_os_error() == Some(libc::EAGAIN)
             {
@@ -171,31 +129,108 @@ impl DbLock {
         }
 
         Ok(DbLock {
-            file: Some(file),
+            _file: file,
             canonical_path: canonical,
-            #[cfg(test)]
-            after_unregister: None,
         })
     }
 }
 
 impl Drop for DbLock {
     fn drop(&mut self) {
-        // POSIX record locks belong to the process: closing ANY fd for this
-        // inode releases them all. Keep the registry guard until the old fd is
-        // closed so a successor cannot acquire a lock that this Drop removes.
-        // https://man7.org/linux/man-pages/man2/fcntl_locking.2.html
-        let mut open = open_dbs().lock();
-        drop(self.file.take());
-        open.remove(&self.canonical_path);
-        drop(open);
-        #[cfg(test)]
-        if let Some((entered, resume)) = self.after_unregister.take() {
-            let _ = entered.send(());
-            let _ = resume.into_inner().recv();
-        }
+        open_dbs().lock().remove(&self.canonical_path);
     }
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use tempdir::TempDir;
+
+    #[test]
+    fn test_lock_stale_lock_file() {
+        // A LOCK file left behind by a crashed process must not prevent reopening.
+        // fcntl locks are released automatically by the OS on process exit, so the
+        // file's presence alone is not an error.
+        let dir = TempDir::new("test-lock-stale").unwrap();
+        std::fs::write(dir.path().join("LOCK"), b"").unwrap();
+        let _lock = DbLock::acquire(dir.path(), Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn test_lock_same_process() {
+        let dir = TempDir::new("test-lock").unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let lock = DbLock::acquire(dir.path(), Duration::ZERO).unwrap();
+
+        // Verify the registry shows the DB as held without triggering the retry timeout.
+        assert!(open_dbs().lock().contains(&canonical));
+
+        drop(lock);
+        // Lock released — should succeed now
+        let _lock2 = DbLock::acquire(dir.path(), Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn test_lock_registry_cleaned_up_on_drop() {
+        let dir = TempDir::new("test-lock-cleanup").unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+
+        assert!(!open_dbs().lock().contains(&canonical));
+        let lock = DbLock::acquire(dir.path(), Duration::ZERO).unwrap();
+        assert!(open_dbs().lock().contains(&canonical));
+        drop(lock);
+        assert!(!open_dbs().lock().contains(&canonical));
+    }
+
+    // This "test" is actually a subprocess entrypoint used by test_lock_cross_process.
+    // When TIDEHUNTER_TEST_HOLD_LOCK is set, it acquires the lock at that path, creates
+    // a "{path}/.ready" file to signal the parent, then waits for stdin to close.
+    #[test]
+    fn _subprocess_lock_holder() {
+        let Ok(path) = std::env::var("TIDEHUNTER_TEST_HOLD_LOCK") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let _lock =
+            DbLock::acquire(&path, Duration::ZERO).expect("subprocess failed to acquire lock");
+        // Signal parent via file — avoids libtest stdout capture interference
+        std::fs::write(path.join(".ready"), b"").unwrap();
+        // Block until parent closes stdin
+        let mut buf = [0u8; 1];
+        let _ = std::io::stdin().read(&mut buf);
+    }
+
+    #[test]
+    fn test_lock_cross_process() {
+        let dir = TempDir::new("test-lock-cross-process").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let ready = dir.path().join(".ready");
+
+        let mut child = Command::new(&exe)
+            .arg("_subprocess_lock_holder")
+            .env("TIDEHUNTER_TEST_HOLD_LOCK", dir.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Wait for subprocess to signal it holds the lock (up to 5s)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "subprocess timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Another process holds the lock — must fail
+        let err = DbLock::acquire(dir.path(), Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        // Signal subprocess to exit by closing its stdin
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        // Lock released — must succeed now
+        let _lock = DbLock::acquire(dir.path(), Duration::ZERO).unwrap();
+    }
+}

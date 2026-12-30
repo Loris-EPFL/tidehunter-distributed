@@ -12,7 +12,6 @@ use crate::latch::{Latch, LatchGuard};
 use crate::relocation::CellReference;
 use crate::relocation::watermark::WatermarkData;
 use crate::wal::layout::WalKind;
-use crate::wal::position::LastProcessed;
 use crate::{
     RelocationStrategy,
     config::Config,
@@ -1550,7 +1549,7 @@ fn test_force_relocate_concurrent_write_keeps_below_l0_keys() {
 
     // Dispatch the force-relocate through the production flusher, exactly as
     // the snapshot pass does for a clean cell in low-occupancy files.
-    let last_processed = Loader::last_processed(db.as_ref());
+    let last_processed = db.last_processed_wal_position();
     db.large_table
         .with_entry_for_test(context, &cell.cell_id, |entry| {
             let layout = db.config.wal_layout(WalKind::Index);
@@ -1561,12 +1560,7 @@ fn test_force_relocate_concurrent_write_keeps_below_l0_keys() {
                 .map(|p| layout.locate_file(p.offset()))
                 .collect();
             let relocate_files = RelocateFiles::new(files, db.config.wal_layout(WalKind::Index));
-            entry.request_force_relocate(
-                &db.large_table.flusher,
-                last_processed,
-                Loader::flushed_at_bytes(db.as_ref(), last_processed),
-                &relocate_files,
-            );
+            entry.request_force_relocate(&db.large_table.flusher, last_processed, &relocate_files);
         });
 
     // The racing write: lands while the paused flusher holds the completion.
@@ -2075,9 +2069,6 @@ fn index_based_relocation_with_key_indexing(indexing: KeyIndexing) {
                 first_half_end = db.wal_writer.position();
             }
         }
-        // The pass reaches only up to the tracker's frontier, which trails the
-        // writes: without this barrier it could leave out the last keys.
-        db.wal_writer.wal_tracker_barrier();
         db.rebuild_control_region().unwrap();
         start_index_based_relocation(&db);
         // The reads below must come from the copies.
@@ -2307,7 +2298,7 @@ fn test_wal_relocation_reclaims_each_stripe_before_the_next() {
         assert_eq!(metrics.relocation_stripes.get(), target / wal_file_size);
         assert_eq!(db.wal.min_wal_position(), target);
         assert_tail_records_dropped(&db, "after relocation");
-        let replay_from = db.control_region_store.lock().last_position().as_u64();
+        let replay_from = db.control_region_store.lock().last_position();
         assert!(
             replay_from > late_write_start,
             "replay must start above the write made between stripes, \
@@ -3682,7 +3673,7 @@ fn stored_side_wals(path: &Path) -> Option<SideWalState> {
 
 /// `stored_side_wals` for a database opened with `key_shape`.
 fn stored_side_wals_of(path: &Path, key_shape: &KeyShape) -> Option<SideWalState> {
-    ControlRegion::<LastProcessed>::read(&path.join(CONTROL_REGION_FILE), key_shape)
+    ControlRegion::read(&path.join(CONTROL_REGION_FILE), key_shape)
         .unwrap()
         .side_wals()
         .cloned()

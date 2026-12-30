@@ -1,21 +1,19 @@
+use crate::WalPosition;
 use crate::index::index_table::IndexTable;
-use crate::wal::position::{IndexPosition, WalPosition};
+use crate::index::position::{IndexPosition, TaggedPosition};
 use minibytes::Bytes;
 
-/// Holds value positions that were relocated.
+/// Holds wal positions that were relocated.
 /// Updates are essentially compare-and-set commands that modify values in
 /// the index if they are the same as they were when update was created.
-///
-/// `P` is the value position; the cut is that position's frontier type, so a
-/// batch-version instantiation compares batch versions instead of WAL offsets.
 pub struct RelocationUpdates<P: IndexPosition = WalPosition> {
-    last_processed: P::Cut,
+    last_processed: P::Offset,
     updates: Vec<RelocationUpdate<P>>,
 }
 
 /// One compare-and-set: re-point `reduced_key` to `new_value` if its entry
 /// still holds the position the copy was made from.
-pub(crate) struct RelocationUpdate<P: IndexPosition> {
+pub(crate) struct RelocationUpdate<P = WalPosition> {
     reduced_key: Bytes,
     /// The exact position the copy was made from, for a copy of a record
     /// that already sits in a side WAL. `None` for a copy of a main-WAL
@@ -24,15 +22,14 @@ pub(crate) struct RelocationUpdate<P: IndexPosition> {
     new_value: P,
 }
 
-impl<P: IndexPosition> RelocationUpdate<P> {
+impl<P> RelocationUpdate<P> {
     pub(crate) fn reduced_key(&self) -> &Bytes {
         &self.reduced_key
     }
 }
 
 impl<P: IndexPosition> RelocationUpdates<P> {
-    /// `last_processed` is the index frontier captured when the pass started.
-    pub(crate) fn new(last_processed: P::Cut) -> Self {
+    pub fn new(last_processed: P::Offset) -> Self {
         Self {
             last_processed,
             updates: Default::default(),
@@ -80,13 +77,12 @@ impl<P: IndexPosition> RelocationUpdates<P> {
     ///   entry only if it still holds exactly the position the copy was made
     ///   from. A key written since holds a G0 position, which never equals
     ///   a flagged one.
-    pub(crate) fn apply(self, index: &mut IndexTable<P>) -> bool {
+    pub fn apply(self, index: &mut IndexTable<P>) -> bool {
         let mut changed = false;
         for update in self.updates {
             index.apply_update(&update.reduced_key, |v| {
-                if P::relocation_holds(*v, update.old_value, self.last_processed) {
-                    let kind = P::kind(*v);
-                    *v = P::tag(update.new_value, kind);
+                if v.holds_original(update.old_value, self.last_processed) {
+                    v.replace_position(update.new_value);
                     changed = true;
                 }
             });
@@ -100,7 +96,7 @@ impl<P: IndexPosition> RelocationUpdates<P> {
         self.updates.into_iter()
     }
 
-    pub fn last_processed(&self) -> P::Cut {
+    pub fn last_processed(&self) -> P::Offset {
         self.last_processed
     }
 

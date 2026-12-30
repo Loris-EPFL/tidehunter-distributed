@@ -19,7 +19,11 @@ use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
 use crate::distributed::tcp::{LiveClientConfig, ServeShutdown, TcpLimits, Transport};
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
-use crate::{Decision, RelocationObservation, RelocationTestError};
+use crate::metrics::Metrics;
+use crate::{
+    Decision, RelocationCallback, RelocationObservation, RelocationStreamId, RelocationTestError,
+    RelocationWorkerWitness, StreamObservation,
+};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -40,6 +44,8 @@ struct Policy {
     remove_below: AtomicU64,
     /// Parks the next filter call: sends on the first, waits on the second.
     pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    /// Key, value and decision of every filter call, in order.
+    calls: Mutex<Vec<(Vec<u8>, Vec<u8>, Decision)>>,
 }
 
 impl Policy {
@@ -48,6 +54,7 @@ impl Policy {
             stop: AtomicU64::new(NO_STOP),
             remove_below: AtomicU64::new(0),
             pause: Mutex::new(None),
+            calls: Mutex::new(Vec::new()),
         })
     }
 
@@ -92,8 +99,14 @@ fn shape(policy: &Arc<Policy>, keyspaces: &[&str]) -> KeyShape {
             8,
             1,
             KeyType::uniform(1),
-            KeySpaceConfig::new()
-                .with_relocation_filter(move |_: &[u8], value: &[u8]| policy.decide(value)),
+            KeySpaceConfig::new().with_relocation_filter(move |key: &[u8], value: &[u8]| {
+                let decision = policy.decide(value);
+                policy
+                    .calls
+                    .lock()
+                    .push((key.to_vec(), value.to_vec(), decision));
+                decision
+            }),
         );
     }
     builder.build()
@@ -1161,14 +1174,60 @@ enum Decisions {
     KeepAfterRemoves,
 }
 
-fn open_native(root: &Path, policy: &Arc<Policy>, config: &Arc<crate::config::Config>) -> Arc<Db> {
+fn open_native(
+    root: &Path,
+    policy: &Arc<Policy>,
+    config: &Arc<crate::config::Config>,
+    metrics: &Arc<Metrics>,
+) -> Arc<Db> {
     Db::open_native(
         root,
         shape(policy, &["a"]),
         Arc::clone(config),
-        Metrics::new_in_enabled(&prometheus::Registry::new(), false),
+        Arc::clone(metrics),
     )
     .unwrap()
+}
+
+/// The single-node arm's pass as an observation. A single-node database has no
+/// observed pass: the gate, the boundaries and the callbacks come from its
+/// enabled `metrics` and from the calls of its filter. Its callbacks carry no
+/// WAL position.
+fn observe_native(
+    db: &Db,
+    metrics: &Metrics,
+    policy: &Policy,
+    keyspace: KeySpace,
+) -> RelocationObservation {
+    let native = db.native().unwrap();
+    let processed_upper = native.wal_writer.last_processed().as_u64();
+    policy.calls.lock().clear();
+    let gate = super::tests::native_relocation_pass(native, metrics);
+    let calls = std::mem::take(&mut *policy.calls.lock());
+    RelocationObservation {
+        gate,
+        streams: vec![StreamObservation {
+            stream_id: RelocationStreamId {
+                partition: 0,
+                fencing_generation: 0,
+            },
+            processed_upper,
+            terminal_position: metrics.relocation_terminal_position.get() as u64,
+            rounded_target: metrics.relocation_target_position.get() as u64,
+        }],
+        callbacks: calls
+            .into_iter()
+            .map(|(key, value, decision)| RelocationCallback {
+                keyspace,
+                key: key.into(),
+                value: value.into(),
+                wal_position: 0,
+                decision,
+            })
+            .collect(),
+        copied_survivors: metrics.relocation_kept.with_label_values(&["a"]).get(),
+        witness: RelocationWorkerWitness::Completed,
+    }
 }
 
 /// Native WAL offset of the record `(sequence, member)` from native's index.
@@ -1270,7 +1329,8 @@ fn one_owner_matches_native_gate_callbacks_frontiers_and_state() {
             let native_policy = Policy::new();
             let native_root = tempdir::TempDir::new("r1-native-parity").unwrap();
             let config = native_config(WRITES);
-            let native = open_native(native_root.path(), &native_policy, &config);
+            let metrics = Metrics::new_in_enabled(&prometheus::Registry::new(), true);
+            let native = open_native(native_root.path(), &native_policy, &config, &metrics);
             let a = leased.ks("a");
             for db in [&leased, &native] {
                 for sequence in 0..WRITES {
@@ -1322,7 +1382,7 @@ fn one_owner_matches_native_gate_callbacks_frontiers_and_state() {
                 policy.set(Some((stop, member)), remove_below);
             }
             let leased_pass = observe(&leased);
-            let native_pass = observe(&native);
+            let native_pass = observe_native(&native, &metrics, &native_policy, a);
             assert_eq!(leased_pass.gate, crate::RelocationGate::DidWork, "{case}");
             assert_eq!(native_pass.gate, leased_pass.gate, "{case}");
             let rows = |observation: &RelocationObservation| -> Vec<_> {
@@ -1394,7 +1454,7 @@ fn one_owner_matches_native_gate_callbacks_frontiers_and_state() {
             leased.wait_for_background_threads_to_finish().unwrap();
             native.wait_for_background_threads_to_finish().unwrap();
             let leased = fixture.open();
-            let native = open_native(native_root.path(), &native_policy, &config);
+            let native = open_native(native_root.path(), &native_policy, &config, &metrics);
             let arms = (leased.as_ref(), native.as_ref());
             assert_state(&format!("{case}, after reopen"), arms, a, WRITES, &expected);
             leased.wait_for_background_threads_to_finish().unwrap();
@@ -1423,7 +1483,8 @@ fn no_stop_matches_native_and_leaves_every_key() {
     }
     let native_root = tempdir::TempDir::new("r1-native-no-stop").unwrap();
     let config = native_config(WRITES);
-    let native = open_native(native_root.path(), &native_policy, &config);
+    let metrics = Metrics::new_in_enabled(&prometheus::Registry::new(), true);
+    let native = open_native(native_root.path(), &native_policy, &config, &metrics);
     let a = leased.ks("a");
     for db in [&leased, &native] {
         for sequence in 0..WRITES {
@@ -1456,7 +1517,7 @@ fn no_stop_matches_native_and_leaves_every_key() {
         std::thread::yield_now();
     }
     let leased_pass = observe(&leased);
-    let native_pass = observe(&native);
+    let native_pass = observe_native(&native, &metrics, &native_policy, a);
     assert_eq!(
         leased_pass.gate,
         crate::RelocationGate::NoWork,
@@ -1503,7 +1564,7 @@ fn no_stop_matches_native_and_leaves_every_key() {
     leased.wait_for_background_threads_to_finish().unwrap();
     native.wait_for_background_threads_to_finish().unwrap();
     let leased = fixture.open();
-    let native = open_native(native_root.path(), &native_policy, &config);
+    let native = open_native(native_root.path(), &native_policy, &config, &metrics);
     let arms = (leased.as_ref(), native.as_ref());
     assert_state("no Stop, after reopen", arms, a, WRITES, &all);
     leased.wait_for_background_threads_to_finish().unwrap();

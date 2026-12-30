@@ -12,8 +12,6 @@ use arc_swap::ArcSwap;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
-#[cfg(feature = "experimental-distributed")]
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::thread::JoinHandle;
@@ -21,9 +19,28 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "experimental-distributed")]
 mod external_files;
-
+#[cfg(feature = "experimental-distributed")]
+pub(super) use external_files::MapperOwner;
 #[cfg(feature = "experimental-distributed")]
 pub(crate) use external_files::{DetachReply, ExternalFilePreparer};
+
+/// How the fragments of one WAL are mapped.
+#[derive(Clone, Copy)]
+pub(crate) struct MapPolicy {
+    /// Pre-fault the pages with `MAP_POPULATE`.
+    pub(crate) populate: bool,
+    /// Advise `MADV_RANDOM`, so that a page fault reads the faulted page and no
+    /// more. Whole frames are then copied with `pread`.
+    pub(crate) random: bool,
+}
+
+impl MapPolicy {
+    /// The policy of a single-node database.
+    pub(crate) const NATIVE: Self = Self {
+        populate: true,
+        random: false,
+    };
+}
 
 pub(crate) enum WalMapperMessage {
     MapFinalized(MapId),
@@ -47,14 +64,9 @@ pub(crate) enum WalMapperMessage {
 pub(crate) struct WalMapper {
     jh: Option<JoinHandle<()>>,
     sender: Option<mpsc::SyncSender<WalMapperMessage>>,
-    /// Owner streams join before releasing the directory lock; native keeps
-    /// upstream's timed join and warning.
-    #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
-    pub(super) strict_join: bool,
+    /// What the owner of a distributed WAL takes from its mapper.
     #[cfg(feature = "experimental-distributed")]
-    external_preparation: Arc<ExternalPreparation>,
-    #[cfg(feature = "experimental-distributed")]
-    files: Arc<ArcSwap<WalFiles>>,
+    pub(super) owner: external_files::MapperOwner,
 }
 
 struct WalMapperThread {
@@ -65,10 +77,8 @@ struct WalMapperThread {
     layout: WalLayout,
     syncer: WalSyncer,
     metrics: Arc<Metrics>,
-    /// Whether maps this thread creates pre-fault their pages. See
-    /// `Wal::populate_maps`.
-    populate: bool,
-    unlinker: Option<UnlinkWorker>,
+    unlinker: UnlinkWorker,
+    policy: MapPolicy,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<ExternalPreparation>,
     #[cfg(feature = "experimental-distributed")]
@@ -134,6 +144,10 @@ impl UnlinkWorker {
     }
 
     fn unlink(&self, path: PathBuf, file: Arc<File>) {
+        #[cfg(feature = "experimental-distributed")]
+        if self.sender.is_none() {
+            return external_files::unlink_inline(path, file);
+        }
         // The receiver is only dropped when the worker thread exits, which
         // only happens after this struct is dropped. `send` cannot fail in
         // normal operation.
@@ -203,73 +217,68 @@ pub struct WalMaps {
 }
 
 impl WalMapper {
-    pub(super) fn start(wal: &Wal, syncer: WalSyncer) -> Self {
-        let maps = wal.maps.load();
+    pub fn start(
+        maps_arc: Arc<ArcSwap<WalMaps>>,
+        files: Arc<ArcSwap<WalFiles>>,
+        layout: WalLayout,
+        syncer: WalSyncer,
+        metrics: Arc<Metrics>,
+        policy: MapPolicy,
+        #[cfg(feature = "experimental-distributed")] owner: external_files::MapperOwner,
+    ) -> Self {
+        let maps = maps_arc.load();
         assert!(
             !maps.maps.is_empty(),
             "Should not pass empty maps to WalMapper::start"
         );
-        if wal.layout.max_maps < MIN_MAX_MAPS {
+        if layout.max_maps < MIN_MAX_MAPS {
             panic!(
                 "Provided layout with max_maps {}, minimum allowed {MIN_MAX_MAPS}",
-                wal.layout.max_maps
+                layout.max_maps
             );
         }
         let maps = WalMaps::clone(&maps);
-        #[cfg(feature = "experimental-distributed")]
-        let this_files = wal.files.clone();
         let (sender, receiver) = mpsc::sync_channel(5);
+        let start_unlinker = || {
+            UnlinkWorker::start(
+                metrics.clone(),
+                layout.label.clone(),
+                #[cfg(feature = "experimental-distributed")]
+                owner.health.clone(),
+            )
+        };
+        // An owner stream has no unlink worker: see `UnlinkWorker::inline`.
         #[cfg(feature = "experimental-distributed")]
-        let unlinker = if wal.external_preparation.is_live_owner() {
-            None
+        let unlinker = if owner.external_preparation.is_live_owner() {
+            UnlinkWorker::inline()
         } else {
-            Some(UnlinkWorker::start(
-                wal.metrics.clone(),
-                wal.layout.label.clone(),
-                wal.background_health.clone(),
-            ))
+            start_unlinker()
         };
         #[cfg(not(feature = "experimental-distributed"))]
-        let unlinker = Some(UnlinkWorker::start(
-            wal.metrics.clone(),
-            wal.layout.label.clone(),
-        ));
-        let mapper_thread_name = format!("{}-mapper", wal.layout.label);
+        let unlinker = start_unlinker();
+        let mapper_thread_name = format!("{}-mapper", layout.label);
         let this = WalMapperThread {
             maps,
-            maps_arc: wal.maps.clone(),
-            files: wal.files.clone(),
-            layout: wal.layout.clone(),
+            maps_arc,
+            files,
+            layout,
             receiver,
-            metrics: wal.metrics.clone(),
+            metrics,
             syncer,
-            populate: wal.populate_maps,
             unlinker,
+            policy,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: wal.external_preparation.clone(),
+            external_preparation: owner.external_preparation.clone(),
             #[cfg(feature = "experimental-distributed")]
             prewrite_buffer: Vec::new(),
             #[cfg(all(test, feature = "experimental-distributed"))]
             map_pause: None,
         };
-        #[cfg(not(feature = "experimental-distributed"))]
-        let run = move || {
-            // `make_map` panics on failure in this build, as upstream does.
-            this.run();
-        };
+        let run = move || this.run();
         #[cfg(feature = "experimental-distributed")]
         let run = {
-            let health = wal.background_health.clone();
-            move || {
-                health.run(BackgroundThread::WalMapper, || {
-                    if let Err(error) = this.run() {
-                        health.record_error(
-                            BackgroundThread::WalMapper,
-                            &crate::db::DbError::Io(error),
-                        );
-                    }
-                });
-            }
+            let health = owner.health.clone();
+            move || health.run(BackgroundThread::WalMapper, run)
         };
         let jh = thread::Builder::new()
             .name(mapper_thread_name)
@@ -280,11 +289,8 @@ impl WalMapper {
         Self {
             jh,
             sender,
-            strict_join: wal.first_file_created.is_some(),
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: wal.external_preparation.clone(),
-            #[cfg(feature = "experimental-distributed")]
-            files: this_files,
+            owner,
         }
     }
 
@@ -305,19 +311,8 @@ impl WalMapper {
             Self {
                 jh: None,
                 sender: Some(sender),
-                strict_join: false,
                 #[cfg(feature = "experimental-distributed")]
-                // Message-loop fixtures never grant or fill: the dummy
-                // geometry only keeps the fragment-to-file division total.
-                external_preparation: Arc::new(ExternalPreparation::new(false, false, 0)),
-                #[cfg(feature = "experimental-distributed")]
-                files: Arc::new(ArcSwap::from_pointee(WalFiles {
-                    base_path: PathBuf::new(),
-                    files: BTreeMap::new(),
-                    created: false,
-                    read_pins: None,
-                    deletions: Default::default(),
-                })),
+                owner: external_files::MapperOwner::unstarted(),
             },
             receiver,
         )
@@ -370,36 +365,16 @@ impl Drop for WalMapper {
         self.sender.take();
         if let Some(jh) = self.jh.take() {
             #[cfg(feature = "experimental-distributed")]
-            if self.strict_join {
-                crate::thread_util::join_thread_strict(jh, "wal-mapper");
-            } else {
-                crate::thread_util::join_thread_with_timeout(jh, "wal-mapper", 10);
+            if self.owner.strict_join {
+                return crate::wal::distributed::join_thread_strict(jh, "wal-mapper");
             }
-            #[cfg(not(feature = "experimental-distributed"))]
             crate::thread_util::join_thread_with_timeout(jh, "wal-mapper", 10);
         }
     }
 }
 
 impl WalMapperThread {
-    #[cfg(feature = "experimental-distributed")]
-    pub fn run(self) -> std::io::Result<()> {
-        self.run_loop()
-    }
-
-    /// Upstream `make_map` panics on a failed file create or extend, so a
-    /// native build has no error to return.
-    #[cfg(not(feature = "experimental-distributed"))]
-    #[allow(
-        clippy::expect_used,
-        reason = "the native loop cannot fail: make_map panics on create or extend"
-    )]
-    pub fn run(self) {
-        self.run_loop()
-            .expect("the native WAL mapper loop has no fallible step");
-    }
-
-    fn run_loop(mut self) -> std::io::Result<()> {
+    pub fn run(mut self) {
         let mut map_id = *self
             .maps
             .maps
@@ -408,7 +383,7 @@ impl WalMapperThread {
             .0;
         for _ in 0..INITIAL_MAPS_BUFFER {
             map_id = map_id.next_map();
-            self.make_map(map_id)?;
+            self.make_map(map_id);
         }
         while let Ok(message) = self.receiver.recv() {
             let _timer = self.metrics.wal_mapper_time_mcs.clone().mcs_timer();
@@ -438,7 +413,7 @@ impl WalMapperThread {
                         self.layout.map_range(map_to_sync_id).end,
                     );
                     map_id = map_id.next_map();
-                    self.make_map(map_id)?;
+                    self.make_map(map_id);
                 }
                 WalMapperMessage::MinWalPositionUpdated(watermark, _cb) => {
                     self.min_wal_position_updated(watermark);
@@ -450,8 +425,7 @@ impl WalMapperThread {
                 }
                 #[cfg(feature = "experimental-distributed")]
                 WalMapperMessage::EnsureExternalFile(id, reply) => {
-                    let result = self.ensure_external_file(id);
-                    let _ = reply.send(result);
+                    let _ = reply.send(self.ensure_external_file(id));
                 }
                 #[cfg(all(test, feature = "experimental-distributed"))]
                 WalMapperMessage::PauseMap(map, entered, resume, ack) => {
@@ -460,36 +434,10 @@ impl WalMapperThread {
                 }
                 #[cfg(feature = "experimental-distributed")]
                 WalMapperMessage::DetachRetiredFiles(ids, passed, reply) => {
-                    let (result, dropped_writable) = self.detach_retired_files(&ids, passed);
-                    for _ in 0..dropped_writable {
-                        if result.is_err() {
-                            break;
-                        }
-                        let next = map_id.next_map();
-                        let files = self.files.load();
-                        let current = files.current_file_id();
-                        map_id = if self.layout.file_for_map(next) < current {
-                            // The trailing map id is inside a victim or an
-                            // earlier retired file. Start the replacement in
-                            // the current file; no historical map is recreated.
-                            let maps_per_file = self.layout.wal_file_size / self.layout.frag_size;
-                            MapId::new(current.0 * maps_per_file)
-                        } else {
-                            next
-                        };
-                        drop(files);
-                        if let Err(error) = self.make_map(map_id) {
-                            let _ = reply.send(Err(error));
-                            return Err(std::io::Error::other(
-                                "WAL mapper failed to replace a detached lookahead map",
-                            ));
-                        }
-                    }
-                    let _ = reply.send(result);
+                    self.detach_and_refill(&ids, passed, reply, &mut map_id);
                 }
             }
         }
-        Ok(())
     }
 
     /// Delete files forming a prefix below `watermark`.
@@ -567,45 +515,23 @@ impl WalMapperThread {
         self.files.store(Arc::new(new_files));
         drop(wal_files);
         for (path, file) in to_unlink {
-            if let Some(unlinker) = &self.unlinker {
-                unlinker.unlink(path, file);
-            } else {
-                drop(file);
-                if path.exists() {
-                    std::fs::remove_file(&path).expect("Failed to remove wal file");
-                }
-            }
+            self.unlinker.unlink(path, file);
         }
         // Every remaining map belongs to a file outside `actual`: the
         // non-writeable maps over deleted files were dropped above, and files
         // with writeable maps were filtered out.
     }
 
-    fn make_map(&mut self, map_id: MapId) -> std::io::Result<()> {
+    fn make_map(&mut self, map_id: MapId) {
         #[cfg(all(test, feature = "experimental-distributed"))]
-        if self
-            .map_pause
-            .as_ref()
-            .is_some_and(|pause| pause.0 == map_id)
-        {
-            let (_, entered, resume) = self.map_pause.take().unwrap();
-            entered.send(()).unwrap();
-            resume.recv_timeout(Duration::from_secs(10)).unwrap();
-        }
+        self.wait_if_paused(map_id);
         let file_id = self.layout.file_for_map(map_id);
         let mut files = self.files.load();
         if file_id > files.current_file_id() {
             assert_eq!(file_id, WalFileId(files.current_file_id().0 + 1));
             let new_file_path = self.layout.wal_file_name(&files.base_path, file_id);
-            let opened = Wal::open_file(&new_file_path, &self.layout);
-            #[cfg(not(feature = "experimental-distributed"))]
-            #[allow(
-                clippy::expect_used,
-                reason = "upstream make_map panics when the WAL file cannot be created"
-            )]
-            let new_file = opened.expect("Failed to create new wal file");
-            #[cfg(feature = "experimental-distributed")]
-            let new_file = opened?;
+            let new_file = Wal::open_file(&new_file_path, &self.layout)
+                .expect("Failed to create new wal file");
             let new_wal_files = files.with_file(file_id, Arc::new(new_file));
             self.files.store(Arc::new(new_wal_files));
             files = self.files.load();
@@ -615,29 +541,21 @@ impl WalMapperThread {
             // Lookahead must prepare before publishing a writable map, too:
             // mixing owner writes and later leases cannot erase earlier bytes.
             drop(files);
-            self.ensure_external_file(file_id)?;
+            self.ensure_external_file(file_id)
+                .expect("Failed to prepare wal file");
             files = self.files.load();
         }
         let file = files.get(file_id);
-        let extended = Wal::extend_to_map_id(&self.layout, file, map_id);
-        #[cfg(not(feature = "experimental-distributed"))]
-        #[allow(
-            clippy::expect_used,
-            reason = "upstream make_map panics when the WAL file cannot be extended"
-        )]
-        extended.expect("Failed to extend wal file");
-        #[cfg(feature = "experimental-distributed")]
-        extended?;
+        Wal::extend_to_map_id(&self.layout, file, map_id).expect("Failed to extend wal file");
         self.maps.map(
             file,
             &self.layout,
             map_id,
             self.metrics.wal_mmap_bytes.clone(),
-            self.populate,
+            self.policy,
         );
 
         self.publish_maps();
-        Ok(())
     }
 
     fn publish_maps(&self) {
@@ -666,19 +584,15 @@ impl WalMaps {
         }
     }
 
-    /// mmap a fragment and insert it into the cache, evicting the oldest map
-    /// when the cache exceeds `max_maps`. `populate = true` pre-faults the
-    /// fragment with `MAP_POPULATE`; the single-host engine passes true, owner
-    /// WALs pass false (see `Wal::populate_maps`).
     pub fn map(
         &mut self,
         file: &File,
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
-        populate: bool,
+        policy: MapPolicy,
     ) -> &Map {
-        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes, populate);
+        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes, policy);
         assert!(self.maps.insert(map_id, map).is_none());
         if self.maps.len() > layout.max_maps {
             self.maps.pop_first();
@@ -687,13 +601,13 @@ impl WalMaps {
     }
 
     /// mmap an already-written fragment for reading only and insert it into
-    /// the cache. These pages are never pre-faulted, even when the WAL's other
-    /// maps populate: the caller is restoring a read window over historical
-    /// data, so paying for every page up front (possibly from disk) would only
-    /// delay open, while partial reads (index lookups) touch a handful of
-    /// pages per blob. Whole-frame copies bypass such maps and use `pread`
-    /// instead, see `Wal::frame_source`. The map is marked non-writeable; the
-    /// writer never allocates below its start position, so nothing can write
+    /// the cache. Unlike [`Self::map`] the pages are not pre-faulted: the
+    /// caller is restoring a read window over historical data, so paying
+    /// for every page up front (possibly from disk) would only delay open,
+    /// while partial reads (index lookups) touch a handful of pages per
+    /// blob. Whole-frame copies bypass such maps and use `pread` instead,
+    /// see `Wal::frame_source`. The map is marked non-writeable; the writer
+    /// never allocates below its start position, so nothing can write
     /// through it.
     ///
     /// Never evicts. The caller sizes the set so that the writer's map plus
@@ -704,58 +618,32 @@ impl WalMaps {
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        policy: MapPolicy,
     ) {
         assert!(
             self.maps.len() < layout.max_maps,
             "map_readonly would exceed max_maps {}",
             layout.max_maps
         );
-        let map = Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, false, false);
+        let policy = MapPolicy {
+            populate: false,
+            ..policy
+        };
+        let map = Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, policy, false);
         assert!(self.maps.insert(map_id, map).is_none());
     }
 
     /// mmap a single WAL fragment without inserting it into the cache.
     /// Used by the scan-mode iterator that doesn't need the map handoff
-    /// to a writer. `populate` selects `MAP_POPULATE`; owner WALs pass false.
+    /// to a writer.
     pub fn create_map(
         file: &File,
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
-        populate: bool,
+        policy: MapPolicy,
     ) -> Map {
-        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, populate, true)
-    }
-
-    /// Map only existing bytes in a sealed fragment, including a short crash tail.
-    pub(super) fn create_retained_map(
-        file: &File,
-        layout: &WalLayout,
-        map_id: MapId,
-        wal_mmap_bytes: MetricIntGauge,
-    ) -> std::io::Result<Option<Map>> {
-        let start = layout.offset_in_wal_file(layout.map_range(map_id).start);
-        let available = file.metadata()?.len().saturating_sub(start);
-        let length = available.min(layout.frag_size);
-        if length == 0 {
-            return Ok(None);
-        }
-        // SAFETY: the sealed WAL owner forbids writers, truncation and address
-        // reuse. The mapping covers only existing bytes; unlink retains the inode.
-        let mmap = unsafe {
-            memmap2::MmapOptions::new()
-                .offset(start)
-                .len(usize::try_from(length).map_err(|_| {
-                    std::io::Error::other("retained WAL mapping length exceeds address space")
-                })?)
-                .map_mut(file)?
-        };
-        Ok(Some(Map {
-            id: map_id,
-            writeable: false,
-            populated: false,
-            data: TrackingMMapMut::new(mmap, wal_mmap_bytes).into(),
-        }))
+        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, policy, true)
     }
 
     fn create_map_impl(
@@ -763,7 +651,7 @@ impl WalMaps {
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
-        populate: bool,
+        policy: MapPolicy,
         writeable: bool,
     ) -> Map {
         let range = layout.map_range(map_id);
@@ -772,11 +660,11 @@ impl WalMaps {
             options
                 .offset(layout.offset_in_wal_file(range.start))
                 .len(layout.frag_size as usize);
-            if populate {
+            if policy.populate {
                 options.populate();
             }
             let mmap = options.map_mut(file).expect("Failed to mmap on wal file");
-            if layout.random_maps {
+            if policy.random {
                 mmap.advise(memmap2::Advice::Random)
                     .expect("Failed to advise a wal mapping");
             }
@@ -785,12 +673,8 @@ impl WalMaps {
         Map {
             id: map_id,
             writeable,
-            populated: populate,
+            populated: policy.populate && !policy.random,
             data,
         }
     }
 }
-
-#[cfg(test)]
-#[path = "mapper_tests.rs"]
-mod tests;

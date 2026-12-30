@@ -14,7 +14,7 @@
 //! completion.
 
 use super::*;
-use crate::flusher::{FlusherCommand, IndexFlushCommand, handle_command};
+use crate::flusher::{FlusherCommand, IndexFlushCommand, IndexFlusherThread};
 use crate::key_shape::KeyType;
 use crate::wal::test_position::{LogicalPosition, TestCut};
 use std::convert::Infallible;
@@ -28,14 +28,12 @@ struct MovingFrontierLoader<P: IndexPosition> {
     live: AtomicU64,
     cut_of: fn(u64) -> P::Cut,
     bytes_of: fn(P::Cut) -> u64,
-    current: P,
     as_flat: bool,
     disk: parking_lot::Mutex<IndexTable<P>>,
     flushed: parking_lot::Mutex<Vec<IndexTable<P>>>,
 }
 
-impl<P: IndexPosition> Loader for MovingFrontierLoader<P> {
-    type Position = P;
+impl<P: IndexPosition> Loader<P> for MovingFrontierLoader<P> {
     type Error = Infallible;
 
     fn load(
@@ -65,20 +63,16 @@ impl<P: IndexPosition> Loader for MovingFrontierLoader<P> {
         Ok(WalPosition::test_value(100))
     }
 
-    fn last_processed(&self) -> P::Cut {
+    fn last_processed_wal_position(&self) -> P::Cut {
         (self.cut_of)(self.live.load(Ordering::Relaxed))
     }
 
-    fn current(&self) -> P::Cut {
-        (self.cut_of)(5_000)
+    fn current_wal_position(&self) -> P::Offset {
+        P::cut_offset((self.cut_of)(5_000))
     }
 
-    fn min_position(&self) -> P::Cut {
-        (self.cut_of)(0)
-    }
-
-    fn current_position(&self) -> P {
-        self.current
+    fn min_wal_position(&self) -> P::Offset {
+        P::cut_offset((self.cut_of)(0))
     }
 
     fn flushed_at_bytes(&self, cut: P::Cut) -> u64 {
@@ -88,33 +82,22 @@ impl<P: IndexPosition> Loader for MovingFrontierLoader<P> {
 
 impl MovingFrontierLoader<WalPosition> {
     fn native() -> Self {
-        Self::new(
-            LastProcessed::new,
-            |cut| cut.byte_position(),
-            WalPosition::test_value(5_000),
-            false,
-        )
+        Self::new(LastProcessed::new, |cut| cut.byte_position(), false)
     }
 }
 
 impl MovingFrontierLoader<LogicalPosition> {
     fn logical() -> Self {
-        Self::new(TestCut, |cut| cut.0, LogicalPosition::new(5_000, 0), true)
+        Self::new(TestCut, |cut| cut.0, true)
     }
 }
 
 impl<P: IndexPosition> MovingFrontierLoader<P> {
-    fn new(
-        cut_of: fn(u64) -> P::Cut,
-        bytes_of: fn(P::Cut) -> u64,
-        current: P,
-        as_flat: bool,
-    ) -> Self {
+    fn new(cut_of: fn(u64) -> P::Cut, bytes_of: fn(P::Cut) -> u64, as_flat: bool) -> Self {
         Self {
             live: AtomicU64::new(0),
             cut_of,
             bytes_of,
-            current,
             as_flat,
             disk: Default::default(),
             flushed: Default::default(),
@@ -195,7 +178,7 @@ impl<P: IndexPosition> Fixture<P> {
             .with_entry_for_test(self.context(), &self.cell(), |entry| {
                 entry.request_flush_if_behind(
                     &self.table.flusher,
-                    self.loader.last_processed(),
+                    self.loader.last_processed_wal_position(),
                     cut,
                     u64::MAX,
                 );
@@ -214,9 +197,13 @@ impl<P: IndexPosition> Fixture<P> {
     /// then reports the completion to the cell.
     fn run_and_complete(&self, command: &IndexFlushCommand<P>, live_at_run: u64) {
         self.set_live(live_at_run);
-        let (original, new_levels) =
-            handle_command(&self.loader, command, self.context(), RelocationFlush::None)
-                .expect("a dirty flush produces levels");
+        let (original, new_levels) = IndexFlusherThread::handle_command(
+            &self.loader,
+            command,
+            self.context(),
+            RelocationFlush::None,
+        )
+        .expect("a dirty flush produces levels");
         let _dropped =
             self.table
                 .update_flushed_index(self.context(), &self.cell(), original, new_levels);
@@ -376,7 +363,7 @@ fn natively_an_anchored_empty_cell_is_clamped_by_the_tracker_frontier() {
     assert_eq!(fixture.last_processed(), LastProcessed::new(150));
     assert_eq!(
         fixture.table.snapshot(&fixture.loader).replay_from,
-        LastProcessed::new(150),
+        150,
         "replay starts below the unflushed write"
     );
 }
@@ -393,10 +380,7 @@ fn a_versioned_cell_is_anchored_at_most_at_the_insertion_bound() {
     let command = fixture.request(150);
     fixture.run_and_complete(&command, 150);
     assert_eq!(fixture.last_processed(), TestCut(150));
-    assert_eq!(
-        fixture.table.snapshot(&fixture.loader).replay_from,
-        TestCut(150)
-    );
+    assert_eq!(fixture.table.snapshot(&fixture.loader).replay_from, 150);
 }
 
 /// A write with a lower version can arrive in a cell after a higher one (the
@@ -419,7 +403,7 @@ fn a_lower_version_arriving_after_the_anchoring_write_survives_a_reopen() {
     let snapshot = fixture.table.snapshot(&fixture.loader);
     let reopened = reopen_from(&fixture, &snapshot);
     for (n, position) in wal {
-        if position.ordinal >= snapshot.replay_from.0 {
+        if position.ordinal >= snapshot.replay_from {
             reopened.insert(n, position);
         }
     }
@@ -453,7 +437,7 @@ fn at(ordinal: u64, address: u32) -> LogicalPosition {
 /// latest blob of `fixture`'s loader, and a fresh flusher queue.
 fn reopen_from(
     fixture: &Fixture<LogicalPosition>,
-    snapshot: &LargeTableSnapshot<TestCut>,
+    snapshot: &LargeTableSnapshot<LogicalPosition>,
 ) -> Fixture<LogicalPosition> {
     let (sender, commands) = mpsc::channel();
     let shared = SharedLastProcessed::default();
@@ -488,7 +472,7 @@ fn repoint(fixture: &Fixture<LogicalPosition>, n: u64, ordinal: u64, address: u3
                 .maybe_load(&fixture.loader)
                 .expect("the loader cannot fail");
             entry.data.make_mut().apply_update(&key(n), |tagged| {
-                let (position, kind) = LogicalPosition::untag(*tagged);
+                let (position, kind) = (tagged.position, tagged.kind);
                 assert_eq!(
                     position.ordinal, ordinal,
                     "re-pointing the intended version"
@@ -550,7 +534,7 @@ fn a_relocation_flush_below_the_cell_frontier_loses_nothing_across_a_reopen() {
     let reopened = reopen_from(&fixture, &snapshot);
     // Replay: every acknowledged write at or above the snapshot's replay point.
     for (n, position) in wal {
-        if position.ordinal >= snapshot.replay_from.0 {
+        if position.ordinal >= snapshot.replay_from {
             reopened.insert(n, position);
         }
     }

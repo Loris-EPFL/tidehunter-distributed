@@ -100,10 +100,6 @@ pub struct HybridIndexConfig {
     pub relocation_batch_max_bytes: Option<usize>,
     pub index_min_occupancy_pct: u8,
     pub metrics_enabled: bool,
-    /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
-    /// memory-gauge emission) without disabling the other metrics; default 0
-    /// (off). Set a positive interval to opt in to the walk.
-    pub memory_gauge_interval_secs: u64,
     /// Coordinator database-lock acquisition on the authority directory: how
     /// long the open waits for a previous generation of this process to close
     /// (native `open_lock_retry_timeout`).
@@ -148,7 +144,6 @@ impl Default for HybridIndexConfig {
             relocation_batch_max_bytes: None,
             index_min_occupancy_pct: 15,
             metrics_enabled: true,
-            memory_gauge_interval_secs: 0,
             open_lock_retry_timeout: Duration::from_secs(5),
             index_auto_shard_threshold: None,
             batch_codec: None,
@@ -258,15 +253,9 @@ impl HybridIndexConfig {
         Ok(())
     }
 
-    /// The layout of the coordinator's index WAL. Its mappings are advised
-    /// random: with every live fragment mapped, read-around on a page fault
-    /// would read up to the device's readahead for each lookup that misses the
-    /// page cache.
+    /// The layout of the coordinator's index WAL.
     pub(super) fn index_wal_layout(&self) -> WalLayout {
-        WalLayout {
-            random_maps: true,
-            ..self.to_native_config().wal_layout(WalKind::Index)
-        }
+        self.to_native_config().wal_layout(WalKind::Index)
     }
 
     /// The native index [`Config`] this hybrid configuration describes.
@@ -294,8 +283,6 @@ impl HybridIndexConfig {
             relocation_batch_max_bytes: self.relocation_batch_max_bytes,
             index_min_occupancy_pct: self.index_min_occupancy_pct,
             metrics_enabled: self.metrics_enabled,
-            memory_gauge_interval_secs: self.memory_gauge_interval_secs,
-            replay_buffer_max_entries: None,
             commit_pool_size: self.commit_pool_size,
             num_pending_promotion_threads: self.num_pending_promotion_threads,
             open_lock_retry_timeout: self.open_lock_retry_timeout,
@@ -336,7 +323,6 @@ impl HybridIndexConfig {
             relocation_batch_max_bytes: config.relocation_batch_max_bytes,
             index_min_occupancy_pct: config.index_min_occupancy_pct,
             metrics_enabled: config.metrics_enabled,
-            memory_gauge_interval_secs: config.memory_gauge_interval_secs,
             open_lock_retry_timeout: config.open_lock_retry_timeout,
             index_auto_shard_threshold: config.index_auto_shard_threshold,
             batch_codec: config.batch_codec,

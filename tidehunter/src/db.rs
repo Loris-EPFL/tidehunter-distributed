@@ -1,6 +1,4 @@
 #[cfg(feature = "experimental-distributed")]
-use crate::background_health::BackgroundHealth;
-#[cfg(feature = "experimental-distributed")]
 pub use crate::background_health::{BackgroundFailure, BackgroundFailureReason, BackgroundThread};
 use crate::batch::{PendingOp, RelocatedWriteBatch, WriteBatch};
 use crate::cell::CellId;
@@ -30,7 +28,7 @@ use crate::relocation::updates::RelocationUpdates;
 use crate::relocation::{RelocationCommand, RelocationDriver, RelocationStrategy, Relocator};
 use crate::state_snapshot::{self, PendingSnapshot};
 use crate::wal::layout::{WalKind, WalLayout};
-use crate::wal::position::{IndexCut, LastProcessed, WalFileId, WalPosition};
+use crate::wal::position::{LastProcessed, WalFileId, WalPosition};
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
 use crate::wal::{MIN_MAX_MAPS, PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
 use bytes::{Buf, BufMut, BytesMut};
@@ -100,8 +98,6 @@ pub struct Db {
     /// One handle per pending-promotion shard, for waking threads after batch commits.
     /// Index `i` owns mutex shards where `mutex_idx % len == i`.
     pending_promotion_threads: Box<[OnceLock<thread::Thread>]>,
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) background_health: Arc<BackgroundHealth>,
     _lock: Mutex<Option<DbLock>>,
 }
 
@@ -186,10 +182,6 @@ pub const MAX_KEY_LEN: usize = u16::MAX as usize;
 pub const CONTROL_REGION_FILE: &str = "cr";
 
 impl Db {
-    /// Opens a database. Active background jobs may extend the database's
-    /// lifetime beyond the last caller-owned `Arc`; use
-    /// [`Db::wait_for_background_threads_to_finish`] when a synchronous close is
-    /// needed before deleting or reopening the directory.
     pub fn open(
         path: &Path,
         key_shape: KeyShape,
@@ -227,25 +219,7 @@ impl Db {
         Self::validate_wal_generations(control_region.side_wals(), &config);
         Self::validate_promoted_key_spaces(control_region.side_wals(), &key_shape);
         Self::maybe_create_config_file(&path, &config)?;
-        #[cfg(feature = "experimental-distributed")]
-        let background_health: Arc<BackgroundHealth> = Arc::new(BackgroundHealth::inactive());
-        #[cfg(feature = "experimental-distributed")]
-        let wal = Wal::open_with_background_health(
-            &path,
-            config.wal_layout(WalKind::Replay),
-            metrics.clone(),
-            background_health.clone(),
-        )?;
-        #[cfg(not(feature = "experimental-distributed"))]
         let wal = Wal::open(&path, config.wal_layout(WalKind::Replay), metrics.clone())?;
-        #[cfg(feature = "experimental-distributed")]
-        let indexes = Wal::open_with_background_health(
-            &path,
-            config.wal_layout(WalKind::Index),
-            metrics.clone(),
-            background_health.clone(),
-        )?;
-        #[cfg(not(feature = "experimental-distributed"))]
         let indexes = Wal::open(&path, config.wal_layout(WalKind::Index), metrics.clone())?;
         let GenerationWals {
             wals: generation_wals,
@@ -291,76 +265,29 @@ impl Db {
                 large_table.ks_context(*ks).mark_promoted();
             }
         }
-        let last_index_position = control_region.last_index_wal_position();
-        let wal_iterator = wal.wal_iterator_for_writer(control_region.last_position().as_u64())?;
-        let mut replay_stats = crate::wal_replay::ReplaySpillStats::default();
-        let source = crate::wal_replay::WalReplaySource {
-            iterator: wal_iterator,
+        let wal_iterator = wal.wal_iterator_for_writer(control_region.last_position())?;
+        let wal_writer = crate::wal_replay::replay_wal(
+            &large_table,
+            &key_shape,
+            wal_iterator,
+            &metrics,
             last_processed,
-        };
-        let (wal_writer, index_writer, lowered_frontiers) =
-            if let Some(spill_cap) = config.replay_buffer_max_entries {
-                // Opt-in bounded replay: restore the mapped window over the
-                // fragments holding live index blobs before replay so a spill
-                // can flush index blobs through it.
-                let index_writer = indexes.writer_after_premapped(
-                    last_index_position,
-                    control_region.snapshot().iter_valid_val_positions(),
-                )?;
-                let replay_host = ReplayIndexHost {
-                    table: &large_table,
-                    indexes: &indexes,
-                    writer: Some(&index_writer),
-                    wal: &wal,
-                };
-                let wal_writer = crate::wal_replay::replay_wal::<_, _, _, true>(
-                    &large_table,
-                    &key_shape,
-                    source,
-                    &metrics,
-                    &replay_host,
-                    &mut replay_stats,
-                    Some(spill_cap),
-                )
-                .map_err(crate::wal_replay::ReplayError::into_db_error)?;
-                let writer_start = wal_writer.position();
-                let lowered = large_table.lower_last_processed_to(LastProcessed::new(writer_start));
-                (wal_writer, index_writer, lowered)
-            } else {
-                // Native default: the original in-memory replay, with no spill
-                // and no per-record bookkeeping. The mapped index window is
-                // restored after replay, as upstream does.
-                let replay_host = ReplayIndexHost {
-                    table: &large_table,
-                    indexes: &indexes,
-                    writer: None,
-                    wal: &wal,
-                };
-                let wal_writer = crate::wal_replay::replay_wal::<_, _, _, false>(
-                    &large_table,
-                    &key_shape,
-                    source,
-                    &metrics,
-                    &replay_host,
-                    &mut replay_stats,
-                    None,
-                )
-                .map_err(crate::wal_replay::ReplayError::into_db_error)?;
-                // The writer resumes at the end of the replayed prefix. A cell
-                // frontier above that position was stored when the WAL reached
-                // further than it does now (frames lost to a power failure after
-                // the store, a CRC failure inside the replay range, a control
-                // region restored next to an older WAL), and the offsets in
-                // between are about to be handed out again.
-                let writer_start = wal_writer.position();
-                let lowered = large_table.lower_last_processed_to(LastProcessed::new(writer_start));
-                let index_writer = indexes.writer_after_premapped(
-                    last_index_position,
-                    control_region.snapshot().iter_valid_val_positions(),
-                )?;
-                (wal_writer, index_writer, lowered)
-            };
+        )?;
+        // The writer resumes at the end of the replayed prefix. A cell
+        // frontier above that position was stored when the WAL reached
+        // further than it does now (frames lost to a power failure after
+        // the store, a CRC failure inside the replay range, a control region
+        // restored next to an older WAL), and the offsets in between are
+        // about to be handed out again.
         let writer_start = wal_writer.position();
+        let lowered_frontiers = large_table.lower_last_processed_to(writer_start);
+        let last_index_position = control_region.last_index_wal_position();
+        // Restore the mapped window over the fragments holding live index
+        // blobs; see `WalIterator::premap_live_fragments` for why.
+        let index_writer = indexes.writer_after_premapped(
+            last_index_position,
+            control_region.snapshot().iter_valid_val_positions(),
+        )?;
         let control_region_store = Mutex::new(control_region_store);
 
         let commit_pool = if config.commit_pool_size > 0 {
@@ -431,8 +358,6 @@ impl Db {
             index_blob_cache,
             commit_pool,
             pending_promotion_threads,
-            #[cfg(feature = "experimental-distributed")]
-            background_health,
             _lock: Mutex::new(Some(lock)),
         };
         this.report_memory_estimates();
@@ -460,7 +385,7 @@ impl Db {
             .collect();
         let _flat_handle = Self::start_flat_promotion_job(Arc::downgrade(&this));
 
-        // Worker wrappers publish failures even though these handles are detached.
+        // todo: store handles and wait for them on Db drop
 
         if lowered_frontiers > 0 {
             // The control region on disk still carries those frontiers, and
@@ -552,7 +477,8 @@ impl Db {
         Ok((key_shape, keyspaces, registry_dirty))
     }
 
-    /// Durably writes the canonical shape to `shape_v2.yaml`.
+    /// Atomically writes the canonical shape to `shape_v2.yaml`
+    /// (write to a temp file, fsync, rename).
     fn write_shape_file(path: &Path, key_shape: &KeyShape) -> DbResult<()> {
         let shape_file_path = Self::shape_v2_file_path(path);
         let yaml = key_shape.to_yaml().map_err(|e| {
@@ -607,7 +533,7 @@ impl Db {
         path.join("config.yaml")
     }
 
-    /// Create config file if it doesn't exist.
+    /// Create config file if it doesn't exist
     fn maybe_create_config_file(path: &Path, config: &Config) -> DbResult<()> {
         let config_file_path = Self::config_file_path(path);
         if !config_file_path.exists() {
@@ -676,22 +602,9 @@ impl Db {
         // todo account number of bytes read during wal replay
         let position = self.wal_writer.position();
         let weak = Arc::downgrade(self);
-        #[cfg(feature = "experimental-distributed")]
-        let health = Arc::clone(&self.background_health);
         thread::Builder::new()
             .name("snapshot".to_string())
-            .spawn(move || {
-                #[cfg(feature = "experimental-distributed")]
-                {
-                    health.run(BackgroundThread::Snapshot, || {
-                        Self::periodic_snapshot_thread(weak, position)
-                    })
-                }
-                #[cfg(not(feature = "experimental-distributed"))]
-                {
-                    Self::periodic_snapshot_thread(weak, position)
-                }
-            })
+            .spawn(move || Self::periodic_snapshot_thread(weak, position))
             .unwrap();
     }
 
@@ -1065,9 +978,6 @@ impl Db {
     }
 
     pub fn get(&self, ks: KeySpace, k: &[u8]) -> DbResult<Option<Bytes>> {
-        // Reads remain available: they do not acknowledge new writes or advance
-        // recovery metadata. Existing WAL data remains the source of truth;
-        // read-side corruption and I/O errors still propagate normally.
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::Get);
         let reduced_key = context.ks_config.reduce_key(k);
@@ -1539,11 +1449,10 @@ impl Db {
             let positions =
                 self.write_relocated_batch_into_wal(&prepared_writes, target_generation)?;
             wrote_main_wal_copies |= target_generation == 0;
-            let updates = updates
-                .get_or_insert_with(|| RelocationUpdates::new(LastProcessed::new(last_processed)));
+            let updates = updates.get_or_insert_with(|| RelocationUpdates::new(last_processed));
             assert_eq!(
                 updates.last_processed(),
-                LastProcessed::new(last_processed),
+                last_processed,
                 "relocated batches written together must share their frontier"
             );
             let mut sources = sources.map(Vec::into_iter);
@@ -2508,7 +2417,7 @@ impl Db {
             reclaimed.lock().stored.extend(stored);
         }
         self.index_writer.delete_files(to_delete)?;
-        Ok(snapshot.replay_from.as_u64())
+        Ok(snapshot.replay_from)
     }
 
     /// Where in a side WAL a generation-flagged position lies: the index of
@@ -2626,7 +2535,26 @@ impl Db {
     }
 
     fn write_index(&self, ks: KeySpace, index: &IndexTable) -> DbResult<WalPosition> {
-        write_index_blob(&self.index_writer, self.ks_context(ks), ks, index)
+        let context = self.ks_context(ks);
+        self.metrics
+            .flush_count
+            .with_label_values(&[context.name()])
+            .inc();
+        self.metrics
+            .flushed_keys
+            .with_label_values(&[context.name()])
+            .inc_by(index.len() as u64);
+        let index = context
+            .ks_config
+            .index_format()
+            .serialize_index(index, &context.ks_config);
+        self.metrics
+            .flushed_bytes
+            .with_label_values(&[context.name()])
+            .inc_by(index.len() as u64);
+        let w = PreparedWalWrite::new(&WalEntry::Index(ks, index));
+        context.inc_wal_written(WalEntryKind::Index, w.len() as u64);
+        Ok(*self.index_writer.write(&w)?.wal_position())
     }
 
     fn read_entry(wal: &Wal, position: WalPosition) -> DbResult<(ReadType, Option<WalEntry>)> {
@@ -2702,45 +2630,30 @@ impl Db {
         shard_idx: usize,
         num_shards: usize,
     ) -> thread::JoinHandle<()> {
-        #[cfg(feature = "experimental-distributed")]
-        let health = Arc::clone(
-            &db.upgrade()
-                .expect("opener keeps the database alive")
-                .background_health,
-        );
         thread::Builder::new()
             .name(format!("pending-promotion-{shard_idx}"))
             .spawn(move || {
-                let run = move || {
-                    let Some(initial) = db.upgrade() else { return };
-                    // OnceLock::set can only fail if set twice; this thread runs once so it always succeeds.
-                    initial.pending_promotion_threads[shard_idx]
-                        .set(thread::current())
-                        .ok();
-                    drop(initial);
-                    loop {
-                        thread::park();
-                        let Some(db) = db.upgrade() else { break };
-                        let _timer = db
-                            .metrics
-                            .pending_promotion_job_time_mcs
-                            .clone()
-                            .mcs_timer();
-                        if let Err(e) =
-                            db.large_table
-                                .promote_dirty_pending(db.as_ref(), shard_idx, num_shards)
-                        {
-                            #[cfg(feature = "experimental-distributed")]
-                            db.background_health
-                                .record_error(BackgroundThread::PendingPromotion, &e);
-                            eprintln!("Error in pending promotion job: {:?}", e);
-                        }
+                let Some(initial) = db.upgrade() else { return };
+                // OnceLock::set can only fail if set twice; this thread runs once so it always succeeds.
+                initial.pending_promotion_threads[shard_idx]
+                    .set(thread::current())
+                    .ok();
+                drop(initial);
+                loop {
+                    thread::park();
+                    let Some(db) = db.upgrade() else { break };
+                    let _timer = db
+                        .metrics
+                        .pending_promotion_job_time_mcs
+                        .clone()
+                        .mcs_timer();
+                    if let Err(e) =
+                        db.large_table
+                            .promote_dirty_pending(db.as_ref(), shard_idx, num_shards)
+                    {
+                        eprintln!("Error in pending promotion job: {:?}", e);
                     }
-                };
-                #[cfg(feature = "experimental-distributed")]
-                health.run(BackgroundThread::PendingPromotion, run);
-                #[cfg(not(feature = "experimental-distributed"))]
-                run();
+                }
             })
             .unwrap()
     }
@@ -2748,33 +2661,17 @@ impl Db {
     /// Starts a background thread that compacts BTreeMap index entries into flat arrays.
     /// Runs on a 10-second polling cadence, independently of the pending-promotion thread.
     fn start_flat_promotion_job(db: Weak<Db>) -> thread::JoinHandle<()> {
-        #[cfg(feature = "experimental-distributed")]
-        let health = Arc::clone(
-            &db.upgrade()
-                .expect("opener keeps the database alive")
-                .background_health,
-        );
         thread::Builder::new()
             .name("flat-promotion".to_string())
             .spawn(move || {
-                let run = move || {
-                    loop {
-                        thread::sleep(Duration::from_secs(10));
-                        // Plain drop is asynchronous; use wait_for_background_threads_to_finish for synchronous close.
-                        let Some(db) = db.upgrade() else { break };
-                        let _timer = db.metrics.flat_promotion_job_time_mcs.clone().mcs_timer();
-                        if let Err(e) = db.large_table.promote_flat_job(db.as_ref()) {
-                            #[cfg(feature = "experimental-distributed")]
-                            db.background_health
-                                .record_error(BackgroundThread::FlatPromotion, &e);
-                            eprintln!("Error in flat promotion job: {:?}", e);
-                        }
+                loop {
+                    thread::sleep(Duration::from_secs(10));
+                    let Some(db) = db.upgrade() else { break };
+                    let _timer = db.metrics.flat_promotion_job_time_mcs.clone().mcs_timer();
+                    if let Err(e) = db.large_table.promote_flat_job(db.as_ref()) {
+                        eprintln!("Error in flat promotion job: {:?}", e);
                     }
-                };
-                #[cfg(feature = "experimental-distributed")]
-                health.run(BackgroundThread::FlatPromotion, run);
-                #[cfg(not(feature = "experimental-distributed"))]
-                run();
+                }
             })
             .unwrap()
     }
@@ -2878,37 +2775,6 @@ impl Db {
         receiver.recv().unwrap();
     }
 
-    /// Request one observed WalBased pass on the native relocation worker.
-    /// A deadline bounds the wait, not an already-running pass.
-    #[cfg(feature = "test_methods")]
-    pub fn start_relocation_for_test(
-        &self,
-        deadline: std::time::Instant,
-    ) -> Result<crate::RelocationObservation, crate::RelocationTestError> {
-        use crate::RelocationTestError;
-
-        if self.config.relocation_strategy != RelocationStrategy::WalBased {
-            return Err(RelocationTestError::UnsupportedStrategy);
-        }
-        if self.config.batch_codec.is_some() {
-            return Err(RelocationTestError::UnsupportedCodec);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(RelocationTestError::DeadlineExceeded);
-        }
-        let (reply, receiver) = mpsc::sync_channel(1);
-        self.relocator
-            .0
-            .send(RelocationCommand::ObserveWal { deadline, reply })
-            .map_err(|_| RelocationTestError::WorkerStopped)?;
-        receiver
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => RelocationTestError::DeadlineExceeded,
-                mpsc::RecvTimeoutError::Disconnected => RelocationTestError::WorkerStopped,
-            })?
-    }
-
     /// Asks the relocation run under way, or the next one, to stop; the
     /// returned receiver gets a message once it does.
     #[cfg(test)]
@@ -2921,6 +2787,11 @@ impl Db {
         receiver
     }
 
+    /// Wait for all background threads to finish by polling until no strong references remain.
+    ///
+    /// The caller is responsible to make sure there is no more alive Arc references to the Db held by the user.
+    ///
+    /// This method panics after certain period to avoid hanging forever.
     pub fn wait_for_background_threads_to_finish(self: Arc<Self>) {
         use std::thread;
         use std::time::Duration;
@@ -2975,8 +2846,8 @@ impl Db {
     #[cfg(feature = "test-utils")]
     pub fn test_get_replay_from(&self) -> u64 {
         let path = self.control_region_store.lock().path().clone();
-        let cr: ControlRegion = ControlRegion::read_or_create(&path, &self.key_shape);
-        cr.last_position().as_u64()
+        let cr = ControlRegion::read_or_create(&path, &self.key_shape);
+        cr.last_position()
     }
 
     /// Drains every cell's BTreeMap into its flat buffer, bypassing
@@ -3058,7 +2929,6 @@ impl Drop for Db {
 }
 
 impl Loader for Wal {
-    type Position = WalPosition;
     type Error = DbError;
 
     fn load(&self, ks: &KeySpaceDesc, position: WalPosition) -> DbResult<IndexTable> {
@@ -3082,133 +2952,24 @@ impl Loader for Wal {
         false
     }
 
-    fn flush(&self, _ks: KeySpace, _data: &IndexTable<Self::Position>) -> DbResult<WalPosition> {
+    fn flush(&self, _ks: KeySpace, _data: &IndexTable) -> DbResult<WalPosition> {
         unimplemented!()
     }
 
-    fn last_processed(&self) -> LastProcessed {
+    fn last_processed_wal_position(&self) -> LastProcessed {
         unimplemented!()
     }
 
-    fn current(&self) -> LastProcessed {
+    fn current_wal_position(&self) -> u64 {
         unimplemented!()
     }
 
-    fn min_position(&self) -> LastProcessed {
-        LastProcessed::new(self.min_wal_position())
+    fn min_wal_position(&self) -> u64 {
+        self.min_wal_position()
     }
-
-    fn current_position(&self) -> WalPosition {
-        unimplemented!()
-    }
-
-    fn flushed_at_bytes(&self, cut: LastProcessed) -> u64 {
-        cut.byte_position()
-    }
-}
-
-/// The index reader and writer replay flushes through, before a `Db` exists.
-///
-/// Everything but the frontier is the live behaviour applied to the index WAL:
-/// [`Loader::load`]/[`Loader::index_reader`] read a blob exactly as
-/// `Db::load`/`Db::index_reader` do (there is no index blob cache yet, so the
-/// cached paths cannot apply), and [`Loader::flush`] is `Db::write_index`.
-/// `last_processed`, `current` and `current_position` are answered by
-/// `wal_replay::ReplayLoader`, which always wraps this host: no WAL tracker
-/// exists while replay runs, so there is no live frontier to report.
-struct ReplayIndexHost<'a> {
-    table: &'a LargeTable<WalPosition>,
-    indexes: &'a Wal,
-    writer: Option<&'a WalWriter>,
-    /// The value WAL, for the relocation floor a flush drops entries below:
-    /// a replayed entry's position is a value-WAL offset, so the floor is the
-    /// value WAL's, exactly as the live `Db` reports it. The index WAL's own
-    /// floor addresses index blobs and would delete live entries.
-    wal: &'a Wal,
-}
-
-impl Loader for ReplayIndexHost<'_> {
-    type Position = WalPosition;
-    type Error = DbError;
-
-    fn load(&self, ks: &KeySpaceDesc, position: WalPosition) -> DbResult<IndexTable> {
-        // The index WAL's own `Loader`: a blob is read exactly as the live
-        // read path reads it, and a missing frame is as loud as it is there.
-        Loader::load(self.indexes, ks, position)
-    }
-
-    fn index_reader(&self, position: WalPosition) -> DbResult<WalRandomRead> {
-        Loader::index_reader(self.indexes, position)
-    }
-
-    fn flush_supported(&self) -> bool {
-        self.writer.is_some()
-    }
-
-    fn flush(&self, ks: KeySpace, data: &IndexTable<WalPosition>) -> DbResult<WalPosition> {
-        let writer = self
-            .writer
-            .expect("replay flush requested without an index writer");
-        write_index_blob(writer, self.table.ks_context(ks), ks, data)
-    }
-
-    fn last_processed(&self) -> LastProcessed {
-        unimplemented!("replay supplies the frontier; see wal_replay::ReplayLoader")
-    }
-
-    fn current(&self) -> LastProcessed {
-        unimplemented!("replay supplies the frontier; see wal_replay::ReplayLoader")
-    }
-
-    fn min_position(&self) -> LastProcessed {
-        LastProcessed::new(self.wal.min_wal_position())
-    }
-
-    fn current_position(&self) -> WalPosition {
-        unimplemented!("replay supplies the frontier; see wal_replay::ReplayLoader")
-    }
-
-    fn flushed_at_bytes(&self, cut: LastProcessed) -> u64 {
-        cut.byte_position()
-    }
-}
-
-/// Serialize `index` as a keyspace's index blob and append it to the index WAL
-/// at `writer`. Shared by `Db::write_index` and the replay host, so a blob
-/// written during replay carries the same counters and encoding as a live
-/// flush.
-fn write_index_blob(
-    writer: &WalWriter,
-    context: &KsContext,
-    ks: KeySpace,
-    index: &IndexTable,
-) -> DbResult<WalPosition> {
-    context
-        .metrics
-        .flush_count
-        .with_label_values(&[context.name()])
-        .inc();
-    context
-        .metrics
-        .flushed_keys
-        .with_label_values(&[context.name()])
-        .inc_by(index.len() as u64);
-    let index = context
-        .ks_config
-        .index_format()
-        .serialize_index(index, &context.ks_config);
-    context
-        .metrics
-        .flushed_bytes
-        .with_label_values(&[context.name()])
-        .inc_by(index.len() as u64);
-    let w = PreparedWalWrite::new(&WalEntry::Index(ks, index));
-    context.inc_wal_written(WalEntryKind::Index, w.len() as u64);
-    Ok(*writer.write(&w)?.wal_position())
 }
 
 impl Loader for Db {
-    type Position = WalPosition;
     type Error = DbError;
 
     /// Deserializes the index blob at `position`. A blob resident in the
@@ -3284,31 +3045,20 @@ impl Loader for Db {
         true
     }
 
-    fn flush(&self, ks: KeySpace, data: &IndexTable<Self::Position>) -> DbResult<WalPosition> {
+    fn flush(&self, ks: KeySpace, data: &IndexTable) -> DbResult<WalPosition> {
         self.write_index(ks, data)
     }
 
-    fn last_processed(&self) -> LastProcessed {
+    fn last_processed_wal_position(&self) -> LastProcessed {
         self.wal_writer.last_processed()
     }
 
-    fn current(&self) -> LastProcessed {
-        LastProcessed::new(self.wal_writer.position())
+    fn current_wal_position(&self) -> u64 {
+        self.wal_writer.position()
     }
 
-    fn min_position(&self) -> LastProcessed {
-        LastProcessed::new(self.wal.min_wal_position())
-    }
-
-    fn current_position(&self) -> WalPosition {
-        // A valid position at the current tail. Callers need only that it
-        // orders after every indexed position, which `max(1)` guarantees on
-        // an empty WAL.
-        WalPosition::new(self.wal_writer.position().max(1), 1)
-    }
-
-    fn flushed_at_bytes(&self, cut: LastProcessed) -> u64 {
-        cut.byte_position()
+    fn min_wal_position(&self) -> u64 {
+        self.wal.min_wal_position()
     }
 }
 
@@ -3317,7 +3067,7 @@ impl FlusherHost<WalPosition> for Db {
         &self,
         ks: KeySpace,
         cell: CellId,
-        original: Arc<IndexTable<WalPosition>>,
+        original: Arc<IndexTable>,
         new_levels: IndexLevels,
     ) {
         Db::update_flushed_index(self, ks, cell, original, new_levels)
@@ -3333,11 +3083,6 @@ impl FlusherHost<WalPosition> for Db {
 
     fn before_flush_completion(&self) {
         self.large_table.fp.fp_flush_before_completion();
-    }
-
-    #[cfg(feature = "experimental-distributed")]
-    fn background_health(&self) -> Arc<crate::background_health::BackgroundHealth> {
-        Arc::clone(&self.background_health)
     }
 }
 
@@ -3381,6 +3126,7 @@ pub enum DbError {
     CrCorrupted,
     WalError(WalError),
     CorruptedIndexEntry(bincode::Error),
+    /// A background worker of the distributed store failed.
     #[cfg(feature = "experimental-distributed")]
     BackgroundFailure(Arc<BackgroundFailure>),
 }
@@ -3537,10 +3283,256 @@ impl From<bincode::Error> for DbError {
 mod tests;
 
 #[cfg(test)]
-mod generation_wal_tests;
+mod generation_wal_tests {
+    use super::*;
+    use crate::key_shape::{KeyShapeBuilder, KeyType};
+    use tempdir::TempDir;
+
+    /// After a WAL sync fails during a control-region store, every later
+    /// store of the `Db` fails too and stores nothing, and a reopen replays
+    /// from the last control region stored before the failure.
+    #[test]
+    fn test_store_after_a_failed_wal_sync_fails() {
+        let dir = TempDir::new("test_store_after_failed_sync").unwrap();
+        let mut config = Config::small();
+        config.wal_generations = 2;
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+        let config = Arc::new(config);
+        {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let ks = db.ks("test");
+            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            let stored = db.control_region_store.lock().last_position();
+            db.insert(ks, 2u64.to_be_bytes().to_vec(), vec![2u8; 100])
+                .unwrap();
+            db.store_sync.lock().fail_next_sync = true;
+            for attempt in 0..3 {
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "store attempt {attempt} after the failed sync"
+                );
+                assert_eq!(db.control_region_store.lock().last_position(), stored);
+            }
+            db.wait_for_background_threads_to_finish();
+        }
+        let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+        let ks = db.ks("test");
+        for key in [1u64, 2] {
+            assert!(
+                db.get(ks, &key.to_be_bytes()).unwrap().is_some(),
+                "key {key} after the reopen"
+            );
+        }
+        db.force_rebuild_control_region().unwrap();
+    }
+
+    /// A state snapshot takes part in the stores' failure handling: it is
+    /// refused after a store's WAL sync failed, and once its own WAL sync
+    /// failed every later store and snapshot fails too.
+    #[test]
+    fn test_state_snapshot_after_a_failed_wal_sync_fails() {
+        let dir = TempDir::new("test_snapshot_after_failed_sync").unwrap();
+        let snapshot = TempDir::new("test_snapshot_after_failed_sync_saved").unwrap();
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+        let config = Arc::new(Config::small());
+        for snapshot_fails in [false, true] {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let ks = db.ks("test");
+            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            db.store_sync.lock().fail_next_sync = true;
+            if snapshot_fails {
+                assert!(
+                    db.create_state_snapshot(snapshot.path().to_path_buf())
+                        .is_err(),
+                    "the snapshot whose WAL sync fails"
+                );
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "a store after the snapshot's failed WAL sync"
+                );
+            } else {
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "the store whose WAL sync fails"
+                );
+            }
+            assert!(
+                db.create_state_snapshot(snapshot.path().to_path_buf())
+                    .is_err(),
+                "a snapshot after the failed WAL sync (snapshot_fails = {snapshot_fails})"
+            );
+            db.wait_for_background_threads_to_finish();
+        }
+    }
+
+    #[test]
+    fn test_write_read_and_restart_generation_wal() {
+        let dir = TempDir::new("test_generation_wal").unwrap();
+
+        let mut config = Config::small();
+        config.wal_generations = 2; // G0 + G1
+
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 4, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+
+        let key = b"k001".to_vec();
+        let value = b"hello-generation-1".to_vec();
+
+        let pos_g1 = {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                Arc::new(config.clone()),
+                Metrics::new(),
+            )
+            .unwrap();
+
+            let pos = db
+                .write_to_generation(1, KeySpace(0), key.clone(), value.clone())
+                .unwrap();
+
+            // High generation flag bit must be set.
+            assert_ne!(pos.offset() >> 63, 0, "G1 position must have gen flag set");
+            let gen_bits = db.config.generation_bits();
+            assert_eq!(pos.generation(gen_bits), 1);
+
+            let (k, v) = db
+                .read_record(pos)
+                .unwrap()
+                .expect("just-written record must be readable");
+            assert_eq!(k.as_ref(), key.as_slice());
+            assert_eq!(v.as_ref(), value.as_slice());
+
+            db.wait_for_background_threads_to_finish();
+            pos
+        };
+
+        // Reopen with the same config and verify the record survives restart.
+        let db = Db::open(dir.path(), key_shape, Arc::new(config), Metrics::new()).unwrap();
+
+        let (k, v) = db
+            .read_record(pos_g1)
+            .unwrap()
+            .expect("record must still be readable after restart");
+        assert_eq!(k.as_ref(), key.as_slice());
+        assert_eq!(v.as_ref(), value.as_slice());
+    }
+
+    /// A position that carries the tombstone sentinel offset with a length
+    /// other than `INVALID`'s must not be routed: with a side WAL configured
+    /// the offset decodes as a G1 position, and the read of a file that is
+    /// not there would report the key as garbage-collected.
+    #[test]
+    #[should_panic(expected = "tombstone sentinel offset")]
+    fn test_value_wal_for_rejects_sentinel_offset() {
+        let dir = TempDir::new("test_value_wal_for_sentinel").unwrap();
+        let mut config = Config::small();
+        config.wal_generations = 2; // G0 + G1
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 4, 1, KeyType::uniform(1));
+        let db = Db::open(
+            dir.path(),
+            builder.build(),
+            Arc::new(config),
+            Metrics::new(),
+        )
+        .unwrap();
+        let sentinel_offset = WalPosition::new(WalPosition::INVALID.offset(), 0);
+        assert!(
+            sentinel_offset.is_valid(),
+            "not equal to INVALID as a whole"
+        );
+        let _: (&Wal, WalPosition) = db.value_wal_for(sentinel_offset);
+    }
+
+    /// A position at the tombstone sentinel offset, with a length other than
+    /// `INVALID`'s, reads as gone, with and without a side WAL: index blobs
+    /// written by some earlier builds store tombstones that way.
+    #[test]
+    fn test_read_of_sentinel_offset_is_none() {
+        for wal_generations in [1, 2] {
+            let dir = TempDir::new("test_read_of_sentinel_offset").unwrap();
+            let mut config = Config::small();
+            config.wal_generations = wal_generations;
+            let mut builder = KeyShapeBuilder::new();
+            builder.add_key_space("test", 4, 1, KeyType::uniform(1));
+            let db = Db::open(
+                dir.path(),
+                builder.build(),
+                Arc::new(config),
+                Metrics::new(),
+            )
+            .unwrap();
+            for len in [0, 0x3FFF_FFFF] {
+                let position = WalPosition::new(WalPosition::INVALID.offset(), len);
+                assert!(
+                    db.read_value_entry(position).unwrap().is_none(),
+                    "{position:?} with wal_generations = {wal_generations}"
+                );
+            }
+        }
+    }
+}
 
 #[cfg(test)]
-mod multi_flusher_tests;
+mod multi_flusher_tests {
+    use super::*;
+    use crate::key_shape::{KeyShapeBuilder, KeyType};
+    use tempdir::TempDir;
 
-#[cfg(test)]
-mod loader_cadence_tests;
+    #[test]
+    fn test_multi_flusher_threads() {
+        let dir = TempDir::new("test_multi_flusher").unwrap();
+
+        // Test with different numbers of flusher threads
+        for num_threads in [1, 2, 4, 8] {
+            let mut config = Config::small();
+            config.num_flusher_threads = num_threads;
+
+            let mut builder = KeyShapeBuilder::new();
+            builder.add_key_space("test", 8, 16, KeyType::uniform(16));
+            let key_shape = builder.build();
+
+            let db = Db::open(dir.path(), key_shape, Arc::new(config), Metrics::new()).unwrap();
+
+            // Perform some operations to ensure the DB works
+            for i in 0..100 {
+                let key = format!("key{:05}", i);
+                let value = format!("value{}", i);
+                db.insert(KeySpace(0), key, value).unwrap();
+            }
+
+            // Wait for all flusher threads to finish
+            db.large_table.flusher.barrier();
+
+            // Verify we can read back the data
+            for i in 0..100 {
+                let key = format!("key{:05}", i);
+                let value = db.get(KeySpace(0), key.as_bytes()).unwrap();
+                assert!(value.is_some());
+                assert_eq!(value.unwrap().as_ref(), format!("value{}", i).as_bytes());
+            }
+        }
+    }
+}

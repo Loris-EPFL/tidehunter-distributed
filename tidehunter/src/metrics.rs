@@ -7,20 +7,8 @@ use prometheus::{
 };
 use std::fmt;
 use std::sync::Arc;
-#[cfg(any(test, feature = "experimental-distributed"))]
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
-
-#[cfg(any(test, feature = "experimental-distributed"))]
-pub(crate) use distributed::{AllocatorStats, MemoryGauges};
-#[cfg(all(
-    test,
-    target_os = "linux",
-    target_env = "gnu",
-    feature = "experimental-distributed"
-))]
-pub(crate) use distributed::{allocator_stats_call_count, reset_allocator_stats_call_count};
 
 // Global dummy wrappers to avoid per-call allocations when metrics are disabled
 static DUMMY_HISTOGRAM: MetricHistogram = MetricHistogram { inner: None };
@@ -164,9 +152,6 @@ impl MetricIntGaugeVec {
 }
 
 pub struct Metrics {
-    /// Whether the underlying Prometheus gauges and counters exist.
-    #[cfg(any(test, feature = "experimental-distributed"))]
-    enabled: bool,
     pub replayed_wal_records: MetricIntCounter,
     pub index_size: MetricHistogram,
     pub max_index_size: AtomicUsize,
@@ -322,18 +307,6 @@ pub struct Metrics {
     /// region and reclaimed the WAL below its end, or below the control
     /// region's replay position when that is lower.
     pub relocation_stripes: MetricIntCounter,
-    /// Index entries that a relocation stripe in log order found below its
-    /// target and had no copy for. Their stream keeps its start.
-    #[cfg(feature = "experimental-distributed")]
-    pub relocation_unmet_survivors: MetricIntCounter,
-    /// Relocation stripes copied in key order because they had more survivors
-    /// than the list for log order holds.
-    #[cfg(feature = "experimental-distributed")]
-    pub relocation_key_order_stripes: MetricIntCounter,
-    /// Sealed WAL files of the distributed backend the owners accepted to
-    /// delete once relocation moved their live records.
-    #[cfg(feature = "experimental-distributed")]
-    pub wal_retired_files: MetricIntCounter,
     pub relocation_terminal_position: MetricIntGauge,
     /// Bytes of live records in each side WAL (`wal` label) below its tail
     /// file, as counted by the last relocation run.
@@ -367,16 +340,6 @@ pub struct Metrics {
 
     pub dirty_keys: MetricIntGaugeVec,
 
-    /// Cold memory gauges, constructed on the first distributed memory walk.
-    /// Native `Metrics::new` creates no memory gauge series.
-    #[cfg(any(test, feature = "experimental-distributed"))]
-    memory_registry: Registry,
-    #[cfg(any(test, feature = "experimental-distributed"))]
-    memory_gauges: OnceLock<MemoryGauges>,
-
-    /// Estimated memory per `(ks, kind)`. `("relocation", "log_order")` is the
-    /// list of the distributed relocation stripe in progress: 40 bytes per
-    /// survivor, at most 640 MiB, zero between stripes.
     pub memory_estimate: MetricIntGaugeVec,
     pub value_cache_size: MetricIntGaugeVec,
     pub pending_table_len: MetricIntGaugeVec,
@@ -452,11 +415,6 @@ macro_rules! histogram_vec (
         }
     };
 );
-
-// Declared after the metric macros, which the child module uses.
-#[cfg(any(test, feature = "experimental-distributed"))]
-mod distributed;
-
 impl Metrics {
     /// Metric handles for the decompressed-batch `PositionCache`.
     pub(crate) fn decompress_cache_metrics(&self) -> PositionCacheMetrics {
@@ -502,12 +460,6 @@ impl Metrics {
         let lookup_iterations_buckets = linear_buckets(1., 1.0, 10).unwrap();
 
         let this = Metrics {
-            #[cfg(any(test, feature = "experimental-distributed"))]
-            enabled,
-            #[cfg(any(test, feature = "experimental-distributed"))]
-            memory_registry: registry.clone(),
-            #[cfg(any(test, feature = "experimental-distributed"))]
-            memory_gauges: OnceLock::new(),
             replayed_wal_records: counter!("replayed_wal_records", registry, enabled),
             max_index_size: AtomicUsize::new(0),
             index_size: histogram!("index_size", index_size_buckets, registry, enabled),
@@ -697,16 +649,6 @@ impl Metrics {
 
             relocation_target_position: gauge!("relocation_target_position", registry, enabled),
             relocation_stripes: counter!("relocation_stripes", registry, enabled),
-            #[cfg(feature = "experimental-distributed")]
-            relocation_unmet_survivors: counter!("relocation_unmet_survivors", registry, enabled),
-            #[cfg(feature = "experimental-distributed")]
-            relocation_key_order_stripes: counter!(
-                "relocation_key_order_stripes",
-                registry,
-                enabled
-            ),
-            #[cfg(feature = "experimental-distributed")]
-            wal_retired_files: counter!("wal_retired_files", registry, enabled),
             relocation_terminal_position: gauge!("relocation_terminal_position", registry, enabled),
             side_wal_live_bytes: gauge_vec!("side_wal_live_bytes", &["wal"], registry, enabled),
             side_wal_file_bytes: gauge_vec!("side_wal_file_bytes", &["wal"], registry, enabled),
@@ -756,13 +698,6 @@ impl Metrics {
         };
         Arc::new(this)
     }
-}
-
-// Per-thread `mallinfo2` call count for tests. A thread-local counter keeps
-// parallel tests from observing each other's allocator samples.
-#[cfg(all(target_os = "linux", target_env = "gnu", test))]
-thread_local! {
-    static MALLINFO_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub trait TimerExt {

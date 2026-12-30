@@ -34,11 +34,12 @@
 #![cfg(feature = "test_methods")]
 
 use super::super::pipeline_tests::Fixture;
-use super::super::tests::recovery_metrics;
+use super::super::tests::native_relocation_pass;
 use crate::config::Config;
 use crate::distributed::db::{Checkpoint, Db as AdapterDb};
 use crate::distributed::hybrid::HybridIndexConfig;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
+use crate::metrics::Metrics;
 use crate::{Decision, RelocationGate};
 use minibytes::Bytes;
 use parking_lot::Mutex;
@@ -193,8 +194,18 @@ pub(super) fn fixture(config: &Arc<Config>, shape: KeyShape) -> Fixture {
     })
 }
 
-pub(super) fn open_native(root: &Path, config: &Arc<Config>, shape: &KeyShape) -> Arc<AdapterDb> {
-    AdapterDb::open_native(root, shape.clone(), Arc::clone(config), recovery_metrics())
+/// Enabled: [`apply_phase`] reads the native arm's relocation counter.
+pub(super) fn native_metrics() -> Arc<Metrics> {
+    Metrics::new_in_enabled(&prometheus::Registry::new(), true)
+}
+
+pub(super) fn open_native(
+    root: &Path,
+    config: &Arc<Config>,
+    shape: &KeyShape,
+    metrics: &Arc<Metrics>,
+) -> Arc<AdapterDb> {
+    AdapterDb::open_native(root, shape.clone(), Arc::clone(config), Arc::clone(metrics))
         .unwrap_or_else(|error| panic!("native open failed: {error:?}"))
 }
 
@@ -350,12 +361,13 @@ pub(super) fn sequential_apply(model: &mut Model, phase: &Phase) {
 }
 
 /// Apply one phase to one arm. Returns the relocation gate of a pass, if the
-/// phase ran one.
+/// phase ran one. `native_metrics` are those of the native arm.
 pub(super) fn apply_phase(
     db: &Arc<AdapterDb>,
     ks: KeySpace,
     phase: &Phase,
     label: &str,
+    native_metrics: &Metrics,
 ) -> Option<RelocationGate> {
     for edit in &phase.singles {
         match edit {
@@ -390,13 +402,15 @@ pub(super) fn apply_phase(
     }
     db.flush()
         .unwrap_or_else(|error| panic!("{label}: flush before relocation failed: {error:?}"));
+    if let Some(native) = db.native() {
+        return Some(native_relocation_pass(native, native_metrics));
+    }
     let (observation, receipt) = db
         .start_relocation_for_test(Instant::now() + PASS_DEADLINE)
         .unwrap_or_else(|error| panic!("{label}: relocation pass failed: {error:?}"));
-    assert_eq!(
+    assert!(
         receipt.is_some(),
-        db.native().is_none(),
-        "{label}: only the hybrid reports a relocation receipt"
+        "{label}: the hybrid reports a relocation receipt"
     );
     eprintln!(
         "{label}: relocation gate {:?}, {} streams, {} copied survivors",
@@ -681,7 +695,8 @@ fn golden_phases_keep_native_and_hybrid_equal_to_the_sequential_model() {
     let native_root = tempdir::TempDir::new("native-golden-phases").expect("native root");
     let probes = probe_keys();
 
-    let native = open_native(native_root.path(), &value_config, &shape);
+    let metrics = native_metrics();
+    let native = open_native(native_root.path(), &value_config, &shape, &metrics);
     let hybrid = open_hybrid(&fixture);
     let ks = native.ks(KS_NAME);
     for (name, phase) in plan {
@@ -690,8 +705,8 @@ fn golden_phases_keep_native_and_hybrid_equal_to_the_sequential_model() {
             sequential_apply(&mut model, &phase);
         }
         let expected = live.lock().clone();
-        let native_gate = apply_phase(&native, ks, &phase, &format!("native/{name}"));
-        let hybrid_gate = apply_phase(&hybrid, ks, &phase, &format!("hybrid/{name}"));
+        let native_gate = apply_phase(&native, ks, &phase, &format!("native/{name}"), &metrics);
+        let hybrid_gate = apply_phase(&hybrid, ks, &phase, &format!("hybrid/{name}"), &metrics);
         if phase.relocate {
             eprintln!("{name}: native gate {native_gate:?}, hybrid gate {hybrid_gate:?}");
             for (arm, gate) in [("native", native_gate), ("hybrid", hybrid_gate)] {
@@ -707,7 +722,7 @@ fn golden_phases_keep_native_and_hybrid_equal_to_the_sequential_model() {
     close_arm(native, "native before reopen");
     close_arm(hybrid, "hybrid before reopen");
 
-    let native = open_native(native_root.path(), &value_config, &shape);
+    let native = open_native(native_root.path(), &value_config, &shape, &native_metrics());
     let hybrid = open_hybrid(&fixture);
     let expected = live.lock().clone();
     assert_same_reads(seed, "reopen", ks, &native, &hybrid, &probes, &expected);
@@ -725,7 +740,8 @@ fn ordered_scans_match_native_and_the_model_without_and_with_a_held_checkpoint()
     let shape = shape();
     let fixture = fixture(&config, shape.clone());
     let native_root = tempdir::TempDir::new("native-scan-parity").expect("native root");
-    let native = open_native(native_root.path(), &config, &shape);
+    let metrics = native_metrics();
+    let native = open_native(native_root.path(), &config, &shape, &metrics);
     let hybrid = open_hybrid(&fixture);
     let ks = native.ks(KS_NAME);
     let all = keys();
@@ -747,8 +763,8 @@ fn ordered_scans_match_native_and_the_model_without_and_with_a_held_checkpoint()
         ..Phase::default()
     };
     sequential_apply(&mut baseline, &phase_a);
-    apply_phase(&native, ks, &phase_a, "native/baseline");
-    apply_phase(&hybrid, ks, &phase_a, "hybrid/baseline");
+    apply_phase(&native, ks, &phase_a, "native/baseline", &metrics);
+    apply_phase(&hybrid, ks, &phase_a, "hybrid/baseline", &metrics);
     assert_same_reads(
         seed,
         "baseline",
@@ -786,8 +802,8 @@ fn ordered_scans_match_native_and_the_model_without_and_with_a_held_checkpoint()
         ..Phase::default()
     };
     sequential_apply(&mut after, &phase_b);
-    apply_phase(&native, ks, &phase_b, "native/after-checkpoint");
-    apply_phase(&hybrid, ks, &phase_b, "hybrid/after-checkpoint");
+    apply_phase(&native, ks, &phase_b, "native/after-checkpoint", &metrics);
+    apply_phase(&hybrid, ks, &phase_b, "hybrid/after-checkpoint", &metrics);
 
     let bounds = Bounds::all();
     assert_same_rows(
@@ -818,7 +834,7 @@ fn ordered_scans_match_native_and_the_model_without_and_with_a_held_checkpoint()
 
     close_arm(native, "native before reopen");
     close_arm(hybrid, "hybrid before reopen");
-    let native = open_native(native_root.path(), &config, &shape);
+    let native = open_native(native_root.path(), &config, &shape, &native_metrics());
     let hybrid = open_hybrid(&fixture);
     for (name, bounds) in scan_cases() {
         assert_same_rows(

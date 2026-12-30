@@ -18,14 +18,14 @@ use crate::crc::CrcFrame;
 use crate::db::{TaggedIndexEntry, WalEntry};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
-use crate::index::index_format::IndexFormat;
 use crate::index::index_table::IndexTable;
+use crate::index::position::{IndexCut, IndexPosition, PositionIndexFormat};
 use crate::index_blob_cache::IndexBlobCache;
 use crate::key_shape::KeyShape;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::Loader;
 use crate::lookup::RandomRead;
-use crate::wal::position::{IndexCut, IndexPosition, WalPosition};
+use crate::wal::position::WalPosition;
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
 use std::io;
@@ -233,8 +233,7 @@ impl HybridLoader {
     }
 }
 
-impl Loader for HybridLoader {
-    type Position = VersionPosition;
+impl Loader<VersionPosition> for HybridLoader {
     type Error = LocalDbError;
 
     /// The value-byte position at a cut: the cadence compares byte
@@ -280,7 +279,7 @@ impl Loader for HybridLoader {
             let context = self.contexts.ks_context(ks.id());
             context.inc_read(WalEntryKind::Index, ReadType::Cached);
             context.inc_read_bytes(WalEntryKind::Index, ReadType::Cached, blob.len() as u64);
-            return Ok(ks.index_format().deserialize_index(ks, blob));
+            return Ok(ks.index_format().deserialize_index_for(ks, blob));
         }
         let (read_type, frame) = self
             .index_wal
@@ -304,7 +303,7 @@ impl Loader for HybridLoader {
                 context.inc_read(WalEntryKind::Index, read_type);
                 context.inc_read_bytes(WalEntryKind::Index, read_type, frame_len);
                 let body = strip_blob_tag(blob)?;
-                Ok(ks.index_format().deserialize_index(ks, body))
+                Ok(ks.index_format().deserialize_index_for(ks, body))
             }
             _ => Err(LocalDbError::new(format!(
                 "index WAL offset {} does not hold an index entry of keyspace {}",
@@ -366,7 +365,7 @@ impl Loader for HybridLoader {
         let index = context
             .ks_config
             .index_format()
-            .serialize_index(data, &context.ks_config);
+            .serialize_index_for(data, &context.ks_config);
         let tag = blob_tag(<VersionPosition as IndexPosition>::LENGTH);
         context
             .metrics
@@ -393,7 +392,7 @@ impl Loader for HybridLoader {
         self.cuts.applied()
     }
 
-    fn last_processed(&self) -> BatchVersion {
+    fn last_processed_wal_position(&self) -> BatchVersion {
         compose_last_processed(self.cuts.applied(), self.cuts.lowest_held())
     }
 
@@ -401,7 +400,8 @@ impl Loader for HybridLoader {
         self.cuts.last_processed_with_bytes()
     }
 
-    fn current(&self) -> BatchVersion {
+    /// The tail of the remote index: the published cut.
+    fn current_wal_position(&self) -> BatchVersion {
         self.cuts.published()
     }
 
@@ -413,12 +413,8 @@ impl Loader for HybridLoader {
     /// `NONE`, for which `below` is false for every position. Any other value
     /// would make the flusher delete live entries (e.g. every earlier-epoch
     /// entry for a floor at the serving epoch's first version).
-    fn min_position(&self) -> BatchVersion {
+    fn min_wal_position(&self) -> BatchVersion {
         <BatchVersion as IndexCut>::NONE
-    }
-
-    fn current_position(&self) -> VersionPosition {
-        VersionPosition::tombstone(self.current())
     }
 }
 

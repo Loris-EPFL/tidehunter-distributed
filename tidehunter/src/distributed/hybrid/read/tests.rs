@@ -13,8 +13,8 @@ use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::types::BatchVersion;
+use crate::index::position::IndexPosition;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpaceConfig, KeyType};
-use crate::wal::position::IndexPosition;
 use std::io;
 
 mod access;

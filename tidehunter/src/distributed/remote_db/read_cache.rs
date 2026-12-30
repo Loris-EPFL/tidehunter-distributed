@@ -270,7 +270,7 @@ impl ReadCache {
         shards * CacheTable::metadata_bytes(budget_bytes / shards)
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub fn new(budget_bytes: usize) -> Self {
         Self::new_with_policy(budget_bytes, ReadCachePolicy::default())
     }

@@ -34,7 +34,8 @@ impl KeySpaceDesc {
             return Err(CellRangeError::InvalidFrom);
         }
         let from_cell = self.cell_id(from_inclusive);
-        let (first_key, _) = self.cell_range_with_len(&from_cell, key_len);
+        // The keyspace has fixed-length keys, so `cell_range` does not panic.
+        let (first_key, _) = self.cell_range(&from_cell);
         if from_inclusive != first_key.as_slice() {
             return Err(CellRangeError::FromNotFirst);
         }
@@ -42,7 +43,7 @@ impl KeySpaceDesc {
             return Err(CellRangeError::InvalidTo);
         }
         let to_cell = self.cell_id(to_inclusive);
-        let (_, last_key) = self.cell_range_with_len(&to_cell, key_len);
+        let (_, last_key) = self.cell_range(&to_cell);
         if to_inclusive != last_key.as_slice() {
             return Err(CellRangeError::ToNotLast);
         }

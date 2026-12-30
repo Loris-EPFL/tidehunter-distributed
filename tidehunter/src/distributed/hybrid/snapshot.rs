@@ -35,6 +35,7 @@
 //! Everything after the pass-1 barrier is cold: it runs once per
 //! `snapshot_written_bytes` or hour, never on a put or a get.
 
+use super::position::VersionPosition;
 use super::region::{
     HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
     max_region_cells, older_replay_from, snapshot_due, stale_threshold,
@@ -519,7 +520,7 @@ fn drain_and_store(
     table: &HybridTable,
     region: &mut HybridRegionStore,
     cut: BatchVersion,
-    snapshot: LargeTableSnapshot<BatchVersion>,
+    snapshot: LargeTableSnapshot<VersionPosition>,
     named_through: BatchVersion,
     older: &[OlderStream],
     durable_ends: &[(u32, &AtomicU64)],

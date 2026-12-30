@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod loader_cadence_tests;
+
 /// Decode one native WAL entry payload taken from a distributed member frame.
 ///
 /// The distributed value path verifies the member frame itself (its length
@@ -82,31 +85,6 @@ impl IntoBytesFixed for TaggedIndexEntry<'_> {
 }
 
 impl Db {
-    /// Returns the first native background failure, if any.
-    ///
-    /// A failure permanently rejects subsequent mutations and commits on this
-    /// instance. Close and reopen the database to recover from the WAL.
-    /// Operations already in flight when a worker fails can still complete.
-    #[cfg(feature = "experimental-distributed")]
-    #[inline]
-    pub fn check_background_health(&self) -> DbResult<()> {
-        self.background_health.check()
-    }
-
-    /// Cold snapshot of the logical index-memory gauges for this native Db,
-    /// refreshed only when its interval elapsed and the reporter is enabled.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
-        self.large_table.report_memory_stats_if_due()
-    }
-
-    /// Refresh the cold memory-gauge snapshot when its configured interval
-    /// elapsed. A cold reporter thread calls this; there is no data-path work.
-    #[cfg(feature = "experimental-distributed")]
-    pub fn refresh_memory_stats_if_due(&self) -> bool {
-        self.large_table.report_memory_stats_if_due().is_some()
-    }
-
     /// Conservative durability barrier for bounded comparisons with the
     /// experimental distributed backend. Call after completed foreground writes;
     /// this is not a concurrent-write snapshot or an index publication barrier.
