@@ -5,6 +5,7 @@ use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::Client;
 use parking_lot::{Mutex, MutexGuard};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,6 @@ pub(crate) struct TestHooks {
     pub before_preparation: Option<Rendezvous>,
     /// One-shot: the encoding of this sequence fails.
     pub fail_prepared_sequence: Option<u64>,
-    pub concurrent_progress: Option<mpsc::SyncSender<crate::distributed::remote_db::PipelineStats>>,
     /// Sent once by the first drain, or acknowledged write, that is about to
     /// wait for the published prefix.
     pub drain_wait_entered: Option<mpsc::SyncSender<()>>,
@@ -223,13 +223,6 @@ impl CoreHooks {
         Ok(())
     }
 
-    pub(in crate::distributed::remote_db) fn progress(&self, core: &WriteCore) {
-        let sender = self.lock().concurrent_progress.clone();
-        if let Some(sender) = sender {
-            let _ = sender.try_send(core.pipeline_stats());
-        }
-    }
-
     pub(in crate::distributed::remote_db) fn drain_waits(&self, core: &WriteCore, next: u64) {
         if !core.floor.covers(next) {
             let entered = self.lock().drain_wait_entered.take();
@@ -279,7 +272,7 @@ impl CoreHooks {
 
     /// Runs the hooks of a handed-off slot, without the slot lock.
     pub(in crate::distributed::remote_db::write_core) fn handoff_wait(&self, slot: &Slot) {
-        if !slot.turn_ready.load(std::sync::atomic::Ordering::Acquire) {
+        if !slot.turn_ready.load(Ordering::Acquire) {
             return;
         }
         let (panic_here, hook) = {
@@ -421,13 +414,37 @@ pub(crate) fn adoption_wait(client: &mut Client) {
     }
 }
 
-/// Exact membership of every formed group, in formation order.
+/// Exact membership of every formed group, in formation order, and the most
+/// that were outstanding at once.
 #[derive(Default)]
-pub(crate) struct FormedGroups(Mutex<Vec<Vec<u64>>>);
+pub(crate) struct FormedGroups(Mutex<Vec<Vec<u64>>>, AtomicUsize);
 
 impl FormedGroups {
-    pub(crate) fn record(&self, sequences: &[u64]) {
+    pub(crate) fn record(&self, sequences: &[u64], outstanding: usize) {
         self.0.lock().push(sequences.to_vec());
+        // Relaxed: a test reads it after the drain it observed.
+        self.1.fetch_max(outstanding, Ordering::Relaxed);
+    }
+
+    pub(crate) fn peak(&self) -> usize {
+        self.1.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether the worker's extent queue was full.
+#[derive(Default)]
+pub(crate) struct ExtentMerges(AtomicBool);
+
+impl ExtentMerges {
+    pub(crate) fn record(&self, span: u64) {
+        if span > 1 {
+            // Relaxed: a test reads it after the writes it observed.
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn seen(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 

@@ -88,8 +88,7 @@ impl PublisherHandle {
         match step {
             CallerWaitStep::Outcome(outcome) => outcome,
             CallerWaitStep::Apply => {
-                let (Some((durable, publication)), Some(guard)) =
-                    (claimed.take(), apply_guard.take())
+                let (Some((durable, batch)), Some(guard)) = (claimed.take(), apply_guard.take())
                 else {
                     return Err(LocalDbError::unknown(version, "claim lost its payload"));
                 };
@@ -97,7 +96,7 @@ impl PublisherHandle {
                 self.apply_claimed(
                     core,
                     version.sequence,
-                    (durable, publication),
+                    (durable, batch),
                     source,
                     guard,
                     returns,
@@ -161,11 +160,10 @@ impl PublisherHandle {
             }
         };
         match (claimed, apply_guard) {
-            (Ok(Some((durable, publication))), Some(guard)) => {
+            (Ok(Some(payload)), Some(guard)) => {
                 let returns = &mut ChargeToken::new(core);
                 // Nobody waits any more; an error here has already fail-stopped.
-                let _ =
-                    self.apply_claimed(core, sequence, (durable, publication), &[], guard, returns);
+                let _ = self.apply_claimed(core, sequence, payload, &[], guard, returns);
             }
             (Err(error), _) => {
                 let failure = LocalDbError::unknown(

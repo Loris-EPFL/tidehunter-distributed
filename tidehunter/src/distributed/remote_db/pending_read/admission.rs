@@ -45,28 +45,12 @@ impl State {
         deadline: Instant,
     ) -> Result<GateHold, LocalDbError> {
         match self.gate.acquire(&bytes, limit, deadline) {
-            Admit::Granted { waited } => {
-                if waited {
-                    // Relaxed: diagnostic counts.
-                    self.diagnostics
-                        .admission_parks
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.diagnostics
-                        .admission_wakes
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(GateHold {
-                    state: Arc::clone(self),
-                    bytes,
-                    limit,
-                })
-            }
-            Admit::TimedOut => {
-                self.diagnostics
-                    .admission_parks
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(deadline_error("remote read admission deadline expired"))
-            }
+            Admit::Granted { .. } => Ok(GateHold {
+                state: Arc::clone(self),
+                bytes,
+                limit,
+            }),
+            Admit::TimedOut => Err(deadline_error("remote read admission deadline expired")),
             Admit::Closed => Err(LocalDbError::new("read authority is poisoned or closed")),
         }
     }

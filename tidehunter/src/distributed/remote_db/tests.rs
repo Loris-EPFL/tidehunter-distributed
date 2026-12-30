@@ -324,7 +324,7 @@ fn recorded_live_identity_cannot_reopen_as_tcp() {
         "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         [1; 16],
     ));
-    persist_manifest(&root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&root, &manifest).unwrap();
 
     let error = reopen_result(&fixture).err().unwrap();
     assert!(
@@ -415,7 +415,7 @@ fn checkpoint_restores_overwrite_and_delete_tail() {
     fail_stop_without_checkpoint(db);
 
     let mut db = fixture.open();
-    assert!(db.recovery_stats().checkpoint_loaded);
+    assert!(db.region_loaded());
     assert_eq!(
         db.recovery_stats().tail_batches,
         2,
@@ -432,7 +432,7 @@ fn checkpoint_restores_overwrite_and_delete_tail() {
     db.shutdown().unwrap();
     drop(db);
     let mut db = fixture.open();
-    assert!(db.recovery_stats().checkpoint_loaded);
+    assert!(db.region_loaded());
     // Shutdown runs one ordinary cadence pass (`WriteCore::shutdown` calls
     // `snapshot_table`, never the forced pass): it flushes only the cells that
     // are stale by value-byte distance, so the stored region still names the
@@ -482,7 +482,7 @@ fn checkpoint_is_not_adopted_until_every_required_shard_is_fenced() {
     );
     let mut db = fixture.open();
     assert_eq!(db.epoch(), 3);
-    assert!(db.recovery_stats().checkpoint_loaded);
+    assert!(db.region_loaded());
     assert_eq!(
         db.get(KeySpace(0), &1u32.to_be_bytes())
             .unwrap()
@@ -588,7 +588,7 @@ fn failed_parallel_connect_does_not_reserve_or_escape_an_authority() {
     // Match the recorded endpoint so open reaches the parallel mTLS handshakes
     // rather than refusing changed geometry or a supplied ID for a new path.
     manifest.endpoints[2].server_name = config.endpoints[2].server_name.clone();
-    persist_manifest(&root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&root, &manifest).unwrap();
     let before = fs::read(root.join(MANIFEST)).unwrap();
     let error = fixture.try_open_with(config.clone()).err().unwrap();
     assert!(error.to_string().contains("wrong-peer.invalid"), "{error}");

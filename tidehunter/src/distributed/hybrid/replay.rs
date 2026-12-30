@@ -241,7 +241,6 @@ fn replay_pages<P: OwnerPages>(
         !table.flat_promotion_started(),
         "flat promotion started before replay finished"
     );
-    let replay_started = std::time::Instant::now();
     let mut spill_stats = crate::wal_replay::ReplaySpillStats::default();
     let outcome = crate::wal_replay::replay_wal::<_, _, _, true>(
         table.large_table(),
@@ -253,10 +252,7 @@ fn replay_pages<P: OwnerPages>(
         Some(usize::MAX),
     )
     .map_err(LocalDbError::component)?;
-    let tail_replay_ns = u64::try_from(replay_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    // `merged`, `discarded`, `skipped_dead` and `tail_bytes` are read here to
-    // build the report, and the caller folds every field into `RecoveryStats`;
-    // nothing is printed, because stdout is not an operator channel.
+    // Nothing is printed, because stdout is not an operator channel.
     Ok(ReplayReport {
         tail_batches: outcome
             .merged
@@ -265,16 +261,10 @@ fn replay_pages<P: OwnerPages>(
             .saturating_sub(outcome.below_cut_skipped),
         tail_bytes: outcome.tail_bytes,
         tail_value_bytes: outcome.tail_value_bytes,
-        tail_replay_ns,
         discarded: outcome.discarded,
         skipped_dead: outcome.skipped_dead,
         relocated_skipped: outcome.relocated_skipped,
         below_cut_skipped: outcome.below_cut_skipped,
-        tail_entries: spill_stats.entries_replayed,
-        replay_buffer_budget: spill_stats.replay_buffer_budget,
-        spills: spill_stats.spills,
-        spill_total_ns: spill_stats.spill_total_ns,
-        spill_max_ns: spill_stats.spill_max_ns,
     })
 }
 

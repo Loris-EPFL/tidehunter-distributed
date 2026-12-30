@@ -58,6 +58,11 @@ impl RemoteDatabase {
         self.core.epoch
     }
 
+    /// The open loaded a stored control region.
+    pub(crate) fn region_loaded(&self) -> bool {
+        !self.core.table.opened_fronts().is_empty()
+    }
+
     pub(crate) fn validate_cached_read(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()
     }
@@ -110,10 +115,6 @@ impl RemoteDatabase {
     /// distance and stores one control region when the flush frontier advanced.
     pub(crate) fn flush_index(&self) -> Result<(), LocalDbError> {
         self.core.flush_index().map(|_| ())
-    }
-
-    pub(crate) fn pipeline_stats(&self) -> PipelineStats {
-        self.core.pipeline_stats()
     }
 
     /// Durable-cut progress of this epoch; `enabled` is false after shutdown.
@@ -169,11 +170,7 @@ impl ClientWorker {
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
         match self.queue.ready(owner_sequence, sequence, batch) {
-            Some(tidehunter_sync_core::wake::WaitAt::Thread) => self
-                .sender
-                .as_ref()
-                .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-                .unpark_worker(),
+            Some(tidehunter_sync_core::wake::WaitAt::Thread) => self.sender.unpark_worker(),
             Some(tidehunter_sync_core::wake::WaitAt::Io) => signal_worker_wake(&self.worker_wake)?,
             None => {}
         }

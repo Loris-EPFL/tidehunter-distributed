@@ -84,12 +84,14 @@ pub(super) struct RegistryInner {
     pub(super) admission: Mutex<()>,
     pub(super) uncertain: AtomicBool,
     /// Controllers retired whose durable intent predates this registry
-    /// process. The recovery evidence exposes it, so a reopen proves it
-    /// removed the controller the previous incarnation left; an intent this
-    /// process created and then failed does not count.
+    /// process. A test proves by it that a reopen removed the controller the
+    /// previous incarnation left; an intent this process created and then
+    /// failed does not count.
+    #[cfg(test)]
     pub(super) retired_leftover_controllers: std::sync::atomic::AtomicU64,
     /// Of the retired pre-existing controllers, those the Adopt path would
     /// have adopted. Only this count proves the reopen avoided the bug.
+    #[cfg(test)]
     pub(super) retired_adoptable_leftovers: std::sync::atomic::AtomicU64,
     /// Intent paths this registry instance published. `retire_identity` uses
     /// it to keep its own failed connects out of the pre-restart count.
@@ -195,7 +197,9 @@ impl LiveConnectionRegistry {
                 write_capped: Arc::default(),
                 admission: Mutex::new(()),
                 uncertain: AtomicBool::new(false),
+                #[cfg(test)]
                 retired_leftover_controllers: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
                 retired_adoptable_leftovers: std::sync::atomic::AtomicU64::new(0),
                 own_intents: Mutex::new(std::collections::HashSet::new()),
                 adopted_intents: Mutex::new(std::collections::HashSet::new()),

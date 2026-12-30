@@ -223,12 +223,11 @@ impl LiveConnectionRegistry {
                 outcome.adoptable += counts.adoptable;
             }
         }
-        if outcome.retired > 0 {
+        #[cfg(test)]
+        {
             self.inner
                 .retired_leftover_controllers
                 .fetch_add(outcome.retired as u64, Ordering::Relaxed);
-        }
-        if outcome.adoptable > 0 {
             self.inner
                 .retired_adoptable_leftovers
                 .fetch_add(outcome.adoptable as u64, Ordering::Relaxed);
@@ -238,6 +237,7 @@ impl LiveConnectionRegistry {
 
     /// Controllers a fresh recovery acquisition retired from intents that
     /// predate this registry process.
+    #[cfg(test)]
     pub(crate) fn retired_leftover_controllers(&self) -> u64 {
         self.inner
             .retired_leftover_controllers
@@ -245,6 +245,7 @@ impl LiveConnectionRegistry {
     }
 
     /// Of those retired controllers, how many the Adopt path would have adopted.
+    #[cfg(test)]
     pub(crate) fn retired_adoptable_leftovers(&self) -> u64 {
         self.inner
             .retired_adoptable_leftovers

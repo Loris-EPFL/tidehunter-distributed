@@ -3,7 +3,7 @@ use super::core::WriteCore;
 use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
 use super::range::DropScope;
-use super::sequencer::{Resolution, SlotPublication};
+use super::sequencer::Resolution;
 use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
@@ -209,10 +209,10 @@ impl WriteCore {
     /// (`CompleteBatch::is_relocated`).
     pub(in crate::distributed::remote_db) fn submit_relocated(
         self: &Arc<Self>,
-        mutations: Vec<Mutation>,
+        mutations: &[Mutation],
         block: bool,
     ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
-        match self.enqueue_window(&mutations, block, false, WindowKind::Relocated) {
+        match self.enqueue_window(mutations, block, false, WindowKind::Relocated) {
             Ok(queued) => Ok(Some(queued)),
             Err(error) if !block && error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
@@ -344,7 +344,6 @@ impl WriteCore {
             // Preparation ended: the admission budget starts here.
             Instant::now(),
         )?;
-        self.test_hooks.progress(self);
         Ok(queued)
     }
 
@@ -430,7 +429,7 @@ impl WriteCore {
             }
             let credit = self
                 .admission
-                .reserve_grant(grant, block, || self.ensure_writable())?;
+                .reserve_grant(grant, block, deadline, || self.ensure_writable())?;
             let mut queued = QueuedWindow {
                 core: self,
                 owned: None,
@@ -555,7 +554,6 @@ impl WriteCore {
                 allocation.ok_or_else(|| LocalDbError::new("write window lost its version"))?;
             let version = queued.version()?;
             self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
-            self.test_hooks.progress(self);
             self.test_hooks
                 .before_preparation(self.config.timeout, || {
                     self.stats.admitted_batches.load(Ordering::Relaxed)
@@ -571,29 +569,20 @@ impl WriteCore {
                 self.test_hooks.encoding(allocation.sequence)?;
                 // One batch per put, shared by the slot, the owner queue and
                 // the frame that carries it.
-                let batch = Arc::new(
-                    plan.validated
-                        .encode(self.config.storage.database, version)
-                        .map_err(LocalDbError::component)?,
-                );
-                let last_mutation = batch
-                    .mutation_version(batch.mutations().len() - 1)
-                    .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;
-                Ok::<_, LocalDbError>(SlotPublication {
-                    batch,
-                    last_mutation,
-                })
+                plan.validated
+                    .encode(self.config.storage.database, version)
+                    .map(Arc::new)
+                    .map_err(LocalDbError::component)
             })();
             // The encoded batch is queued for its owner from here.
             queued.submitted = Instant::now();
-            let publication = match encoding {
-                Ok(publication) => publication,
+            let batch = match encoding {
+                Ok(batch) => batch,
                 Err(error) => {
                     self.fail(copy_error(&error));
                     return Err(LocalDbError::unknown(version, error));
                 }
             };
-            let batch = Arc::clone(&publication.batch);
             let admitted = (|| {
                 self.ensure_healthy()?;
                 if batch.is_relocated() {
@@ -602,8 +591,7 @@ impl WriteCore {
                 let slot = self.sequencer.slot(allocation.sequence);
                 {
                     let mut data = slot.data.lock();
-                    data.last_mutation = Some(publication.last_mutation);
-                    data.publication = Some(publication);
+                    data.publication = Some(Arc::clone(&batch));
                     data.caller_applies = caller_applies;
                     data.waiting = caller_applies;
                     // Slot READY and its publication payload precede owner READY.
@@ -613,7 +601,6 @@ impl WriteCore {
                         Resolution::Allocated,
                         Resolution::Ready,
                     )?;
-                    slot.done.notify_all();
                 }
                 Ok::<(), LocalDbError>(())
             })();

@@ -108,7 +108,7 @@ fn open_write_reopen_read(fixture: Fixture) {
     assert!(db.epoch() > writing, "a reopen is a new fencing generation");
     assert_reads_back(&mut db);
     assert!(
-        db.recovery_stats().checkpoint_loaded,
+        db.region_loaded(),
         "the clean shutdown stored a control region"
     );
     // New writes land in the new generation and read next to the old ones.
@@ -163,10 +163,7 @@ fn crash_then_reopen(fixture: Fixture) {
     fail_stop_without_checkpoint(db);
     let mut db = fixture.open();
     assert_reads_back(&mut db);
-    assert!(
-        !db.recovery_stats().checkpoint_loaded,
-        "no region was stored before the crash"
-    );
+    assert!(!db.region_loaded(), "no region was stored before the crash");
     assert!(
         db.recovery_stats().tail_batches >= u64::from(KEYS),
         "every acknowledged batch of the Active generation replays: {}",
@@ -309,45 +306,6 @@ fn the_carrier_parses_from_config_and_rejects_unknown_keys() {
     assert!(
         over.validate().is_err(),
         "a percentage over 100 is refused before any filesystem or network access"
-    );
-}
-
-/// Recovery diagnostics: a database with a stored region reports it and the
-/// time it took to load; a database without one reports neither.
-#[test]
-fn recovery_stats_report_the_control_region_load() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    assert!(!db.recovery_stats().checkpoint_loaded);
-    assert_eq!(
-        db.recovery_stats().checkpoint_load_ns,
-        db.core.table.region_load_ns(),
-        "the stat is the table's measured load time"
-    );
-    write_keys(&db);
-    db.shutdown().expect("shutdown");
-    drop(db);
-    let db = fixture.open();
-    assert!(db.recovery_stats().checkpoint_loaded);
-    assert!(db.recovery_stats().checkpoint_load_ns > 0);
-}
-
-/// Recovery diagnostics: the table open timer covers the control region load.
-#[test]
-fn recovery_stats_report_the_table_open_timer() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let stats = db.recovery_stats();
-    assert!(
-        stats.table_open_ns > 0,
-        "table open timer must be set, got {}",
-        stats.table_open_ns
-    );
-    assert!(
-        stats.table_open_ns >= stats.checkpoint_load_ns,
-        "table open {} ns must include the control region load {} ns",
-        stats.table_open_ns,
-        stats.checkpoint_load_ns
     );
 }
 
@@ -501,7 +459,7 @@ fn clean_restart(fixture: Fixture, label: &str) {
     let reopen_epoch = db.epoch();
     let recovery = db.recovery_stats();
     assert!(
-        recovery.checkpoint_loaded,
+        db.region_loaded(),
         "{label}: the clean close stored a control region"
     );
     assert_eq!(

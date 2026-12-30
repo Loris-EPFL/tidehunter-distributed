@@ -60,13 +60,10 @@ pub(super) fn connect_owners(
     pool: &Arc<LiveControllerPool>,
     metrics: &Arc<LiveNvmeMetrics>,
     fixture: LiveFixture,
-    stats: &mut RecoveryStats,
 ) -> Result<Sessions, LocalDbError> {
-    let tls_started = Instant::now();
     let tls = config.tls.client_config_with_identity().map_err(|error| {
         LocalDbError::with_kind(error.kind(), format!("TLS client config: {error}"))
     })?;
-    stats.tls_config_ns = elapsed(tls_started);
     let reads = transports::ReadSetup::start(
         config.clone(),
         shape.clone(),
@@ -75,17 +72,14 @@ pub(super) fn connect_owners(
         Arc::clone(metrics),
         fixture,
     )?;
-    let connected = transports::connect(config, shape, &tls, 1, pool, metrics, fixture)?;
-    stats.connection_setup_ns = connected.elapsed_ns;
-    stats.created_connections = connected.clients.len() as u64;
-    for client in &connected.clients {
+    let clients = transports::connect(config, shape, &tls, 1, pool, metrics, fixture)?;
+    for client in &clients {
         let status = client.connected_status();
         fencing_generations::check_owner_status(status.partition.partition, status, manifest)?;
-        stats.add_connection(client.connect_profile());
     }
     Ok(Sessions {
         tls,
         reads,
-        clients: connected.clients,
+        clients,
     })
 }

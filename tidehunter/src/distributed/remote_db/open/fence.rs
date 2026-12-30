@@ -49,7 +49,7 @@ pub(super) fn reserve_and_fence(
     // and advances the never-reused counter before ANY owner may activate g.
     // The next successful open trims what a failed one left on owners.
     let epoch = fencing_generations::reserve(manifest, config.storage.database)?;
-    persist_manifest(path, manifest, CoordinatorIoCategory::Open)?;
+    persist_manifest(path, manifest)?;
     hooks.after_reservation()?;
     // The stored fronts say where an owner may start scanning an unsealed
     // stream and what that scan must reach; the table open reuses them.
@@ -134,7 +134,7 @@ pub(super) fn reserve_and_fence(
         // the owners, so a later open of it is refused before it fences and
         // takes the database from the open that serves.
         fencing_generations::give_back(manifest, epoch);
-        persist_manifest(path, manifest, CoordinatorIoCategory::Open)?;
+        persist_manifest(path, manifest)?;
     }
     let fenced = answers.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut histories = Vec::with_capacity(fenced.len());

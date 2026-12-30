@@ -198,7 +198,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
         .queue
         .ready(second_owner, second.version().sequence, second.clone());
     let (entered, parked) = mpsc::sync_channel(1);
-    let sender = worker.sender.as_ref().unwrap();
+    let sender = &worker.sender;
     sender.observe_full_park(entered);
     drop(guard);
     parked.recv_timeout(PROGRESS_CAP).unwrap();
@@ -258,7 +258,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
     // The worker holds its client while it waits for the adoption, so nothing
     // below locks the client until the owner has replied.
     let (parked_entered, parked) = mpsc::sync_channel(1);
-    let sender = worker.sender.as_ref().unwrap();
+    let sender = &worker.sender;
     sender.observe_full_park(parked_entered);
     // The earlier allocation stays reserved, so the control behind its
     // owner-sequence fence fills the one-entry local control metadata.

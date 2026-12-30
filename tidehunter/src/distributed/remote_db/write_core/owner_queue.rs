@@ -14,7 +14,7 @@ struct OwnerEntry {
 }
 
 /// One worker consumes this bounded ring; callers reserve while holding the
-/// identity/key locks, then encode without a lock. Live owner entries are a
+/// owner order, then encode without a lock. Live owner entries are a
 /// subset of admitted sequencer slots, so admission also bounds this queue.
 #[repr(align(64))]
 pub(crate) struct OwnerQueue {
@@ -171,12 +171,7 @@ impl OwnerQueue {
         })
     }
 
-    /// Whether the head entry is drainable now (READY), without taking a lock.
-    ///
-    /// `Acquire` pairs with the producer's READY store, so a worker that sees
-    /// READY and then takes the batch observes the payload written before it.
-    /// Only this queue's worker moves `head`, so a racing producer can change
-    /// the entry at the head, never its order.
+    /// Withdraws the place [`Self::park`] published, after the wait.
     pub(crate) fn unpark(&self) {
         self.parked.clear();
     }
