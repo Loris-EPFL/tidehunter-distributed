@@ -139,7 +139,7 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
         let core = &core;
         scope.spawn(move || {
             slot_started.send(()).unwrap();
-            let result = core.sequencer.wait(version, Instant::now() + WAIT);
+            let result = core.sequencer.wait(version, Instant::now() + WAIT, WAIT);
             slot_finished.send(result.map(|_| ())).unwrap();
         });
         let prefix_started = started.clone();

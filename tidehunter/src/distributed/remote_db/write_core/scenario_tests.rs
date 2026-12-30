@@ -313,7 +313,10 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
 
     // Generation checks: a retired sequence has no outcome or receipt.
     let stale = version(&core, 0);
-    let error = core.sequencer.wait(stale, Instant::now()).unwrap_err();
+    let error = core
+        .sequencer
+        .wait(stale, Instant::now(), WAIT)
+        .unwrap_err();
     assert_eq!(error.uncertain_version, Some(stale));
     assert!(error.message().contains("generation changed"), "{error}");
     assert!(core.durable_receipt(2).is_none());

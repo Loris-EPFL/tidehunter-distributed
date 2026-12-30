@@ -40,7 +40,13 @@ impl LiveIo {
         observed: Option<Instant>,
         mut on_completion: impl FnMut(LiveCompletion),
     ) {
-        let clock = || observed.unwrap_or_else(Instant::now);
+        // One reading for the whole pass: the limits move by a stall up to
+        // here, so a stall during the pass is not judged by it.
+        let now = observed.or_else(|| (!self.operations.is_empty()).then(Instant::now));
+        if let Some(now) = now {
+            self.look(now);
+        }
+        let clock = || now.unwrap_or_else(Instant::now);
         self.hooks.release_held(&mut on_completion);
         self.ensure_wake_poll();
         let _ = self.flush_submissions();
@@ -75,9 +81,45 @@ impl LiveIo {
         }
     }
 
+    /// Moves every limit of this queue by a stall since the last look. No look
+    /// for [`STOOD_STILL`] means that the process did not run, so that time is
+    /// not time the device took: the limits count only running time, and what
+    /// the kernel finished meanwhile is not late.
+    pub(crate) fn look(&mut self, now: Instant) {
+        let last = self.looked.replace(now);
+        let Some(stall) = last
+            .map(|last| now.saturating_duration_since(last))
+            .filter(|gap| *gap >= STOOD_STILL)
+        else {
+            return;
+        };
+        self.stalled += stall;
+        for request in self.requests.values_mut() {
+            request.deadline += stall;
+            request.cancelled_at = request.cancelled_at.map(|at| at + stall);
+        }
+        self.shutdown_at = self.shutdown_at.map(|at| at + stall);
+        self.fatal_at = self.fatal_at.map(|at| at + stall);
+    }
+
+    /// How long looks found the process standing still, in total.
+    pub(crate) fn stalled(&self) -> Duration {
+        self.stalled
+    }
+
+    /// A thread that asked to sleep from `started` until a completion, at most
+    /// `timeout`, and woke at `woke` did not stand still for that sleep: the
+    /// last look moves to its end, and only the time beyond it can be a stall.
+    pub(crate) fn slept(&mut self, started: Instant, timeout: Duration, woke: Instant) {
+        let end = started
+            .checked_add(timeout)
+            .map_or(woke, |end| woke.min(end));
+        self.looked = self.looked.map(|looked| looked.max(end));
+    }
+
     /// Aborts the process when an operation outlives its drain bound: its buffer
     /// cannot be freed while the kernel may still use it.
-    fn enforce_drain_bound(&self, now: Instant) {
+    pub(super) fn enforce_drain_bound(&self, now: Instant) {
         let expired = |at: Instant| {
             now.checked_duration_since(at)
                 .is_some_and(|d| d >= DRAIN_TIMEOUT)

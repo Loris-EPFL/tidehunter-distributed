@@ -22,6 +22,21 @@
 /// native codec bound.
 pub(crate) const MAX_FRAME_BYTES: usize = (1 << 30) - 4096;
 
+/// A gap of this much between two looks at a time limit means that the process
+/// did not run: it was stopped, or paused with its virtual machine. A limit
+/// judges the device and the owners, so such time does not count against it.
+pub(crate) const STOOD_STILL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The new deadline of a wait that returned so long after `deadline` that the
+/// process stood still, `limit` from now.
+pub(crate) fn restarted_limit(
+    deadline: std::time::Instant,
+    limit: std::time::Duration,
+) -> Option<std::time::Instant> {
+    let now = std::time::Instant::now();
+    (now.saturating_duration_since(deadline) >= STOOD_STILL).then(|| now + limit)
+}
+
 pub mod codec;
 pub mod db;
 pub(crate) mod durability;

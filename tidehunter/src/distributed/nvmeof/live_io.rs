@@ -3,6 +3,7 @@
 //! the caller. Cancellation and deadlines report only after all operations
 //! retire.
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess};
+use crate::distributed::STOOD_STILL;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::distributed::sys::{self, Ring, Sqe};
 use minibytes::Bytes;
@@ -266,6 +267,10 @@ pub struct LiveIo {
     abandoned: bool,
     shutdown_at: Option<Instant>,
     fatal_at: Option<Instant>,
+    /// The last time the limits of this queue were looked at, and how long
+    /// looks found the process standing still, in total.
+    looked: Option<Instant>,
+    stalled: Duration,
     /// Kind and text of the first failed enter.
     submit_failure: Option<(io::ErrorKind, String)>,
     stats: LiveIoStats,

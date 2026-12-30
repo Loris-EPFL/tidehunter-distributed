@@ -81,6 +81,8 @@ impl LiveIo {
             abandoned: false,
             shutdown_at: None,
             fatal_at: None,
+            looked: None,
+            stalled: Duration::ZERO,
             submit_failure: None,
             stats: LiveIoStats::default(),
             used_bytes: 0,

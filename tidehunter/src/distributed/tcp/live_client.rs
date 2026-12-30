@@ -363,6 +363,9 @@ pub(super) struct LeasedWriter {
     /// expires while it is set proves the queue does not progress: a data
     /// break, which stops the database.
     probe_unhealed: bool,
+    /// The stalled time of the queue for which the flights already got a new
+    /// window.
+    stalled: std::time::Duration,
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
     resume_failed: bool,

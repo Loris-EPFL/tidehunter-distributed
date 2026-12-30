@@ -23,6 +23,7 @@ impl LiveIo {
         };
         let returned = Instant::now();
         self.account_submissions(pending, started);
+        self.slept(started, timeout, returned);
         self.enter_returned = Some(returned);
         self.settle_wait(result)
     }
@@ -42,6 +43,7 @@ impl LiveIo {
             None => self.ring.submit_and_wait_n_timeout(1, timeout),
         };
         self.account_submissions(pending, started);
+        self.slept(started, timeout, Instant::now());
         self.settle_wait(result)
     }
 

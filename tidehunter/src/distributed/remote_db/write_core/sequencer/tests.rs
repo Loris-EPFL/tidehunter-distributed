@@ -214,7 +214,11 @@ fn concurrent_slot_reuse_from(start: u64) {
                     credits.release(sequencer.complete_resolve(sequence));
                     assert_eq!(
                         sequencer
-                            .wait(version(sequence), Instant::now() + PROGRESS_CAP)
+                            .wait(
+                                version(sequence),
+                                Instant::now() + PROGRESS_CAP,
+                                PROGRESS_CAP
+                            )
                             .unwrap(),
                         version(sequence)
                     );
@@ -247,7 +251,7 @@ fn released_early_slots_wait_for_outcomes_from(start: u64) {
                 for _ in 0..4000 {
                     let sequence = credits.reserve().allocate(sequencer);
                     let timed_out = sequencer
-                        .wait(version(sequence), Instant::now())
+                        .wait(version(sequence), Instant::now(), PROGRESS_CAP)
                         .unwrap_err();
                     assert_eq!(timed_out.uncertain_version, Some(version(sequence)));
                     assert_eq!(sequencer.complete_release(sequence), 0);
@@ -301,7 +305,11 @@ fn empty_slot_is_not_an_allocated_zero_generation() {
     assert_eq!(sequencer.generation(0), None);
     assert_eq!(sequencer.resolution(0), None);
     assert!(!sequencer.resolved(0));
-    assert!(sequencer.wait(version(0), Instant::now()).is_err());
+    assert!(
+        sequencer
+            .wait(version(0), Instant::now(), PROGRESS_CAP)
+            .is_err()
+    );
     assert!(
         sequencer
             .transition(0, Resolution::Allocated, Resolution::Ready)
