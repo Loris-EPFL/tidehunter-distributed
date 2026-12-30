@@ -71,7 +71,6 @@ fn a_lost_namespace_notice_is_healed_by_asking_the_controller_to_scan_again() {
         events: events.clone(),
         waiting: None,
     };
-    let before = namespace_rescan_requests_total();
     // The kernel: the notice of the new namespace is spent and no disk came.
     // The third scan it is asked for lists the namespace.
     let kernel = std::thread::spawn(move || {
@@ -99,8 +98,6 @@ fn a_lost_namespace_notice_is_healed_by_asking_the_controller_to_scan_again() {
     let _temp = kernel.join().unwrap();
     let (path, _) = found.expect("asking again brings the disk");
     assert_eq!(path, PathBuf::from("/dev/nvme7n1"));
-    let requests = namespace_rescan_requests_total() - before;
-    assert!(requests >= 3, "counted {requests} rescan requests");
 }
 
 #[test]
@@ -423,7 +420,6 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
         controller_root: controllers,
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
-        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
         hooks: Default::default(),
@@ -488,7 +484,6 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         controller_root: controllers,
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
-        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
         inline: Default::default(),
         hooks: Default::default(),

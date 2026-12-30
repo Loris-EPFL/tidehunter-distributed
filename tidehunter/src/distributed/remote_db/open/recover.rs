@@ -2,7 +2,6 @@
 //! generations above it, up to the durable cut.
 
 use super::*;
-use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::tcp::live_archive::ArchiveOpenPlan;
 
 /// The recovered index, and the durable-cut record the open must persist before
@@ -23,7 +22,6 @@ pub(super) fn recover(
     shape: &KeyShape,
     config: &RemoteDatabaseConfig,
     metrics: Arc<Metrics>,
-    pool: &LiveControllerPool,
     fenced: &mut Fenced,
     clients: &mut [Client],
     archive_plans: &[ArchiveOpenPlan],
@@ -60,12 +58,11 @@ pub(super) fn recover(
         .zip(archive_plans)
         .map(|(client, plan)| (client, *plan))
         .collect();
-    let (table, archive_open_ns, archive_join_ns, table_open_ns) = std::thread::scope(|scope| {
+    let table = std::thread::scope(|scope| {
         let archive_handle = scope.spawn(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 hooks::in_archive_open(config.storage.database);
-                let archive_started = Instant::now();
-                let result = endpoint_map(&mut archive_targets, |_, (client, plan)| {
+                endpoint_map(&mut archive_targets, |_, (client, plan)| {
                     if !client.live_nvme_configured() {
                         return Ok(());
                     }
@@ -73,14 +70,12 @@ pub(super) fn recover(
                     client
                         .open_live_archive(epoch)
                         .map_err(pending_read::transport_error)
-                });
-                (result, elapsed(archive_started))
+                })
             }))
-            .unwrap_or_else(|_| (Err(LocalDbError::new("archive open worker panicked")), 0))
+            .unwrap_or_else(|_| Err(LocalDbError::new("archive open worker panicked")))
         });
-        let table_result = (|| -> Result<(HybridTable, u64), LocalDbError> {
+        let table_result = (|| -> Result<HybridTable, LocalDbError> {
             hooks::before_table_open()?;
-            let table_started = Instant::now();
             let table = HybridTable::open_with_region(
                 path,
                 Arc::new(shape.clone()),
@@ -92,40 +87,27 @@ pub(super) fn recover(
                 region,
             )?;
             table.validate_partitions(&partitions)?;
-            Ok((table, elapsed(table_started)))
+            Ok(table)
         })();
         // Join the archive opens on every path before replay starts. A panic is
         // mapped to a typed error instead of being resumed.
-        let join_started = Instant::now();
-        let (archive_result, archive_open_ns) = archive_handle
+        let archive_result = archive_handle
             .join()
-            .unwrap_or_else(|_| (Err(LocalDbError::new("archive open worker panicked")), 0));
-        let archive_join_ns = elapsed(join_started);
+            .unwrap_or_else(|_| Err(LocalDbError::new("archive open worker panicked")));
         match (table_result, archive_result) {
-            (Ok((table, table_open_ns)), Ok(_)) => Ok((
-                Arc::new(table),
-                archive_open_ns,
-                archive_join_ns,
-                table_open_ns,
-            )),
+            (Ok(table), Ok(_)) => Ok(Arc::new(table)),
             (Err(table_error), Err(archive_error)) => Err(LocalDbError::new(format!(
                 "table open failed: {table_error}; archive open failed: {archive_error}"
             ))),
             (Err(error), _) | (_, Err(error)) => Err(error),
         }
     })?;
-    stats.archive_open_ns = archive_open_ns;
-    stats.archive_join_ns = archive_join_ns;
-    stats.table_open_ns = table_open_ns;
-    stats.checkpoint_loaded = table.region_loaded();
-    stats.checkpoint_load_ns = table.region_load_ns();
     // Recovery stops at the first missing batch in version order; epochs below
     // the loaded region cut are already in the stored index.
     let mut cut_plan =
         durable_cut::RecoveryPlan::new(loaded_record, config.storage.database, table.opened_cut())
             .starting(hooks.first_sequence());
-    let (pending_fronts, pending_streams) = pending_replay(&table, &partitions, fenced, stats);
-    let replay_started = Instant::now();
+    let (pending_fronts, pending_streams) = pending_replay(&table, &partitions, fenced);
     let page_limit = config
         .recovery_page_limit()
         .max(config.storage.group_limits.max_batches as usize);
@@ -154,14 +136,10 @@ pub(super) fn recover(
     table.cuts().add_bytes(report.tail_value_bytes);
     stats.tail_batches = report.tail_batches;
     stats.tail_bytes = report.tail_bytes;
-    stats.tail_entries = report.tail_entries;
-    stats.replay_buffer_budget = report.replay_buffer_budget;
-    stats.replay_spills = report.spills;
-    stats.spill_total_ns = report.spill_total_ns;
-    stats.spill_max_ns = report.spill_max_ns;
-    stats.retired_leftover_controllers = pool.retired_leftover_controllers();
-    stats.retired_adoptable_leftovers = pool.retired_adoptable_leftovers();
-    stats.below_cut_skipped = report.below_cut_skipped;
+    #[cfg(test)]
+    {
+        stats.below_cut_skipped = report.below_cut_skipped;
+    }
     hooks.during_replay()?;
     stats.cut_discarded_batches = cut_plan.discarded;
     let recovery = cut_plan.finish(epoch, &fenced.served_retained);
@@ -179,8 +157,10 @@ pub(super) fn recover(
             recovered_state_cut.sequence
         )));
     }
-    stats.recovered_epochs = recovery.recovered;
-    stats.tail_replay_ns = elapsed(replay_started);
+    #[cfg(test)]
+    {
+        stats.recovered_epochs = recovery.recovered;
+    }
     Ok(Recovered {
         table,
         cut_record: Some(recovery.record),
@@ -203,9 +183,7 @@ fn pending_replay(
     table: &HybridTable,
     partitions: &[u32],
     fenced: &Fenced,
-    stats: &mut RecoveryStats,
 ) -> (Vec<StreamFront>, Vec<(u32, u64)>) {
-    let mut live_streams = Vec::new();
     // One entry per retained stream, up to the bound: looked up, not scanned.
     let opened_fronts: HashMap<(u32, u64), StreamFront> = table
         .opened_fronts()
@@ -222,18 +200,14 @@ fn pending_replay(
     let mut pending_streams = Vec::new();
     for (node, partition) in partitions.iter().enumerate() {
         for generation in fenced.histories[node].iter().copied() {
-            live_streams.push((*partition, generation));
             let front = match opened_fronts.get(&(*partition, generation)) {
                 Some(front) => *front,
-                None => {
-                    stats.old_generation_replayed_from_zero += 1;
-                    StreamFront {
-                        partition: *partition,
-                        generation,
-                        replay_from: 0,
-                        synced_end: 0,
-                    }
-                }
+                None => StreamFront {
+                    partition: *partition,
+                    generation,
+                    replay_from: 0,
+                    synced_end: 0,
+                },
             };
             // A final tail at the stored front: every batch of the stream is in
             // the stored index, so no page is asked for it. A tail below the
@@ -245,14 +219,6 @@ fn pending_replay(
             }
         }
     }
-    let live: HashSet<(u32, u64)> = live_streams.iter().copied().collect();
-    stats.stale_region_rows_skipped = u64::try_from(
-        opened_fronts
-            .keys()
-            .filter(|stream| !live.contains(stream))
-            .count(),
-    )
-    .unwrap_or(u64::MAX);
     (pending_fronts, pending_streams)
 }
 

@@ -77,12 +77,12 @@ pub(crate) fn live_fixture_extent(
                 write_live_fixture(&extent, marker, CrcFrame::skip_marker().as_ref());
             }
             log.adopt_live_extent(authority, extent.token, end, true)?;
-            let next = log.lease_live_extent(authority)?.0;
+            let next = log.lease_live_extent(authority)?;
             let start = next.start;
             Ok((next, start))
         }
         None => {
-            let next = log.lease_live_extent(authority)?.0;
+            let next = log.lease_live_extent(authority)?;
             let start = next.start;
             Ok((next, start))
         }

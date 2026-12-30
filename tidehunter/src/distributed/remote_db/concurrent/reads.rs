@@ -23,7 +23,7 @@ impl ConcurrentRemoteDatabase {
 
     /// Presence for several keys at the live cut, without filling the native
     /// per-cell value LRU. The reduced-key full-member check is the same as
-    /// `get_many_live`, with `refill` clear.
+    /// in `get_many`.
     ///
     /// # Errors
     /// Returns an observed authority failure or a failed owner page.
@@ -63,7 +63,7 @@ impl ConcurrentRemoteDatabase {
 
     /// Any number of keys at one publication cut: a resident value answers with
     /// no owner contact and every miss is fetched in one batched owner read per
-    /// owner (see `RemoteDatabase::get_many_live`). A retired member is retried
+    /// owner (see `RemoteDatabase::get_many_at_cut`). A retired member is retried
     /// per slot through the scalar path, as native `multi_get`'s per-key
     /// `Db::get` does. An invalid key fails only its own slot.
     ///
@@ -74,6 +74,7 @@ impl ConcurrentRemoteDatabase {
         ks: KeySpace,
         keys: &[K],
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.database.get_many_live(ks, keys)
+        self.database
+            .get_many_at_cut(ks, keys, self.table.live_cut(), true)
     }
 }

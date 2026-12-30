@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
+fn two_members_of_a_subsystem_share_one_controller() {
     const HOST: &str = "nqn.2026-01.test:host";
     let dir = tempdir::TempDir::new("live-pool-shared").unwrap();
     let registry =
@@ -12,7 +12,7 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
     other.nsid = 2;
     other.uuid = [3; 16];
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (first, how, _) = pool
+    let (first, how) = pool
         .acquire_shared(
             &target,
             HOST,
@@ -28,22 +28,21 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
         "shared acquisition reuses the cached subsystem controller"
     );
     // A permanent export shares one subsystem NQN across many namespaces, so
-    // a strict file acquisition reuses that subsystem controller.
-    let (second, how, _) = pool
-        .acquire_file(
+    // another member reuses that subsystem controller.
+    let (second, how) = pool
+        .acquire_shared(
             &other,
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadShared,
             None,
             deadline,
-            (0, 1, 1),
         )
         .unwrap();
     assert_eq!(
         how,
         LivePoolAcquisition::Reused,
-        "a file grant of the same subsystem reuses its controller"
+        "a member of the same subsystem reuses its controller"
     );
     assert!(
         Arc::ptr_eq(&first, &second),
@@ -107,26 +106,24 @@ fn acquire_two_sealed_namespaces(
         .unwrap();
     pool.cache_local_shared_namespace(second, host, [2; 16], second_path)
         .unwrap();
-    let (one, _, _) = pool
-        .acquire_file(
+    let (one, _) = pool
+        .acquire_shared(
             first,
             host,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
             None,
             deadline,
-            (0, 1, 0),
         )
         .unwrap();
-    let (two, _, _) = pool
-        .acquire_file(
+    let (two, _) = pool
+        .acquire_shared(
             second,
             host,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
             None,
             deadline,
-            (0, 1, 1),
         )
         .unwrap();
     assert!(
@@ -218,8 +215,6 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        serving: false,
-        file: None,
     };
     // The pool keys a subsystem, not one of its members.
     identity.target.nsid = 0;
@@ -251,8 +246,6 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        serving: false,
-        file: None,
     };
     quarantined_identity.target.nsid = 0;
     quarantined_identity.target.uuid = [0; 16];
@@ -310,7 +303,6 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
             access: LiveNamespaceAccess::ReadWrite,
         },
         pin: Arc::new(()),
-        instance: 0,
         resolver: local_resolver(dir.path()),
         namespaces: Mutex::new(HashMap::new()),
         fixture: Default::default(),

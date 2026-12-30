@@ -44,7 +44,7 @@ fn write_at(path: &Path, offset: u64, bytes: &[u8]) {
 fn fill(log: &PartitionLog, config: &PartitionConfig, first: u64, extents: u64) -> u64 {
     let mut end = 0;
     for n in first..first + extents {
-        let extent = log.lease_live_extent(authority(config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(config)).unwrap();
         let group = CompleteGroup::new(
             &shape(),
             vec![batch(config, n)],
@@ -76,7 +76,7 @@ fn fill(log: &PartitionLog, config: &PartitionConfig, first: u64, extents: u64) 
 /// The fragment allocation still finalizes the map of the file that ended at the
 /// old allocator. Returns the start of the new extent.
 fn lease_and_resolve(log: &PartitionLog, config: &PartitionConfig) -> u64 {
-    let extent = log.lease_live_extent(authority(config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(config)).unwrap();
     let bytes = extent.segment.bytes;
     let mut skip = [0; 4096];
     skip[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());

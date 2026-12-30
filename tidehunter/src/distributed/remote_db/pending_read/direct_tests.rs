@@ -156,7 +156,6 @@ impl Case {
             &config,
             1,
             clients,
-            &mut RecoveryStats::default(),
             Arc::new(std::sync::OnceLock::new()),
         )?);
         let shape = Arc::new(KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"));
@@ -355,7 +354,7 @@ fn direct_deadline_error_is_transient_and_the_next_read_succeeds() {
 #[test]
 fn direct_read_records_completed_read_metrics() {
     let case = Case::new(1);
-    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let before = case._fixture.metrics.counts().completed_read_ops;
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
@@ -365,7 +364,7 @@ fn direct_read_records_completed_read_metrics() {
         .expect("direct read");
     assert_eq!(frames.len(), 1, "one member returns");
     assert_eq!(frames[0], case.frames[0], "the read returns the member");
-    let after = case._fixture.metrics.snapshot().counts;
+    let after = case._fixture.metrics.counts();
     assert!(
         after.completed_read_ops > before,
         "a direct read records completed read operations: before={before} after={}",
@@ -402,7 +401,7 @@ fn direct_read_resumes_after_controller_loss_single_key() {
         .read_member_before(0, &address, Instant::now() + WAIT)
         .expect("direct read resumes after controller loss");
     assert_eq!(resumed[0], case.frames[0], "resumed read returns the value");
-    let counts = case._fixture.metrics.snapshot().counts;
+    let counts = case._fixture.metrics.counts();
     assert!(
         counts.read_controller_resumes > 0,
         "the lost controller resume is recorded: {}",
@@ -539,14 +538,8 @@ impl MultiOwnerCase {
         }
         let config = config.expect("at least one owner config");
         let reads = Arc::new(
-            ReadService::from_clients(
-                &config,
-                1,
-                clients,
-                &mut RecoveryStats::default(),
-                Arc::new(std::sync::OnceLock::new()),
-            )
-            .expect("read service"),
+            ReadService::from_clients(&config, 1, clients, Arc::new(std::sync::OnceLock::new()))
+                .expect("read service"),
         );
         Self {
             _fixtures: fixtures,
@@ -712,7 +705,7 @@ fn direct_read_resumes_after_controller_loss_across_owners() {
     let resumes: u64 = case
         ._fixtures
         .iter()
-        .map(|fixture| fixture.metrics.snapshot().counts.read_controller_resumes)
+        .map(|fixture| fixture.metrics.counts().read_controller_resumes)
         .sum();
     assert!(
         resumes > 0,
@@ -852,7 +845,7 @@ fn direct_exhausted_eio_fails_only_that_read() {
         "the error names the device error: {error}"
     );
     assert!(
-        case._fixture.metrics.snapshot().counts.read_eio_exhausted > 0,
+        case._fixture.metrics.counts().read_eio_exhausted > 0,
         "the EIO retry was exhausted"
     );
     assert_next_reads_serve(&case);
@@ -1039,12 +1032,7 @@ fn direct_short_read_on_a_lost_controller_recovers() {
         .force_next_controller_loss_for_test()
         .expect("inject lost controller");
     direct.arm_next_completion_result_for_test(512);
-    let before = case
-        ._fixture
-        .metrics
-        .snapshot()
-        .counts
-        .read_controller_resumes;
+    let before = case._fixture.metrics.counts().read_controller_resumes;
     let resumed = case
         .reads
         .read_member_before(0, &address, Instant::now() + WAIT)
@@ -1055,12 +1043,7 @@ fn direct_short_read_on_a_lost_controller_recovers() {
         "a short read of a lost controller does not poison the authority"
     );
     assert_eq!(
-        case._fixture
-            .metrics
-            .snapshot()
-            .counts
-            .read_controller_resumes
-            - before,
+        case._fixture.metrics.counts().read_controller_resumes - before,
         1,
         "exactly one controller resume is counted"
     );
@@ -1089,7 +1072,7 @@ fn direct_eio_is_retried_by_the_ring_without_poisoning() {
         "a retried EIO page does not poison the authority"
     );
     assert!(
-        case._fixture.metrics.snapshot().counts.read_eio_retries > 0,
+        case._fixture.metrics.counts().read_eio_retries > 0,
         "the EIO page retry is recorded"
     );
 }
@@ -1162,14 +1145,14 @@ fn a_wait_for_gate_bytes_is_bounded_by_the_read_deadline() {
 fn direct_one_device_read_per_get_and_per_distinct_position() {
     let case = Case::new(8);
     for index in 0..8 {
-        let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
+        let before = case._fixture.metrics.counts().completed_read_ops;
         let fresh = case.new_reader(WAIT);
         let value = fresh
             .read(KeySpace(0), &case.key, case.positions[index])
             .expect("the direct read succeeds")
             .expect("the member is a put");
         assert_eq!(value, case.values[index], "the read returns value {index}");
-        let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
+        let after = case._fixture.metrics.counts().completed_read_ops;
         assert_eq!(
             after - before,
             1,
@@ -1181,7 +1164,7 @@ fn direct_one_device_read_per_get_and_per_distinct_position() {
         (case.key.clone(), case.positions[0]),
         (case.key.clone(), case.positions[0]),
     ];
-    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let before = case._fixture.metrics.counts().completed_read_ops;
     let values = fresh
         .read_many(KeySpace(0), &rows)
         .expect("the duplicate batch succeeds");
@@ -1192,7 +1175,7 @@ fn direct_one_device_read_per_get_and_per_distinct_position() {
             .all(|value| value.as_ref() == Some(&case.values[0])),
         "both duplicate slots return the value"
     );
-    let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let after = case._fixture.metrics.counts().completed_read_ops;
     assert_eq!(
         after - before,
         1,
@@ -1200,7 +1183,7 @@ fn direct_one_device_read_per_get_and_per_distinct_position() {
     );
     let fresh = case.new_reader(WAIT);
     let rows = vec![(case.key.clone(), case.positions[0]); 40];
-    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let before = case._fixture.metrics.counts().completed_read_ops;
     let values = fresh
         .read_many(KeySpace(0), &rows)
         .expect("the hash-indexed duplicate batch succeeds");
@@ -1211,7 +1194,7 @@ fn direct_one_device_read_per_get_and_per_distinct_position() {
             .all(|value| value.as_ref() == Some(&case.values[0])),
         "the hash-indexed duplicates return the value"
     );
-    let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let after = case._fixture.metrics.counts().completed_read_ops;
     assert_eq!(
         after - before,
         1,
@@ -1415,7 +1398,7 @@ fn direct_oversized_requests_fail_before_device_io() {
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
-    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let before = case._fixture.metrics.counts().completed_read_ops;
     let too_many = vec![(0usize, address); 257];
     let error = case
         .reads
@@ -1426,7 +1409,7 @@ fn direct_oversized_requests_fail_before_device_io() {
         "the oversized request names the page bound: {}",
         error.message()
     );
-    let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let after = case._fixture.metrics.counts().completed_read_ops;
     assert_eq!(after, before, "an oversized request issues no device read");
     assert!(
         !case.reads.failed(),

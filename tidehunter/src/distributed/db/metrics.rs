@@ -246,34 +246,6 @@ impl Db {
                 "value_decode_failures",
                 remote.db.value_reader().decode_failure_count(),
             );
-            let snapshot = remote.db.write_metrics();
-            coordinator_evidence::visit_coordinator_io(&mut set);
-            let authority = snapshot.authority;
-            set("write_authority_windows", authority.authority_windows);
-            set("write_authority_batches", authority.authority_batches);
-            let pipeline = snapshot.pipeline;
-            set("write_append_requests", pipeline.append_requests);
-            set("write_concurrent_admitted", pipeline.concurrent_admitted);
-            set(
-                "write_concurrent_pending_peak",
-                pipeline.concurrent_pending_peak as u64,
-            );
-            set(
-                "write_concurrent_queued_peak",
-                pipeline.concurrent_queued_peak as u64,
-            );
-            set(
-                "write_concurrent_queue_bytes_peak",
-                pipeline.concurrent_queue_bytes_peak as u64,
-            );
-            let cache = snapshot.read_cache;
-            set("cache_inserts", cache.inserts);
-            set("cache_bypass_admission", cache.bypass_admission);
-            set("cache_rejected_oversize", cache.rejected_oversize);
-            set("cache_bypass_disabled", cache.bypass_disabled);
-            set("cache_bypass_eviction_limit", cache.bypass_eviction_limit);
-            set("cache_admitted_bytes", cache.admitted_bytes);
-            set("cache_entries", cache.entries as u64);
         }
         Some(())
     }

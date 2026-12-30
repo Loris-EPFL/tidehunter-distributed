@@ -19,6 +19,7 @@ mod archive_retirement;
 mod bindings;
 mod capacity;
 mod fence;
+#[cfg(test)]
 mod file_maintenance;
 mod health;
 pub(super) use health::ActiveStream;
@@ -33,6 +34,7 @@ mod target_open;
 #[cfg(any(test, feature = "test-utils"))]
 pub(super) use target_open::with_live_target_fixture;
 
+#[cfg(test)]
 pub use file_maintenance::FileMaintenanceStats;
 
 /// What may still be written to the file of a live binding.
@@ -70,14 +72,6 @@ pub(super) enum OpenMode {
     Prepare,
     /// A Ready host entry requires the surviving ledger and target identity.
     Ready,
-}
-/// The owner request that created a live export inline, while its caller
-/// waited; selects the `LiveInlineExportStats` field it counts in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum InlineExport {
-    Lease,
-    Prelease,
-    Resolve,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum EpochState {
@@ -230,6 +224,7 @@ pub struct NodeInventory {
     /// process. The file inventory page reports it.
     value_wal_unlinks: u64,
     /// Changed only under this mutex; see `FileMaintenanceStats`.
+    #[cfg(test)]
     pub(super) file_maintenance: FileMaintenanceStats,
     /// Whether a live target is installed. Immutable after installation, so
     /// reading it needs no gate.
@@ -238,13 +233,6 @@ pub struct NodeInventory {
     /// take it before the inventory (see `LifecycleGate`).
     pub(super) lifecycle: LifecycleGate,
     live_shutdown: bool,
-    // Keep preparation costs when fencing replaces an active log with recovery.
-    retired_prewrite_bytes: u64,
-    retired_prewrite_ns: u64,
-    retired_prewrite_files: u64,
-    // Changed only under this inventory's lock, when an export's binding is
-    // installed.
-    pub(super) inline_exports: LiveInlineExportStats,
     pub(super) live_bindings: BTreeMap<(u64, u64), LiveBinding>,
     live_archive: Option<archive::LiveArchiveState>,
     /// The archive files the fence of an epoch listed for its report, until
@@ -561,16 +549,6 @@ impl NodeInventory {
             EpochState::Abandoned => Err(TcpError::new("durable progress epoch abandoned")),
             EpochState::Preparing => Err(TcpError::new("durable progress epoch incomplete")),
         }
-    }
-
-    pub(super) fn stats(&self) -> Result<PartitionStats, TcpError> {
-        self.ensure_healthy()?;
-        Ok(self
-            .manifest
-            .epochs
-            .last()
-            .and_then(|e| self.logs.get(&e.epoch))
-            .map_or_else(PartitionStats::default, |log| log.stats()))
     }
 }
 /// The sealed log of `epoch`: its SEAL is loaded, or the unsealed stream is

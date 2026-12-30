@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn a_full_pool_evicts_the_least_recently_used_idle_controller() {
+    let dir = tempdir::TempDir::new("live-pool-lru").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 1).unwrap();
+    let busy = sealed_target("nqn.2026-01.test:lru-busy");
+    let reused = sealed_target("nqn.2026-01.test:lru-reused");
+    let coldest = sealed_target("nqn.2026-01.test:lru-coldest");
+    let newest = sealed_target("nqn.2026-01.test:lru-newest");
+    let held = acquire_local_sealed(&pool, dir.path(), &busy);
+    drop(acquire_local_sealed(&pool, dir.path(), &reused));
+    drop(acquire_local_sealed(&pool, dir.path(), &coldest));
+    drop(acquire_local_sealed(&pool, dir.path(), &newest));
+    let (_, how) = pool
+        .get_or_connect(
+            &reused,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            LiveNamespaceAccess::ReadOnly,
+            Instant::now() + PROGRESS_CAP,
+        )
+        .unwrap();
+    assert_eq!(how, LivePoolAcquisition::Reused);
+    // An entry whose delete failed is the last choice, however old.
+    let broken = ready_idle(&pool, dir.path(), "nqn.2026-01.test:lru-broken");
+    if let Some(Entry::Ready { usable, .. }) =
+        pool.state.lock().unwrap().entries.get_mut(&broken.nqn)
+    {
+        *usable = false;
+    }
+    pool.raise_capacity(5);
+    drop(acquire_local_sealed(
+        &pool,
+        dir.path(),
+        &sealed_target("nqn.2026-01.test:lru-fifth"),
+    ));
+    let state = pool.state.lock().unwrap();
+    assert!(
+        !state.entries.contains_key(&coldest.nqn),
+        "the controller used longest ago makes room"
+    );
+    for kept in [&busy, &reused, &newest, &broken] {
+        assert!(state.entries.contains_key(&kept.nqn), "{} stays", kept.nqn);
+    }
+    drop(state);
+    drop(held);
+    pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
+}
+
+#[test]
 fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
     let dir = tempdir::TempDir::new("live-pool-idle-shutdown").unwrap();
     let registry =
@@ -9,7 +59,7 @@ fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
     let busy_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:busy-idle");
     let idle_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:idle-only");
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (busy, _, _) = pool
+    let (busy, _) = pool
         .acquire_shared(
             &busy_target,
             "nqn.2026-01.test:host",
@@ -33,63 +83,6 @@ fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
         );
     }
     drop(busy);
-    pool.shutdown(deadline).unwrap();
-}
-
-#[test]
-fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
-    let dir = tempdir::TempDir::new("live-pool-exact-evict").unwrap();
-    let registry =
-        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
-    let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
-    let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:evict");
-    let deadline = Instant::now() + PROGRESS_CAP;
-    let (held, how, _) = pool
-        .acquire(
-            &target,
-            "nqn.2026-01.test:host",
-            [2; 16],
-            LiveNamespaceAccess::ReadWrite,
-            None,
-            deadline,
-        )
-        .unwrap();
-    assert_eq!(how, LivePoolAcquisition::Reused);
-    {
-        let mut state = pool.state.lock().unwrap();
-        if let Some(Entry::Ready { identity, .. }) = state.entries.get_mut(&target.nqn) {
-            // This controller serves subsystem 0.
-            identity.file = Some((0, 1, 0));
-        }
-    }
-    // A victim in another subsystem leaves the controller cached.
-    assert_eq!(
-        pool.evict_files(0, 1, 4096, &[1024 * 4096], deadline)
-            .unwrap(),
-        RetirementResult::Completed
-    );
-    assert!(
-        pool.state.lock().unwrap().entries.contains_key(&target.nqn),
-        "an unrelated subsystem keeps its controller"
-    );
-    // Its own victim defers while an external lease keeps it busy.
-    assert_eq!(
-        pool.evict_files(0, 1, 4096, &[0], deadline).unwrap(),
-        RetirementResult::Busy
-    );
-    assert!(
-        pool.state.lock().unwrap().entries.contains_key(&target.nqn),
-        "a busy controller stays cached"
-    );
-    drop(held);
-    assert_eq!(
-        pool.evict_files(0, 1, 4096, &[0], deadline).unwrap(),
-        RetirementResult::Completed
-    );
-    assert!(
-        !pool.state.lock().unwrap().entries.contains_key(&target.nqn),
-        "an idle controller of the victim subsystem is retired"
-    );
     pool.shutdown(deadline).unwrap();
 }
 
@@ -242,7 +235,7 @@ fn eviction_leaves_a_live_controller_cached() {
     pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
         .unwrap();
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (lease, how, _) = pool
+    let (lease, how) = pool
         .acquire_shared(
             &target,
             HOST,
@@ -309,7 +302,7 @@ fn acquire_types_a_first_connect_loss_as_lost() {
     std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
     pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
         .unwrap();
-    let (lease, how, _) = pool
+    let (lease, how) = pool
         .acquire_shared(
             &target,
             "nqn.2026-01.test:host",
@@ -376,7 +369,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
         pool.cached_lease(&target.nqn).is_none(),
         "a lost reconnect releases its entry"
     );
-    let (fresh, how, _) = pool
+    let (fresh, how) = pool
         .acquire_shared(
             &target,
             HOST,
@@ -436,15 +429,14 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
         "the failed lease is no longer cached"
     );
     // A Fresh retry reaches the connect path instead of reusing the lease.
-    let (fresh, how, _) = pool
-        .acquire_file(
+    let (fresh, how) = pool
+        .acquire_shared(
             &target,
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
             Some([5; 16]),
             deadline,
-            (0, 1, 0),
         )
         .expect("the retry connects a fresh controller");
     assert_eq!(how, LivePoolAcquisition::Connected);

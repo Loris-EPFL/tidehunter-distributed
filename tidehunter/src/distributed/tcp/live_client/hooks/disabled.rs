@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::super::{LeasedWriter, PendingTarget};
 use crate::distributed::nvmeof::live_io::LiveIo;
-use crate::distributed::tcp::{AdoptProfile, Client, LiveClientConfig, LiveLeased, TcpError};
+use crate::distributed::tcp::{Client, LiveClientConfig, LiveLeased, TcpError};
 
 #[derive(Default)]
 pub(in super::super) struct QueueHooks;
@@ -52,9 +52,6 @@ impl WriterHooks {
     pub(in super::super) fn keep_prelease(&mut self, leased: LiveLeased) -> Option<LiveLeased> {
         Some(leased)
     }
-
-    #[inline]
-    pub(in super::super) fn close_profile(&mut self, _close: bool, _profile: AdoptProfile) {}
 
     #[inline]
     pub(in super::super) fn coalesce_frames(&self) -> Option<usize> {

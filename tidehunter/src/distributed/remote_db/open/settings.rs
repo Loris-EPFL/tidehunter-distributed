@@ -49,20 +49,7 @@ pub(in crate::distributed::remote_db) fn write_effective_settings(
     let bytes = serde_json::to_vec_pretty(&document).map_err(LocalDbError::component)?;
     let target = path.join(EFFECTIVE_SETTINGS_FILE);
     let temporary = path.join(format!(".{EFFECTIVE_SETTINGS_FILE}.tmp"));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)
-        .map_err(|error| {
-            LocalDbError::with_kind(
-                error.kind(),
-                format!("create {}: {error}", temporary.display()),
-            )
-        })?;
-    let written = file.write_all(&bytes).and_then(|()| file.flush());
-    drop(file);
-    if let Err(error) = written {
+    if let Err(error) = std::fs::write(&temporary, &bytes) {
         let _ = std::fs::remove_file(&temporary);
         return Err(LocalDbError::with_kind(
             error.kind(),

@@ -14,7 +14,7 @@ pub(super) fn connect_options(
         target.address,
         target.service,
         host_nqn,
-        uuid_string(host_id),
+        uuid_text(host_id),
         keep_alive_tmo,
         geometry.io_queues,
         geometry.queue_size
@@ -409,7 +409,6 @@ impl LiveController {
                 controller_root: PathBuf::from("/sys/class/nvme"),
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
-                keep_alive_tmo,
                 disks: Mutex::default(),
                 inline: InlineGate::new(registry.inner.write_capped.clone()),
                 hooks: Default::default(),

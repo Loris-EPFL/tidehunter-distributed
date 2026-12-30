@@ -8,6 +8,7 @@
 //! the handoff.
 
 use super::pipeline_tests::Fixture;
+use super::write_core::core::WriteCore;
 use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::Decision;
@@ -277,14 +278,14 @@ fn a_native_tier_pass_syncs_its_copies_before_it_stores_them() {
     let ks = fill(&db);
     let before = offsets(&db, ks);
     let core = db.remote_for_test().write_core();
-    let targeted_syncs_before = core.durable_cut_stats().targeted_syncs;
+    let nudges_before = owner_nudges(core);
     let receipt = pass(&db);
     assert!(!receipt.deferred, "{receipt:?}");
     assert!(receipt.copied_survivors > 0, "{receipt:?}");
     assert_ne!(offsets(&db, ks), before, "survivors were re-pointed");
     let stats = core.durable_cut_stats();
     assert!(
-        stats.targeted_syncs > targeted_syncs_before,
+        owner_nudges(core) > nudges_before,
         "no timer nudges: only the store asked an owner to sync"
     );
     assert!(
@@ -398,12 +399,19 @@ fn a_corrupt_or_fenced_owner_answer_stops_the_database() {
     }
 }
 
+/// Sync requests durable waits sent to the owners.
+fn owner_nudges(core: &WriteCore) -> u64 {
+    (0..core.clients.len())
+        .map(|owner| core.durable_cut_owner_nudges(owner))
+        .sum()
+}
+
 /// Waits until a durable wait asked an owner to sync: from then on the pass is
 /// in that wait or past it.
 fn await_targeted_sync(db: &Db, before: u64) {
     let core = db.remote_for_test().write_core();
     let deadline = Instant::now() + WAIT;
-    while core.durable_cut_stats().targeted_syncs == before {
+    while owner_nudges(core) == before {
         assert!(
             Instant::now() < deadline,
             "no durable wait asked an owner to sync"
@@ -510,7 +518,7 @@ fn a_pass_whose_copies_cannot_be_synced_stores_nothing_and_the_next_pass_complet
     // that runs first must not take the pause.
     let (entered, resume) = log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
-    let targeted_syncs = core.durable_cut_stats().targeted_syncs;
+    let nudges = owner_nudges(core);
     let receipt = std::thread::scope(|scope| {
         let relocation = scope.spawn(|| db.remote_for_test().relocation_pass(false, &cancel));
         entered
@@ -524,7 +532,7 @@ fn a_pass_whose_copies_cannot_be_synced_stores_nothing_and_the_next_pass_complet
             frontier.synced() < frontier.appended(),
             "premise: the copies are not synced yet, so the park is on a persist of them"
         );
-        await_targeted_sync(&db, targeted_syncs);
+        await_targeted_sync(&db, nudges);
         assert!(
             !relocation.is_finished(),
             "the pass waits at the parked sync"
@@ -1109,7 +1117,7 @@ fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
     let (entered, resume) = log.pause_persist_covering(synced.saturating_add(1));
     drop(log);
     let cancel = AtomicBool::new(false);
-    let targeted_syncs = core.durable_cut_stats().targeted_syncs;
+    let nudges = owner_nudges(core);
     // The image must be taken while that sync is still parked and after the
     // pass ended without a re-point.
     std::thread::scope(|scope| {
@@ -1117,7 +1125,7 @@ fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
         entered
             .recv_timeout(WAIT)
             .expect("the store nudged the owner into its sync");
-        await_targeted_sync(&db, targeted_syncs);
+        await_targeted_sync(&db, nudges);
         assert!(
             !relocation.is_finished(),
             "premise: the pass is still waiting at the parked sync"
@@ -1503,12 +1511,11 @@ fn stores_under_constant_writes_complete_without_holding_the_writer() {
                 stored.cut
             );
         }
-        let deferred = core.store_deferrals.load(Ordering::Relaxed);
         eprintln!(
-            "stores: {stored_count}/{STORES} stored, {deferred} deferred, mean store time {:?}",
+            "stores: {stored_count}/{STORES} stored, mean store time {:?}",
             waited / STORES as u32
         );
-        assert_eq!((stored_count, deferred), (STORES, 0));
+        assert_eq!(stored_count, STORES);
     });
     db.wait_for_background_threads_to_finish().unwrap();
 }
@@ -1705,14 +1712,10 @@ fn an_owner_restart_during_the_store_wait_stores_nothing() {
     let stored = db.remote_for_test().hybrid_table().stored_cut();
     put_on(&db, 1, CUT_KEY, 0xb2);
     fixture.stop_owners();
-    let targeted = db
-        .remote_for_test()
-        .write_core()
-        .durable_cut_stats()
-        .targeted_syncs;
+    let nudges = owner_nudges(db.remote_for_test().write_core());
     std::thread::scope(|scope| {
         let pass = scope.spawn(|| db.remote_for_test().write_core().flush_index().map(|_| ()));
-        await_targeted_sync(&db, targeted);
+        await_targeted_sync(&db, nudges);
         fixture.restart_owners().expect("restart the owners");
         pass.join()
             .expect("store thread")

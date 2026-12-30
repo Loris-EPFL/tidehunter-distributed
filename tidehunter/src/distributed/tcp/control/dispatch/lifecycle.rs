@@ -74,19 +74,31 @@ impl ControlContext {
         // Under the gates, so no other fence binds the generation between
         // this check and the activation below.
         self.holder.check_fence(epoch, holder)?;
-        let mut status = if self.recoverable_live_failure.load(Ordering::Acquire) {
-            let mut status = NodeInventory::fence_recoverable_live(
+        let recoverable = self.recoverable_live_failure.load(Ordering::Acquire);
+        let mut status = if recoverable {
+            NodeInventory::fence_recoverable_live(
                 &mut self.inventory.lock(),
                 &mut lifecycle,
                 epoch,
                 &starts,
                 drain_log,
-            )?;
-            status.fence_prepare = Some(Box::new(
-                self.inventory
-                    .lock()
-                    .fence_prepare_report(&mut lifecycle, epoch)?,
-            ));
+            )?
+        } else {
+            NodeInventory::fence(
+                &mut self.inventory.lock(),
+                &mut lifecycle,
+                epoch,
+                &starts,
+                false,
+                drain_log,
+            )?
+        };
+        status.fence_prepare = Some(Box::new(
+            self.inventory
+                .lock()
+                .fence_prepare_report(&mut lifecycle, epoch)?,
+        ));
+        if recoverable {
             drop(lifecycle);
             let _gate = self.poison_gate.lock();
             if !self.recoverable_live_failure.swap(false, Ordering::AcqRel) {
@@ -95,23 +107,7 @@ impl ControlContext {
                 ));
             }
             self.poison_pending.store(false, Ordering::Release);
-            status
-        } else {
-            let mut status = NodeInventory::fence(
-                &mut self.inventory.lock(),
-                &mut lifecycle,
-                epoch,
-                &starts,
-                false,
-                drain_log,
-            )?;
-            status.fence_prepare = Some(Box::new(
-                self.inventory
-                    .lock()
-                    .fence_prepare_report(&mut lifecycle, epoch)?,
-            ));
-            status
-        };
+        }
         // The epoch is active and installed: from here its holder keeps it.
         self.holder.bind(epoch, holder);
         status.max_frame_bytes = limits.max_frame_bytes;
@@ -140,18 +136,6 @@ impl ControlContext {
             self.spawn_archive_stage(next);
         }
         Ok(Response::Sealed)
-    }
-    pub(super) fn partition_stats(&self) -> Result<Response, TcpError> {
-        let partition = {
-            let inventory = self.inventory.lock();
-            let mut stats = inventory.stats()?;
-            stats.deferred_retirements = inventory.file_maintenance.deferred_retirements;
-            stats
-        };
-        Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
-            partition,
-            control: self.control_stats(),
-        })))
     }
     pub(super) fn check_trim_generation(
         &self,

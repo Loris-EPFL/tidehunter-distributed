@@ -23,14 +23,11 @@ type PublishedLiveLeases = (
 );
 
 impl ControlContext {
-    /// `kind` names the request (resolve, recovery or replay) that counts an
-    /// export created inline here.
     pub(super) fn publish_live_leases(
         &self,
         epoch: u64,
         session: u64,
         leases: Vec<crate::distributed::nvmeof::live_storage::LiveRecordLease>,
-        kind: crate::distributed::tcp::inventory::InlineExport,
     ) -> Result<PublishedLiveLeases, TcpError> {
         let metadata: Vec<_> = leases
             .iter()
@@ -114,12 +111,7 @@ impl ControlContext {
                         &segment,
                         !writable,
                     ) {
-                        Ok((binding, created)) => {
-                            if created {
-                                inventory.record_inline_export(kind);
-                            }
-                            Ok(binding)
-                        }
+                        Ok((binding, _)) => Ok(binding),
                         Err(error) => Err(error),
                     },
                     Err(error) => Err(error),

@@ -189,7 +189,6 @@ impl LiveControllerPool {
         let lease = Arc::new(LiveControllerLease {
             binding: binding(path, target, LiveNamespaceAccess::ReadShared),
             pin: Arc::new(()),
-            instance: 0,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             fixture: LeaseFixture {
@@ -204,8 +203,6 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
-            serving: true,
-            file: None,
         };
         identity.target.nsid = 0;
         identity.target.uuid = [0; 16];

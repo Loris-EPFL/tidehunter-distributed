@@ -24,9 +24,9 @@ use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
 use super::nvmeof::MAX_ARCHIVE_IO_QUEUES;
 use super::storage::{
-    DurableBatch, PartitionConfig, PartitionStats, ScanStart, StaticInventory,
-    WAL_REPLAY_WINDOW_BATCHES, check_frame_capacity, decode_metadata, encode_metadata,
-    install_metadata, read_metadata_payload,
+    DurableBatch, PartitionConfig, ScanStart, StaticInventory, WAL_REPLAY_WINDOW_BATCHES,
+    check_frame_capacity, decode_metadata, encode_metadata, install_metadata,
+    read_metadata_payload,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig, LostWrites};
 use super::tcp::{
@@ -46,7 +46,6 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -65,16 +64,14 @@ use client_worker::*;
 pub(crate) use config::PACKED_PAGE_INFLIGHT_DEFAULT;
 pub use config::{RemoteDatabaseConfig, RemoteEndpoint};
 use manifest::*;
-pub use stats::{AuthorityWriteStats, PipelineStats, RecoveryStats, WriteMetricsSnapshot};
+pub use stats::RecoveryStats;
 mod callback_starts;
 #[cfg(any(test, feature = "test-utils"))]
 mod fixtures;
 mod stream_positions;
 use stream_positions::{OwnerTail, check_stream_bound, seed_positions};
-mod coordinator_io;
 mod failure;
 pub(crate) mod holder_watch;
-use coordinator_io::CoordinatorIoCategory;
 pub(in crate::distributed::remote_db) use failure::{
     FirstFailure, failure_context, record_first_failure,
 };
@@ -91,8 +88,10 @@ pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
 pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
-pub use coordinator_io::{CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot};
-pub use durable_cut::{DurableCutStats, RecoveredCut, RecoveryReason};
+pub use durable_cut::DurableCutStats;
+#[cfg(test)]
+use durable_cut::RecoveredCut;
+use durable_cut::RecoveryReason;
 mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
@@ -128,9 +127,6 @@ pub(crate) struct RemoteDatabase {
     /// The one DMA reaper of detached live write queues, joined by
     /// `Drop::drop`.
     resume_reaper: super::tcp::ResumeReaper,
-    /// The sessions of the owner counter reads, opened at the first read and
-    /// dropped by the engine close.
-    stats_sessions: Mutex<Option<owner_sessions::OwnerSessions<Arc<write_core::core::WriteCore>>>>,
     // The shared core joins every worker before this directory lock is dropped.
     _lock: DbLock,
 }
@@ -210,54 +206,6 @@ impl RemoteDatabase {
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
     }
-    /// Enable the adapter's cache policy, chosen by keyspace name.
-    pub(super) fn configure_sui_read_cache(&mut self) {
-        let policy = ReadCachePolicy::for_sui_shape(&self.core.shape);
-        self.core.read_cache.configure_policy(policy);
-    }
-
-    pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
-        let mut total = PartitionStats::default();
-        for (_, stats) in self.storage_stats_by_partition()? {
-            total.appended_groups += stats.appended_groups;
-            total.persistence_barriers += stats.persistence_barriers;
-            total.namespace_syncs += stats.namespace_syncs;
-            total.wal_file_syncs += stats.wal_file_syncs;
-            total.deferred_retirements += stats.deferred_retirements;
-            total.registered_records += stats.registered_records;
-            total.reference_metadata_bytes += stats.reference_metadata_bytes;
-        }
-        Ok(total)
-    }
-
-    /// Owner persistence counters of each owner, in endpoint order.
-    fn storage_stats_by_partition(&self) -> Result<Vec<(u32, PartitionStats)>, LocalDbError> {
-        // Sessions of their own: a counter read never waits for the frames and
-        // adoptions in flight on the write workers. The set is taken out, so no
-        // lock is held during the requests; a concurrent read opens its own.
-        let kept = self.stats_sessions.lock().take();
-        let mut sessions =
-            kept.unwrap_or_else(|| owner_sessions::OwnerSessions::new(Arc::clone(&self.core)));
-        let read = self
-            .core
-            .config
-            .endpoints
-            .iter()
-            .enumerate()
-            .map(|(node, endpoint)| {
-                let stats = sessions.get(node)?.stats();
-                match stats {
-                    Ok(stats) => Ok((endpoint.partition, stats)),
-                    Err(error) => {
-                        sessions.close(node);
-                        Err(LocalDbError::component(error))
-                    }
-                }
-            })
-            .collect();
-        let _replaced = self.stats_sessions.lock().replace(sessions);
-        read
-    }
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
         self.close_engine(|core| core.shutdown())
     }
@@ -276,10 +224,6 @@ impl Drop for RemoteDatabase {
 /// An I/O failure of the coordinator, with its kind kept.
 fn io_error(error: std::io::Error) -> LocalDbError {
     LocalDbError::with_kind(error.kind(), error.to_string())
-}
-
-fn elapsed(start: Instant) -> u64 {
-    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
 /// Bound independent endpoint operations by the available CPU parallelism.

@@ -45,8 +45,6 @@ use queue::{Queue, is_maintenance_request, is_sealed_retirement, next_work};
 use run::run;
 
 pub(super) use context::ControlContext;
-#[cfg(test)]
-pub(super) use context::DEADLINE_CLOSE_KINDS;
 pub(super) use owner::ControlOwner;
 pub(super) use queue::{is_sealed_replay_page, is_stream_request};
 

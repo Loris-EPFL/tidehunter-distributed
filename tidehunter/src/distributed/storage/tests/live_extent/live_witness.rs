@@ -13,7 +13,7 @@ fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
     // group's own boundary: the strict page reader refuses the cursor, and the
     // front reader returns the whole group so no batch below the front is lost.
     let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (group, frame) = encoded(
         &config,
         vec![batch(&config, 0), batch(&config, 1)],
@@ -93,7 +93,7 @@ fn recovery_keeps_the_contiguous_prefix_and_stops_at_a_hole() {
     // rule is the contiguous CRC-valid prefix, not the last acknowledged
     // position.
     let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     // K>1: three frames were in flight at the crash and none was adopted, so
     // every one of them is uncertain.
     let mut frame_at = Vec::new();

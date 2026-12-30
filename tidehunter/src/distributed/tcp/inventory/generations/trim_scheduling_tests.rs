@@ -164,7 +164,6 @@ fn trimmable_generation(node: &StorageNode, lookahead_files: u64) -> LiveWalSegm
     let segment = log
         .lease_live_extent(RequestAuthority { epoch: 1 })
         .unwrap()
-        .0
         .segment;
     node.with_live_target(|target| {
         let name = crate::distributed::nvmeof::live_storage::wal_export_name(
@@ -254,7 +253,7 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
             "{point:?}"
         );
         assert_eq!(
-            reopened.with_live_target(|target| target.stats().unwrap().namespaces_exposed),
+            reopened.with_live_target(|target| target.hooks.namespaces_exposed),
             0,
             "{point:?}"
         );
@@ -278,7 +277,7 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
         );
         assert!(!marker_present(&again, &segment), "{point:?}: marker");
         assert_eq!(
-            again.with_live_target(|target| target.stats().unwrap().namespaces_exposed),
+            again.with_live_target(|target| target.hooks.namespaces_exposed),
             0,
             "{point:?}"
         );
@@ -299,7 +298,6 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
 #[test]
 fn grant_completes_between_two_file_steps_of_an_online_trim() {
     use crate::distributed::tcp::control::LiveGrant;
-    use crate::distributed::tcp::inventory::InlineExport;
     use crate::distributed::test_bounds::PROGRESS_CAP;
 
     let temporary = tempdir::TempDir::new("owner-online-trim-interleave").unwrap();
@@ -347,7 +345,13 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
         node.inventory.try_lock().is_some(),
         "the inventory is held between two file steps"
     );
-    let before = node.file_maintenance_stats();
+    assert!(
+        !node
+            .live_binding_snapshot_for_test()
+            .iter()
+            .any(|((epoch, _), ..)| *epoch == 2),
+        "the grant must take the gated path, not a published binding"
+    );
     let (done, finished) = std::sync::mpsc::sync_channel(1);
     let lessee = {
         let node = node.clone();
@@ -357,7 +361,6 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
                 LiveGrant::Lease {
                     request: rand::random(),
                 },
-                InlineExport::Lease,
             );
             let _ = done.send(leased.is_ok());
         })
@@ -366,12 +369,6 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
         finished.recv_timeout(PROGRESS_CAP),
         Ok(true),
         "a grant waited for the trim deletion or failed"
-    );
-    let after = node.file_maintenance_stats();
-    assert_eq!(
-        after.prepared_gate_waits + after.unprepared_gate_waits,
-        before.prepared_gate_waits + before.unprepared_gate_waits + 1,
-        "the grant did not take the lifecycle gate path: {after:?}"
     );
     lessee.join().unwrap();
     resume.send(()).unwrap();

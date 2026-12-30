@@ -1,8 +1,8 @@
-//! Coordinator evidence through the adapter: the engine's recovery record
-//! and the process-wide coordinator file counters. The native index snapshots
-//! on its own cadence and reports through its own metrics.
+//! Coordinator evidence through the adapter: the engine's recovery record. The
+//! native index snapshots on its own cadence and reports through its own
+//! metrics.
 
-use super::super::remote_db::{FileIo, RecoveryStats, coordinator_io_snapshot};
+use super::super::remote_db::RecoveryStats;
 use super::{Backend, Db};
 
 impl Db {
@@ -13,28 +13,4 @@ impl Db {
             Backend::Native(_) => None,
         }
     }
-}
-
-/// Timing-visitor names for the process-wide coordinator file counters.
-/// Cumulative; a window is a difference of two visits.
-pub(super) fn visit_coordinator_io(set: &mut impl FnMut(&'static str, u64)) {
-    let io = coordinator_io_snapshot();
-    let mut category = |names: [&'static str; 3], value: FileIo| {
-        set(names[0], value.bytes);
-        set(names[1], value.file_syncs);
-        set(names[2], value.dir_syncs);
-    };
-    macro_rules! categories {
-        ($($field:ident),+ $(,)?) => {
-            $(category(
-                [
-                    concat!("coordinator_io_", stringify!($field), "_bytes"),
-                    concat!("coordinator_io_", stringify!($field), "_file_syncs"),
-                    concat!("coordinator_io_", stringify!($field), "_dir_syncs"),
-                ],
-                io.$field,
-            );)+
-        };
-    }
-    categories!(manifest_adopt, open, durable_cut);
 }

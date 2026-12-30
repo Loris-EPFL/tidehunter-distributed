@@ -60,10 +60,9 @@ impl Db {
             crate::distributed::storage::LocalDbError,
         >,
     ) -> Result<Arc<Self>> {
-        let mut db = open(path, &shape, config).map_err(remote_error)?;
+        let db = open(path, &shape, config).map_err(remote_error)?;
         let shape = db.key_shape().clone();
         let exposed = db.exposed_keyspaces().clone();
-        db.configure_sui_read_cache();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
         let relocator =
             relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(DbError::from)?;

@@ -596,7 +596,9 @@ impl Actor {
     ) -> Result<DropAck, TcpError> {
         let root = catalog::database_root(&self.core.root, &entry.database);
         if phase == DropPhase::TargetCleanup {
-            self.teardown_target(entry)?;
+            // Reconciles the journal and proves target absence. The marker and
+            // journal stay until the proof, so a crash resumes here.
+            self.core.teardown_target(entry)?;
             self.core.hooks.step(HostStep::DropAfterTargetCleanup)?;
             self.set_state(
                 &entry.database,
@@ -645,11 +647,5 @@ impl Actor {
             database: entry.database,
             generation: final_generation,
         })
-    }
-
-    /// `TargetCleanup`: reconcile the journal and prove target absence. The
-    /// marker and journal stay until the proof, so a crash resumes here.
-    fn teardown_target(&self, entry: &HostEntry) -> Result<(), TcpError> {
-        self.core.teardown_target(entry)
     }
 }

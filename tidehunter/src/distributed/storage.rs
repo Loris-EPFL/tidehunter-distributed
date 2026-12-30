@@ -11,7 +11,7 @@ use super::durability::frontier::FrontierError;
 use super::frame::{self, Kind, Stream};
 use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits, LIVE_BLOCK_SIZE};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
-use super::{durability, nvmeof, tcp};
+use super::{durability, nvmeof};
 use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
@@ -32,7 +32,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
@@ -124,6 +126,7 @@ use lifecycle::Lifecycle;
 #[cfg(test)]
 pub(crate) use test_access::member_address_of_reference;
 
+#[cfg(test)]
 fn duration_ns(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -136,10 +139,6 @@ struct OpenLiveExtent {
     // Independent scratch for close and the revoked-tail seal scan.
     buffer: Vec<u8>,
     round: Arc<Mutex<AdoptionRound>>,
-    /// The lease timings this grant was answered with. A repeated prelease
-    /// answers from them, so its reply repeats the grant instead of measuring
-    /// a new one.
-    lease: super::tcp::LeaseProfile,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -184,13 +183,15 @@ struct State {
     prepared_file: Option<crate::wal::position::WalFileId>,
     poison: Option<WriterPoison>,
     sealed: bool,
+    #[cfg(test)]
     stats: PartitionStats,
     live_file_preparation: LiveFilePreparationStats,
     hooks: StateHooks,
 }
 
-/// Counters for this open handle, not recovered durability or publication proof.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// What this open handle appended and synced, which tests observe.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PartitionStats {
     pub appended_groups: u64,
     /// Completed explicit per-group file persistence calls. Creation and sealing
@@ -203,19 +204,10 @@ pub struct PartitionStats {
     /// failed barrier does not add to it. Cold-read scoped proofs, creation and
     /// recovery are excluded.
     pub wal_file_syncs: u64,
-    /// Stays 0: an owner read requests no persistence. Leaves the wire with the
-    /// next format change.
-    pub read_persist_requests: u64,
-    /// Retirement finish passes deferred because the allocator had not passed
-    /// a victim. Exported from the owner's file maintenance counters.
-    pub deferred_retirements: u64,
-    /// Both stay 0: the owner retains no record descriptors. They leave the
-    /// wire with the next format change.
-    pub registered_records: usize,
-    pub reference_metadata_bytes: usize,
 }
 
-/// Owner-local preparation counters; not carried by the statistics protocol.
+/// Owner-local preparation totals. The three file counts are kept in test
+/// builds only; the prewrite totals come from the WAL.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LiveFilePreparationStats {
     pub live_files_prepared: u64,
@@ -284,7 +276,8 @@ impl PartitionLog {
         self
     }
 
-    pub fn stats(&self) -> PartitionStats {
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PartitionStats {
         self.state.lock().stats
     }
 

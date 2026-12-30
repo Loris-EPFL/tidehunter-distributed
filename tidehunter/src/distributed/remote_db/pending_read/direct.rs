@@ -332,16 +332,15 @@ impl DirectReads {
         }
     }
 
-    /// Close every owner control cache and release its idle pins.
-    pub(super) fn quiesce(&self) -> Result<(), LocalDbError> {
+    /// Close every owner control cache and release its idle pins. `Ok(false)`:
+    /// a control actor had stopped already, so the pass ended there.
+    pub(super) fn quiesce(&self) -> Result<bool, LocalDbError> {
         let deadline = Instant::now() + self.timeout;
         for owner in self.owners.iter() {
             let (reply, responses) = mpsc::sync_channel(1);
             match owner.send(ControlCommand::Quiesce { reply }, deadline) {
                 Ok(()) => {}
-                Err(ControlSendError::Closed) => {
-                    return Err(LocalDbError::new("read control actor stopped"));
-                }
+                Err(ControlSendError::Closed) => return Ok(false),
                 Err(ControlSendError::TimedOut) => {
                     return Err(LocalDbError::new(
                         "live read grant drain is busy; retry retirement",
@@ -369,7 +368,7 @@ impl DirectReads {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Stop the pool, wait for active calls, quiesce every owner, then join
@@ -416,11 +415,11 @@ impl DirectReads {
         // error is reported after the actors are shut down; it is never
         // retried into a hang.
         let quiesce_error = match self.quiesce() {
-            Ok(()) => None,
+            Ok(true) => None,
+            // Reported, without poisoning the reads.
+            Ok(false) => Some(LocalDbError::new("read control actor stopped")),
             Err(error) => {
-                if !error.message().contains("control actor stopped") {
-                    self.state.poison();
-                }
+                self.state.poison();
                 Some(error)
             }
         };

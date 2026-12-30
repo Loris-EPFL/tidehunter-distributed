@@ -64,7 +64,7 @@ pub(super) fn quiesce(clients: &[Arc<Mutex<Client>>]) {
 }
 
 pub(super) fn verify_counts(_profile: LeasedCase, metrics: &LiveNvmeMetrics, directory: &Path) {
-    let counts = metrics.snapshot().counts;
+    let counts = metrics.counts();
     fs::write(
         directory.join("live-counts.json"),
         serde_json::to_vec(&counts).unwrap(),

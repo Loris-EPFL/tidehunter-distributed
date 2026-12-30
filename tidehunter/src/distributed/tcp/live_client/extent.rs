@@ -67,9 +67,6 @@ impl LeasedWriter {
             prefixes,
         });
         self.packed.reset(token, start);
-        // A new grant has its own byte offsets: prior pending waits belong to
-        // the retired extent and are not counted.
-        self.packed_waits.clear();
     }
 
     pub(super) fn recycle(&mut self, mut extent: Extent) {

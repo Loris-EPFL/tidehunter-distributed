@@ -99,7 +99,7 @@ fn write_tail_marker(path: &Path, segment_bytes: u64, end: u64, extent_end: u64)
 /// Fill one extent with frames up to exactly its end, so no marker follows.
 /// Returns the start of the second frame.
 fn write_exact_fill_extent(log: &PartitionLog, config: &PartitionConfig) -> (u64, u64) {
-    let extent = log.lease_live_extent(authority(config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(config)).unwrap();
     let empty = frames_of(config, &[0], Some(0))[0].encoded().len();
     let mut data = vec![0u8; (extent.end - extent.start) as usize];
     let mut fill = 0;
@@ -176,7 +176,7 @@ fn write_packed_extent_of(
     config: &PartitionConfig,
     batches: &[CompleteBatch],
 ) -> (u64, u64) {
-    let extent = log.lease_live_extent(authority(config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(config)).unwrap();
     let (page, fill) = packed_page(config, extent.start, batches);
     write_at(
         &extent.segment.path,
@@ -233,7 +233,7 @@ fn a_close_refuses_a_nonzero_byte_in_the_packed_tail_padding() {
     let config = packed_extent_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (page, fill) = packed_page(&config, extent.start, &frames_of(&config, &[0, 1], None));
     write_at(
         &extent.segment.path,
@@ -306,7 +306,7 @@ fn a_hole_above_the_strict_root_without_a_marker_stops_at_the_hole() {
     let config = packed_extent_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, first_fill) = packed_page(&config, extent.start, &frames_of(&config, &[0], None));
     let (second_page, both_fill) =
         packed_page(&config, extent.start, &frames_of(&config, &[0, 1], None));
@@ -379,7 +379,7 @@ fn packed_torn_page_rewrite_stops_replay_at_the_gap() {
     let config = packed_extent_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let first_fill = write_packed_page(
         &extent.segment.path,
         extent.segment.bytes,
@@ -417,7 +417,7 @@ fn packed_torn_page_rewrite_stops_replay_at_the_gap() {
 /// fits, so the final page has no room for a tail marker. Returns the exact
 /// end of the last frame.
 fn write_full_packed_extent(log: &PartitionLog, config: &PartitionConfig) -> (u64, u64) {
-    let extent = log.lease_live_extent(authority(config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(config)).unwrap();
     let bytes = extent.segment.bytes;
     let mut data = vec![0u8; (extent.end - extent.start) as usize];
     let mut fill = 0usize;
@@ -586,7 +586,7 @@ fn a_replay_page_refuses_unmarked_zero_padding() {
     let config = packed_extent_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let first_fill = write_packed_page(
         &extent.segment.path,
         extent.segment.bytes,
@@ -645,7 +645,7 @@ fn a_crash_cut_at_the_packed_page_rewrite_replays_only_the_acknowledged_frames()
     let config = packed_extent_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let bytes = extent.segment.bytes;
     let acknowledged = frames_of(&config, &[0, 1], Some(1024));
     let later = frames_of(&config, &[2, 3], Some(1024));
@@ -767,7 +767,7 @@ fn a_torn_final_page_tail_is_refused() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let bytes = extent.segment.bytes;
     let last_page = extent.end - 4096;
     let frames = frames_of(&config, &[0, 1], None);
@@ -811,7 +811,7 @@ fn a_torn_page_before_the_marker_is_refused() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0], None);
     let (page, fill) = packed_page(&config, extent.start, &frames);
@@ -851,7 +851,7 @@ fn a_marker_forgery_is_refused() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0], None);
     let (page, fill) = packed_page(&config, extent.start, &frames);
@@ -890,7 +890,7 @@ fn a_cut_inside_a_frame_crossing_a_page_is_refused() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0, 1], None);
     let frame_len = LiveFrame::frame_len_for_batches(&frames[..1]).unwrap() as u64;
@@ -1007,7 +1007,7 @@ fn a_non_live_stream_does_not_cross_packed_padding() {
         metrics(),
     )
     .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0], None);
     let (page, fill) = packed_page(&config, extent.start, &frames);

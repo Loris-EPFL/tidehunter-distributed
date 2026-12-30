@@ -159,11 +159,6 @@ pub(crate) struct TableInner {
     /// The `stored_head` of the loaded region (`{0, 0}` without one), retained
     /// for the open-time stored-index check after recovery.
     opened_stored_head: BatchVersion,
-    /// Whether the open found a stored control region (native: a snapshot to
-    /// load), and how long reading and validating it took. Recovery
-    /// diagnostics only (`RecoveryStats::checkpoint_loaded/_load_ns`).
-    region_loaded: bool,
-    region_load_ns: u64,
     /// Single-flight of the snapshot pass. Every caller (the cadence thread,
     /// `flush`, a relocation pass, the named force rebuild, the shutdown
     /// snapshot) runs `rebuild_control_region`, which reads the stored cut, picks
@@ -422,16 +417,6 @@ impl TableInner {
     /// The `stored_head` of the region loaded at open (`{0, 0}` without one).
     pub(crate) fn opened_stored_head(&self) -> BatchVersion {
         self.opened_stored_head
-    }
-
-    /// A stored control region was loaded at open.
-    pub(crate) fn region_loaded(&self) -> bool {
-        self.region_loaded
-    }
-
-    /// Time to read and validate the control region at open, in nanoseconds.
-    pub(crate) fn region_load_ns(&self) -> u64 {
-        self.region_load_ns
     }
 
     /// The per-stream allocation view shared with the owner workers.

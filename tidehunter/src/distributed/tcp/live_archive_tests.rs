@@ -518,8 +518,6 @@ fn a_smaller_owner_device_gets_fewer_queues_not_a_refusal() {
     let owner = ArchiveBudget {
         max_mr: 16383,
         max_qp: 2044,
-        reserve_mr: 0,
-        reserve_qp: 0,
     };
     for (shards, archive) in [
         (12, geometry(16, 64)),

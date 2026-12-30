@@ -50,14 +50,15 @@ mod tracker;
 pub(super) use guards::ChargeToken;
 
 use super::super::{AuthorityManifest, LocalDbError, StreamPosition};
-use super::completion::Harvested;
 use super::core::PublisherState;
 use super::floor::PublishedFloor;
 use super::hooks::TestRequest;
 use super::range::RangeGate;
-use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveNvmeMetrics};
 use crate::distributed::sharded_counter::ShardedCounter;
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -92,29 +93,6 @@ type PreparedStarts = Result<Option<(AuthorityManifest, CallbackStartSet)>, Loca
 pub(in crate::distributed::remote_db) struct FencingSnapshot {
     pub retained_epochs: Vec<Vec<u64>>,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
-}
-
-/// One harvested frame handed to [`PublisherHandle::publish_one`] on the
-/// harvesting thread. The receipts move: the
-/// harvester owns the frame until publication consumes it.
-pub(in crate::distributed::remote_db) struct HarvestContext {
-    /// The owner that harvested the frame.
-    pub owner: u32,
-    /// The frame's receipts, `(sequence, receipt)`, in allocation order.
-    pub receipts: Harvested,
-}
-
-/// What [`PublisherHandle::publish_one`] did with one frame. The caller's
-/// acknowledgement is the sequencer slot outcome, which `publish_one`
-/// installs; this is a success signal for the harvester's own bookkeeping,
-/// never a second reply.
-pub(crate) enum PublishOutcome {
-    /// Every receipt published or held for its range or caller; the
-    /// acknowledgements settle as each sequence publishes.
-    Published,
-    /// The authority failed or the publisher is gone; every unresolved outcome
-    /// is already installed unknown by the failure path.
-    Discarded,
 }
 
 /// One consistent view of the checkpoint-visible state (cold paths only).
@@ -173,16 +151,6 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
     Test(TestRequest),
 }
 
-/// What one publication returned to the owner worker.
-pub(crate) enum Offered {
-    /// Every receipt published or held for its range or caller; the
-    /// acknowledgements settle as each sequence publishes.
-    Accepted,
-    /// The authority failed or the publisher is gone: every unresolved outcome
-    /// is already installed unknown by the failure path.
-    Discarded,
-}
-
 /// Shared between the owner (`WriteCore`), the owner workers and the tracker
 /// thread.
 ///
@@ -197,6 +165,7 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
     epochs: ArcSwap<FencingSnapshot>,
+    #[cfg(test)]
     counters: Option<Arc<LiveNvmeCounters>>,
     /// Set by the owner before it sends `Stop`: the actor exits at its next
     /// loop turn even if the stop message is lost to a full inbox, so the join
@@ -250,21 +219,41 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// SeqCst after its `Published` transition, so it never decreases when a
     /// pass crosses the batches.
     published_seq: CacheLine<AtomicU64>,
-    /// The number of cold consumers currently
-    /// waiting on publication state (published floor, settled charges,
-    /// durable cut, checkpoint capture, shutdown drain). A harvester that
-    /// publishes while this is nonzero wakes the tracker immediately instead
-    /// of waiting for the backlog threshold. [`ColdWaiterGuard`] increments
-    /// it SeqCst before the consumer's first check and decrements it on
-    /// exit; the SeqCst increment pairs with the harvester's Acquire load so
-    /// a publish that completes after the increment always observes the
-    /// waiter (Rustonomicon, happens-before), and the guard's entry wake
-    /// covers the mirror-image ordering.
-    cold_waiters: AtomicUsize,
+    /// The cold consumers currently waiting on publication state (published
+    /// floor, settled charges, durable cut, checkpoint capture, shutdown
+    /// drain). A harvester that publishes while there is one wakes the tracker
+    /// immediately instead of waiting for the backlog threshold.
+    cold_waiters: ColdWaiters,
     /// Clone of the handle's control sender, so consumers outside
     /// `PublisherHandle` (durable-cut waits) can wake the tracker. The wake
     /// is coalescing: `Full` means a request is already pending.
     control_wake: mpsc::SyncSender<ControlMsg>,
+}
+
+/// How many cold consumers wait on publication state.
+///
+/// One half of a store-then-load pair. A consumer registers and then wakes the
+/// tracker, whose pass loads `published_seq` before it scans. A harvester
+/// publishes, raises `published_seq` and then asks [`Self::any`]. All four are
+/// `SeqCst`, so the harvester sees the consumer or that pass sees the
+/// publication; an `Acquire` load in `any` would allow both to miss.
+#[derive(Default)]
+struct ColdWaiters(AtomicUsize);
+
+impl ColdWaiters {
+    fn register(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        // Release: a harvester that still reads the old count only sends one
+        // extra coalesced wake.
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
 }
 
 /// RAII registration of a cold waiter of publication state. The consumer
@@ -281,10 +270,8 @@ pub(in crate::distributed::remote_db) struct ColdWaiterGuard<'a> {
 
 impl<'a> ColdWaiterGuard<'a> {
     pub(in crate::distributed::remote_db) fn new(shared: &'a PublisherShared) -> Self {
-        // SeqCst pairs with the harvester's Acquire load of `cold_waiters`: a
-        // publish that completes after this increment always observes the
-        // waiter (Rustonomicon, happens-before).
-        shared.cold_waiters.fetch_add(1, Ordering::SeqCst);
+        // Registered before the wake: see `ColdWaiters`.
+        shared.cold_waiters.register();
         shared.wake_tracker();
         Self {
             shared: Some(shared),
@@ -303,9 +290,7 @@ impl<'a> ColdWaiterGuard<'a> {
 impl Drop for ColdWaiterGuard<'_> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared {
-            // Release pairs with the harvester's Acquire load; a stale nonzero
-            // read only costs one extra coalesced wake.
-            shared.cold_waiters.fetch_sub(1, Ordering::Release);
+            shared.cold_waiters.leave();
         }
     }
 }
@@ -316,10 +301,6 @@ impl PublisherShared {
     pub(in crate::distributed::remote_db) fn wake_tracker(&self) {
         let _ = self.control_wake.try_send(ControlMsg::Wake);
     }
-}
-
-struct Running {
-    join: JoinHandle<()>,
 }
 
 /// What the actor thread takes at spawn. A harvester may publish before the
@@ -341,9 +322,9 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
     /// the local path, which is correct because no publisher exists then.
     stopped: AtomicBool,
     /// The actor's join handle until [`Self::stop_and_join`] takes it.
-    running: std::sync::Mutex<Option<Running>>,
+    running: Mutex<Option<JoinHandle<()>>>,
     /// The actor's channels until [`Self::spawn`] hands them to the thread.
-    pending_actor: std::sync::Mutex<Option<PendingActor>>,
+    pending_actor: Mutex<Option<PendingActor>>,
 }
 
 #[cfg(test)]

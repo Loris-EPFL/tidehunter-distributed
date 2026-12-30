@@ -12,45 +12,34 @@ impl LiveIo {
         let _ = self.flush_submissions();
     }
 
-    pub fn progress(&mut self) -> Result<Vec<LiveCompletion>, LiveIoError> {
+    pub fn progress(&mut self) -> Vec<LiveCompletion> {
         let mut out = Vec::new();
-        self.progress_with(|completion| out.push(completion))?;
-        Ok(out)
+        self.progress_with(|completion| out.push(completion));
+        out
     }
 
     /// Appends completions to the caller's reusable buffer.
-    pub(crate) fn progress_into(
-        &mut self,
-        out: &mut Vec<LiveCompletion>,
-    ) -> Result<usize, LiveIoError> {
-        let before = out.len();
-        self.progress_with(|completion| out.push(completion))?;
-        Ok(out.len() - before)
+    pub(crate) fn progress_into(&mut self, out: &mut Vec<LiveCompletion>) {
+        self.progress_with(|completion| out.push(completion));
     }
 
-    pub(crate) fn progress_with(
-        &mut self,
-        on_completion: impl FnMut(LiveCompletion),
-    ) -> Result<(), LiveIoError> {
-        self.progress_observed(None, on_completion)
+    pub(crate) fn progress_with(&mut self, on_completion: impl FnMut(LiveCompletion)) {
+        self.progress_observed(None, on_completion);
     }
 
     /// The progress pass right after [`Self::submit_and_wait_reads`]: the
     /// enter's return is when its completions are seen, so this pass reads no
     /// clock of its own for them.
-    pub(crate) fn progress_after_enter(
-        &mut self,
-        on_completion: impl FnMut(LiveCompletion),
-    ) -> Result<(), LiveIoError> {
+    pub(crate) fn progress_after_enter(&mut self, on_completion: impl FnMut(LiveCompletion)) {
         let observed = self.enter_returned.take();
-        self.progress_observed(observed, on_completion)
+        self.progress_observed(observed, on_completion);
     }
 
     fn progress_observed(
         &mut self,
         observed: Option<Instant>,
         mut on_completion: impl FnMut(LiveCompletion),
-    ) -> Result<(), LiveIoError> {
+    ) {
         let clock = || observed.unwrap_or_else(Instant::now);
         self.hooks.release_held(&mut on_completion);
         self.ensure_wake_poll();
@@ -84,7 +73,6 @@ impl LiveIo {
         if !self.operations.is_empty() {
             self.enforce_drain_bound(clock());
         }
-        Ok(())
     }
 
     /// Aborts the process when an operation outlives its drain bound: its buffer
@@ -111,17 +99,17 @@ impl LiveIo {
 
     /// Drains accepted operations and returns their completions; caller must
     /// retain them rather than interpreting a drained write as durable.
-    pub fn shutdown(&mut self) -> Result<Vec<LiveCompletion>, LiveIoError> {
+    pub fn shutdown(&mut self) -> Vec<LiveCompletion> {
         self.begin_shutdown();
         let mut completed = Vec::new();
         while !self.operations.is_empty() {
-            completed.extend(self.progress()?);
+            completed.extend(self.progress());
             // Sleep until the next CQE. A failed enter returns at once, so
             // pause then instead of spinning until the drain bound.
             if !self.operations.is_empty() && self.wait(Duration::from_millis(10)).is_err() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        Ok(completed)
+        completed
     }
 }

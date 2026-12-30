@@ -27,6 +27,7 @@
 
 mod observe;
 
+use crate::CacheLine;
 use crate::sync::{AtomicU64, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering, PoisonError};
 use observe::Counters;
 use std::time::Instant;
@@ -50,16 +51,8 @@ fn lock_gate(shard: &Shard) -> MutexGuard<'_, ()> {
     shard.gate.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The watermark on its own cache line: every caller loads it, the actor
-/// stores it once per pass.
-#[repr(align(64))]
-struct Line(AtomicU64);
-
 #[repr(align(64))]
 struct Shard {
-    /// Crossings recorded for this shard. Evidence only: written and read
-    /// under `gate`, and no decision depends on it.
-    epoch: AtomicU64,
     /// Registered waiters. Read and written only under `gate`, which is what
     /// makes the count exact; it is never loaded outside the gate.
     waiters: AtomicUsize,
@@ -84,7 +77,9 @@ pub enum FloorWait {
 }
 
 pub struct PublishedFloor {
-    next: Line,
+    /// The watermark on its own cache lines: every caller loads it, the actor
+    /// stores it once per pass.
+    next: CacheLine<AtomicU64>,
     shards: [Shard; SHARDS],
     counters: Counters,
 }
@@ -93,9 +88,8 @@ impl PublishedFloor {
     #[must_use]
     pub fn new(next: u64) -> Self {
         Self {
-            next: Line(AtomicU64::new(next)),
+            next: CacheLine(AtomicU64::new(next)),
             shards: std::array::from_fn(|_| Shard {
-                epoch: AtomicU64::new(0),
                 waiters: AtomicUsize::new(0),
                 gate: Mutex::new(()),
                 changed: Condvar::new(),
@@ -161,12 +155,10 @@ impl PublishedFloor {
             return;
         };
         let _gate = lock_gate(shard);
-        if shard.waiters.load(Ordering::Relaxed) == 0 {
-            // The lock stays: only the notify is elided.
-            return;
+        // The lock is taken always: only the notify is elided.
+        if shard.waiters.load(Ordering::Relaxed) != 0 {
+            shard.changed.notify_all();
         }
-        shard.epoch.fetch_add(1, Ordering::Relaxed);
-        shard.changed.notify_all();
     }
 
     /// Wake every parked waiter without publishing anything. Used by the
@@ -176,7 +168,6 @@ impl PublishedFloor {
     pub fn fail(&self) {
         for shard in &self.shards {
             let _gate = lock_gate(shard);
-            shard.epoch.fetch_add(1, Ordering::Relaxed);
             shard.changed.notify_all();
         }
     }

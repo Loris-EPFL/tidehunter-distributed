@@ -48,11 +48,7 @@ impl TcpError {
     pub(crate) fn duplicate(&self) -> Self {
         Self {
             message: self.message.clone(),
-            kind: self.kind,
-            wait_unavailable: self.wait_unavailable,
-            owner_failed: self.owner_failed,
-            connect_rejected: self.connect_rejected,
-            current_file_cap: self.current_file_cap,
+            ..*self
         }
     }
     pub(super) fn component(error: impl fmt::Display) -> Self {

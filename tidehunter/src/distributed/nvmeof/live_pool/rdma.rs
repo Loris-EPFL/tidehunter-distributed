@@ -13,9 +13,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket}
 use std::path::Path;
 use std::process::Command;
 
-/// The capability is the MR limit used by the controller queues; no extra MR
-/// reserve is subtracted.
-pub(crate) const RDMA_MR_RESERVE: u64 = 0;
 /// One QP is left outside the pool for the device/port base state.
 pub(crate) const RDMA_QP_RESERVE: u64 = 1;
 
@@ -28,9 +25,14 @@ pub(crate) struct ControllerResourceBudget {
 impl ControllerResourceBudget {
     pub(crate) fn from_device(max_mr: u64, max_qp: u64) -> Self {
         Self {
-            max_mr: max_mr.saturating_sub(RDMA_MR_RESERVE),
+            max_mr,
             max_qp: max_qp.saturating_sub(RDMA_QP_RESERVE),
         }
+    }
+
+    /// Whether `(MRs, QPs)` stay within the budget.
+    pub(crate) fn fits(self, (mr, qp): (u64, u64)) -> bool {
+        mr <= self.max_mr && qp <= self.max_qp
     }
 
     /// Maximum controllers of `geometry` this device budget can hold, bounded
@@ -43,6 +45,11 @@ impl ControllerResourceBudget {
         }
         (self.max_mr / mr).min(self.max_qp / qp)
     }
+}
+
+/// The saturating sum of two `(MRs, QPs)` amounts.
+pub(crate) fn add_resources((mr, qp): (u64, u64), (add_mr, add_qp): (u64, u64)) -> (u64, u64) {
+    (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
 }
 
 /// `(MRs, QPs)` one controller consumes for `geometry`: one admin queue plus

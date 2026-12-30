@@ -10,7 +10,6 @@ use super::test_access::events::{
 use super::wal_replay::{DecodedGroup, ROOT, RecoveryRead, WalRoot};
 use super::*;
 use crate::distributed::nvmeof::live_storage::{LiveReadPin, LiveWriteExtent};
-use crate::distributed::tcp::LeaseProfile;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use std::sync::mpsc::{Receiver, SyncSender};
 
@@ -568,7 +567,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Option<(LiveWriteExtent, LeaseProfile)> {
+    ) -> Option<LiveWriteExtent> {
         let state = self.state.lock();
         self.repeated_prelease_locked(&state, authority, after)
     }

@@ -1,6 +1,8 @@
 //! Verified Linux live namespaces. Control-plane authentication and lease lifetime
 //! remain the caller's responsibility; a device identity is not an authority grant.
 use super::NvmeofTransport;
+use super::live_connect::error_chain_find;
+use super::live_storage::uuid_text;
 use crate::distributed::sys;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -54,29 +56,6 @@ pub(super) fn attr(path: &Path) -> io::Result<String> {
 pub(super) fn controller_name(name: &str) -> bool {
     name.strip_prefix("nvme")
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// The canonical text of a namespace UUID or host id, as sysfs prints it.
-pub(super) fn uuid_string(u: [u8; 16]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        u[0],
-        u[1],
-        u[2],
-        u[3],
-        u[4],
-        u[5],
-        u[6],
-        u[7],
-        u[8],
-        u[9],
-        u[10],
-        u[11],
-        u[12],
-        u[13],
-        u[14],
-        u[15]
-    )
 }
 
 /// The transport as the kernel names it.
@@ -145,22 +124,10 @@ fn read_attribute(path: &Path) -> io::Result<String> {
 /// Walks the source chain, so a context wrapper around the typed cause still
 /// classifies it. Never matches a message.
 pub(crate) fn controller_lost(error: &io::Error) -> bool {
-    let Some(cause) = error.get_ref() else {
-        return false;
-    };
-    let mut current: &(dyn std::error::Error + 'static) = cause;
-    loop {
-        if matches!(
-            current.downcast_ref::<VerifyError>(),
-            Some(VerifyError::ControllerLost)
-        ) {
-            return true;
-        }
-        match current.source() {
-            Some(next) => current = next,
-            None => return false,
-        }
-    }
+    matches!(
+        error_chain_find::<VerifyError>(error),
+        Some(VerifyError::ControllerLost)
+    )
 }
 
 /// Whether a failed live read or recovery page may be re-issued on a new
@@ -328,7 +295,7 @@ impl LiveNamespace {
             "/sys/dev/block/{}",
             sys::device_number(meta.rdev())
         ));
-        let uuid = uuid_string(binding.uuid);
+        let uuid = uuid_text(binding.uuid);
         if read_attribute(&sysfs.join("wwid"))? != format!("uuid.{uuid}")
             || read_attribute(&sysfs.join("uuid"))? != uuid
             || read_attribute(&sysfs.join("nsid"))? != binding.nsid.to_string()

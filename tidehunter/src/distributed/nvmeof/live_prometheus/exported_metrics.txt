@@ -1,0 +1,20 @@
+tidehunter_nvmeof_live_completed_read_bytes_total	counter	Bytes completed by live read operations
+tidehunter_nvmeof_live_completed_read_ops_total	counter	Completed live read operations
+tidehunter_nvmeof_live_completed_write_bytes_total	counter	Bytes completed by live write operations
+tidehunter_nvmeof_live_completed_write_ops_total	counter	Completed live write operations
+tidehunter_nvmeof_live_errors_total	counter	Live data plane errors
+tidehunter_nvmeof_live_failed_write_ops_total	counter	Negative terminal write CQEs including retirement after a timeout
+tidehunter_nvmeof_live_leased_eventfd_unavailable_total	counter	Write queues that run without a wake eventfd
+tidehunter_nvmeof_live_leased_full_writes_total	counter	Leased writes rejected by queue credit
+tidehunter_nvmeof_live_leased_timed_out_writes_total	counter	Leased writes failing their I/O deadline
+tidehunter_nvmeof_live_namespace_watch_degraded_total	counter	Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans
+tidehunter_nvmeof_live_read_controller_resumes_total	counter	Reads re-issued on a new controller after a verified controller loss
+tidehunter_nvmeof_live_read_eio_exhausted_total	counter	Read operations that still returned EIO after every retry
+tidehunter_nvmeof_live_read_eio_retries_total	counter	Read CQEs that returned EIO and were resubmitted
+tidehunter_nvmeof_live_resume_attempts_total	counter	Write-resume attempts that reached the reconnect
+tidehunter_nvmeof_live_resume_refused_total	counter	Write resumes refused by a decision check or by the budget
+tidehunter_nvmeof_live_short_write_ops_total	counter	Short terminal write CQEs including retirement after a timeout
+tidehunter_nvmeof_live_target_errors_total	counter	Errors at latest recorded kernel target snapshots
+tidehunter_nvmeof_live_unknown_writes_total	counter	Writes with unknown outcome
+tidehunter_nvmeof_live_write_eio_exhausted_total	counter	Write operations that still failed after every rewrite
+tidehunter_nvmeof_live_write_eio_retries_total	counter	Write CQEs that returned EIO and were rewritten

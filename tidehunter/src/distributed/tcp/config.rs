@@ -77,14 +77,13 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// Budget for the bounded initial-fence metadata chain: 11 synchronous fsyncs
 /// (Preparing manifest 2, epoch directory 1, WAL file/directory 2, registration 2,
 /// WAL root 2, Active manifest 2) at 3 s each, plus 1.5 s for the initial mmap.
-/// The 3 s allowance adds about 30% to the measured 2.308668 s contended fsync.
-/// This is not a completion bound for sealing arbitrarily many retained files
-/// or revoking many exports. Larger explicitly configured timeouts still apply.
+/// A contended fsync can take over 2 s. This is not a completion bound for
+/// sealing arbitrarily many retained files or revoking many exports. Larger
+/// explicitly configured timeouts still apply.
 /// A live export creation (13 target-registry saves, 26 fsyncs, plus the
 /// commissioning connection) is a lifecycle operation, so every request that
 /// may create one inline also uses it: a group reservation, a lease, live
 /// record resolution, prelease, and an adoption that leases the next extent.
-/// `StorageNode::live_inline_export_stats` counts how often each one did.
 /// Other data requests do not use it.
 ///
 /// A fence also drains the namespaces still in use of the epoch it seals,
@@ -230,6 +229,20 @@ impl TlsFiles {
         }
         Ok(trusted)
     }
+    /// One DER credential file, refused above 1 MiB.
+    pub(super) fn bounded(path: &std::path::Path) -> Result<Vec<u8>, TcpError> {
+        let file = fs::File::open(path)?;
+        if file.metadata()?.len() > 1024 * 1024 {
+            return Err(TcpError::new("TLS material exceeds size bound"));
+        }
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(TcpError::new("TLS material exceeds size bound"));
+        }
+        Ok(bytes)
+    }
+
     pub(super) fn material(
         &self,
     ) -> Result<
@@ -240,21 +253,9 @@ impl TlsFiles {
         ),
         TcpError,
     > {
-        fn bounded(path: &std::path::Path) -> Result<Vec<u8>, TcpError> {
-            let file = fs::File::open(path)?;
-            if file.metadata()?.len() > 1024 * 1024 {
-                return Err(TcpError::new("TLS material exceeds size bound"));
-            }
-            let mut bytes = Vec::new();
-            file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > 1024 * 1024 {
-                return Err(TcpError::new("TLS material exceeds size bound"));
-            }
-            Ok(bytes)
-        }
-        let ca = bounded(&self.ca)?;
-        let cert = bounded(&self.cert)?;
-        let key = bounded(&self.key)?;
+        let ca = Self::bounded(&self.ca)?;
+        let cert = Self::bounded(&self.cert)?;
+        let key = Self::bounded(&self.key)?;
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from(ca))

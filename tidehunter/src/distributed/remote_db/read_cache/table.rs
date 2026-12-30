@@ -106,11 +106,7 @@ impl CacheTable {
             policy,
             budget_bytes,
             metadata_bytes,
-            protected_reserve_bytes: if policy.protected_keyspace.is_some() {
-                payload_budget / 4
-            } else {
-                0
-            },
+            protected_reserve_bytes: policy.protected_reserve(payload_budget),
             protected_retained_bytes: 0,
             regular_retained_bytes: 0,
             counters,
@@ -162,7 +158,7 @@ impl CacheTable {
                 .find(|entry| entry.key == *key)
                 .map(|entry| {
                     entry.benefit = entry.benefit.saturating_add(1).min(3);
-                    (entry.value.clone(), entry.payload_bytes())
+                    entry.value.clone()
                 });
             // Only a miss feeds admission history.
             if found.is_none() {
@@ -172,17 +168,16 @@ impl CacheTable {
         } else {
             None
         };
-        if let Some((value, payload_bytes)) = found {
-            self.counters.record_hit(key.keyspace, payload_bytes);
-            Some(value)
+        if found.is_some() {
+            self.counters.record_hit(key.keyspace);
         } else {
             self.counters.record_miss(key.keyspace);
-            None
         }
+        found
     }
 
     fn preflight(&mut self, key: &CacheKey, payload_bytes: usize) -> Option<u64> {
-        let protected = self.policy.protected_keyspace == Some(key.keyspace);
+        let protected = self.policy.protects(key.keyspace);
         let reserve = if protected {
             0
         } else {
@@ -217,17 +212,6 @@ impl CacheTable {
             || protected_candidate
             || self.protected_retained_bytes.saturating_sub(entry.charge())
                 >= self.protected_reserve_bytes
-    }
-
-    pub(super) fn configure_policy(&mut self, policy: ReadCachePolicy) {
-        debug_assert_eq!(self.counters.entries.load(Ordering::Relaxed), 0);
-        self.policy = policy;
-        let payload_budget = self.budget_bytes.saturating_sub(self.metadata_bytes);
-        self.protected_reserve_bytes = if policy.protected_keyspace.is_some() {
-            payload_budget / 4
-        } else {
-            0
-        };
     }
 
     /// The lock-free size checks against `budget_bytes`, this shard's budget.
@@ -273,7 +257,8 @@ impl CacheTable {
     /// Admit and place one prepared entry in one hold of the table.
     pub(super) fn insert(&mut self, entry: PreparedEntry) -> bool {
         let Some(fingerprint) = self.admit(&entry) else {
-            bump(&self.counters.bypass_admission);
+            #[cfg(test)]
+            bump(&self.counters.decisions.bypass_admission);
             return false;
         };
         self.insert_entry(entry, fingerprint)
@@ -292,8 +277,7 @@ impl CacheTable {
             payload_bytes,
             post_publish: _,
         } = prepared;
-        let keyspace_id = usize::from(key.keyspace);
-        let protected = self.policy.protected_keyspace == Some(key.keyspace);
+        let protected = self.policy.protects(key.keyspace);
         let start = self.set_start(fingerprint);
         if self.slots[start..start + WAYS]
             .iter()
@@ -321,11 +305,13 @@ impl CacheTable {
                 (u8::from(entry.protected), entry.benefit)
             });
             let Some(slot) = slot else {
-                bump(&self.counters.bypass_admission);
+                #[cfg(test)]
+                bump(&self.counters.decisions.bypass_admission);
                 return false;
             };
             if seen < 2 && self.slots[slot].as_ref().expect("occupied slot").benefit != 0 {
-                bump(&self.counters.bypass_admission);
+                #[cfg(test)]
+                bump(&self.counters.decisions.bypass_admission);
                 return false;
             }
             slot
@@ -363,7 +349,8 @@ impl CacheTable {
             }
         }
         if !self.can_fit_replacing(payload_bytes, protected, slot) {
-            bump(&self.counters.bypass_eviction_limit);
+            #[cfg(test)]
+            bump(&self.counters.decisions.bypass_eviction_limit);
             return false;
         }
         let allocation = self.remove_entry(slot);
@@ -390,12 +377,8 @@ impl CacheTable {
         } else {
             self.regular_retained_bytes += charge;
         }
-        self.counters.entries.fetch_add(1, Ordering::Relaxed);
-        bump(&self.counters.inserts);
-        self.counters
-            .admitted_bytes
-            .fetch_add(payload_bytes as u64, Ordering::Relaxed);
-        bump(&self.counters.keyspace(keyspace_id as u8).inserts);
+        #[cfg(test)]
+        bump(&self.counters.decisions.inserts);
         true
     }
 
@@ -454,9 +437,8 @@ impl CacheTable {
         } else {
             self.regular_retained_bytes -= charge;
         }
-        self.counters.entries.fetch_sub(1, Ordering::Relaxed);
-        bump(&self.counters.evictions);
-        bump(&self.counters.keyspace(entry.key.keyspace).evictions);
+        #[cfg(test)]
+        bump(&self.counters.decisions.evictions);
         Some(entry)
     }
 }

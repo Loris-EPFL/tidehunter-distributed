@@ -24,7 +24,7 @@ fn round_fixture() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
 /// adoption counters.
 fn adopt_frames(sizes: &[usize]) -> LiveTestAdoption {
     let (_temp, config, log) = round_fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     for (sequence, &size) in sizes.iter().enumerate() {
         let (_, frame) = encoded(
@@ -35,7 +35,7 @@ fn adopt_frames(sizes: &[usize]) -> LiveTestAdoption {
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
-    let (adoption, _) = log
+    let adoption = log
         .adopt_live_extent(authority(&config), extent.token, end, false)
         .unwrap();
     assert_eq!(
@@ -77,7 +77,7 @@ fn a_backlog_of_small_frames_is_not_read_again_by_every_round() {
 #[test]
 fn a_torn_last_frame_keeps_the_frames_before_it() {
     let (_temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
     let (_, second) = encoded(&config, vec![batch(&config, 1)], first.len() as u64);
@@ -99,7 +99,7 @@ fn a_torn_last_frame_keeps_the_frames_before_it() {
 #[test]
 fn a_declared_end_inside_a_page_bounds_the_round_read() {
     let (_temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut page = vec![0; 4096];
     let mut ends = Vec::new();
     let mut fill = 0;
@@ -114,7 +114,7 @@ fn a_declared_end_inside_a_page_bounds_the_round_read() {
     write(&extent, 0, &page);
     // The third frame is written but not declared.
     for (declared, count) in [(ends[1], 2), (ends[2], 3)] {
-        let (adoption, _) = log
+        let adoption = log
             .adopt_live_extent(authority(&config), extent.token, declared, false)
             .unwrap();
         assert_eq!(

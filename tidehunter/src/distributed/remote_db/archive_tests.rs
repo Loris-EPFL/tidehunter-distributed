@@ -13,7 +13,6 @@ use crate::distributed::nvmeof::live_storage::{
 };
 use crate::distributed::tcp::TcpLimits;
 use crate::key_shape::{KeyShape, KeyType};
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 fn fixture() -> Fixture {
@@ -61,7 +60,6 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
     let mut db = fixture.open();
     let epoch = db.epoch();
     assert_eq!(epoch, 26, "the final open is the 26th generation");
-    let base = db.live_nvmeof_stats().map_or(0, |stats| stats.routes.len());
     for &generation in &generations {
         assert_eq!(
             read_generation(&mut db, generation),
@@ -72,29 +70,17 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
     let database = fixture.config.storage.database;
     let partition = fixture.config.endpoints[0].partition;
     let archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
-    let stats = db.live_nvmeof_stats().expect("live metrics");
-    let nqns: BTreeSet<String> = stats.routes[base..]
-        .iter()
-        .map(|route| route.namespace_identity.nqn.clone())
-        .collect();
-    assert!(
-        nqns.len() <= 2,
-        "only the current and archive shard controllers may serve: {nqns:?}"
-    );
     let archive = db
         .core
         .reads
         .live_archive_for_test(epoch)
         .expect("archive snapshot");
-    for (&(generation, file), _) in archive.entries() {
-        let old_nqn =
-            wal_export_name(FILES_PER_SUBSYSTEM, database, partition, generation, file).nqn;
-        assert!(
-            !nqns.contains(&old_nqn),
-            "a lazy per-generation controller {old_nqn} was used"
-        );
-    }
     let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    let nqns = pool.entry_keys();
+    assert!(
+        nqns.len() <= 2,
+        "only the current and archive shard controllers may serve: {nqns:?}"
+    );
     assert!(
         pool.cached_lease(&archive_nqn).is_some(),
         "the archive shard controller is cached"
@@ -184,7 +170,6 @@ fn controller_count_stays_flat_as_generations_grow() {
         if matches!(generation, 5 | 10 | 25) {
             let mut db = fixture.open();
             let epoch = db.epoch();
-            let base = db.live_nvmeof_stats().map_or(0, |stats| stats.routes.len());
             for &old in &generations {
                 assert_eq!(
                     read_generation(&mut db, old),
@@ -195,11 +180,8 @@ fn controller_count_stays_flat_as_generations_grow() {
             let database = fixture.config.storage.database;
             let partition = fixture.config.endpoints[0].partition;
             let archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
-            let stats = db.live_nvmeof_stats().expect("live metrics");
-            let nqns: BTreeSet<String> = stats.routes[base..]
-                .iter()
-                .map(|route| route.namespace_identity.nqn.clone())
-                .collect();
+            let pool = db.core.reads.live_pool_for_test().expect("live pool");
+            let nqns = pool.entry_keys();
             assert!(
                 nqns.len() <= 2,
                 "generation {generation}: only the current and archive shard controllers may serve: {nqns:?}"
@@ -214,7 +196,6 @@ fn controller_count_stays_flat_as_generations_grow() {
                 1,
                 "generation {generation}: one archive shard"
             );
-            let pool = db.core.reads.live_pool_for_test().expect("live pool");
             assert!(
                 pool.cached_lease(&archive_nqn).is_some(),
                 "generation {generation}: the archive shard controller is cached"
@@ -1027,13 +1008,8 @@ fn archive_open_owners_overlap_at_the_first_configfs_step() {
         "every owner in the wave must arrive before the first release"
     );
     for node in &fixture.nodes {
-        let stats = node
-            .with_live_target(|target| target.stats())
-            .expect("target stats");
-        assert!(
-            stats.namespaces_exposed > 0,
-            "each owner must expose its archive namespaces"
-        );
+        let exposed = node.with_live_target(|target| target.hooks.namespaces_exposed);
+        assert!(exposed > 0, "each owner must expose its archive namespaces");
     }
     db.shutdown().expect("shutdown");
 }

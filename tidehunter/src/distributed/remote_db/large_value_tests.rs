@@ -74,7 +74,7 @@ fn round_trip(len: usize) {
         .lock()
         .leased_test_fail_write_once(-libc::EIO);
     put(&mut db, 2, len);
-    let counts = db.live_nvmeof_stats().expect("live counters").counts;
+    let counts = db.live_nvmeof_stats().expect("live counters");
     assert!(
         counts.resume_attempts >= 1 && counts.write_eio_retries >= 1,
         "the queue open and the page command failed once: {counts:?}"

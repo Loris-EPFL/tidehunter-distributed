@@ -1,8 +1,45 @@
 use super::*;
 
 #[test]
-fn resource_budget_evicts_lru_non_serving_controller_before_refusing() {
+fn resource_budget_evicts_the_least_recently_used_idle_controller() {
     let dir = tempdir::TempDir::new("live-pool-resource-evict").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::with_resource_budget(
+        registry,
+        8,
+        2,
+        Some(ControllerResourceBudget {
+            max_mr: 192,
+            max_qp: 6,
+        }),
+    )
+    .unwrap();
+    let busy_target = sealed_target("nqn.2026-01.test:budget-busy");
+    let cold_target = sealed_target("nqn.2026-01.test:budget-cold");
+    let warm_target = sealed_target("nqn.2026-01.test:budget-warm");
+    let new_target = sealed_target("nqn.2026-01.test:budget-new");
+    // The oldest controller keeps a lease.
+    let busy = acquire_local_sealed(&pool, dir.path(), &busy_target);
+    drop(acquire_local_sealed(&pool, dir.path(), &cold_target));
+    drop(acquire_local_sealed(&pool, dir.path(), &warm_target));
+    drop(acquire_local_sealed(&pool, dir.path(), &new_target));
+    let state = pool.state.lock().unwrap();
+    assert!(
+        !state.entries.contains_key(&cold_target.nqn),
+        "the least recently used idle controller makes room"
+    );
+    for kept in [&busy_target, &warm_target, &new_target] {
+        assert!(state.entries.contains_key(&kept.nqn), "{} stays", kept.nqn);
+    }
+    drop(state);
+    drop(busy);
+    pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
+}
+
+#[test]
+fn resource_budget_does_not_count_a_controller_whose_delete_failed() {
+    let dir = tempdir::TempDir::new("live-pool-resource-stuck").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
     let pool = LiveControllerPool::with_resource_budget(
@@ -15,32 +52,86 @@ fn resource_budget_evicts_lru_non_serving_controller_before_refusing() {
         }),
     )
     .unwrap();
-    let first_target = sealed_target("nqn.2026-01.test:sealed-one");
-    let second_target = sealed_target("nqn.2026-01.test:sealed-two");
-    let third_target = sealed_target("nqn.2026-01.test:sealed-three");
-    let first = acquire_local_sealed(&pool, dir.path(), &first_target);
-    drop(first);
-    let second = acquire_local_sealed(&pool, dir.path(), &second_target);
-    drop(second);
-    let third = acquire_local_sealed(&pool, dir.path(), &third_target);
-    drop(third);
-    let state = pool.state.lock().unwrap();
-    assert!(
-        !state.entries.contains_key(&first_target.nqn),
-        "the least recently used sealed controller is evicted for the new controller"
-    );
-    assert!(
-        state.entries.contains_key(&second_target.nqn)
-            && state.entries.contains_key(&third_target.nqn),
-        "the newer sealed and current controllers stay cached"
-    );
+    let stuck_target = sealed_target("nqn.2026-01.test:stuck-failed");
+    let idle_target = sealed_target("nqn.2026-01.test:stuck-idle");
+    drop(acquire_local_sealed(&pool, dir.path(), &stuck_target));
+    drop(acquire_local_sealed(&pool, dir.path(), &idle_target));
+    let mut state = pool.state.lock().unwrap();
+    let controller = LiveControllerPool::begin_close(&mut state, &stuck_target.nqn).unwrap();
+    let (state, result) = pool
+        .finish_close(state, &stuck_target.nqn, controller, |_| {
+            Err(io::Error::other("delete failed"))
+        })
+        .unwrap();
+    assert!(result.is_err());
     drop(state);
+    // It needs what both controllers hold, and one of them may stay.
+    let mut large = sealed_target("nqn.2026-01.test:stuck-large");
+    large.geometry.io_queues = 3;
+    let error = match pool.acquire_shared(
+        &large,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadOnly,
+        None,
+        Instant::now() + PROGRESS_CAP,
+    ) {
+        Ok(_) => panic!("the stuck controller leaves too little of the budget"),
+        Err(error) => error,
+    };
+    assert!(budget_exhausted(&error).is_some(), "{error}");
+    assert!(
+        pool.cached_lease(&idle_target.nqn).is_some(),
+        "the healthy controller is not disconnected for nothing"
+    );
     pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
 }
 
 #[test]
-fn resource_budget_refuses_before_evicting_a_serving_controller() {
-    let dir = tempdir::TempDir::new("live-pool-resource-serving").unwrap();
+fn resource_budget_disconnects_nothing_when_idle_controllers_hold_too_little() {
+    let dir = tempdir::TempDir::new("live-pool-resource-short").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::with_resource_budget(
+        registry,
+        4,
+        2,
+        Some(ControllerResourceBudget {
+            max_mr: 128,
+            max_qp: 4,
+        }),
+    )
+    .unwrap();
+    let busy_target = sealed_target("nqn.2026-01.test:short-busy");
+    let idle_target = sealed_target("nqn.2026-01.test:short-idle");
+    let busy = acquire_local_sealed(&pool, dir.path(), &busy_target);
+    drop(acquire_local_sealed(&pool, dir.path(), &idle_target));
+    // Twice the queues of the idle controller: deleting it is not enough.
+    let mut large = sealed_target("nqn.2026-01.test:short-large");
+    large.geometry.io_queues = 3;
+    let error = match pool.acquire_shared(
+        &large,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadOnly,
+        None,
+        Instant::now() + PROGRESS_CAP,
+    ) {
+        Ok(_) => panic!("the busy controller leaves too little of the budget"),
+        Err(error) => error,
+    };
+    assert!(budget_exhausted(&error).is_some(), "{error}");
+    assert!(
+        pool.cached_lease(&idle_target.nqn).is_some(),
+        "an eviction that cannot help is not done"
+    );
+    drop(busy);
+    pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
+}
+
+#[test]
+fn resource_budget_refuses_while_every_controller_is_busy() {
+    let dir = tempdir::TempDir::new("live-pool-resource-busy").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
     let pool = LiveControllerPool::with_resource_budget(
@@ -53,38 +144,23 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
         }),
     )
     .unwrap();
-    let serving_target = sealed_target("nqn.2026-01.test:serving");
-    let path = dir.path().join("serving-wal");
-    std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
-    pool.register_local_target(&serving_target, LiveNamespaceAccess::ReadOnly, path)
-        .unwrap();
-    let deadline = Instant::now() + PROGRESS_CAP;
-    let (serving, _, _) = pool
-        .acquire_shared(
-            &serving_target,
-            "nqn.2026-01.test:host",
-            [2; 16],
-            LiveNamespaceAccess::ReadOnly,
-            None,
-            deadline,
-        )
-        .unwrap();
-    drop(serving);
+    let busy_target = sealed_target("nqn.2026-01.test:busy");
+    let busy = acquire_local_sealed(&pool, dir.path(), &busy_target);
     let other = sealed_target("nqn.2026-01.test:other-sealed");
     let path = dir.path().join("other-wal");
     std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
     pool.register_local_target(&other, LiveNamespaceAccess::ReadOnly, path)
         .unwrap();
-    let error = match pool.acquire_file(
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match pool.acquire_shared(
         &other,
         "nqn.2026-01.test:host",
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
         None,
         deadline,
-        (0, 1, 0),
     ) {
-        Ok(_) => panic!("a serving controller cannot be evicted to fit another role"),
+        Ok(_) => panic!("a busy controller cannot be evicted"),
         Err(error) => error,
     };
     assert_eq!(
@@ -103,7 +179,7 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
     );
     assert_eq!(
         marker.requested,
-        controller_resources(serving_target.geometry),
+        controller_resources(busy_target.geometry),
         "the marker carries the requested geometry cost: {marker}"
     );
     assert!(
@@ -111,13 +187,10 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
         "the error names the device-derived bound: {error}"
     );
     assert!(
-        pool.state
-            .lock()
-            .unwrap()
-            .entries
-            .contains_key(&serving_target.nqn),
-        "the serving controller stays cached"
+        pool.cached_lease(&busy_target.nqn).is_some(),
+        "the busy controller stays cached"
     );
+    drop(busy);
     pool.shutdown(deadline).unwrap();
 }
 
@@ -130,7 +203,7 @@ fn shutdown_closes_healthy_idle_controllers_despite_a_busy_entry() {
     let busy_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:busy-shutdown");
     let idle_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:idle-shutdown");
     let deadline = Instant::now() + PROGRESS_CAP;
-    let (busy, _, _) = pool
+    let (busy, _) = pool
         .acquire_shared(
             &busy_target,
             "nqn.2026-01.test:host",
@@ -186,8 +259,6 @@ fn quarantined_entry_counts_against_the_resource_budget() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
-        serving: false,
-        file: None,
     };
     identity.target.nsid = 0;
     identity.target.uuid = [0; 16];

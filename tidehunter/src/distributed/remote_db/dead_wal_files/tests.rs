@@ -229,10 +229,7 @@ fn a_generation_closed_before_any_region_store_gets_no_watermark_and_raises_no_a
     let partition = db.core.config.endpoints[0].partition;
     let key = (partition, first);
     let fronts = db.core.table.stored_fronts();
-    eprintln!(
-        "open 2: region_loaded {} stored fronts {fronts:?}",
-        db.core.table.region_loaded()
-    );
+    eprintln!("open 2: stored fronts {fronts:?}");
     assert!(
         fronts.iter().all(|front| front.generation != first),
         "premise: no region names generation {first}: {fronts:?}"

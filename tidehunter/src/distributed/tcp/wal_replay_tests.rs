@@ -113,7 +113,7 @@ fn replay_splits_a_page_that_exceeds_the_tcp_frame() {
     client.close_leased_extent(&mut Vec::new()).unwrap();
     client.fence_to(2, Default::default(), Vec::new()).unwrap();
 
-    let before = fixture.metrics.snapshot().counts.metadata_requests;
+    let before = fixture.metrics.counts().metadata_requests;
     let (mut replayed, mut from, mut pages) = (Vec::new(), 0, 0);
     loop {
         let page = client
@@ -124,7 +124,7 @@ fn replay_splits_a_page_that_exceeds_the_tcp_frame() {
         let Some(next) = page.next else { break };
         from = next as u64;
     }
-    let replies = fixture.metrics.snapshot().counts.metadata_requests - before;
+    let replies = fixture.metrics.counts().metadata_requests - before;
     assert!(replies > pages + 2, "replies={replies} pages={pages}");
     let batches = small.iter().chain([&huge]);
     assert_eq!(replayed.len(), receipts.len());
@@ -375,13 +375,6 @@ fn replay_page_barrier_names_the_flush_barrier_timeout() {
         3,
         "the released page returned {} batches",
         page.batches.len()
-    );
-    let stats = released
-        .partition_stats()
-        .expect("the owner serves diagnostics after a barrier timeout");
-    assert_eq!(
-        stats.control.flush_barrier_expired, 1,
-        "the one timed-out barrier is counted exactly once"
     );
 }
 

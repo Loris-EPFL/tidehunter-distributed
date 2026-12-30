@@ -290,8 +290,6 @@ impl super::RemoteDatabase {
         run: impl FnOnce(&Arc<WriteCore>) -> Result<T, LocalDbError>,
     ) -> Result<T, LocalDbError> {
         self.holder_watch.stop();
-        let stats_sessions = self.stats_sessions.lock().take();
-        drop(stats_sessions);
         run(&self.core)
     }
 

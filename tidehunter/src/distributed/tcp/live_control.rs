@@ -35,20 +35,13 @@ pub(super) struct ReplayAssembly {
 
 impl Client {
     pub(crate) fn open_live_exports(&mut self, authority_epoch: u64) -> Result<(), TcpError> {
-        use super::super::nvmeof::live_metrics::LiveTimingStage;
-        let started = Instant::now();
-        if let Some(counters) = &self.live_counters {
-            counters.record_metadata_request();
-        }
-        let response = self.request(Request::OpenLiveExports { authority_epoch });
-        if let Some(counters) = &self.live_counters {
-            counters.record_timing(
-                LiveTimingStage::Control,
-                started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                1,
-            );
-        }
-        let response = response?;
+        #[cfg(test)]
+        crate::distributed::nvmeof::live_metrics::observe(
+            &self.live_counters,
+            |c| &c.metadata_requests,
+            1,
+        );
+        let response = self.request(Request::OpenLiveExports { authority_epoch })?;
         let Response::LiveExports(info) = response else {
             return self.wrong_variant("OpenLiveExports", &response, "LiveExports");
         };
@@ -75,6 +68,7 @@ impl Client {
 
     /// Validate extent authority and geometry. The caller must compare `tier`
     /// with its required write policy before issuing any namespace write.
+    #[cfg(test)]
     pub fn lease_live_extent(&mut self, epoch: u64) -> Result<LiveLeased, TcpError> {
         self.lease_live_extent_as(epoch, rand::random())
     }

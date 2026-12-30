@@ -42,7 +42,11 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
     client.fence_to(1, Default::default(), Vec::new()).unwrap();
     let inventory = server.node.inventory.lock();
 
-    let error = client.stats().err().unwrap();
+    let release = Request::ReleaseLiveEpochPin {
+        epoch: 1,
+        token: [0; 16],
+    };
+    let error = client.request(release).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     let error = error.to_string();
     assert!(
@@ -50,7 +54,7 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
         "{error}"
     );
     assert!(
-        error.contains("(kind 45) was still executing after "),
+        error.contains("(kind release_live_epoch_pin) was still executing after "),
         "{error}"
     );
     assert!(
@@ -67,13 +71,9 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
         "a session the owner closed must not be reused"
     );
     let mut diagnostics = server.client();
-    let stats = diagnostics
-        .partition_stats()
-        .expect("the owner serves diagnostics after a deadline close");
-    assert_eq!(
-        stats.control.deadline_closes[45], 1,
-        "the close is counted once under the partition stats kind"
-    );
+    diagnostics
+        .status()
+        .expect("the owner serves a new session after a deadline close");
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn control_admission_keeps_the_existing_session_bound() {
         let id = client.reactor.allocate_id().unwrap();
         client
             .stream
-            .queue(id, &Request::PartitionStats, client.frame_limit)
+            .queue(id, &Request::LiveTargetStats, client.frame_limit)
             .unwrap();
     }
     let next_id = client.reactor.next_id;
@@ -175,7 +175,7 @@ fn control_admission_keeps_the_existing_session_bound() {
         let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
         assert!(
             !client
-                .submit_control(&Request::PartitionStats, deadline)
+                .submit_control(&Request::LiveTargetStats, deadline)
                 .unwrap()
         );
         assert_eq!(client.reactor.next_id, next_id);
@@ -284,7 +284,7 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
         )
     };
     let mut controls: std::collections::VecDeque<(u64, Request)> =
-        std::collections::VecDeque::from([(9_u64, Request::PartitionStats)]);
+        std::collections::VecDeque::from([(9_u64, Request::LiveTargetStats)]);
     let mut adoptions: std::collections::VecDeque<(u64, Request)> =
         std::collections::VecDeque::from([adoption(1), adoption(2)]);
     merge_adoption_lane(&mut controls, &mut adoptions);
@@ -313,30 +313,4 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
     controls.clear();
     merge_adoption_lane(&mut controls, &mut adoptions);
     assert!(controls.is_empty(), "an empty lane queues no work");
-}
-
-/// The highest request kind code (the probe's) still has a deadline-close slot,
-/// so a future variant cannot index the array out of bounds.
-#[test]
-fn deadline_close_slots_cover_every_request_kind() {
-    for code in super::super::reply::REQUEST_KIND_CODES {
-        assert!(
-            usize::try_from(*code)
-                .is_ok_and(|kind| kind < crate::distributed::tcp::control::DEADLINE_CLOSE_KINDS),
-            "request kind {code} has no deadline-close slot"
-        );
-    }
-    let mut unique = super::super::reply::REQUEST_KIND_CODES.to_vec();
-    let all = unique.len();
-    unique.sort_unstable();
-    unique.dedup();
-    assert_eq!(unique.len(), all, "request kind codes are never reused");
-    let probe = super::super::reply::request_kind_code(&Request::SessionProbe {
-        protocol: PROTOCOL,
-        database: None,
-    });
-    assert!(
-        super::super::reply::REQUEST_KIND_CODES.contains(&probe),
-        "the probe code {probe} is in the table"
-    );
 }

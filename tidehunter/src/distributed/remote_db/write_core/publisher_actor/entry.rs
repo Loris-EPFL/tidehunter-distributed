@@ -3,7 +3,7 @@
 use super::super::super::{LocalDbError, record_first_failure};
 use super::super::completion::Harvested;
 use super::super::core::WriteCore;
-use super::{ControlMsg, HarvestContext, Offered, PublishOutcome};
+use super::ControlMsg;
 use crate::distributed::types::BatchVersion;
 
 impl WriteCore {
@@ -12,7 +12,7 @@ impl WriteCore {
         &self,
         owner: u32,
         receipts: Harvested,
-    ) -> Offered {
+    ) {
         self.test_hooks.before_publish();
         if let Some(cut) = self.durable_cut.get()
             && let Some(&index) = self.partition_indexes.get(&owner)
@@ -24,18 +24,12 @@ impl WriteCore {
         if self.ensure_healthy().is_err() {
             // A failed authority publishes nothing: every unresolved outcome is
             // already installed as unknown by the failure path.
-            return Offered::Discarded;
+            return;
         }
         // The harvesting thread publishes its own frame and the tracker is an
         // off-path scanner. The acknowledgement is the slot outcome
         // `publish_one` installs, so no hand-off runs here.
-        let outcome = self
-            .publisher
-            .publish_one(self, HarvestContext { owner, receipts });
-        match outcome {
-            PublishOutcome::Published => Offered::Accepted,
-            PublishOutcome::Discarded => Offered::Discarded,
-        }
+        self.publisher.publish_one(self, owner, receipts);
     }
 
     pub(in crate::distributed::remote_db::write_core) fn on_append_failed(

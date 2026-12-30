@@ -138,9 +138,9 @@ fn prepared_boundary() -> (
     LiveWriteExtent,
 ) {
     let (temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     close_for_preparation(&log, &config, &first, 0);
-    let current = log.lease_live_extent(authority(&config)).unwrap().0;
+    let current = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
     let (_, frame) = encoded(&config, vec![batch(&config, 1)], current.start);
     write(&current, current.start, &frame);
@@ -159,7 +159,7 @@ fn prepared_boundary() -> (
 /// recovery probes fragment 1. Returns the stream path and fragment 1's start.
 fn two_fragment_stream(damaged: bool) -> (tempdir::TempDir, PartitionConfig, u64) {
     let (temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     let mut second_frame = 0;
     for n in 0..2 {
@@ -171,7 +171,7 @@ fn two_fragment_stream(damaged: bool) -> (tempdir::TempDir, PartitionConfig, u64
     skip(&first, end);
     log.adopt_live_extent(authority(&config), first.token, end, true)
         .unwrap();
-    let second = log.lease_live_extent(authority(&config)).unwrap().0;
+    let second = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(second.start, config.fragment_bytes);
     let (_, frame) = encoded(&config, vec![batch(&config, 2)], second.start);
     write(&second, second.start, &frame);
@@ -294,7 +294,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     resume.send(()).unwrap();
     grant.join().unwrap();
     let result = sync.join().unwrap();
-    let (next, _) = granted.unwrap().unwrap();
+    let next = granted.unwrap().unwrap();
     assert_eq!(next.segment.file_index, 1);
     assert_eq!(
         (next.start, next.end),
@@ -318,13 +318,13 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
 #[test]
 fn a_new_file_is_synced_by_the_first_barrier_that_covers_it() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     close_for_preparation(&log, &config, &first, 0);
-    let second = log.lease_live_extent(authority(&config)).unwrap().0;
+    let second = log.lease_live_extent(authority(&config)).unwrap();
     close_for_preparation(&log, &config, &second, 1);
     log.persist_appended().unwrap();
     let before = log.stats();
-    let third = log.lease_live_extent(authority(&config)).unwrap().0;
+    let third = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(third.segment.file_index, 1);
     assert_eq!(log.stats().namespace_syncs, before.namespace_syncs);
     assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs);
@@ -372,8 +372,7 @@ fn concurrent_preleases_share_validation_and_never_overlap() {
     let next = &results
         .iter()
         .find_map(|result| result.as_ref().ok())
-        .unwrap()
-        .0;
+        .unwrap();
     assert_eq!(
         (next.start, next.end),
         (
@@ -448,11 +447,11 @@ fn prepared_fast_validation_rejects_stale_terminal_and_wrong_epoch_requests() {
 #[test]
 fn prepared_live_file_grant_does_no_namespace_work() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
     assert_eq!(log.state.lock().prepared_file.unwrap().as_u64(), 1);
     close_for_preparation(&log, &config, &first, 0);
-    let second = log.lease_live_extent(authority(&config)).unwrap().0;
+    let second = log.lease_live_extent(authority(&config)).unwrap();
     close_for_preparation(&log, &config, &second, 1);
     let syncs = log.stats().namespace_syncs;
     let (entered, resume) = log.pause_next_persist();
@@ -465,7 +464,7 @@ fn prepared_live_file_grant_does_no_namespace_work() {
     let hook_entered = entered.try_recv().is_ok();
     drop(resume); // Unblock a broken implementation before reporting failure.
     worker.join().unwrap();
-    let (third, _) = result.unwrap().unwrap();
+    let third = result.unwrap().unwrap();
     assert!(!hook_entered);
     assert_eq!(third.segment.file_index, 1);
     assert_eq!(log.stats().namespace_syncs, syncs);
@@ -496,7 +495,7 @@ fn first_live_file_is_prepared_before_any_grant() {
     let hook_entered = entered.try_recv().is_ok();
     drop(resume); // Unblock a broken implementation before reporting failure.
     worker.join().unwrap();
-    let (first, _) = result
+    let first = result
         .expect("the first lease waited on file preparation")
         .unwrap();
     assert!(!hook_entered, "the first lease ran a persistence barrier");
@@ -543,7 +542,7 @@ fn live_file_preparation_is_idempotent() {
 #[test]
 fn same_file_prelease_completes_during_file_preparation() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     let log = Arc::new(log);
     let (entered, resume) = log.pause_live(LivePausePoint::PrepareBeforePublish);
     let owner = log.clone();
@@ -570,7 +569,7 @@ fn same_file_prelease_completes_during_file_preparation() {
 #[test]
 fn live_file_preparation_starts_at_unpublished_file_boundary() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     log.prelease_live_extent(authority(&config), first.token)
         .unwrap();
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
@@ -581,7 +580,7 @@ fn live_file_preparation_starts_at_unpublished_file_boundary() {
 #[test]
 fn late_file_preparation_does_not_republish_after_a_grant() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     let log = Arc::new(log);
     let (entered, resume) = log.pause_live(LivePausePoint::PrepareBeforePublish);
     let owner = log.clone();
@@ -589,11 +588,10 @@ fn late_file_preparation_does_not_republish_after_a_grant() {
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     let second = log
         .prelease_live_extent(authority(&config), first.token)
-        .unwrap()
-        .0;
+        .unwrap();
     close_for_preparation(&log, &config, &first, 0);
     close_for_preparation(&log, &config, &second, 1);
-    let (third, _) = log.lease_live_extent(authority(&config)).unwrap();
+    let third = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(third.segment.file_index, 1);
     let stats = log.stats();
     resume.send(()).unwrap();
@@ -606,7 +604,7 @@ fn late_file_preparation_does_not_republish_after_a_grant() {
 #[test]
 fn seal_during_file_preparation_prevents_publication() {
     let (_temp, config, log) = fixture();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     close_for_preparation(&log, &config, &first, 0);
     log.persist_appended().unwrap();
     let log = Arc::new(log);
@@ -635,7 +633,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
         log.attach_frontier().unwrap();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
         let (group, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         log.adopt_live_extent(authority(&config), first.token, frame.len() as u64, false)
@@ -667,7 +665,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                     true,
                 )
                 .unwrap();
-                let current = log.lease_live_extent(authority(&config)).unwrap().0;
+                let current = log.lease_live_extent(authority(&config)).unwrap();
                 let (group, bytes) = encoded(&config, vec![batch(&config, 1)], current.start);
                 write(&current, current.start, &bytes);
                 acknowledged_end = current.start + bytes.len() as u64;
@@ -698,7 +696,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                     panic!("prepared grant waited for receipt sync");
                 }
                 grant.join().unwrap();
-                let (next, _) = granted.unwrap().unwrap();
+                let next = granted.unwrap().unwrap();
                 assert_eq!(next.segment.file_index, 1);
                 assert_eq!(next.start, config.wal_file_bytes);
                 assert_eq!(next.end, config.wal_file_bytes + config.fragment_bytes);
@@ -765,7 +763,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
 fn power_loss_of_an_unsynced_newest_file_recovers_the_synced_prefix() {
     for damage in ["empty", "short", "missing"] {
         let (temp, config, log) = fixture();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let first = log.lease_live_extent(authority(&config)).unwrap();
         let (group, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         skip(&first, first.start + frame.len() as u64);
@@ -827,12 +825,12 @@ fn a_repeated_plain_lease_never_grants_a_second_extent() {
     let position = || log.state.lock().writer.as_ref().unwrap().position();
     let request = [7; 16];
     let idle_position = position();
-    let (first, _) = log
+    let first = log
         .lease_live_extent_or_repeated(authority(&config), request)
         .unwrap();
     let granted_position = position();
     assert!(granted_position > idle_position);
-    let (repeat, _) = log
+    let repeat = log
         .lease_live_extent_or_repeated(authority(&config), request)
         .unwrap();
     assert_eq!(repeat, first);
@@ -862,9 +860,7 @@ fn a_repeated_plain_lease_never_grants_a_second_extent() {
 fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     let (_temp, config, log) = fixture();
     log.attach_frontier().unwrap();
-    let (extent, lease_profile) = log.lease_live_extent(authority(&config)).unwrap();
-    assert!(lease_profile.reserve_ns > 0);
-    assert_eq!(lease_profile.publish_ns, 0);
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     assert!(matches!(
         log.lease_live_extent(authority(&config)),
         Err(StorageError::Invalid("live extent already open"))
@@ -892,31 +888,25 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
         end += frame.len() as u64;
         ends.push((end, digest));
     }
-    let (first, profile) = log
+    let first = log
         .adopt_live_extent(authority(&config), extent.token, ends[0].0, false)
         .unwrap();
-    assert_eq!(profile.frames, 1);
-    assert!(profile.adopt_ns > 0);
-    assert_eq!((profile.close_scan_ns, profile.close_scan_bytes), (0, 0));
     assert_eq!(first.receipt_count, 1);
     assert_eq!(first.receipt_digest, ends[0].1);
-    let (second, profile) = log
+    let second = log
         .adopt_live_extent(authority(&config), extent.token, end, false)
         .unwrap();
-    assert_eq!(profile.frames, 2);
     assert_eq!(second.receipt_count, 3);
     assert_eq!(second.receipt_digest, digest);
     assert_eq!(log.receipt_page(0, 3).unwrap(), receipts);
     assert_eq!(
         log.adopt_live_extent(authority(&config), extent.token, end, false)
-            .unwrap()
-            .0,
+            .unwrap(),
         second
     );
     assert_eq!(
         log.adopt_live_extent(authority(&config), extent.token, ends[0].0, false)
-            .unwrap()
-            .0,
+            .unwrap(),
         second
     );
     for receipt in &receipts {
@@ -972,7 +962,7 @@ fn native_tier_grant_leaves_the_fragment_unwritten() {
         .layout()
         .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
     let file = File::open(&path).unwrap();
-    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(first.start, 0);
     assert_eq!(
         log.live_file_preparation_stats().live_file_prewrite_bytes,

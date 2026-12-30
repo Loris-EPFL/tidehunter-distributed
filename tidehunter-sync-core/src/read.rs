@@ -380,6 +380,8 @@ impl RingPool {
     }
 }
 
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod model_tests;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]

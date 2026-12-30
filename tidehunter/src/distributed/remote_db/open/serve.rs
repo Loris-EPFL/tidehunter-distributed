@@ -3,27 +3,20 @@
 use super::*;
 use crate::distributed::tcp::ClientTlsConfig;
 
-/// The sessions the durable-cut poller opens, one per owner.
+/// The sessions the durable-cut poller opens, one per owner, as the holder
+/// watch opens its own.
 pub(super) fn durable_cut_targets(
     config: &RemoteDatabaseConfig,
     tls_config: &ClientTlsConfig,
     shape: &KeyShape,
 ) -> Vec<durable_cut::PollTarget> {
-    config
-        .endpoints
-        .iter()
-        .map(|endpoint| {
-            let mut tls = config.tls.clone();
-            tls.server_name = endpoint.server_name.clone();
-            let address = endpoint.address.clone();
-            let client_config = tls_config.clone();
-            let timeout = config.timeout;
-            // Owners register with the epoch-1 inventory, as in `transports`.
-            let expected = config.partition_config(1, endpoint.partition);
-            let shape = shape.clone();
+    let timeout = config.timeout;
+    holder_watch::targets(config, tls_config, shape)
+        .into_iter()
+        .map(|holder_watch::CheckTarget { partition, connect }| {
             let opened = std::sync::atomic::AtomicBool::new(false);
             durable_cut::PollTarget {
-                partition: endpoint.partition,
+                partition,
                 // The first session opens in `start`, before this epoch can
                 // append; the lane waits on readiness and the poller's stop
                 // wake. That one connect has the whole `timeout`, as nothing
@@ -38,16 +31,7 @@ pub(super) fn durable_cut_targets(
                     } else {
                         timeout
                     };
-                    Client::connect_progress_shared(
-                        &address,
-                        &tls,
-                        client_config.clone(),
-                        timeout,
-                        within,
-                        expected.clone(),
-                        &shape,
-                        stop,
-                    )
+                    connect(stop, within)
                 }),
             }
         })

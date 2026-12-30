@@ -110,70 +110,53 @@ impl NodeInventory {
         }
         // Hold the node lock before revoking capabilities: another process
         // must never revoke a currently running owner's namespaces.
-        let mut live_target = {
-            let marker = config.root.join(LIVE_TARGET_CONFIG);
-            match fs::symlink_metadata(&marker) {
-                Ok(metadata) if metadata.file_type().is_file() => {
-                    let saved: LiveTargetMarker =
-                        read_metadata(&marker).map_err(TcpError::component)?;
-                    if config.live_target.as_ref() != Some(&saved.config) {
-                        return Err(TcpError::new(
-                            "live target configuration required and must match persisted configuration",
-                        ));
-                    }
-                    let manager = target_open::open(saved.config, Some(saved.identity))
-                        .map_err(TcpError::component)?;
-                    Some(manager)
-                }
-                Ok(_) => {
+        let mut live_target = match read_live_target_marker(&config.root)? {
+            Some((saved_config, identity)) => {
+                if config.live_target.as_ref() != Some(&saved_config) {
                     return Err(TcpError::new(
-                        "live target configuration is not a regular file",
+                        "live target configuration required and must match persisted configuration",
                     ));
                 }
-                Err(error)
-                    if mode == OpenMode::Ready && error.kind() == io::ErrorKind::NotFound =>
-                {
-                    return Err(TcpError::with_kind(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "Ready owner live target identity marker is missing: {}",
-                            marker.display()
-                        ),
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    for epoch in &manifest.epochs {
-                        if matches!(epoch.state, EpochState::Active | EpochState::Sealed)
-                            && PartitionLog::is_live_path(&epoch_path(&config.root, epoch.epoch))
-                                .map_err(TcpError::component)?
-                        {
-                            return Err(TcpError::new(
-                                "live WAL target identity marker is missing",
-                            ));
-                        }
+                Some(target_open::open(saved_config, Some(identity)).map_err(TcpError::component)?)
+            }
+            None if mode == OpenMode::Ready => {
+                return Err(TcpError::with_kind(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Ready owner live target identity marker is missing: {}",
+                        config.root.join(LIVE_TARGET_CONFIG).display()
+                    ),
+                ));
+            }
+            None => {
+                for epoch in &manifest.epochs {
+                    if matches!(epoch.state, EpochState::Active | EpochState::Sealed)
+                        && PartitionLog::is_live_path(&epoch_path(&config.root, epoch.epoch))
+                            .map_err(TcpError::component)?
+                    {
+                        return Err(TcpError::new("live WAL target identity marker is missing"));
                     }
-                    if let Some(target_config) = config.live_target.clone() {
-                        // The host slot's target directory is created only after the
-                        // owner inventory has reached its first durable image.
-                        super::host::prepare_host_target(&config.root, &target_config)?;
-                        let manager = target_open::open(target_config.clone(), None)
-                            .map_err(TcpError::component)?;
-                        let saved = LiveTargetMarker {
-                            config: target_config,
-                            identity: manager.identity().map_err(TcpError::component)?,
-                        };
-                        install_metadata(
-                            &config.root,
-                            LIVE_TARGET_CONFIG,
-                            &encode_metadata(&saved).map_err(TcpError::component)?,
-                        )
+                }
+                if let Some(target_config) = config.live_target.clone() {
+                    // The host slot's target directory is created only after the
+                    // owner inventory has reached its first durable image.
+                    super::host::prepare_host_target(&config.root, &target_config)?;
+                    let manager = target_open::open(target_config.clone(), None)
                         .map_err(TcpError::component)?;
-                        Some(manager)
-                    } else {
-                        None
-                    }
+                    let saved = LiveTargetMarker {
+                        config: target_config,
+                        identity: manager.identity().map_err(TcpError::component)?,
+                    };
+                    install_metadata(
+                        &config.root,
+                        LIVE_TARGET_CONFIG,
+                        &encode_metadata(&saved).map_err(TcpError::component)?,
+                    )
+                    .map_err(TcpError::component)?;
+                    Some(manager)
+                } else {
+                    None
                 }
-                Err(error) => return Err(error.into()),
             }
         };
         // A live WAL file that is already empty or overlong is corrupt before
@@ -270,15 +253,9 @@ impl NodeInventory {
         // limits this to archive retirements so current-generation retirement
         // tombstones remain for the trim path.
         let ledger_path = config.root.join(ARCHIVE_RETIREMENT_PENDING);
-        let ledger = match fs::symlink_metadata(&ledger_path) {
-            Ok(_) => Some(
-                read_metadata::<ArchiveRetirementLedger>(&ledger_path)
-                    .map_err(TcpError::component)?,
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(TcpError::component(error)),
-        };
-        if let Some(ledger) = ledger {
+        if let Some(ledger) =
+            super::archive_retirement::read_archive_retirement_ledger(&ledger_path)?
+        {
             for log in logs.values() {
                 let generation = log.config().inventory.epoch;
                 let pending: Vec<_> = log
@@ -318,6 +295,7 @@ impl NodeInventory {
             unrecovered_unsynced_bytes,
             hooks: hooks::Hooks::default(),
             value_wal_unlinks: 0,
+            #[cfg(test)]
             file_maintenance: FileMaintenanceStats::default(),
             live_target_configured: live_target.is_some(),
             archive_budget:
@@ -327,10 +305,6 @@ impl NodeInventory {
                 .map_err(TcpError::component)?,
             lifecycle: Arc::new(Mutex::new(live_target)),
             live_shutdown: false,
-            retired_prewrite_bytes: 0,
-            retired_prewrite_ns: 0,
-            retired_prewrite_files: 0,
-            inline_exports: LiveInlineExportStats::default(),
             live_bindings: BTreeMap::new(),
             live_archive: None,
             fenced_archive_files: None,

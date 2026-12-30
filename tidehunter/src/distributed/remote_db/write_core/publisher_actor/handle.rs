@@ -6,12 +6,12 @@ use super::super::floor::PublishedFloor;
 use super::super::range::RangeGate;
 use super::actor::PublisherActor;
 use super::{
-    CONTROL_CAPACITY, ColdWaiterGuard, ControlMsg, FencingSnapshot, LocalDbError,
-    PARK_STATE_LINGERING, PendingActor, PublisherHandle, PublisherShared, Running,
+    CONTROL_CAPACITY, ColdWaiterGuard, ColdWaiters, ControlMsg, FencingSnapshot, LocalDbError,
+    PARK_STATE_LINGERING, PendingActor, PublisherHandle, PublisherShared,
 };
-use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::sharded_counter::ShardedCounter;
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -24,7 +24,6 @@ impl PublisherHandle {
     /// which needs the finished `Arc<WriteCore>` for its weak reference.
     pub(in crate::distributed::remote_db) fn new(
         config: &RemoteDatabaseConfig,
-        counters: Option<Arc<LiveNvmeCounters>>,
         floor: Arc<PublishedFloor>,
         range: Arc<RangeGate>,
         state: PublisherState,
@@ -44,7 +43,8 @@ impl PublisherHandle {
             floor,
             range,
             epochs,
-            counters,
+            #[cfg(test)]
+            counters: None,
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
@@ -55,7 +55,7 @@ impl PublisherHandle {
             park_state: CacheLine(AtomicUsize::new(PARK_STATE_LINGERING)),
             linger: Duration::from_micros(config.tracker_linger_us),
             published_seq: CacheLine(AtomicU64::new(0)),
-            cold_waiters: AtomicUsize::new(0),
+            cold_waiters: ColdWaiters::default(),
             control_wake: control.clone(),
         });
         let pending = PendingActor { inbox, state };
@@ -64,8 +64,8 @@ impl PublisherHandle {
             shared,
             timeout,
             stopped: AtomicBool::new(false),
-            running: std::sync::Mutex::new(None),
-            pending_actor: std::sync::Mutex::new(Some(pending)),
+            running: Mutex::new(None),
+            pending_actor: Mutex::new(Some(pending)),
         }
     }
 
@@ -76,12 +76,7 @@ impl PublisherHandle {
         &self,
         core: &Arc<WriteCore>,
     ) -> Result<(), LocalDbError> {
-        let Some(pending) = self
-            .pending_actor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        else {
+        let Some(pending) = self.pending_actor.lock().take() else {
             return Err(LocalDbError::new("publication actor already started"));
         };
         let actor = PublisherActor {
@@ -92,10 +87,7 @@ impl PublisherHandle {
             .name("value-wal-publisher".to_owned())
             .spawn(move || actor.run(pending.inbox, pending.state))
             .map_err(LocalDbError::component)?;
-        *self
-            .running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Running { join });
+        *self.running.lock() = Some(join);
         Ok(())
     }
 
@@ -192,12 +184,8 @@ impl PublisherHandle {
             // already (panic), which is joined below.
             let _ = pending.recv_timeout(self.timeout);
         }
-        let join = self
-            .running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(Running { join }) = join {
+        let join = self.running.lock().take();
+        if let Some(join) = join {
             let _ = join.join();
         }
         // Confirmed exit: a caller may now install outcomes itself.

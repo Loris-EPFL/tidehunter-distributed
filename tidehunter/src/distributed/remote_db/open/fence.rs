@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::distributed::hybrid::region::HybridControlRegion;
-use crate::distributed::nvmeof::live_metrics::{LiveFenceEvidence, LiveNvmeMetrics};
+use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::tcp::FencePrepareReport;
 
 /// What the owners answered to the fence of a new generation.
@@ -81,7 +81,7 @@ pub(super) fn reserve_and_fence(
     // and advances the never-reused counter before ANY owner may activate g.
     // The next successful open trims what a failed one left on owners.
     let epoch = fencing_generations::reserve(manifest, config.storage.database)?;
-    persist_manifest(path, manifest, CoordinatorIoCategory::Open)?;
+    persist_manifest(path, manifest)?;
     hooks.after_reservation()?;
     // The authority's served retained generations: the streams this open loads
     // and replays, and one recovery entry per served epoch.
@@ -148,13 +148,12 @@ pub(super) fn reserve_and_fence(
                 ),
             })
             .collect();
-        metrics.record_fence(LiveFenceEvidence {
+        metrics.record_fence(
             partition,
-            authority_epoch: epoch,
-            target: client
+            client
                 .live_target_stats()
                 .map_err(LocalDbError::component)?,
-        });
+        );
         let report = status.fence_prepare.clone();
         Ok(Ok((history, unused, tails, (report, status))))
     })?;
@@ -164,7 +163,7 @@ pub(super) fn reserve_and_fence(
         // the owners, so a later open of it is refused before it fences and
         // takes the database from the open that serves.
         fencing_generations::give_back(manifest, epoch);
-        persist_manifest(path, manifest, CoordinatorIoCategory::Open)?;
+        persist_manifest(path, manifest)?;
     }
     let fenced = answers.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut histories = Vec::with_capacity(fenced.len());

@@ -22,7 +22,6 @@
 
 use super::*;
 use std::collections::HashSet;
-use std::sync::atomic::AtomicU64;
 
 /// The largest in-capsule write the kernel target takes.
 const INLINE_BYTES: u32 = 16 << 10;
@@ -35,13 +34,6 @@ const STATUS_CODE: u32 = 0x7ff;
 /// Byte offset of IOCCSZ, the command capsule size in 16-byte units, in the
 /// Identify Controller data.
 const IOCCSZ_OFFSET: usize = 1792;
-
-/// Controllers that proved in-capsule writes of 16 KiB, those that did not, and
-/// subsystems that fell back to the cap. Process totals. `Relaxed`: they are
-/// statistics, and nothing is read on the strength of their values.
-pub(crate) static PROVEN_16K: AtomicU64 = AtomicU64::new(0);
-pub(crate) static BELOW_16K: AtomicU64 = AtomicU64::new(0);
-pub(crate) static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// What the proof needs from one opened writable namespace.
 pub(super) trait ProbeTarget {
@@ -117,10 +109,7 @@ impl InlineGate {
                     INLINE_BYTES
                 };
                 match prove(target, limit) {
-                    Ok(bytes) => {
-                        let full = bytes >= INLINE_BYTES;
-                        let counter = if full { &PROVEN_16K } else { &BELOW_16K };
-                        counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(_) => {
                         *proof = Proof::Held { capped };
                         capped
                     }
@@ -136,7 +125,6 @@ impl InlineGate {
                             );
                         } else {
                             self.capped.lock().map_err(poisoned)?.insert(nqn.to_owned());
-                            FALLBACKS.fetch_add(1, Ordering::Relaxed);
                             eprintln!(
                                 "warning: nvmeof {nqn}: the controller was lost in the 16 KiB \
                                  in-capsule probe (most likely another nvmet RDMA port with a \

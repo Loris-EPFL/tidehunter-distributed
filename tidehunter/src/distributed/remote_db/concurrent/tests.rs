@@ -144,7 +144,14 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
             if (0..2).all(|owner| db.database.core.clients[owner].queue.snapshot().2.len() == 1) {
-                break Some(db.pipeline_stats());
+                let formed: usize = db
+                    .database
+                    .core
+                    .clients
+                    .iter()
+                    .map(|worker| worker.accounting.formed_groups.lock().len())
+                    .sum();
+                break Some((formed, db.database.core.admission.charges().requests));
             }
             if Instant::now() >= deadline {
                 break None;
@@ -175,11 +182,11 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
     // tracker advances after the acknowledgements: settle so every completed
     // write is covered before the loop reads.
     db.database.core.wait_settled().unwrap();
-    let stats = dispatched.unwrap();
-    assert_eq!(stats.concurrent_pending_peak, 2);
+    let (formed, pending) = dispatched.unwrap();
+    assert_eq!(pending, 2);
     // Exactly the baseline worker group exists: both new owners are held, so
     // their READY entries cannot form another group yet.
-    assert_eq!(stats.append_requests, 1);
+    assert_eq!(formed, 1);
     assert!(matches!(early_reply, Err(mpsc::TryRecvError::Empty)));
     let (cached, absent, cut) = completed_read.unwrap();
     assert_eq!(cached.unwrap().unwrap().as_ref(), &[9; 32]);
@@ -235,7 +242,7 @@ fn unknown_append_fences_cached_absent_reads_until_reopen() {
     original.get(KeySpace(0), &0u32.to_be_bytes()).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     assert!(get(&db, 0).is_some());
-    let cache_inserts_before_unknown = db.read_cache_stats().inserts;
+    let cache_inserts_before_unknown = db.write_core().read_cache.probe().inserts;
     // The owner-1 frame reaches its WAL file but its completion reports EIO:
     // the outcome is unknown to the authority, as for a lost reply.
     db.database.core.clients[1]
@@ -243,7 +250,10 @@ fn unknown_append_fences_cached_absent_reads_until_reopen() {
         .lock()
         .leased_test_fail_write(-libc::EIO);
     let error = on_owner(1, || db.write_batch(vec![put(1, 8), put(2, 8)])).unwrap_err();
-    assert_eq!(db.read_cache_stats().inserts, cache_inserts_before_unknown);
+    assert_eq!(
+        db.write_core().read_cache.probe().inserts,
+        cache_inserts_before_unknown
+    );
     let uncertain = error
         .uncertain_version
         .expect("admitted unknown append keeps its version");
@@ -572,7 +582,7 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
         before_reads,
         "every acknowledged cut stays cache-resident"
     );
-    let cache = db.read_cache_stats();
+    let cache = db.write_core().read_cache.probe();
     // One prime per acknowledged put; the reads above inserted nothing because
     // every read was a hit.
     assert!(cache.inserts >= 2);
@@ -587,26 +597,20 @@ fn one_put_is_one_coordinator_written_leased_frame() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     on_owner(1, || db.write_batch(vec![put(8, 3)])).unwrap();
-    let before = db.write_metrics();
-    let leased_frames = || {
-        db.live_metrics
-            .as_ref()
-            .unwrap()
-            .snapshot()
-            .counts
-            .leased_frames
+    let formed = || -> usize {
+        db.database
+            .core
+            .clients
+            .iter()
+            .map(|worker| worker.accounting.formed_groups.lock().len())
+            .sum()
     };
+    let (formed_before, admitted_before) = (formed(), db.stats().admitted_batches);
+    let leased_frames = || db.live_metrics.as_ref().unwrap().counts().leased_frames;
     let frames_before = leased_frames();
     on_owner(1, || db.write_batch(vec![put(10, 5)])).unwrap();
-    let after = db.write_metrics();
-    assert_eq!(
-        after.pipeline.append_requests - before.pipeline.append_requests,
-        1
-    );
-    assert_eq!(
-        after.pipeline.concurrent_admitted - before.pipeline.concurrent_admitted,
-        1
-    );
+    assert_eq!(formed() - formed_before, 1);
+    assert_eq!(db.stats().admitted_batches - admitted_before, 1);
     assert_eq!(leased_frames() - frames_before, 1);
     db.shutdown().unwrap();
 }
@@ -825,47 +829,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
 }
 
 #[test]
-fn db_timing_visitors_export_authority_counters() {
-    use crate::distributed::db::Db;
-    let fixture = Fixture::new();
-    let db = Db::open_remote_local_fixture(
-        &fixture.temp.path().join("authority"),
-        fixture.shape.clone(),
-        fixture.config.clone(),
-    )
-    .unwrap();
-    for key in [1u32, 2] {
-        let mut batch = db.write_batch();
-        batch.write(db.ks("root"), key.to_be_bytes().to_vec(), vec![3u8; 32]);
-        batch.commit().unwrap();
-    }
-    let mut counters = HashMap::new();
-    db.visit_timing_metrics(|name, value| {
-        counters.insert(name, value);
-    });
-    assert_eq!(counters["write_authority_windows"], 2);
-    assert_eq!(counters["write_authority_batches"], 2);
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        counters.clear();
-        if db
-            .try_visit_timing_metrics(|name, value| {
-                counters.insert(name, value);
-            })
-            .is_some()
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
-    assert_eq!(counters["write_authority_windows"], 2);
-    assert_eq!(counters["write_authority_batches"], 2);
-    db.wait_for_background_threads_to_finish().unwrap();
-}
-
-#[test]
-fn authority_counters_count_each_write() {
+fn each_write_is_one_admitted_batch() {
     let fixture = scalar_window_fixture();
     let original = fixture.open();
     for index in 0..4 {
@@ -873,9 +837,7 @@ fn authority_counters_count_each_write() {
     }
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.write_core().flush_index().unwrap();
-    let authority = db.write_metrics().authority;
-    assert_eq!(authority.authority_windows, 4);
-    assert_eq!(authority.authority_batches, 4);
+    assert_eq!(db.stats().admitted_batches, 4);
     db.shutdown().unwrap();
 }
 
@@ -941,7 +903,6 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
         },
         partition_batches: 1024,
         reference_bytes: 1024 * 1024,
-        timeout: Duration::from_secs(30),
         first_failure: Arc::new(std::sync::OnceLock::new()),
     })
 }
@@ -997,7 +958,9 @@ fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
 }
 
 fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit<'_>> {
-    admission.reserve_grant(grant, false, || Ok(())).ok()
+    admission
+        .reserve_grant(grant, false, Instant::now(), || Ok(()))
+        .ok()
 }
 
 fn queue<'a>(admission: &'a Admission, grant: WriteGrant) -> WaitingReservation<'a> {
@@ -1211,6 +1174,21 @@ fn fifo_admission_cancelled_grant_hands_exact_credit_to_successor() {
     assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
     assert_eq!(admission.ledger.held().1, 3);
     drop(second);
+    assert_eq!(held(&admission), (0, 0, 0));
+}
+
+/// The admission wait ends at its caller's deadline: a write that goes round
+/// again gets no new budget.
+#[test]
+fn fifo_admission_wait_ends_at_the_callers_deadline() {
+    let admission = fifo_admission(1, 8);
+    let credit = admission.reserve(8, || Ok(())).unwrap();
+    let error = admission
+        .reserve_grant(one_request(1), true, Instant::now(), || Ok(()))
+        .err()
+        .expect("no credit is free");
+    assert!(error.message().contains("deadline expired"), "{error}");
+    drop(credit);
     assert_eq!(held(&admission), (0, 0, 0));
 }
 

@@ -70,6 +70,12 @@ pub(crate) struct Hooks {
     pub(crate) commission_groups: Cell<u64>,
     /// Namespaces drained so far.
     pub(crate) drains: u64,
+    /// Namespaces published so far.
+    pub(crate) namespaces_exposed: u64,
+    /// Subsystems the controller protected so far.
+    pub(crate) write_protected: u64,
+    /// The next trim fails between a marker's unlink and the directory sync.
+    pub(crate) crash_before_trim_marker_sync: bool,
     /// Replaces the fabrics connect and admin queue, so a fixture drives the
     /// kernel write-protect sequence.
     double: Option<Double>,
@@ -113,6 +119,23 @@ impl Hooks {
 
     pub(super) fn drain(&mut self) {
         self.drains += 1;
+    }
+
+    pub(super) fn exposed(&mut self, namespaces: usize) {
+        self.namespaces_exposed += namespaces as u64;
+    }
+
+    pub(super) fn write_protected(&mut self) {
+        self.write_protected += 1;
+    }
+
+    pub(super) fn before_trim_marker_sync(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.crash_before_trim_marker_sync) {
+            return Err(io::Error::other(
+                "injected crash before marker directory sync",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn protects_by_attribute(&self, fixture: bool) -> bool {

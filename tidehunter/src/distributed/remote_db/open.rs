@@ -89,6 +89,12 @@ impl RemoteDatabase {
         } = authority_lifecycle::open_authority(path, &mut config, shape, |config, shape_yaml| {
             new_authority_manifest(config, shape_yaml)
         })?;
+        // A wrong cache setting fails before any owner is fenced.
+        let cache_policy = ReadCachePolicy::new(
+            &config.read_cache_protected_percent,
+            &config.read_cache_no_warm_key_spaces,
+            &shape,
+        )?;
         // Use the configured identity for comparisons, and the provisioned
         // per-database identity for actual namespace grants and connections.
         authority_lifecycle::apply_effective_initiators(&mut config);
@@ -109,9 +115,7 @@ impl RemoteDatabase {
             &live_pool,
             &live_metrics,
             hooks.fixture(),
-            &mut recovery_stats,
         )?;
-        let fencing_started = Instant::now();
         // Names this open to the owners: the fence binds the new generation to
         // it, until another open fences a newer one.
         let holder = rand::random::<[u8; 16]>();
@@ -125,18 +129,15 @@ impl RemoteDatabase {
             &hooks,
         )?;
         let epoch = fenced.epoch;
-        let (config, archives) = archive::plan_archives(
-            config,
-            &live_pool,
-            &mut clients,
-            &fenced.reports,
-            epoch,
-            &mut recovery_stats,
-        )?;
+        let (config, archives) =
+            archive::plan_archives(config, &live_pool, &mut clients, &fenced.reports, epoch)?;
+        #[cfg(test)]
+        {
+            recovery_stats.archive_geometry = archives.plans.first().map(|plan| plan.geometry);
+        }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
         // substitute for complete inventory or evidence of absent records.
-        recovery_stats.fencing_ns = elapsed(fencing_started);
         let recover::Recovered {
             table,
             mut cut_record,
@@ -147,7 +148,6 @@ impl RemoteDatabase {
             &shape,
             &config,
             metrics,
-            &live_pool,
             &mut fenced,
             &mut clients,
             &archives.plans,
@@ -171,15 +171,13 @@ impl RemoteDatabase {
             read_setup,
             share_archive,
             archives.nvme_tcp,
-            &live_metrics,
             first_failure.clone(),
-            &mut recovery_stats,
         )?;
         hooks.after_read_setup()?;
         // The truncation decided above and the tracked epoch are durable before
         // any caller can observe this epoch: a discarded batch never returns.
         if cut_record_changed && let Some(record) = &cut_record {
-            durable_cut::persist_open_record(&path, record)?;
+            record.persist(&path)?;
         }
         durable_cut::clear_confirmed_mark(&path);
         hooks.after_cut_record()?;
@@ -187,7 +185,7 @@ impl RemoteDatabase {
         // Before serving, gate DropCells and the hybrid index: a binary of an
         // older format refuses this authority.
         manifest.format = fencing_generations::AUTHORITY_FORMAT;
-        persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+        persist_manifest(&path, &manifest)?;
         hooks.after_served()?;
         let partition_indexes: HashMap<u32, usize, PositionHashBuilder> = config
             .endpoints
@@ -196,7 +194,10 @@ impl RemoteDatabase {
             .map(|(i, e)| (e.partition, i))
             .collect();
         let reads = Arc::new(reads);
-        let read_cache = Arc::new(ReadCache::new(config.read_cache_bytes));
+        let read_cache = Arc::new(ReadCache::new_with_policy(
+            config.read_cache_bytes,
+            cache_policy,
+        ));
         let reader = Arc::new(ValueReader::new(
             Arc::clone(&reads),
             Arc::clone(&read_cache),
@@ -256,9 +257,6 @@ impl RemoteDatabase {
                     .first_sequence()
                     .filter(|&(first, _)| first == epoch)
                     .map_or(0, |(_, sequence)| sequence),
-                upper: None,
-                latest: None,
-                live_latest: None,
                 manifest,
                 retained_epochs: histories
                     .into_iter()
@@ -267,8 +265,6 @@ impl RemoteDatabase {
                         epochs
                     })
                     .collect(),
-                checkpoint_tail_batches: recovery_stats.tail_batches as usize,
-                checkpoint_tail_bytes: recovery_stats.tail_bytes as usize,
             },
             concurrent_failure: failed,
             first_failure,
@@ -298,7 +294,6 @@ impl RemoteDatabase {
             reader,
             holder_watch,
             resume_reaper,
-            stats_sessions: Mutex::new(None),
             _lock: lock,
         };
         // Offline fencing-generation maintenance: no handle escaped, no write

@@ -1,4 +1,5 @@
 //! Unpublishing, tearing down and revoking exports.
+use super::export::exports_file;
 use super::*;
 
 impl LiveTargetManager {
@@ -216,14 +217,7 @@ impl LiveTargetManager {
             .iter()
             .find(|export| export.binding.nqn == nqn && Some(export.binding.nsid) == nsid)
         {
-            if attribute(&ns_full.join("device_uuid"))? != uuid(export.binding.uuid)
-                || attribute(&ns_full.join("device_path"))?
-                    != export
-                        .file
-                        .path
-                        .to_str()
-                        .ok_or_else(|| invalid("invalid WAL path"))?
-            {
+            if !exports_file(&ns_full, export.binding.uuid, &export.file.path)? {
                 return Err(invalid("namespace identity changed"));
             }
             published = self.write_sealed(&export.file)?;
@@ -345,13 +339,7 @@ impl LiveTargetManager {
             if fs::symlink_metadata(&ns_full).is_ok() {
                 let enabled = optional_attribute(&ns_full.join("enable"))?.as_deref() == Some("1");
                 if enabled {
-                    if attribute(&ns_full.join("device_uuid"))? != uuid(binding.uuid)
-                        || attribute(&ns_full.join("device_path"))?
-                            != file
-                                .path
-                                .to_str()
-                                .ok_or_else(|| invalid("invalid WAL path"))?
-                    {
+                    if !exports_file(&ns_full, binding.uuid, &file.path)? {
                         return Err(invalid("namespace identity changed"));
                     }
                     // The namespace name alone cannot authenticate its

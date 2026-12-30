@@ -1,27 +1,8 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 impl super::Client {
-    /// Exact encoded length, user payload bytes and member count of one owned
-    /// frame.
-    pub(super) fn frame_shape(group: &crate::distributed::group::LiveFrame) -> (usize, u64, u64) {
-        use crate::distributed::codec::Mutation;
-        let mut payload_bytes = 0u64;
-        let mut members = 0u64;
-        for batch in group.batches() {
-            members = members.saturating_add(batch.mutations().len() as u64);
-            for mutation in batch.mutations() {
-                payload_bytes = match mutation {
-                    Mutation::Put { key, value, .. } => {
-                        payload_bytes.saturating_add((key.len() + value.len()) as u64)
-                    }
-                    Mutation::Delete { key, .. } => payload_bytes.saturating_add(key.len() as u64),
-                    Mutation::DropCells { .. } => payload_bytes,
-                };
-            }
-        }
-        (group.len(), payload_bytes, members)
-    }
-
     /// Submit one assembled frame. A queue that cannot be opened for a transient
     /// reason is resumed once: no byte of the frame is on the device yet, so
     /// the retry seals the same bytes into the fresh queue. A failed submission
@@ -98,7 +79,6 @@ impl super::Client {
         seal: &mut FrameSeal<'_>,
     ) -> Result<(), super::TcpError> {
         use crate::distributed::nvmeof::live_io::{LiveIoError, LiveSubmitOutcome};
-        use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         let FrameWrite {
             id,
             offset,
@@ -127,11 +107,8 @@ impl super::Client {
             match writer.io.write_buffer(len) {
                 Ok(buffer) => buffer,
                 Err(error) => {
-                    if let Some(counters) = &self.live_counters {
-                        counters.record_leased_write_failure(match error {
-                            LiveIoError::Full => LiveWriteFailure::Full,
-                            _ => LiveWriteFailure::Failed,
-                        });
+                    if let (LiveIoError::Full, Some(counters)) = (&error, &self.live_counters) {
+                        counters.record_full_write();
                     }
                     // Buffer admission carries no device errno of its own, but
                     // the queue can refuse the write because its namespace is
@@ -154,11 +131,7 @@ impl super::Client {
                 Ok(())
             }
         };
-        sealed.inspect_err(|_| {
-            if let Some(counters) = &self.live_counters {
-                counters.record_leased_write_failure(LiveWriteFailure::Failed);
-            }
-        })?;
+        sealed?;
         // The buffer owns its allocation, so submitting it hands that
         // allocation to the queue without borrowing the queue here.
         let writer = self
@@ -173,13 +146,13 @@ impl super::Client {
             Ok(LiveSubmitOutcome::Submitted) => {}
             outcome => {
                 if let Some(counters) = &self.live_counters {
-                    counters.record_leased_write_failure(match &outcome {
+                    match &outcome {
                         Ok(LiveSubmitOutcome::Full) | Err(LiveIoError::Full) => {
-                            LiveWriteFailure::Full
+                            counters.record_full_write()
                         }
-                        Err(LiveIoError::Timeout) => LiveWriteFailure::TimedOut,
-                        _ => LiveWriteFailure::Failed,
-                    });
+                        Err(LiveIoError::Timeout) => counters.record_timed_out_write(),
+                        _ => {}
+                    }
                 }
                 let errno = writer.io.last_write_errno();
                 return Err(match outcome {
@@ -274,23 +247,19 @@ impl super::Client {
             completed: false,
             released: false,
             frame_len: 0,
-            encoded_len: 0,
-            payload_bytes: 0,
-            frame_members: 0,
         })?;
         // The common rollover has no other frame in flight: reap the marker now,
-        // as the pre-slot implementation did, so a failed or timed-out marker
-        // poisons the submission itself and the owner reads the tail only after
-        // the marker landed. The sink is safe because this is the only slot and
-        // a skip carries no receipts. With frames in flight the marker takes
-        // its place in the release order instead and is reaped by the worker.
+        // so a failed or timed-out marker poisons the submission itself and the
+        // owner reads the tail only after the marker landed. The sink is safe
+        // because this is the only slot and a skip carries no receipts. With
+        // frames in flight the marker takes its place in the release order
+        // instead and is reaped by the worker.
         //
         if self.live_leased.slots.len() == 1 {
             self.drain_leased_flights(&mut Vec::new())?;
         }
-        if let Some(counters) = &self.live_counters {
-            counters.record_leased_skip();
-        }
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.leased_skip_markers, 1);
         Ok(())
     }
 
