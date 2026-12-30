@@ -11,16 +11,6 @@ pub struct RecoveryStats {
     pub(crate) archive_geometry: Option<crate::distributed::nvmeof::LiveQueueGeometry>,
     pub tail_batches: u64,
     pub tail_bytes: u64,
-    /// Controllers the recovery replay's fresh acquisitions retired whose
-    /// durable intent predates this process. An intent this process created and
-    /// then failed does not count.
-    pub retired_leftover_controllers: u64,
-    /// Of those, the controllers the pre-existing Adopt path would have
-    /// adopted: the intent's target matches the caller's, and the controller
-    /// was live, identity-verified and queue-geometry-verified. A reopen that
-    /// could have adopted the previous incarnation's controller reports at
-    /// least one; a dead, incompatible or unverified controller does not.
-    pub retired_adoptable_leftovers: u64,
     /// Batches below the loaded region's cut that replay read again and did not
     /// apply.
     #[cfg(test)]

@@ -148,7 +148,6 @@ impl RemoteDatabase {
             &shape,
             &config,
             metrics,
-            &live_pool,
             &mut fenced,
             &mut clients,
             &archives.plans,

@@ -2,7 +2,6 @@
 //! generations above it, up to the durable cut.
 
 use super::*;
-use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::tcp::live_archive::ArchiveOpenPlan;
 
 /// The recovered index, and the durable-cut record the open must persist before
@@ -23,7 +22,6 @@ pub(super) fn recover(
     shape: &KeyShape,
     config: &RemoteDatabaseConfig,
     metrics: Arc<Metrics>,
-    pool: &LiveControllerPool,
     fenced: &mut Fenced,
     clients: &mut [Client],
     archive_plans: &[ArchiveOpenPlan],
@@ -137,8 +135,6 @@ pub(super) fn recover(
     table.cuts().add_bytes(report.tail_value_bytes);
     stats.tail_batches = report.tail_batches;
     stats.tail_bytes = report.tail_bytes;
-    stats.retired_leftover_controllers = pool.retired_leftover_controllers();
-    stats.retired_adoptable_leftovers = pool.retired_adoptable_leftovers();
     #[cfg(test)]
     {
         stats.below_cut_skipped = report.below_cut_skipped;

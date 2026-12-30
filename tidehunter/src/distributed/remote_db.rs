@@ -271,10 +271,6 @@ fn io_error(error: std::io::Error) -> LocalDbError {
     LocalDbError::with_kind(error.kind(), error.to_string())
 }
 
-fn elapsed(start: Instant) -> u64 {
-    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
-}
-
 /// Bound independent endpoint operations by the available CPU parallelism.
 /// Scoped ownership joins every started operation on errors/panics.
 fn endpoint_map<T: Send, R: Send>(
