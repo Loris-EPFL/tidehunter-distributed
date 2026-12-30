@@ -8,12 +8,24 @@ pub struct StorageNode {
     pub(super) control: control::ControlOwner,
     pub(super) control_context: Arc<control::ControlContext>,
     pub(super) close_wake: WakeFd,
-
+    #[cfg(test)]
+    pub(super) progress_wait_hook: Mutex<Option<Arc<progress_wait::WaitHook>>>,
+    /// Test-only: later `Status`/host requests that revalidated the TLS peer.
+    #[cfg(test)]
+    pub(super) revalidation_checks: AtomicU64,
+    /// Test-only: owner sweeps that paused instead of waiting on readiness.
+    #[cfg(test)]
+    pub(super) paused_sweeps: AtomicU64,
     pub(in crate::distributed) live_nvme_selected: bool,
 }
 
 impl StorageNode {
     pub fn open(config: NodeConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, TcpError> {
+        // A fixture opens one node per partition; several fixtures run at once
+        // in a test binary. Take the environment's descriptor maximum before
+        // the first owner image opens its WAL files.
+        #[cfg(test)]
+        crate::distributed::test_bounds::raise_open_file_limit();
         Self::open_inner(config, metrics, inventory::OpenMode::Prepare)
     }
 
@@ -62,7 +74,12 @@ impl StorageNode {
             control,
             control_context,
             close_wake,
-
+            #[cfg(test)]
+            progress_wait_hook: Mutex::new(None),
+            #[cfg(test)]
+            revalidation_checks: AtomicU64::new(0),
+            #[cfg(test)]
+            paused_sweeps: AtomicU64::new(0),
             live_nvme_selected,
         }))
     }
