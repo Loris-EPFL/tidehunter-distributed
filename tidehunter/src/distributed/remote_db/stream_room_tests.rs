@@ -64,6 +64,26 @@ fn a_refusal_names_the_limit_that_was_hit() {
     assert_eq!(room.full(0, (1 << 20) + 1, false), Some(Full::Bytes));
 }
 
+/// The controller window counts from the oldest unretired file: retiring whole
+/// subsystems behind the stream gives their controllers back.
+#[test]
+fn retired_subsystems_give_their_controllers_back() {
+    let subsystem = FILES_PER_SUBSYSTEM * 4096;
+    let room = StreamRoom::new(1, 4096, 0, 2 * subsystem);
+    assert_eq!(room.full(0, 2 * subsystem + 1, false), Some(Full::Bytes));
+    // One file of the first subsystem keeps its controller.
+    let kept = FILES_PER_SUBSYSTEM - 1;
+    room.retired(0, kept, kept);
+    assert_eq!(room.full(0, 2 * subsystem + 1, false), Some(Full::Bytes));
+    room.retired(0, FILES_PER_SUBSYSTEM, FILES_PER_SUBSYSTEM);
+    assert_eq!(room.full(0, 3 * subsystem, false), None);
+    assert_eq!(room.full(0, 3 * subsystem + 1, false), Some(Full::Bytes));
+    assert_eq!(room.used_percent(0, 2 * subsystem), 50);
+    // A pinned file holds the window, however many later ones are retired.
+    room.retired(0, 2 * FILES_PER_SUBSYSTEM, FILES_PER_SUBSYSTEM + 1);
+    assert_eq!(room.full(0, 3 * subsystem + 1, false), Some(Full::Bytes));
+}
+
 #[test]
 fn a_full_owner_stream_gets_no_new_batch_and_a_full_database_refuses_without_stopping() {
     let fixture = Fixture::new_with_root(

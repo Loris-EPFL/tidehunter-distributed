@@ -16,6 +16,7 @@ use crate::distributed::codec::BatchLimits;
 
 use crate::distributed::db::Db;
 use crate::distributed::group::GroupLimits;
+use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
 use crate::distributed::tcp::{LiveClientConfig, ServeShutdown, TcpLimits, Transport};
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};
@@ -424,6 +425,72 @@ fn wait_until_caught_up(db: &Db) {
         }
         assert!(Instant::now() < deadline, "the index never caught up");
         std::thread::yield_now();
+    }
+}
+
+/// A writer held to two subsystems of RDMA controllers writes far past them:
+/// the window moves up as relocation retires the files behind it.
+#[test]
+fn a_stream_held_to_a_controller_window_goes_on_as_relocation_retires_files() {
+    const FILE_BYTES: u64 = 16 * KIB;
+    const WINDOW: u64 = 2 * FILES_PER_SUBSYSTEM * FILE_BYTES;
+    const LIVE: u64 = 8;
+    // The head of a fixture value: what the filter decodes, and filling.
+    let short = |sequence: u64| {
+        let mut bytes = value(sequence, 0);
+        bytes.truncate(4 * KIB as usize);
+        bytes
+    };
+    let policy = Policy::new();
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space("a", 8, 1, KeyType::uniform(1));
+    // The pass stops at the newest record of this keyspace.
+    let filter = Arc::clone(&policy);
+    builder.add_key_space_config(
+        "f",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new()
+            .with_relocation_filter(move |_: &[u8], value: &[u8]| filter.decide(value)),
+    );
+    let fixture = Fixture::with(1, builder.build(), TcpLimits::default(), |config| {
+        config.storage.batch_limits.max_encoded_bytes = 8 * KIB as usize;
+        config.storage.group_limits.max_encoded_bytes = 8 * KIB as usize;
+        config.storage.fragment_bytes = FILE_BYTES;
+        config.storage.wal_file_bytes = FILE_BYTES;
+        config.storage.max_batches_per_partition = 1 << 16;
+        // What admitted writes may still add counts against the window.
+        config.max_pending_bytes = 1024 * KIB as usize;
+    });
+    let db = fixture.open();
+    let (a, f) = (db.ks("a"), db.ks("f"));
+    let put = |ks: KeySpace, key: Vec<u8>, sequence: u64| {
+        let mut batch = db.write_batch();
+        batch.write(ks, key, short(sequence));
+        batch
+            .commit()
+            .expect("a write past the first controller window");
+    };
+    let core = db.remote_for_test().write_core();
+    core.room.set_controller_window_for_test(WINDOW);
+    let mut sequence = 0;
+    let mut latest = [0; LIVE as usize];
+    while core.clients[0].granted_end.load(Ordering::Relaxed) < 2 * WINDOW {
+        for _ in 0..128 {
+            latest[(sequence % LIVE) as usize] = sequence;
+            put(a, key(sequence % LIVE, 0), sequence);
+            sequence += 1;
+        }
+        policy.set(Some((sequence, 0)), 0);
+        put(f, key(sequence, 0), sequence);
+        sequence += 1;
+        wait_until_caught_up(&db);
+        observe(&db);
+    }
+    for (slot, &written) in latest.iter().enumerate() {
+        let stored = db.get(a, &key(slot as u64, 0)).unwrap().expect("present");
+        assert!(stored[..] == short(written)[..], "key {slot}");
     }
 }
 

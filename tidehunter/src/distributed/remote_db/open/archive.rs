@@ -49,8 +49,9 @@ pub(super) struct Archives {
     pub(super) plans: Vec<ArchiveOpenPlan>,
     /// Whether the owners export over NVMe/TCP.
     pub(super) nvme_tcp: bool,
-    /// First WAL offset past what the writer's controllers can name.
-    pub(super) controller_end: u64,
+    /// Stream bytes of the subsystems whose controllers one writer can hold;
+    /// `u64::MAX` without a device budget.
+    pub(super) controller_window: u64,
 }
 
 /// Returns `config` with the read grants the plans need.
@@ -103,7 +104,7 @@ pub(super) fn plan_archives(
         crate::parallelism::available(),
     )
     .map_err(|error| LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string()))?;
-    let controller_end = plans.first().map_or(u64::MAX, |plan| {
+    let controller_window = plans.first().map_or(u64::MAX, |plan| {
         plan.writer_subsystems
             .saturating_mul(FILES_PER_SUBSYSTEM)
             .saturating_mul(config.storage.wal_file_bytes)
@@ -136,7 +137,7 @@ pub(super) fn plan_archives(
         Archives {
             plans,
             nvme_tcp,
-            controller_end,
+            controller_window,
         },
     ))
 }

@@ -196,6 +196,27 @@ disk of the coordinator, which holds the index and the identity of the database:
 cannot be rebuilt from the logs. Every write passes through the coordinator, which therefore
 bounds the write bandwidth, and the index bounds the number of keys.
 
+## How long a database can run
+
+A database is meant to stay open for months. What one open can use up:
+
+* 576 PiB of log per owner and 2^49 batches: years at any device speed. Past them writes are
+  refused, and a reopen starts new logs.
+* With RDMA, the data a coordinator can hold in one owner's current log is what its network
+  card's controllers reach: at least the memory regions and queue pairs for the subsystems of
+  1024 WAL files each, counted from the oldest file that relocation has not retired. A
+  ConnectX-7 card with 3 owners reaches about 8,700 subsystems per owner. A card with few memory
+  regions, such as 16,383, reaches 2 with 10 owners: 2 TiB of 1 GiB files.
+
+What a database uses up over its whole life, and cannot get back:
+
+* 262,143 fencing generations, one per open. An open refused before it fenced uses none, and
+  after 8 opens that did not serve, each further one waits up to a minute.
+* 524,288 location IDs, one per owner and open.
+
+The gauge `open_limit_used_percent` shows the nearest of these; a warning is logged at 90
+percent.
+
 ## Running it
 
 A storage node takes one configuration file:

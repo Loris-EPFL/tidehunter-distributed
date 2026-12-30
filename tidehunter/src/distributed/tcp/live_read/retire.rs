@@ -179,6 +179,22 @@ impl LiveReadCache {
                 deferred |= self.retire_detached(file).is_none();
             }
         }
+        // A grant of a subsystem whose files are all retired, with none
+        // attached any more, would keep a controller of the budget connected
+        // that no read needs: the writer's later subsystems take it.
+        if let Some(&last) = victims.iter().max() {
+            for index in (0..self.grants.len()).rev() {
+                let grant = &self.grants[index];
+                let scope = &grant.scope;
+                if scope.generation == generation
+                    && scope.archive_slots.is_none()
+                    && (scope.subsystem + 1) * scope.files_per_subsystem <= last + 1
+                    && !self.files.keys().any(|&(id, _)| id == grant.id)
+                {
+                    self.retire(client, index)?;
+                }
+            }
+        }
         let pins_released = self.owner_pins.release_retired_files(
             client,
             generation,
