@@ -50,7 +50,8 @@ pub(super) fn reserve_and_fence(
     if let Some(lost) = durable_cut::refused_mark(path)
         && config.accept_lost_writes != Some(lost)
     {
-        return Err(LocalDbError::refuse_lost_writes(lost));
+        let record = path.join(durable_cut::REFUSED);
+        return Err(LocalDbError::refuse_recorded_lost_writes(lost, &record));
     }
     // The stored fronts say where an owner may start scanning an unsealed
     // stream and what that scan must reach; the table open reuses them.

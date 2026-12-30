@@ -148,7 +148,7 @@ const CONFIRMED: &str = "confirmed-at-fail-stop.v1";
 /// The loss for which an open was refused, so that the next one refuses before
 /// it fences and reserves no generation, until the configuration names that
 /// loss. An open that names it fences and recovers again.
-const REFUSED: &str = "refused-lost-writes.v1";
+pub(in crate::distributed::remote_db) const REFUSED: &str = "refused-lost-writes.v1";
 
 pub(in crate::distributed::remote_db) fn mark_refused(
     path: &Path,

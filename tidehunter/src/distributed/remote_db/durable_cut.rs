@@ -735,7 +735,7 @@ mod recovery;
 #[cfg(test)]
 pub(super) use record::RECORD;
 pub(super) use record::{
-    CutRecord, clear_confirmed_mark, confirmed_mark, mark_confirmed, mark_refused,
+    CutRecord, REFUSED, clear_confirmed_mark, confirmed_mark, mark_confirmed, mark_refused,
     persist_open_record, refused_mark, reject_commit_ledgers,
 };
 use record::{EpochCut, FORMAT};

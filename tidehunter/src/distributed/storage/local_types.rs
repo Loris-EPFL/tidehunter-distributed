@@ -7,6 +7,7 @@ use crate::distributed::types::BatchVersion;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
+use std::path::Path;
 
 /// Static placement and bounded resident authority windows.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -96,6 +97,29 @@ impl LocalDbError {
                      the database stopped. Nothing was dropped. To open without them, set \
                      accept_lost_writes: {{epoch: {epoch}, first: {first}, last: {last}}}",
                     last - first + 1
+                ),
+            )
+        }
+    }
+
+    /// The refusal of [`Self::refuse_lost_writes`], repeated from the `record`
+    /// an earlier open left, without asking the servers.
+    pub(crate) fn refuse_recorded_lost_writes(lost: LostWrites, record: &Path) -> Self {
+        let LostWrites { epoch, first, last } = lost;
+        Self {
+            lost_writes: Some(lost),
+            ..Self::with_kind(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "open refused without asking the servers: an earlier open found that \
+                     recovery would drop {} batches, versions {first} to {last} of generation \
+                     {epoch}. To check again, after repairing the server or with a new program, \
+                     delete {}: the next open looks at the servers and is refused again if the \
+                     writes are still missing. Only to give the writes up, set \
+                     accept_lost_writes: {{epoch: {epoch}, first: {first}, last: {last}}}: the \
+                     open then drops them if they are still missing",
+                    last - first + 1,
+                    record.display()
                 ),
             )
         }

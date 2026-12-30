@@ -97,15 +97,23 @@ open refused: recovery would drop 4192 batches, versions 60497 to 64688 of gener
 set accept_lost_writes: {epoch: 1, first: 60497, last: 64688}
 ```
 
-Nothing is stored by a refused open, and every further open is refused with the same numbers.
+A refused open drops nothing. It records the loss in the coordinator directory, in
+`refused-lost-writes.v1`, and every further open is refused from that record **without asking
+the servers**, with the same numbers: a service that restarts it again and again then uses up no
+generation.
+
+To **check again** safely, after repairing a server or with a new program, delete that file. The
+next open looks at the servers and is refused again if the writes are still missing.
+
 The versions are an upper bound on what was confirmed: the last one was, the first is the
 missing write. The last one can be a copy made by relocation, which holds nothing of the
 application's.
 
-The writes cannot be recovered. To open without them, add the line of the error to the
-configuration and open once; the loss is then recorded and later opens are normal. The setting
-matches that loss only, since a generation is never used again, so a forgotten line accepts
-nothing else. Find out first what the application must redo.
+Set `accept_lost_writes` only to **give the writes up**: add the line of the error to the
+configuration and open once, and the open drops the writes if they are still missing. The loss
+is then recorded and later opens are normal. The setting matches that loss only, since a
+generation is never used again, so a forgotten line accepts nothing else. Find out first what
+the application must redo.
 
 A coordinator that crashed, or was killed, records nothing and is not refused: it drops what is
 above the first missing write, as described below.

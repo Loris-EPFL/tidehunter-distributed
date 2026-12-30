@@ -3,6 +3,7 @@
 //! parent's.
 
 use super::*;
+use crate::distributed::remote_db::durable_cut::{REFUSED, mark_refused};
 use crate::distributed::remote_db::fencing_generations::read_authority_manifest;
 use crate::distributed::remote_db::manifest::MANIFEST;
 use crate::distributed::storage::LostWrites;
@@ -79,6 +80,41 @@ fn an_open_that_would_drop_confirmed_writes_is_refused_until_named() {
         assert_eq!(reopened.recovery_stats().cut_below_confirmed, 0);
         reopened.shutdown().unwrap();
     }
+}
+
+/// A refusal from the record asks no server: with the writes all there, as
+/// after a repair, deleting the record lets the next open look and serve.
+#[test]
+fn a_recorded_refusal_is_checked_again_once_its_record_is_deleted() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    on_owner(0, || db.core.write(vec![put(1, 3)])).unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+    let root = fixture.temp.path().join("authority");
+    let lost = LostWrites {
+        epoch: 1,
+        first: 1,
+        last: 2,
+    };
+    mark_refused(&root, lost).unwrap();
+
+    let error = fixture
+        .try_open_with(fixture.config.clone())
+        .err()
+        .expect("refused from the record");
+    assert_eq!(error.lost_writes(), Some(lost));
+    let record = root.join(REFUSED);
+    let text = error.to_string();
+    assert!(
+        text.starts_with("open refused without asking the servers")
+            && text.contains(&format!("delete {}", record.display())),
+        "{text}"
+    );
+    std::fs::remove_file(record).unwrap();
+    let mut db = fixture.open();
+    assert_eq!(value(&mut db, 1), Some(vec![3; 32]));
+    db.shutdown().unwrap();
 }
 
 /// A coordinator that crashed recorded no confirmed version, and its open drops
