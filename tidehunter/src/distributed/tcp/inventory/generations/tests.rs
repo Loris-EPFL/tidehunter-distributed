@@ -906,7 +906,7 @@ fn trim_lookahead_marker_survives_each_crash_boundary() {
         );
         assert_eq!(reopened.inventory.lock().manifest.trim_pending, None);
         assert_eq!(
-            reopened.with_live_target(|target| target.stats().unwrap().namespaces_exposed),
+            reopened.with_live_target(|target| target.hooks.namespaces_exposed),
             0
         );
         assert!(!reopened.inventory.lock().logs.contains_key(&1));
@@ -925,7 +925,7 @@ fn trim_lookahead_marker_survives_each_crash_boundary() {
             again.with_live_target(|target| target.sealed_file(&segment.path).unwrap().is_none())
         );
         assert_eq!(
-            again.with_live_target(|target| target.stats().unwrap().namespaces_exposed),
+            again.with_live_target(|target| target.hooks.namespaces_exposed),
             0
         );
         assert!(!again.inventory.lock().logs.contains_key(&1));

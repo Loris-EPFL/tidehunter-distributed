@@ -214,7 +214,7 @@ fn write_protect_runs_the_admin_sequence_for_every_namespace_of_a_subsystem() {
         );
     }
     assert_eq!(
-        manager.stats.write_protect_successes, 1,
+        manager.hooks.write_protected, 1,
         "the kernel path records its own success"
     );
     assert_eq!(

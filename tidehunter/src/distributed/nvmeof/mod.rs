@@ -120,15 +120,10 @@ pub struct LiveTargetConfig {
 }
 
 /// What a target owns and how often it failed, per process. Fixture events are
-/// not kernel qualifications. The fields under `cfg(test)` are events that only
-/// the tests observe.
+/// not kernel qualifications.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LiveTargetStats {
     pub fixture_only: bool,
     pub errors: u64,
     pub owned_namespace_count: u64,
-    #[cfg(test)]
-    pub namespaces_exposed: u64,
-    #[cfg(test)]
-    pub write_protect_successes: u64,
 }

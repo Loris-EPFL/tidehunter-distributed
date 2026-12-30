@@ -54,6 +54,14 @@ impl Hooks {
     #[inline]
     pub(super) fn drain(&mut self) {}
 
+    /// `namespaces` more namespaces are published.
+    #[inline]
+    pub(super) fn exposed(&mut self, _namespaces: usize) {}
+
+    /// The controller protected one subsystem's namespaces.
+    #[inline]
+    pub(super) fn write_protected(&mut self) {}
+
     /// A lookahead marker is unlinked and its directory not yet synced.
     #[inline]
     pub(super) fn before_trim_marker_sync(&mut self) -> io::Result<()> {
