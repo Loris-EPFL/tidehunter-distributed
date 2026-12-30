@@ -17,6 +17,9 @@
 
 use super::BatchVersion;
 
+#[cfg(test)]
+mod tests;
+
 /// Appended and synced tails of one log. Lives inside the log `State` mutex.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct ProgressTail {

@@ -218,6 +218,9 @@ pub struct LiveFilePreparationStats {
     pub live_file_prewrite_files: u64,
 }
 
+#[cfg(test)]
+mod busy_events_tests;
+
 /// A local storage node component; caller threads serialize appends per partition.
 /// Different instances/partitions may append concurrently.
 pub struct PartitionLog {
@@ -289,6 +292,8 @@ impl PartitionLog {
     }
 }
 
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod native_layout_tests;
 #[cfg(test)]

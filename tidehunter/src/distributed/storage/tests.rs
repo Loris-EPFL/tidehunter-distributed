@@ -1329,8 +1329,13 @@ fn failed_seal_cannot_be_acknowledged_by_a_retry() {
 
 mod conflict_index;
 mod current_file_cap;
+mod file_retirement;
 mod live_extent;
 mod live_native;
+mod packed_tail;
+mod recovery_start;
+mod relocation_scan;
+mod wal_replay;
 
 /// The close scan compares whole words and then the trailing bytes. A nonzero
 /// byte at any offset class must be seen, including the last byte of a tail
