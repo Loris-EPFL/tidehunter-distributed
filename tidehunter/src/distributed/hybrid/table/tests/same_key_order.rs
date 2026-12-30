@@ -116,7 +116,7 @@ fn small_config() -> HybridIndexConfig {
     HybridIndexConfig {
         frag_size: 1 << 20,
         wal_file_size: 16 << 20,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     }
 }
 

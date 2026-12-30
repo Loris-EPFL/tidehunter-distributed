@@ -100,7 +100,7 @@ fn a_crash_after_the_region_rename_reopens_in_either_directory_state() {
             snapshot_unload_threshold: 0,
             frag_size,
             wal_file_size: frag_size,
-            ..HybridIndexConfig::default()
+            ..HybridIndexConfig::for_tests()
         },
         two_cell_shape(),
     );

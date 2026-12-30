@@ -126,7 +126,7 @@ impl ShardedFixture {
             wal_file_size: 4096,
             l0_max_entries: Some(l0_max_entries),
             index_auto_shard_threshold: Some(SHARD_THRESHOLD),
-            ..HybridIndexConfig::default()
+            ..HybridIndexConfig::for_tests()
         };
         let table = HybridTable::open(
             dir.path(),

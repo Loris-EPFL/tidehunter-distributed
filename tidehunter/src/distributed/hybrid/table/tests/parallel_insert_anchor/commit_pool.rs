@@ -14,7 +14,7 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
     let config = || HybridIndexConfig {
         commit_pool_size: 8,
         num_pending_promotion_threads: 2,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (dir, table, _) = open("hybrid-commit-pool-concurrent", shape.clone(), config());
     let ks_ids: Vec<KeySpace> = shape.iter_ks().map(|ks| ks.id()).collect();
@@ -266,7 +266,7 @@ fn commit_pool_batch_is_invisible_until_transaction_commit() {
     let shape = Arc::new(KeyShape::new_single(4, 2, KeyType::uniform(1)));
     let config = HybridIndexConfig {
         commit_pool_size: 8,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _cuts) = open("hybrid-pool-whole-batch", shape, config);
     let ks = single_ks(&table);
@@ -329,7 +329,7 @@ fn commit_pool_failure_in_a_later_group_exposes_nothing() {
     let shape = Arc::new(KeyShape::new_single(4, 2, KeyType::uniform(1)));
     let config = HybridIndexConfig {
         commit_pool_size: 8,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _cuts) = open("hybrid-commit-pool-failure", shape, config);
     let ks = single_ks(&table);
@@ -386,7 +386,7 @@ fn commit_pool_panic_stops_the_publisher_without_a_committed_part() {
     let shape = Arc::new(KeyShape::new_single(4, 2, KeyType::uniform(1)));
     let config = HybridIndexConfig {
         commit_pool_size: 8,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _cuts) = open("hybrid-commit-pool-panic", shape, config);
     let ks = single_ks(&table);

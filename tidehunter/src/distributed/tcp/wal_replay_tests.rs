@@ -715,7 +715,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
     let table = HybridTable::open_with_partitions(
         dir.path(),
         shape,
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(1),
         crate::metrics::Metrics::new(),
         &partitions,
@@ -769,7 +769,7 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
     let table = HybridTable::open(
         dir.path(),
         shape,
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         cuts,
         crate::metrics::Metrics::new(),
         &partitions,

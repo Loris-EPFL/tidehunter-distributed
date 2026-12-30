@@ -43,7 +43,7 @@ fn saving_cell(name: &str) -> (Fixture, KeySpace, mpsc::Sender<()>) {
         name,
         HybridIndexConfig {
             max_dirty_keys: 1,
-            ..HybridIndexConfig::default()
+            ..HybridIndexConfig::for_tests()
         },
     );
     let (entered_tx, entered) = mpsc::channel();

@@ -17,7 +17,7 @@ const WAIT: Duration = Duration::from_secs(5);
 fn hybrid_drop_cells_discards_committed_pending_updates() {
     let config = HybridIndexConfig {
         num_pending_promotion_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _cuts) = open("hybrid-drop-pending", single_cell_shape(), config);
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();

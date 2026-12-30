@@ -72,7 +72,7 @@ impl Fixture {
     /// Sui's production index values: the stale-unload window is 7.5 GiB, so a
     /// freshly dirtied cell is never stale and the cadence pass leaves it alone.
     fn new(name: &str) -> Self {
-        Self::with_config(name, HybridIndexConfig::default())
+        Self::with_config(name, HybridIndexConfig::for_tests())
     }
 
     /// A zero stale-unload window: every dirty cell is stale, so the ordinary
@@ -84,7 +84,7 @@ impl Fixture {
             name,
             HybridIndexConfig {
                 snapshot_unload_threshold: 0,
-                ..HybridIndexConfig::default()
+                ..HybridIndexConfig::for_tests()
             },
         )
     }
@@ -591,7 +591,7 @@ fn two_deferrals_under_a_dirty_cell_below_stored_are_counted() {
     // `a_latch_below_the_stored_cut_does_not_lower_a_clean_cell`).
     let fixture = Fixture::with_shape(
         "hybrid-snapshot-deferrals",
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
         two_cell_shape(),
     );
     // A non-zero byte counter keeps every cell's byte age above the stale

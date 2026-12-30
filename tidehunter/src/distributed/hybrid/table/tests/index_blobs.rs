@@ -10,7 +10,7 @@ fn two_keyspace_table(dir: &tempdir::TempDir, cuts: &CutSources) -> HybridTable 
     HybridTable::open(
         dir.path(),
         Arc::new(builder.build()),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         cuts.clone(),
         Metrics::new(),
         &[0, 1],
@@ -292,7 +292,7 @@ fn a_promoted_cell_is_not_pruned_by_the_drop() {
             // the store unload it, so nothing of it is in memory.
             l0_max_entries: Some(1),
             snapshot_unload_threshold: 0,
-            ..HybridIndexConfig::default()
+            ..HybridIndexConfig::for_tests()
         },
     );
     fixture.publish(RecordKind::Put, 1, 2, 100);
@@ -407,7 +407,7 @@ fn lookup_and_scan_readers_start_at_the_blob_body() {
             max_index_maps: Some(3),
             index_blob_cache_bytes,
             index_blob_cache_min_bytes: 1,
-            ..HybridIndexConfig::default()
+            ..HybridIndexConfig::for_tests()
         };
         let table = HybridTable::open(dir.path(), shape(), &config, cuts, Metrics::new(), &[0])
             .expect("open table");
@@ -459,7 +459,7 @@ fn a_database_with_the_pre_v5_blob_format_is_refused_at_open() {
     let error = HybridTable::open(
         dir.path(),
         shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(2),
         Metrics::new(),
         &[0, 1],

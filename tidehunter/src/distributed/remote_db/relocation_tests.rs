@@ -246,7 +246,7 @@ impl Fixture {
             // by HybridIndexConfig's own tests.
             index: HybridIndexConfig {
                 relocation_max_reclaim_pct: 100,
-                ..HybridIndexConfig::default()
+                ..HybridIndexConfig::for_tests()
             },
         };
         let mut node_roots = Vec::new();

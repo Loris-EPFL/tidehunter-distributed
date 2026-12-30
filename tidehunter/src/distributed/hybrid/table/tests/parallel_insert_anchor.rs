@@ -84,7 +84,7 @@ struct AnchorSetup {
 fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
     let config = HybridIndexConfig {
         num_pending_promotion_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (dir, table, _) = open(name, shape, config);
     let ks = single_ks(&table);
@@ -283,7 +283,7 @@ fn anchor_bound_holds_through_the_flusher_callback() {
         max_dirty_keys: 4,
         num_pending_promotion_threads: 1,
         num_flusher_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _) = open(
         "hybrid-anchor-flusher-callback",
@@ -453,7 +453,7 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
     let (dir, table, _) = open(
         "hybrid-snapshot-clean-advance",
         single_cell_shape(),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = single_ks(&table);
     let seed_key = [0u8, 0, 0, 9];
@@ -539,7 +539,7 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
     let reopened = HybridTable::open(
         dir.path(),
         single_cell_shape(),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         reopened_cuts,
         Metrics::new(),
         &[0, 1],
@@ -584,7 +584,7 @@ fn two_pending_batches_to_the_same_key_stay_in_version_order() {
     let (_dir, table, _cuts) = open(
         "hybrid-two-pending-same-key",
         single_cell_shape(),
-        HybridIndexConfig::default(),
+        HybridIndexConfig::for_tests(),
     );
     let ks = single_ks(&table);
     let target = [0u8, 0, 0, 1];
@@ -679,7 +679,7 @@ fn range_drop_tree_cell_discards_committed_and_reverted_updates() {
     let shape = Arc::new(KeyShape::new_single(4, 1, KeyType::prefix_uniform(1, 0)));
     let config = HybridIndexConfig {
         num_pending_promotion_threads: 1,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     };
     let (_dir, table, _cuts) = open("hybrid-tree-range-drop", shape, config);
     let ks = single_ks(&table);

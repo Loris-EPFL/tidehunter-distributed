@@ -40,7 +40,7 @@ fn config(num_threads: usize) -> HybridIndexConfig {
         max_dirty_keys: 4,
         num_flusher_threads: 1,
         num_pending_promotion_threads: num_threads,
-        ..HybridIndexConfig::default()
+        ..HybridIndexConfig::for_tests()
     }
 }
 

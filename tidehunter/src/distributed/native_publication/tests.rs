@@ -116,7 +116,7 @@ fn publish_refuses_a_receipt_of_another_batch_before_touching_the_index() {
     let table = HybridTable::open(
         index.path(),
         std::sync::Arc::new(KeyShape::new_single(4, 1, KeyType::uniform(1))),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(EPOCH),
         Metrics::new(),
         &[0],
@@ -199,7 +199,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
     let table = HybridTable::open_with_partitions(
         index.path(),
         std::sync::Arc::new(plain.clone()),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(EPOCH),
         Metrics::new(),
         &[0],

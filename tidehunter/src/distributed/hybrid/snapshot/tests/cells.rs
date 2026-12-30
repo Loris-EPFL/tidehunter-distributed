@@ -45,7 +45,7 @@ fn the_native_shard_threshold_controls_the_promoted_cell_and_no_key_is_lost() {
                 wal_file_size: 4096,
                 l0_max_entries: Some(8),
                 index_auto_shard_threshold: threshold,
-                ..HybridIndexConfig::default()
+                ..HybridIndexConfig::for_tests()
             },
         );
         let assert_every_key = |fixture: &Fixture, upto: u64, step: &str| {

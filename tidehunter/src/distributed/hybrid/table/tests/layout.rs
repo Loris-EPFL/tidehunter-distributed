@@ -51,7 +51,7 @@ fn table(
     let table = HybridTable::open(
         dir.path(),
         Arc::new(builder.build()),
-        &HybridIndexConfig::default(),
+        &HybridIndexConfig::for_tests(),
         CutSources::new(1),
         Metrics::new(),
         &[0],
