@@ -1,0 +1,117 @@
+name: Crash Sweeps
+
+# The long crash sweeps that the pull request tests leave out.
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Build the test executable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+
+      - name: Build the library test executable
+        run: |
+          set -euo pipefail
+          exe=$(cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "tidehunter") | .executable // empty')
+          cp "$exe" tidehunter-tests
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tidehunter-tests
+          path: tidehunter-tests
+          retention-days: 2
+
+  sweep:
+    name: ${{ matrix.name }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Concurrent, every leased boundary
+            test: distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_every_leased_boundary
+          - name: Seeded crash soak
+            test: distributed::remote_db::model_check_tests::write_model_crash_soak
+          - name: Drop cells crash table
+            test: distributed::remote_db::model_check_tests::drop_cells_crash::drop_cells_crash_table
+          - name: Fencing, 5000 open and close cycles
+            test: distributed::remote_db::fencing_generations::tests::five_thousand_cycles_and_one_hundred_failed_opens_keep_retained_state_bounded
+          - name: Values of 64 and 256 MiB
+            test: distributed::remote_db::large_value_tests::values_of_64_and_256_mib_are_written_read_and_recovered
+          - name: The largest native default value through the adapter
+            test: distributed::remote_db::large_value_tests::the_db_adapter_takes_the_largest_native_default_value
+    steps:
+      # The cleaner of temporary files locks directories while it walks them;
+      # opening a database below a locked directory fails.
+      - name: Stop the temporary file cleaner
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service
+
+      # The test sources' compile-time paths must exist where the tests run.
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: tidehunter-tests
+
+      - name: Run the sweep
+        working-directory: tidehunter
+        run: |
+          set -euo pipefail
+          # Test data in memory: the sweeps test process crashes, not the disk.
+          export TMPDIR=/dev/shm/sweeps
+          mkdir -p "$TMPDIR"
+          chmod +x ../tidehunter-tests
+          ../tidehunter-tests "${{ matrix.test }}" --ignored --exact --nocapture --test-threads=1 | tee ../sweep.log
+          # A renamed test must not pass as an empty selection.
+          grep -q '^test result: ok\. 1 passed;' ../sweep.log
+
+  schedules:
+    name: Concurrent schedules from ${{ matrix.start }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        start: [0, 25, 50, 75, 100, 125, 150, 175, 200, 225, 250, 275, 300, 325, 350, 375,
+                400, 425, 450, 475, 500, 525, 550, 575, 600, 625, 650, 675, 700, 725, 750,
+                775, 800, 825, 850, 875, 900, 925, 950, 975]
+    steps:
+      - name: Stop the temporary file cleaner
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service
+
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: tidehunter-tests
+
+      - name: Run 25 schedules with hot and with uniform keys
+        working-directory: tidehunter
+        run: |
+          set -euo pipefail
+          export TMPDIR=/dev/shm/sweeps
+          mkdir -p "$TMPDIR"
+          chmod +x ../tidehunter-tests
+          test=distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_leased_thousand_schedules
+          for hot in 0 1; do
+            TH_MODEL_START=${{ matrix.start }} TH_MODEL_ITERATIONS=25 TH_MODEL_HOT=$hot \
+              ../tidehunter-tests "$test" --ignored --exact --nocapture --test-threads=1 | tee "../hot-$hot.log" &
+          done
+          wait
+          grep -q '^test result: ok\. 1 passed;' ../hot-0.log
+          grep -q '^test result: ok\. 1 passed;' ../hot-1.log
