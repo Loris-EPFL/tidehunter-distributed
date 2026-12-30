@@ -54,3 +54,45 @@ jobs:
 
       - name: Run unit tests
         run: cargo test
+
+  distributed-test:
+    name: Distributed Tests (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: remote database
+            filter: "distributed::remote_db::"
+          - name: engine
+            filter: "--skip distributed::remote_db::"
+    env:
+      # Each distributed test runs owners and a coordinator with their own threads.
+      RUST_TEST_THREADS: "2"
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
+        with:
+          ref: ${{ github.event.inputs.tidehunter_repo_ref || github.ref }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev clang pkg-config
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+
+      # The cleaner of temporary files locks directories under /tmp while it
+      # walks them; opening a database below a locked directory fails.
+      - name: Stop the temporary file cleaner
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service
+
+      - name: Run distributed tests
+        run: cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods -- ${{ matrix.filter }}
+
+      - name: Run synchronisation core models
+        if: matrix.name == 'engine'
+        run: |
+          cargo test -p tidehunter-sync-core --features shuttle
+          cargo test -p tidehunter-sync-core --features loom
