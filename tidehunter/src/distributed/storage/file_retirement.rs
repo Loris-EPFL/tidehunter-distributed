@@ -1,0 +1,543 @@
+//! Owner whole-file retirement of dead WAL files (native value watermark).
+//!
+//! Order for every retired file: durable root (offset retired, exact inode in
+//! `cleanup_pending`, seal removed) -> detach from the in-process lookup ->
+//! unlink of that inode -> WAL directory sync -> target tombstone cleanup (by
+//! the node inventory) -> durable root without the pending entry. A crash at
+//! any step either leaves the file in place (no durable decision) or leaves a
+//! pending entry that recovery and the next retirement repeat. A different
+//! inode at a retired offset, or a retired dirent without its pending entry,
+//! is an error, never a permit to unlink.
+//!
+//! The coordinator decides death with the native two-term watermark
+//! `min(relocation callback start, this stream's control-region replay_from)`
+//! ([`RetirementWitness`]); the owner rechecks it against its own durable root
+//! and its exact file seals. No index root and no reference walk take part.
+//!
+//! Deferral (bounded): the mapper refuses to detach a file the allocator has
+//! not passed (`WouldBlock`, `wal/mapper.rs` `detach_retired_files`; the whole
+//! batch waits, nothing is detached). A sealed victim is passed by the
+//! allocator: the owner tells the mapper the allocator file, and the mapper
+//! drops the victim's stale writeable fragment map with the file. An idle
+//! owner therefore unlinks a dead file without waiting for a new lease. If a
+//! later request presents an unpassed file, the pass returns no entries with
+//! `cleanup_pending` still set, and a later pass (or recovery at open) repeats
+//! it. The pending set is bounded by the
+//! files of one pass (at most 256 per request, `retire_active_files`) and by
+//! `MAX_PENDING_RETIREMENTS`, which blocks new authorizations (`Busy`) before
+//! it can grow.
+//!
+//! Lock order: `persistence` -> `state` or `read_admission`. Reservation and
+//! rollback hold `persistence` before taking the admission write guard. The
+//! lease paths do not wait for persistence while holding admission. The
+//! admission write guard is never held across target I/O, root install or
+//! unlink. A sealed rollback clears only newly closed, not-yet-retired counters.
+use super::*;
+
+mod reservation;
+
+/// Local inode identity of one WAL file; bound to the logical `WalFileKey`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WalInode {
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// One file of a retirement decision. Files in a request are sorted by start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetireProof {
+    pub file_start: u64,
+    /// Required for an active-stream file. An older sealed stream may omit it;
+    /// the owner then binds the inode it observes at authorization.
+    pub inode: Option<WalInode>,
+    /// `FileSeal.root_generation` of an active-stream file; `None` only for
+    /// an older sealed stream.
+    pub seal_generation: Option<u64>,
+}
+
+/// Coordinator witness for active-stream victims: the native two-term value
+/// watermark `min(relocation callback start, this stream's replay_from)`,
+/// from the durable control region and the adopted callback start. The owner
+/// rechecks every bound it can compare with its own state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetirementWitness {
+    /// Durable control-region `replay_from` of this stream: every byte below
+    /// it is represented by the stored index, so recovery never replays it.
+    /// Per stream, never one global term (independent owner offset spaces).
+    pub replay_from: u64,
+    /// First byte relocation callbacks may still scan in this stream, over
+    /// every adopted pass start. Bytes below it hold no live value: a `Keep`
+    /// survivor is copied to the serving generation and re-pointed first.
+    pub callback_from: u64,
+    /// Persisted durable-cut position for this stream; `None` when the live
+    /// stream has no durable cut.
+    pub persisted_cut_next: Option<u64>,
+}
+
+/// `Busy` means this request made no durable decision; retry after a later
+/// root, roll, unpin or cleanup event, never in a tight loop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RetirementOutcome {
+    Completed,
+    Busy,
+}
+
+impl PartitionLog {
+    /// Snapshot of the exact WAL inodes still awaiting target cleanup.
+    pub(crate) fn pending_file_retirements(&self) -> Vec<PendingRetirement> {
+        let root = self.state.lock().wal_root.clone();
+        root.map_or_else(Vec::new, |root| root.cleanup_pending.clone())
+    }
+
+    /// Whether a durable retirement root still lists the file at `start` for
+    /// cleanup. Reads the root in place: no allocation, unlike
+    /// `pending_file_retirements`, so a live export can ask per file.
+    pub(crate) fn is_pending_file_retirement(&self, start: u64) -> bool {
+        let state = self.state.lock();
+        state.wal_root.as_ref().is_some_and(|root| {
+            root.cleanup_pending
+                .iter()
+                .any(|entry| entry.start == start)
+        })
+    }
+
+    /// Validate an active-stream retirement against the current root, the
+    /// observed inodes and the witness without any durable change. The node
+    /// calls this before it revokes any namespace, so a wrong or stale proof
+    /// never disables a healthy binding. Seals are only added and the root
+    /// windows only grow, so a request valid here stays valid at
+    /// `authorize_file_retirement` unless another retirement or the pending bound
+    /// intervenes (that call rechecks everything).
+    pub(crate) fn precheck_file_retirement(
+        &self,
+        proofs: &[RetireProof],
+        witness: &RetirementWitness,
+    ) -> Result<RetirementOutcome, StorageError> {
+        let size = self.config().wal_file_bytes;
+        check_proof_order(proofs, size)?;
+        let observed = self.observe_proofs(proofs)?;
+        let current = self.active_retirement_root()?;
+        let entries = retirement_entries(&current, proofs, &observed, witness)?;
+        let outcome = pending_outcome(&current, &entries);
+        if outcome == RetirementOutcome::Busy {
+            self.hooks
+                .retirement_over_capacity(self.config().inventory.epoch, &entries);
+        }
+        Ok(outcome)
+    }
+
+    /// Durably authorize sealed files of this active stream. Validates each
+    /// proof against the exact durable `FileSeal`, the observed inode and the
+    /// witness, then installs a root that retires the offsets, moves their
+    /// identities to `cleanup_pending` and drops their seals. Repeating an
+    /// already retired file with the same identity is a no-op.
+    pub(crate) fn authorize_file_retirement(
+        &self,
+        proofs: &[RetireProof],
+        witness: &RetirementWitness,
+    ) -> Result<RetirementOutcome, StorageError> {
+        let size = self.config().wal_file_bytes;
+        check_proof_order(proofs, size)?;
+        // Path observations are I/O: take them before any lock.
+        let observed = self.observe_proofs(proofs)?;
+        self.hooks.retirement_before_persistence();
+        let _persistence = self.persistence.lock();
+        self.hooks.retirement_persistence_locked();
+        let current = self.active_retirement_root()?;
+        let entries = retirement_entries(&current, proofs, &observed, witness)?;
+        let outcome = pending_outcome(&current, &entries);
+        if outcome == RetirementOutcome::Busy {
+            self.hooks
+                .retirement_over_capacity(self.config().inventory.epoch, &entries);
+        }
+        if entries.is_empty() || outcome == RetirementOutcome::Busy {
+            return Ok(outcome);
+        }
+        let root = retirement_root(&current, &entries, size)?;
+        self.commit_root(root, CommitStep::Retire)?;
+        Ok(RetirementOutcome::Completed)
+    }
+
+    fn observe_proofs(
+        &self,
+        proofs: &[RetireProof],
+    ) -> Result<Vec<Option<WalInode>>, StorageError> {
+        proofs
+            .iter()
+            .map(|proof| self.observe_wal_inode(proof.file_start))
+            .collect()
+    }
+
+    fn active_retirement_root(&self) -> Result<Arc<WalRoot>, StorageError> {
+        let state = self.state.lock();
+        Self::check_active_retirement_state(&state)?;
+        state
+            .wal_root
+            .clone()
+            .ok_or(StorageError::Invalid("request requires WAL replay history"))
+    }
+
+    /// Unlink every pending file of this stream and sync the WAL directory.
+    /// Returns the entries whose unlink and directory sync are durable; the
+    /// caller finishes target tombstones and then clears them. An empty
+    /// result with pending entries left means a victim is still mapped
+    /// writable on this live mapper; a later call repeats the work.
+    pub(crate) fn finish_file_retirement(&self) -> Result<Vec<PendingRetirement>, StorageError> {
+        let size = self.config().wal_file_bytes;
+        let (pending, writer) = {
+            let state = self.state.lock();
+            let Some(root) = state.wal_root.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let writer = state.writer.as_ref().map(|writer| {
+                (
+                    writer.external_file_preparer(),
+                    crate::wal::position::WalFileId::from_u64(writer.position() / size),
+                )
+            });
+            (root.cleanup_pending.clone(), writer)
+        };
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Pending entries already belong to a durable retirement root. Close
+        // all their counters together before the mapper can detach them.
+        // The bounded victim walk holds admission only for atomic operations;
+        // mapper IPC, unlink and sync run after the guard is released.
+        let counters = self
+            .wal
+            .file_read_pin_counters(pending.iter().map(|entry| entry.start));
+        {
+            let admission = self.read_admission.write();
+            if !*admission {
+                return Err(StorageError::Poisoned);
+            }
+            if !self.wal.file_read_pin_counters_current(&counters)
+                || counters
+                    .iter()
+                    .filter_map(|(_, pins)| pins.as_ref())
+                    .any(|pins| pins.load(Ordering::Acquire) & !Wal::READ_PIN_CLOSED != 0)
+            {
+                return Ok(Vec::new());
+            }
+            for pins in counters.iter().filter_map(|(_, pins)| pins.as_ref()) {
+                // Admission excludes increments; release publishes closure.
+                pins.fetch_or(Wal::READ_PIN_CLOSED, Ordering::Release);
+            }
+        }
+        self.hooks.before_detach()?;
+        if let Some((detacher, passed_file)) = writer {
+            return self.finish_active_retirement(pending, &detacher, passed_file);
+        }
+        // No writer or mapper: the registry has no other publisher.
+        let mut present = Vec::with_capacity(pending.len());
+        for entry in &pending {
+            if self.check_unlink_target(entry)? {
+                present.push(crate::wal::position::WalFileId::from_u64(
+                    entry.start / size,
+                ));
+            }
+        }
+        self.hooks.before_unlink()?;
+        self.wal.retire_files(&present)?;
+        if present.is_empty() {
+            File::open(&self.path)?.sync_all()?;
+        }
+        self.hooks.after_directory_sync()?;
+        Ok(pending)
+    }
+
+    /// Live mapper: detach through the mapper (its sole publisher), then
+    /// unlink and sync here. The mapper never waits for this I/O.
+    fn finish_active_retirement(
+        &self,
+        pending: Vec<PendingRetirement>,
+        detacher: &crate::wal::ExternalFilePreparer,
+        passed_file: crate::wal::position::WalFileId,
+    ) -> Result<Vec<PendingRetirement>, StorageError> {
+        let size = self.config().wal_file_bytes;
+        let ids: Vec<_> = pending
+            .iter()
+            .map(|entry| crate::wal::position::WalFileId::from_u64(entry.start / size))
+            .collect();
+        // The handles stay open until after the unlink; readers holding their
+        // own clones keep the inode alive, as Unix unlink allows.
+        let _detached = match detacher.detach_retired_files(ids, passed_file) {
+            Ok(detached) => detached,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Vec::new()),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        self.hooks.before_unlink()?;
+        // No lock is held here: foreground writes keep going.
+        self.hooks.detached_before_unlink();
+        for (index, entry) in pending.iter().enumerate() {
+            if self.check_unlink_target(entry)? {
+                match fs::remove_file(self.wal_file_path(entry.start)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if index == 0 {
+                self.hooks.after_first_unlink()?;
+            }
+        }
+        File::open(&self.path)?.sync_all()?;
+        self.hooks.after_directory_sync()?;
+        Ok(pending)
+    }
+
+    /// Durably remove finished entries from `cleanup_pending`. Call only after
+    /// their unlink, directory sync and target tombstone cleanup are durable.
+    pub(crate) fn clear_retirement_cleanup(
+        &self,
+        done: &[PendingRetirement],
+    ) -> Result<(), StorageError> {
+        if done.is_empty() {
+            return Ok(());
+        }
+        let _persistence = self.persistence.lock();
+        let current = self
+            .state
+            .lock()
+            .wal_root
+            .clone()
+            .ok_or(StorageError::Invalid("request requires WAL replay history"))?;
+        let mut root = WalRoot::clone(&current);
+        root.cleanup_pending.retain(|entry| !done.contains(entry));
+        if root.cleanup_pending.len() == current.cleanup_pending.len() {
+            return Ok(());
+        }
+        root.generation = root
+            .generation
+            .checked_add(1)
+            .ok_or(StorageError::Capacity)?;
+        self.commit_root(root, CommitStep::Clear)
+    }
+
+    fn check_active_retirement_state(state: &State) -> Result<(), StorageError> {
+        let live = state.live && !state.is_sealing();
+        if state.sealed || state.writer.is_none() || !live {
+            return Err(StorageError::Invalid(
+                "active retirement requires the serving live stream",
+            ));
+        }
+        if state.poison.is_some() {
+            return Err(StorageError::Poisoned);
+        }
+        Ok(())
+    }
+
+    /// Install `root` with `persistence` held and `state` released during the
+    /// syncs, then publish it. A failed install after its rename may have
+    /// made the root durable: fail-stop the stream and require recovery.
+    pub(super) fn commit_root(&self, root: WalRoot, step: CommitStep) -> Result<(), StorageError> {
+        if let Err(error) = self.install_wal_root(&root) {
+            self.state.lock().poison = Some(WriterPoison::Fatal);
+            return Err(error);
+        }
+        if let Err(error) = self.hooks.root_installed(step) {
+            self.state.lock().poison = Some(WriterPoison::Fatal);
+            return Err(error);
+        }
+        self.state.lock().wal_root = Some(Arc::new(root));
+        Ok(())
+    }
+
+    /// Canonical path of the WAL file at `start`, exactly as live segments
+    /// and target markers name it.
+    pub(crate) fn wal_file_path(&self, start: u64) -> PathBuf {
+        self.live_file_path(start / self.config().wal_file_bytes)
+    }
+
+    /// The inode the WAL path names now, or `None` when the name is absent.
+    pub(super) fn observe_wal_inode(&self, start: u64) -> Result<Option<WalInode>, StorageError> {
+        match fs::symlink_metadata(self.wal_file_path(start)) {
+            Ok(metadata) if metadata.file_type().is_file() => Ok(Some(WalInode {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })),
+            Ok(_) => Err(StorageError::Invalid("WAL path is not a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether the exact pending inode still needs an unlink. Another inode
+    /// at the path is never deleted.
+    fn check_unlink_target(&self, entry: &PendingRetirement) -> Result<bool, StorageError> {
+        match self.observe_wal_inode(entry.start)? {
+            None => Ok(false),
+            Some(found) if found.device == entry.device && found.inode == entry.inode => Ok(true),
+            Some(_) => Err(StorageError::Invalid(
+                "retired WAL path names another inode",
+            )),
+        }
+    }
+}
+
+/// Which root writer installs a root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CommitStep {
+    /// Only the lease-logical seal (NVMe-oF live streams) installs a seal.
+    Seal,
+    Retire,
+    Clear,
+}
+
+fn check_proof_order(proofs: &[RetireProof], size: u64) -> Result<(), StorageError> {
+    if proofs.len() > retired_files::MAX_PENDING_RETIREMENTS
+        || proofs
+            .windows(2)
+            .any(|pair| pair[0].file_start >= pair[1].file_start)
+        || proofs.iter().any(|proof| {
+            !proof.file_start.is_multiple_of(size) || proof.file_start.checked_add(size).is_none()
+        })
+    {
+        return Err(StorageError::Invalid(
+            "retirement proofs are unsorted, misaligned or exceed the bound",
+        ));
+    }
+    Ok(())
+}
+
+/// An already retired file may repeat only with its own identity.
+fn check_repeated_retirement(
+    root: &WalRoot,
+    proof: &RetireProof,
+    observed: Option<WalInode>,
+) -> Result<(), StorageError> {
+    let pending = root
+        .cleanup_pending
+        .binary_search_by_key(&proof.file_start, |entry| entry.start)
+        .ok()
+        .map(|index| root.cleanup_pending[index]);
+    let recorded = pending.map(|entry| WalInode {
+        device: entry.device,
+        inode: entry.inode,
+    });
+    let conflicting = |inode: Option<WalInode>| {
+        inode.is_some_and(|inode| recorded.is_none_or(|recorded| recorded != inode))
+    };
+    if conflicting(observed) || (recorded.is_some() && conflicting(proof.inode)) {
+        return Err(StorageError::Invalid(
+            "retired WAL offset names a different inode",
+        ));
+    }
+    Ok(())
+}
+
+/// Pending entries newly authorized by `proofs` (sorted, not yet retired).
+/// Every proof must match its exact durable seal, the observed inode and the
+/// witness; an already retired file may repeat only with its own identity.
+fn retirement_entries(
+    current: &WalRoot,
+    proofs: &[RetireProof],
+    observed: &[Option<WalInode>],
+    witness: &RetirementWitness,
+) -> Result<Vec<PendingRetirement>, StorageError> {
+    let mut entries = Vec::with_capacity(proofs.len());
+    for (proof, observed) in proofs.iter().zip(observed.iter().copied()) {
+        if current.retired.contains(proof.file_start) {
+            check_repeated_retirement(current, proof, observed)?;
+            continue;
+        }
+        let seal = current
+            .sealed_files
+            .binary_search_by_key(&proof.file_start, |seal| seal.start)
+            .map(|index| current.sealed_files[index])
+            .map_err(|_| StorageError::Invalid("retirement proof has no durable file seal"))?;
+        let identity = WalInode {
+            device: seal.device,
+            inode: seal.inode,
+        };
+        if proof.seal_generation != Some(seal.root_generation) || proof.inode != Some(identity) {
+            return Err(StorageError::Invalid(
+                "retirement proof differs from the durable file seal",
+            ));
+        }
+        if observed != Some(identity) {
+            return Err(StorageError::Invalid(
+                "WAL path no longer names the sealed inode",
+            ));
+        }
+        check_witness(&seal, witness)?;
+        entries.push(PendingRetirement {
+            start: seal.start,
+            device: seal.device,
+            inode: seal.inode,
+            seal_generation: Some(seal.root_generation),
+        });
+    }
+    Ok(entries)
+}
+
+/// `Busy` when the new entries would exceed the bounded pending set.
+fn pending_outcome(current: &WalRoot, entries: &[PendingRetirement]) -> RetirementOutcome {
+    if current.cleanup_pending.len() + entries.len() > retired_files::MAX_PENDING_RETIREMENTS {
+        RetirementOutcome::Busy
+    } else {
+        RetirementOutcome::Completed
+    }
+}
+
+/// Owner-side recheck of the coordinator witness for one sealed file. Only the
+/// two watermark terms are rechecked: the owner keeps no reference
+/// information, exactly as native's `Wal::gc` keeps none.
+fn check_witness(seal: &FileSeal, witness: &RetirementWitness) -> Result<(), StorageError> {
+    let end = seal.end;
+    // The two watermark terms are independent proofs: `replay_from` says the
+    // durable index represents the bytes, `callback_from` says relocation
+    // already copied every live value out of them.
+    let windows = end <= witness.replay_from && end <= witness.callback_from;
+    let sequences = seal
+        .last_batch_sequence
+        .is_none_or(|last| witness.persisted_cut_next.is_none_or(|next| last < next));
+    if !windows || !sequences {
+        return Err(StorageError::Invalid(
+            "retirement witness does not cover the sealed file",
+        ));
+    }
+    Ok(())
+}
+
+/// Root that retires `entries` (sorted, not yet retired): offsets enter the
+/// retired intervals, identities enter `cleanup_pending`, seals leave.
+fn retirement_root(
+    current: &WalRoot,
+    entries: &[PendingRetirement],
+    size: u64,
+) -> Result<WalRoot, StorageError> {
+    let starts: Vec<u64> = entries.iter().map(|entry| entry.start).collect();
+    let mut root = WalRoot::clone(current);
+    root.retired.insert_authorized_batch(&starts, size)?;
+    root.sealed_files
+        .retain(|seal| starts.binary_search(&seal.start).is_err());
+    root.cleanup_pending.extend_from_slice(entries);
+    root.cleanup_pending
+        .sort_unstable_by_key(|entry| entry.start);
+    root.generation = root
+        .generation
+        .checked_add(1)
+        .ok_or(StorageError::Capacity)?;
+    Ok(root)
+}
+
+/// Every retired dirent present at recovery must be the exact inode of a
+/// durable pending entry. `present` holds sorted `(start, device, inode)`.
+pub(super) fn check_retired_dirents(
+    pending: &[PendingRetirement],
+    present: &[(u64, u64, u64)],
+) -> Result<(), StorageError> {
+    for &(start, device, inode) in present {
+        let matches = pending
+            .binary_search_by_key(&start, |entry| entry.start)
+            .is_ok_and(|index| pending[index].device == device && pending[index].inode == inode);
+        if !matches {
+            return Err(StorageError::Invalid(
+                "retired WAL file without its pending cleanup identity",
+            ));
+        }
+    }
+    Ok(())
+}
