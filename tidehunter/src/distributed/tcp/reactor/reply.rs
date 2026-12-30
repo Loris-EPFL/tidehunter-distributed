@@ -1,0 +1,195 @@
+//! Reply queue and reply-lease bookkeeping of an owner session.
+//!
+//! A control worker's completion becomes a resident reply: it waits in the
+//! session's `pending` map, is encoded once the request's own deadline still
+//! holds, and refunds its byte lease only when the local submission retires.
+//! The replay-page stage note of an expired reply comes from
+//! [`super::replay_page`].
+
+use super::*;
+
+#[derive(Serialize, Deserialize)]
+pub(in crate::distributed::tcp) struct Envelope<T> {
+    pub(in crate::distributed::tcp) protocol: u32,
+    pub(in crate::distributed::tcp) id: u64,
+    pub(in crate::distributed::tcp) body: T,
+}
+
+/// Answer a holder check inline, ahead of the control queue.
+///
+/// It reads the database's holder cell and touches no log or export, so an
+/// exclusive control (`control_active`) does not order it and a fence, seal or
+/// trim cannot delay it. Returns true when the request was a check and its
+/// reply is queued.
+pub(super) fn answer_holder_check(
+    pending: &mut HashMap<u64, ServerPending>,
+    envelope: &Envelope<Request>,
+    control: &super::super::control::ControlContext,
+) -> Result<bool, TcpError> {
+    let Request::CheckHolder {
+        authority_epoch,
+        holder,
+    } = &envelope.body
+    else {
+        return Ok(false);
+    };
+    let state = if control.hooks.refuses_holder_check() {
+        HolderState::Unheld
+    } else {
+        control.holder.state(*authority_epoch, *holder)
+    };
+    queue_response(pending, envelope.id, Response::Holder { state })?;
+    Ok(true)
+}
+
+/// Answer a storage-free session probe inline, ahead of the control queue.
+///
+/// A write resume uses the probe for its session rebuild: it reads the latched
+/// inventory snapshot and the session limits, touches no log, grants nothing
+/// and takes no flush barrier, so the handshake survives a stalled owner
+/// storage path. It performs the same protocol and database binding checks as
+/// `Status`. Returns true when the request was a probe and its reply is queued.
+pub(super) fn answer_session_probe(
+    pending: &mut HashMap<u64, ServerPending>,
+    envelope: &Envelope<Request>,
+    control: &super::super::control::ControlContext,
+    limits: TcpLimits,
+) -> Result<bool, TcpError> {
+    let Request::SessionProbe { protocol, database } = &envelope.body else {
+        return Ok(false);
+    };
+    let response = match control.session_status(*protocol, *database, limits) {
+        Ok(status) => Response::Status(StatusReply::Database(status)),
+        Err(error) => Response::Error(error.into()),
+    };
+    queue_response(pending, envelope.id, response)?;
+    Ok(true)
+}
+
+/// Name of a request kind, for the owner's logs and errors.
+pub(in crate::distributed::tcp) fn request_kind_name(request: &Request) -> &'static str {
+    match request {
+        Request::RetirementFiles { .. } => "retirement_files",
+        Request::Status { .. } => "status",
+        Request::Fence { .. } => "fence",
+        Request::Seal { .. } => "seal",
+        Request::RetireWalFiles { .. } => "retire_wal_files",
+        Request::ReleaseLiveEpochPin { .. } => "release_live_epoch_pin",
+        Request::ResolveLiveRecords { .. } => "resolve_live_records",
+        Request::LiveTargetStats => "live_target_stats",
+        Request::ShutdownLiveTarget { .. } => "shutdown_live_target",
+        Request::LeaseLiveExtent { .. } => "lease_live_extent",
+        Request::AdoptLiveExtent { .. } => "adopt_live_extent",
+        Request::OpenLiveExports { .. } => "open_live_exports",
+        Request::PreleaseLiveExtent { .. } => "prelease_live_extent",
+        Request::ReplayLiveWal { .. } => "replay_live_wal",
+        Request::DurableProgress { .. } => "durable_progress",
+        Request::InventoryPage(_) => "inventory_page",
+        Request::CheckTrimGeneration(_) => "check_trim_generation",
+        Request::TrimGeneration(_) => "trim_generation",
+        Request::FileInventoryPage { .. } => "file_inventory_page",
+        Request::RelocationPage { .. } => "relocation_page",
+        Request::ProvisionDatabase { .. } => "provision_database",
+        Request::DropDatabase { .. } => "drop_database",
+        Request::CheckHolder { .. } => "check_holder",
+        Request::SessionProbe { .. } => "session_probe",
+        Request::OpenLiveArchive { .. } => "open_live_archive",
+        Request::LiveArchiveMapPage { .. } => "live_archive_map_page",
+        Request::RetireArchiveFiles { .. } => "retire_archive_files",
+        Request::LiveArchiveRetirementStatus { .. } => "live_archive_retirement_status",
+        Request::AckArchiveRetirement { .. } => "ack_archive_retirement",
+        Request::DeleteArchiveShard { .. } => "delete_archive_shard",
+        Request::WaitLiveArchiveRetirementStatus { .. } => "wait_live_archive_retirement_status",
+    }
+}
+
+/// Bytes a request reserves in its session and in the owner queue until its
+/// reply left: its frame or the largest reply it can produce, whichever is
+/// larger. A reply of one record reserves the recycled output buffer, which it
+/// may be written into; every other reply may fill a frame.
+pub(super) fn request_charge(
+    request: &Request,
+    frame_bytes: usize,
+    max_frame_bytes: usize,
+) -> usize {
+    let reply = match request {
+        Request::LeaseLiveExtent { .. }
+        | Request::PreleaseLiveExtent { .. }
+        | Request::AdoptLiveExtent { .. }
+        | Request::DurableProgress { .. }
+        | Request::CheckHolder { .. }
+        | Request::SessionProbe { .. }
+        | Request::ReleaseLiveEpochPin { .. }
+        | Request::Seal { .. } => max_frame_bytes.min(super::SPARE_OUTPUT_BYTES),
+        _ => max_frame_bytes,
+    };
+    frame_bytes.max(reply).saturating_add(512)
+}
+
+pub(super) fn queue_response(
+    pending: &mut HashMap<u64, ServerPending>,
+    id: u64,
+    response: Response,
+) -> Result<(), TcpError> {
+    let request = pending
+        .get_mut(&id)
+        .ok_or_else(|| TcpError::new("response has no request owner"))?;
+    if request.response_queued || request.ready_response.is_some() {
+        return Err(TcpError::new("duplicate server completion"));
+    }
+    request.ready_response = Some(response);
+    Ok(())
+}
+
+pub(super) fn flush_responses(
+    stream: &mut Session,
+    pending: &mut HashMap<u64, ServerPending>,
+    limits: TcpLimits,
+    replay_stages: &super::replay_page::ReplayStages,
+) -> Result<bool, TcpError> {
+    let mut progressed = false;
+    for (&id, request) in pending.iter_mut() {
+        // `take` on an empty option still copies the whole response, and this
+        // runs for every pending request on every sweep.
+        if request.ready_response.is_none() {
+            continue;
+        }
+        // Check the deadline while the reply is still present, so the stage
+        // note can name a reply that was ready but not queued.
+        let now = Instant::now();
+        if now >= request.deadline {
+            return Err(request.deadline_error(
+                id,
+                "had a response ready to send",
+                now,
+                replay_stages.describe(id, request, now),
+            ));
+        }
+        let Some(response) = request.ready_response.take() else {
+            continue;
+        };
+        stream.queue(id, &response, limits.max_frame_bytes)?;
+        request.response_queued = true;
+        progressed = true;
+    }
+    Ok(progressed)
+}
+
+pub(super) fn retire_responses(
+    stream: &mut Session,
+    pending: &mut HashMap<u64, ServerPending>,
+    retained_bytes: &mut usize,
+    replay_stages: &mut super::replay_page::ReplayStages,
+) {
+    // A reply's credit is refunded once the socket accepted its whole frame.
+    pending.retain(|id, request| {
+        let keep = !request.response_queued || stream.output_pending(*id);
+        if !keep {
+            // The reply left the owner: the page stage is no longer needed.
+            // Until here the entry answers where a page stopped.
+            replay_stages.complete(*id);
+            *retained_bytes -= request.charge;
+        }
+        keep
+    });
+}

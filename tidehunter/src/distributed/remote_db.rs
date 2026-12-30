@@ -23,6 +23,7 @@ use super::storage::{
     read_metadata_payload,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig, LostWrites};
+use super::tcp::{NodeStatus, OwnerGenerationState, TlsFiles};
 use super::types::{BatchVersion, MutationVersion};
 use crate::db::CONTROL_REGION_FILE;
 use crate::key_shape::{KeyShape, KeySpace};
