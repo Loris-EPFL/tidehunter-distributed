@@ -17,4 +17,12 @@
     unsafe_op_in_unsafe_fn
 )]
 
+pub mod codec;
+pub(crate) mod frame;
+pub mod group;
+#[cfg(test)]
+#[path = "group_model_tests.rs"]
+mod group_model;
+pub(crate) mod shape_compat;
 pub(crate) mod sys;
+pub mod types;

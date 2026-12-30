@@ -1,0 +1,595 @@
+//! The complete batch: the unit of atomicity of the value WAL.
+//!
+//! A batch is encoded as the log frame carries it (`super::frame`): its
+//! 12-byte header, then each member as the native WAL record, its length and
+//! the CRC-32 of its entry, which is the CRC the index keeps. The frame around
+//! the batches establishes completeness at append and replay. A point read uses
+//! trusted membership metadata and verifies only its own member, so the index
+//! points into the value WAL as in single-node Tidehunter: no sibling value is
+//! read and no second copy of a value exists.
+//!
+//! The native WAL writes an atomic batch as several frames after `BatchStart`.
+//! Here the whole batch sits inside one CRC frame, and every member is checked
+//! against the key shape before that frame can exist, so the log never holds a
+//! mutation that publication would refuse.
+//!
+//! A `DropCells` batch is a singleton with one native `DropCells` entry (tag 6,
+//! see `drop_cells`). It has no value and no record descriptor.
+
+mod cursor;
+mod drop_cells;
+mod error;
+mod mutation;
+mod relocated;
+mod replay;
+
+pub use super::frame::Stream;
+use super::frame::{self, Kind, RecordHeader};
+pub(crate) use super::types::{
+    BatchId, BatchVersion, MutationVersion, RecordDescriptor, RecordKind,
+};
+use crate::cell::CellId;
+use crate::db::MAX_KEY_LEN;
+use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};
+use bytes::{BufMut, BytesMut};
+use cursor::Cursor;
+pub use error::CodecError;
+use minibytes::Bytes;
+pub use mutation::Mutation;
+pub use replay::ReplayBatch;
+use smallvec::SmallVec;
+
+pub(crate) const HEADER_LEN: usize = frame::BATCH_HEADER_LEN;
+pub(crate) const MEMBER_HEADER_LEN: usize = frame::RECORD_HEADER_LEN;
+const MIN_MEMBER_LEN: usize = MEMBER_HEADER_LEN + 2;
+const NATIVE_FRAME_MAX_EXCLUSIVE: usize = 1 << 30;
+const NATIVE_BATCH_MAX_EXCLUSIVE: u32 = 1_000_000;
+/// Admission bounds of a batch. The single-node `Db` has its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BatchLimits {
+    pub max_operations: u32,
+    /// Complete encoded batch bytes, excluding the frame around it.
+    pub max_encoded_bytes: usize,
+}
+
+impl BatchLimits {
+    /// Only the format's own bounds: a reader of the log takes every batch a
+    /// writer could have stored, whatever limits it runs with now.
+    pub(crate) const UNBOUNDED: Self = Self {
+        max_operations: NATIVE_BATCH_MAX_EXCLUSIVE - 1,
+        max_encoded_bytes: NATIVE_FRAME_MAX_EXCLUSIVE - 1,
+    };
+
+    pub fn validate(self) -> Result<(), CodecError> {
+        if self.max_operations == 0
+            || self.max_operations >= NATIVE_BATCH_MAX_EXCLUSIVE
+            || self.max_encoded_bytes < HEADER_LEN + MIN_MEMBER_LEN
+            || self.max_encoded_bytes >= NATIVE_FRAME_MAX_EXCLUSIVE
+        {
+            return Err(CodecError::InvalidLimits);
+        }
+        Ok(())
+    }
+}
+
+/// The point members of an encoded batch, as slices of `encoded`: construction
+/// already checked the descriptors, so rebasing needs no parsing.
+fn canonical_mutations(encoded: &Bytes, descriptors: &[RecordDescriptor]) -> PointMutations {
+    descriptors
+        .iter()
+        .map(|descriptor| {
+            let value_start = descriptor.offset as usize + descriptor.value_offset as usize;
+            let key_start = value_start - descriptor.key_len as usize;
+            let key = encoded.slice(key_start..value_start);
+            let keyspace = KeySpace(descriptor.keyspace);
+            match descriptor.kind {
+                RecordKind::Put => Mutation::Put {
+                    keyspace,
+                    key,
+                    value: encoded.slice(value_start..value_start + descriptor.value_len as usize),
+                },
+                RecordKind::Delete => Mutation::Delete { keyspace, key },
+            }
+        })
+        .collect()
+}
+
+/// A validated, immutable canonical record. Construction does not append or
+/// establish authority: storage must still authenticate, fence and admit it.
+#[derive(Clone, Debug)]
+pub struct CompleteBatch {
+    id: BatchId,
+    version: BatchVersion,
+    kind: Kind,
+    /// Point members slice `encoded`: no constructor retains caller buffers.
+    mutations: PointMutations,
+    /// One per member of a point batch; empty for a `DropCells` batch.
+    descriptors: Descriptors,
+    /// The batch header and its records.
+    encoded: Bytes,
+    /// Length and CRC-32 of each member's entry, as its record header carries
+    /// them.
+    headers: RecordHeaders,
+}
+
+type RecordHeaders = SmallVec<[RecordHeader; 4]>;
+/// Inline for a single put.
+type PointMutations = SmallVec<[Mutation; 1]>;
+type Descriptors = SmallVec<[RecordDescriptor; 1]>;
+
+// Conservative charge for minibytes' separately allocated Arc<Vec<u8>> owner.
+pub(crate) const ROUTING_HASH_OWNER_BYTES: usize = 64;
+
+/// An immutable borrowed window member, already validated against its shape and
+/// limits. Private fields prevent swapping input after preflight.
+pub(crate) struct ValidatedMutations<'a> {
+    mutations: &'a [Mutation],
+    encoded_len: usize,
+    routing_heap_bound: usize,
+    /// `Kind::Point`, or `Kind::Relocated` for a batch of relocated copies.
+    kind: Kind,
+}
+
+impl<'a> ValidatedMutations<'a> {
+    pub(crate) fn mutations(&self) -> &'a [Mutation] {
+        self.mutations
+    }
+
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
+    pub(crate) fn routing_heap_bound(&self) -> usize {
+        self.routing_heap_bound
+    }
+
+    /// The batch of `version` in the log of `database`.
+    pub(crate) fn encode(
+        &self,
+        database: [u8; 16],
+        version: BatchVersion,
+    ) -> Result<CompleteBatch, CodecError> {
+        CompleteBatch::encode_validated(
+            database,
+            version,
+            self.mutations,
+            self.encoded_len,
+            self.kind,
+        )
+    }
+}
+
+impl CompleteBatch {
+    /// Revalidates an immutable, already integrity-checked batch against another
+    /// storage schema and admission policy without hashing its values again.
+    /// This is crate-private: disk/network bytes must still pass `decode` first.
+    pub(crate) fn validate_for(
+        &self,
+        shape: &KeyShape,
+        limits: BatchLimits,
+    ) -> Result<(), CodecError> {
+        limits.validate()?;
+        check_count(self.mutations.len(), limits)?;
+        check_drop_cells_singleton(&self.mutations)?;
+        if self.encoded.len() > limits.max_encoded_bytes {
+            return Err(CodecError::TooLarge);
+        }
+        for mutation in &self.mutations {
+            validate_mutation(shape, mutation)?;
+        }
+        Ok(())
+    }
+
+    /// Validate and size caller-owned mutations without allocating or hashing,
+    /// so that a write can be admitted before it is encoded. The returned token
+    /// borrows them, so they cannot change in between.
+    pub(crate) fn validated_mutations<'a>(
+        shape: &KeyShape,
+        mutations: &'a [Mutation],
+        limits: BatchLimits,
+    ) -> Result<ValidatedMutations<'a>, CodecError> {
+        limits.validate()?;
+        check_count(mutations.len(), limits)?;
+        check_drop_cells_singleton(mutations)?;
+        let mut size = HEADER_LEN;
+        let mut routing_heap_bound = 0usize;
+        // One walk validates encoding and bounds retained routing allocations.
+        // Cell prefixes fit inline through 16 reduced bytes. Hash keys also
+        // own a separate byte buffer and Arc<Vec<u8>>, even for empty inputs.
+        for mutation in mutations {
+            validate_mutation(shape, mutation)?;
+            size = size
+                .checked_add(MEMBER_HEADER_LEN)
+                .and_then(|n| n.checked_add(mutation.native_len()))
+                .filter(|size| *size <= limits.max_encoded_bytes)
+                .ok_or(CodecError::TooLarge)?;
+            let key = match mutation {
+                Mutation::Put { key, .. } | Mutation::Delete { key, .. } => key,
+                Mutation::DropCells {
+                    first_cell,
+                    last_cell,
+                    ..
+                } => {
+                    // The slot copy and the routing copy of each spilled prefix.
+                    routing_heap_bound = drop_cells::spilled_bytes(first_cell, last_cell)
+                        .checked_mul(2)
+                        .and_then(|bytes| routing_heap_bound.checked_add(bytes))
+                        .ok_or(CodecError::TooLarge)?;
+                    continue;
+                }
+            };
+            let descriptor = shape.ks(mutation.keyspace());
+            let indexing = descriptor.key_indexing();
+            let reduced_len = indexing.index_key_size().unwrap_or(key.len());
+            if reduced_len > 16 {
+                routing_heap_bound = reduced_len
+                    .checked_mul(2)
+                    .and_then(|bytes| routing_heap_bound.checked_add(bytes))
+                    .ok_or(CodecError::TooLarge)?;
+            }
+            if matches!(indexing, KeyIndexing::Hash) {
+                routing_heap_bound = routing_heap_bound
+                    .checked_add(reduced_len)
+                    .and_then(|bytes| bytes.checked_add(ROUTING_HASH_OWNER_BYTES))
+                    .ok_or(CodecError::TooLarge)?;
+            }
+        }
+        Ok(ValidatedMutations {
+            mutations,
+            encoded_len: size,
+            routing_heap_bound,
+            kind: Kind::Point,
+        })
+    }
+
+    fn encode_validated(
+        database: [u8; 16],
+        version: BatchVersion,
+        mutations: &[Mutation],
+        size: usize,
+        kind: Kind,
+    ) -> Result<Self, CodecError> {
+        let id = BatchId::of_version(database, version);
+        let range = matches!(mutations, [Mutation::DropCells { .. }]);
+        let kind = if range { Kind::DropCells } else { kind };
+        let count = u32::try_from(mutations.len()).map_err(|_| CodecError::TooLarge)?;
+        let mut encoded = BytesMut::with_capacity(size);
+        encoded.put_slice(&frame::batch_header(version.sequence, kind, count));
+        let mut headers = RecordHeaders::with_capacity(mutations.len());
+        let mut descriptors = Descriptors::with_capacity(if range { 0 } else { mutations.len() });
+        for (operation_index, mutation) in mutations.iter().enumerate() {
+            let offset = encoded.len();
+            // Each entry is hashed here once. The record header, the frame CRC
+            // and the relocation copy check reuse that value.
+            headers.push(frame::push_record_with(
+                &mut encoded,
+                mutation.native_len(),
+                |records| mutation.write_native(records),
+            )?);
+            if !range {
+                descriptors.push(
+                    describe_mutation(operation_index as u32, offset, mutation)
+                        .ok_or(CodecError::DropCellsNotSingleton)?,
+                );
+            }
+        }
+        let encoded: Bytes = encoded.freeze().into();
+        let mutations = if range {
+            mutations.iter().cloned().collect()
+        } else {
+            canonical_mutations(&encoded, &descriptors)
+        };
+        Ok(Self {
+            id,
+            version,
+            kind,
+            mutations,
+            descriptors,
+            encoded,
+            headers,
+        })
+    }
+
+    /// CRC-32 of the native entry of the member `descriptor` names, which a
+    /// relocation compares with its source record. `None` if the batch has no
+    /// such member.
+    pub(crate) fn member_payload_crc(&self, descriptor: &RecordDescriptor) -> Option<u32> {
+        self.headers
+            .get(descriptor.operation_index as usize)
+            .map(|header| header.crc)
+    }
+
+    /// The batch kind its header carries.
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The record headers of the members, in order.
+    pub(crate) fn headers(&self) -> &[RecordHeader] {
+        &self.headers
+    }
+
+    /// Decode a zero-copy window of an immutable frame that
+    /// [`frame::accept`] accepted, which checked every record CRC. The caller
+    /// keeps the owner alive; keys and values stay slices of it. No table
+    /// schema and no configured limit applies: a reader that uses the keys
+    /// checks them with [`Self::validate_for`].
+    pub(crate) fn from_accepted(stream: &Stream, encoded: Bytes) -> Result<Self, CodecError> {
+        Self::decode_canonical(stream, encoded, BatchLimits::UNBOUNDED)
+    }
+
+    // Only owned immutable payloads enter this parser. It does not call the
+    // native trusted-local parser, whose unchecked input can panic. It checks
+    // no record CRC and no key shape.
+    fn decode_canonical(
+        stream: &Stream,
+        encoded: Bytes,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_encoded_len(encoded.len(), limits)?;
+        let (sequence, kind, count) =
+            frame::parse_batch_header(&encoded).ok_or(CodecError::InvalidFormat)?;
+        let version = BatchVersion {
+            epoch: stream.epoch,
+            sequence,
+        };
+        let id = BatchId::of_version(stream.database, version);
+        let count = count as usize;
+        check_count(count, limits)?;
+        // Every member needs bounds, checksum and at least a native tag/keyspace.
+        // Check this before allocating a count-sized vector supplied by a peer.
+        if count > (encoded.len() - HEADER_LEN) / MIN_MEMBER_LEN {
+            return Err(CodecError::Truncated);
+        }
+        let mut cursor = Cursor::new(&encoded);
+        cursor.take(HEADER_LEN)?;
+        let mut mutations = PointMutations::with_capacity(count);
+        let mut descriptors = Descriptors::with_capacity(count);
+        let mut headers = RecordHeaders::with_capacity(count);
+        for operation_index in 0..count {
+            let offset = cursor.position;
+            let len = cursor.u32()?;
+            let crc = cursor.u32()?;
+            let start = cursor.position;
+            let entry = cursor.take(len as usize)?;
+            headers.push(RecordHeader { len, crc });
+            // A range batch accepts only tag 6; a point batch only puts and
+            // deletes.
+            let mutation = if kind == Kind::DropCells {
+                drop_cells::parse_native(entry)?
+            } else {
+                parse_native(&encoded.slice(start..start + len as usize))?
+            };
+            if kind == Kind::DropCells {
+                mutations.push(mutation);
+                continue;
+            }
+            let descriptor = describe_mutation(operation_index as u32, offset, &mutation)
+                .ok_or(CodecError::InvalidMutation)?;
+            mutations.push(mutation);
+            descriptors.push(descriptor);
+        }
+        if cursor.position != encoded.len() {
+            return Err(CodecError::TrailingBytes);
+        }
+        relocated::check_members(kind, &mutations)?;
+        Ok(Self {
+            id,
+            version,
+            kind,
+            mutations,
+            descriptors,
+            encoded,
+            headers,
+        })
+    }
+
+    pub fn id(&self) -> BatchId {
+        self.id
+    }
+    pub fn version(&self) -> BatchVersion {
+        self.version
+    }
+    pub fn mutations(&self) -> &[Mutation] {
+        &self.mutations
+    }
+    pub fn encoded(&self) -> &Bytes {
+        &self.encoded
+    }
+
+    /// Point record descriptors; empty for a `DropCells` batch, which has one
+    /// member but no value record.
+    pub fn record_descriptors(&self) -> &[RecordDescriptor] {
+        &self.descriptors
+    }
+
+    /// The validated cell range of a singleton `DropCells` batch.
+    pub(crate) fn drop_cells(&self) -> Option<(KeySpace, &CellId, &CellId)> {
+        match self.mutations.as_slice() {
+            [
+                Mutation::DropCells {
+                    keyspace,
+                    first_cell,
+                    last_cell,
+                },
+            ] => Some((*keyspace, first_cell, last_cell)),
+            _ => None,
+        }
+    }
+
+    pub fn mutation_version(&self, operation_index: usize) -> Option<MutationVersion> {
+        (operation_index < self.mutations.len()).then_some(MutationVersion {
+            batch: self.version,
+            operation_index: operation_index as u32,
+        })
+    }
+}
+
+/// `None` for `DropCells`, which has no record descriptor.
+fn describe_mutation(
+    operation_index: u32,
+    offset: usize,
+    mutation: &Mutation,
+) -> Option<RecordDescriptor> {
+    let (kind, key, value_len, native_header_len) = match mutation {
+        Mutation::Put { key, value, .. } => (RecordKind::Put, key, value.len(), 4),
+        Mutation::Delete { key, .. } => (RecordKind::Delete, key, 0, 2),
+        Mutation::DropCells { .. } => return None,
+    };
+    // Callers validated total frame size (< 1 GiB) and the native key limit.
+    let value_offset = MEMBER_HEADER_LEN + native_header_len + key.len();
+    Some(RecordDescriptor {
+        operation_index,
+        offset: offset as u32,
+        len: (value_offset + value_len) as u32,
+        keyspace: mutation.keyspace().0,
+        kind,
+        key_len: key.len() as u32,
+        value_offset: value_offset as u32,
+        value_len: value_len as u32,
+    })
+}
+
+fn decode_native(shape: &KeyShape, encoded: &Bytes) -> Result<Mutation, CodecError> {
+    let mutation = parse_native(encoded)?;
+    validate_mutation(shape, &mutation)?;
+    Ok(mutation)
+}
+
+/// The put or delete of a native entry, with no schema check.
+fn parse_native(encoded: &Bytes) -> Result<Mutation, CodecError> {
+    let mut native = Cursor::new(encoded);
+    let tag = native.u8()?;
+    let keyspace = KeySpace(native.u8()?);
+    let mutation = match tag {
+        1 => {
+            let key_len = native.u16()? as usize;
+            native.take(key_len)?;
+            Mutation::Put {
+                keyspace,
+                key: encoded.slice(4..4 + key_len),
+                value: encoded.slice(4 + key_len..),
+            }
+        }
+        3 => Mutation::Delete {
+            keyspace,
+            key: encoded.slice(2..),
+        },
+        // No nested batches, relocations, control records or index entries.
+        _ => return Err(CodecError::InvalidMutation),
+    };
+    Ok(mutation)
+}
+
+fn check_count(count: usize, limits: BatchLimits) -> Result<(), CodecError> {
+    if count == 0 || count > limits.max_operations as usize {
+        Err(CodecError::InvalidOperationCount)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_encoded_len(len: usize, limits: BatchLimits) -> Result<(), CodecError> {
+    limits.validate()?;
+    if len > limits.max_encoded_bytes {
+        Err(CodecError::TooLarge)
+    } else if len < HEADER_LEN {
+        Err(CodecError::Truncated)
+    } else {
+        Ok(())
+    }
+}
+
+/// A `DropCells` member is valid only as the sole member of a batch.
+fn check_drop_cells_singleton(mutations: &[Mutation]) -> Result<(), CodecError> {
+    if mutations.len() > 1
+        && mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::DropCells { .. }))
+    {
+        return Err(CodecError::DropCellsNotSingleton);
+    }
+    Ok(())
+}
+
+/// The live keyspace `id` of `shape`. A keyspace's id is its position in the
+/// shape, so the lookup does not scan; every write makes it.
+fn live_keyspace(shape: &KeyShape, id: KeySpace) -> Result<&KeySpaceDesc, CodecError> {
+    let descriptor = shape
+        .iter_ks()
+        .nth(id.as_usize())
+        .filter(|descriptor| descriptor.id() == id)
+        .ok_or(CodecError::UnknownKeySpace(id.0))?;
+    if descriptor.destroyed() {
+        return Err(CodecError::DestroyedKeySpace(id.0));
+    }
+    Ok(descriptor)
+}
+
+fn validate_mutation(shape: &KeyShape, mutation: &Mutation) -> Result<(), CodecError> {
+    let key = match mutation {
+        Mutation::Put { key, .. } | Mutation::Delete { key, .. } => key,
+        Mutation::DropCells {
+            keyspace,
+            first_cell,
+            last_cell,
+        } => return drop_cells::validate(shape, *keyspace, first_cell, last_cell),
+    };
+    let keyspace = mutation.keyspace();
+    let descriptor = live_keyspace(shape, keyspace)?;
+    let len = key.len();
+    let valid = len <= MAX_KEY_LEN
+        && match descriptor.key_indexing() {
+            KeyIndexing::Fixed(expected) | KeyIndexing::Reduction(expected, _) => len == *expected,
+            KeyIndexing::Hash | KeyIndexing::VariableLength => true,
+        };
+    if !valid {
+        return Err(CodecError::InvalidKeyLength {
+            keyspace: keyspace.0,
+            actual: len,
+        });
+    }
+    // Native cell routing slices reduced keys for prefix cells. Validate this
+    // before an authority frame can be emitted, rather than discovering an
+    // unpublishable mutation after its WAL batch has become irrevocable.
+    let reduced_len = match descriptor.key_indexing() {
+        KeyIndexing::Reduction(_, range) => {
+            if range.start > range.end || range.end > len {
+                return Err(CodecError::InvalidRouting {
+                    keyspace: keyspace.0,
+                });
+            }
+            range.end - range.start
+        }
+        // Includes native HASH_SIZE through index_key_size, not the full key's
+        // length: an empty original key can still have a valid hashed prefix.
+        _ => descriptor.index_key_size().unwrap_or(len),
+    };
+    if let crate::key_shape::KeyType::Uniform(config) = descriptor.key_type() {
+        // Native cell_id narrows this product to u32 before downscale_u32.
+        // Reject zero, arithmetic overflow and narrowing overflow before any
+        // complete authoritative frame can make the mutation irrevocable.
+        let valid_cells = config
+            .cells_per_mutex()
+            .checked_mul(descriptor.num_mutexes())
+            .and_then(|cells| u32::try_from(cells).ok())
+            .is_some_and(|cells| cells != 0);
+        if !valid_cells {
+            return Err(CodecError::InvalidRouting {
+                keyspace: keyspace.0,
+            });
+        }
+    }
+    if let crate::cell::CellId::Bytes(prefix) = descriptor.first_cell()
+        && reduced_len < prefix.len()
+    {
+        return Err(CodecError::InvalidRouting {
+            keyspace: keyspace.0,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod test_access;
+#[cfg(test)]
+mod tests;
