@@ -717,8 +717,7 @@ fn an_open_returns_with_every_owners_first_file_exported() {
             "owner {owner} exported no first file"
         );
     }
-    let mut db = db;
-    db.shutdown().expect("shutdown");
+    drop(db);
 }
 
 /// Owner 0 fails after owner 1 was asked too. The open returns owner 0's
