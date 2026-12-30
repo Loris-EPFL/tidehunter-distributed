@@ -137,7 +137,7 @@ fn a_history_page_crosses_a_packed_extent_tail_into_the_successor() {
         let mut page = vec![0u8; 4096];
         let mut fill = 0usize;
         for _ in 0..2 {
-            let frame = LiveFrame::new(
+            let frame = LiveFrame::of(
                 vec![batch(&config, 1, sequence)],
                 config.partition.group_limits,
             )

@@ -1,41 +1,13 @@
 //! The tracker's pass over the resolved prefix.
 
-use super::super::super::{LocalDbError, MutationVersion, stream_positions};
-use super::super::core::{PendingExtent, PublisherState, WriteCore};
+use super::super::super::{LocalDbError, stream_positions};
+use super::super::core::{PublisherState, WriteCore};
 use super::super::sequencer::Resolution;
 use super::{ChargeToken, PublisherShared};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Applies one crossed prefix entry from a caller-supplied pending extent:
-/// the checkpoint-visible state and the extent record, then advances
-/// `published_next`. The extent comes from the slot's `pending` field, taken at
-/// the cursor crossing.
-fn apply_crossed_extent(
-    state: &mut PublisherState,
-    sequence: u64,
-    last: MutationVersion,
-    pending: PendingExtent,
-) -> Result<(), LocalDbError> {
-    let view = state.checkpoint_state();
-    *view.latest = Some(last);
-    *view.live_latest = Some(view.live_latest.map_or(last, |previous| previous.max(last)));
-    *view.checkpoint_tail_batches += 1;
-    *view.checkpoint_tail_bytes += pending.encoded_len;
-    // The relocation scan and file retirement read these: the stream's durable
-    // end only grows, and only at a crossing.
-    stream_positions::record_extent(
-        view.positions,
-        pending.address.partition,
-        pending.address.segment_generation,
-        pending.address.offset,
-        pending.address.len,
-    );
-    state.published_next = sequence + 1;
-    Ok(())
-}
-
-/// The off-path tracker's pass over the resolved prefix (parallel
-/// publication). Scans from `published_next`,
+/// The off-path tracker's pass over the resolved prefix. Scans from
+/// `published_next`,
 /// bounded by the sequencer capacity: a `Published` sequence is crossed under
 /// its slot guard — the harvester installed its outcome and wrote `pending`
 /// before the Release CAS, and the guard
@@ -60,10 +32,9 @@ pub(super) fn advance_cursor(
     for _ in 0..core.sequencer.capacity() {
         // Fail-stop freeze: once a failure has begun the tracker stops
         // crossing here, so the floor, the durable cut and the checkpoint
-        // freeze at the failure point exactly as the single-writer actor's
-        // failed publication call returns before advancing the floor; a
-        // sequence published inside a failing call is not installed into the
-        // floor. Checked before every crossing so a failure observed
+        // freeze at the failure point; a sequence published inside a failing
+        // call is not installed into the floor. Checked before every crossing
+        // so a failure observed
         // mid-pass halts the next one.
         if core.concurrent_failure.load(Ordering::Acquire) {
             break;
@@ -71,18 +42,24 @@ pub(super) fn advance_cursor(
         let sequence = state.published_next;
         match core.sequencer.resolution(sequence) {
             Some(Resolution::Published) => {
-                let (last, pending) = {
-                    let mut data = core.sequencer.slot(sequence).data.lock();
-                    let last = data.last_mutation.ok_or_else(|| {
-                        LocalDbError::new("published slot lost its last mutation")
-                    })?;
-                    let pending = data.pending.take().ok_or_else(|| {
-                        LocalDbError::new("published slot lost its pending extent")
-                    })?;
-                    (last, pending)
-                };
-                state.upper = Some(state.upper.map_or(last, |upper| upper.max(last)));
-                apply_crossed_extent(state, sequence, last, pending)?;
+                let address = core
+                    .sequencer
+                    .slot(sequence)
+                    .data
+                    .lock()
+                    .pending
+                    .take()
+                    .ok_or_else(|| LocalDbError::new("published slot lost its pending extent"))?;
+                // The relocation scan and file retirement read these: the
+                // stream's durable end only grows, and only at a crossing.
+                stream_positions::record_extent(
+                    &mut state.positions,
+                    address.partition,
+                    address.segment_generation,
+                    address.offset,
+                    address.len,
+                );
+                state.published_next = sequence + 1;
                 *credits += core.sequencer.complete_resolve(sequence);
                 // Relaxed: advisory, see `PublisherShared::crossed`.
                 crossed.fetch_add(1, Ordering::Relaxed);

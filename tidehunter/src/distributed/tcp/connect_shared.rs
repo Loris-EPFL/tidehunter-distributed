@@ -10,8 +10,8 @@ use super::listener;
 use super::progress_wait;
 use super::reactor;
 use super::{
-    Client, ClientConnectProfile, ClientTlsConfig, HARD_FRAME_LIMIT, KeyShape, PartitionConfig,
-    TcpError, TlsFiles, WakeFd, elapsed_ns, live_client,
+    Client, ClientTlsConfig, HARD_FRAME_LIMIT, KeyShape, PartitionConfig, TcpError, TlsFiles,
+    WakeFd, live_client,
 };
 use std::io;
 use std::sync::Arc;
@@ -126,11 +126,7 @@ fn connect_session(
         shape: shape.clone(),
     };
     expected.validate().map_err(TcpError::component)?;
-    let listener::ClientSession {
-        session,
-        connect_ns,
-        tls_ns,
-    } = listener::open_client_session(endpoint, tls, client_config, deadline)?;
+    let session = listener::open_client_session(endpoint, tls, client_config, deadline)?;
     let shape = shape.clone();
     let mut client = Client {
         stream: session,
@@ -143,11 +139,6 @@ fn connect_session(
         page_limit: 1024,
         reactor: reactor::ClientState::default(),
         connected_status: None,
-        connect_profile: ClientConnectProfile {
-            connect_ns,
-            tls_ns,
-            status_ns: 0,
-        },
         route,
         live_config: None,
         live_exports: None,
@@ -190,7 +181,6 @@ fn connect_session(
             format!("client {exchange} deadline expired"),
         ));
     }
-    let began = Instant::now();
     client.reactor.control_cap = Some(budget);
     // A checked reply stores itself in the client.
     let status = match handshake {
@@ -199,6 +189,5 @@ fn connect_session(
     };
     client.reactor.control_cap = None;
     status?;
-    client.connect_profile.status_ns = elapsed_ns(began);
     Ok(client)
 }

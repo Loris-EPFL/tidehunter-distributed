@@ -4,6 +4,8 @@
 use super::*;
 use crate::distributed::frame;
 use crate::distributed::group::LiveFrame;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use crate::distributed::nvmeof::live_storage::extend_live_receipt_digest;
 
 /// What preparing the extent for one frame decided.
@@ -20,10 +22,9 @@ impl super::Client {
     pub(crate) fn submit_leased_group(
         &mut self,
         epoch: u64,
-        batches: impl crate::distributed::group::IntoFrameBatches,
+        batches: crate::distributed::group::FrameBatches,
         queue_empty: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
-        let batches = batches.into_frame_batches();
         let result = self.submit_leased_group_inner(epoch, batches, queue_empty);
         if result.is_err() {
             self.live_write_failed = true;
@@ -127,12 +128,12 @@ impl super::Client {
         frame_len: usize,
     ) -> Result<ExtentStep, super::TcpError> {
         if self.leased_history_full() {
-            if let Err(error) = self.settle_leased_extent(&mut Vec::new()) {
+            let settled = self.settle_leased_extent(&mut Vec::new());
+            if let Err(error) = settled {
                 return Ok(ExtentStep::Refused(error));
             }
-            if let Some(counters) = &self.live_counters {
-                counters.record_adoption_history_full_settle();
-            }
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.adoption_history_full_settles, 1);
         }
         let Some(current) = &self.live_leased.current else {
             return Ok(match self.lease_first_extent(epoch) {
@@ -153,10 +154,10 @@ impl super::Client {
     }
 
     fn lease_first_extent(&mut self, epoch: u64) -> Result<(), super::TcpError> {
-        if let Some(counters) = &self.live_counters {
-            counters.record_metadata_request();
-            counters.record_lease_exchange();
-        }
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.metadata_requests, 1);
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.lease_exchanges, 1);
         // One identity for the call: the retry after a lost reply gets the
         // extent the owner already granted.
         let request: [u8; 16] = rand::random();
@@ -168,9 +169,8 @@ impl super::Client {
         self.leased_step(BreakKind::Session, "install_extent", |client| {
             client.install_leased_extent(leased.clone())
         })?;
-        if let Some(counters) = &self.live_counters {
-            counters.record_extent_lease();
-        }
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.extents_leased, 1);
         Ok(())
     }
 
@@ -198,11 +198,9 @@ impl super::Client {
             }
             return Ok(self.defer_extent_switch());
         }
-        let started = Instant::now();
         if self.live_leased.closing.is_some() || self.live_leased.next.is_none() {
-            if let Some(counters) = &self.live_counters {
-                counters.record_extent_switch_wait();
-            }
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.extent_switch_waits, 1);
             // With no frame in flight this thread can drive the prelease or
             // the previous close itself. With slots in flight the same step
             // would need a harvest this thread cannot do, so it defers and the
@@ -254,14 +252,8 @@ impl super::Client {
             }
         }
         self.live_leased.install(next, &self.expected);
-        if let Some(counters) = &self.live_counters {
-            counters.record_extent_lease();
-            counters.record_timing(
-                LiveTimingStage::ExtentSwitch,
-                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                1,
-            );
-        }
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.extents_leased, 1);
         WriterHooks::boundary("leased_extent_switched");
         // The tail marker took the last free slot of the window. The new grant
         // is installed, so the retry only needs the next harvest; submitting
@@ -275,9 +267,8 @@ impl super::Client {
     }
 
     fn defer_extent_switch(&self) -> ExtentStep {
-        if let Some(counters) = &self.live_counters {
-            counters.record_extent_switch_wait();
-        }
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.extent_switch_waits, 1);
         ExtentStep::Defer
     }
 
@@ -291,9 +282,6 @@ impl super::Client {
         queue_empty: bool,
     ) -> Result<u64, super::TcpError> {
         let frame_len = group.len();
-        // Shape evidence of this frame, taken before the copies so it describes
-        // exactly the bytes and members that are sealed.
-        let (encoded_len, payload_bytes, frame_members) = Self::frame_shape(group);
         let current = self
             .live_leased
             .current
@@ -384,22 +372,14 @@ impl super::Client {
             completed: false,
             released: false,
             frame_len,
-            encoded_len,
-            payload_bytes,
-            frame_members,
         })?;
-        if let Some(counters) = &self.live_counters {
-            counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
-        }
-        self.flush_or_defer_page(end, queue_empty, now)?;
-        if let Some(counters) = &self.live_counters {
-            // The one seal-shape sample of this frame, after the page write
-            // this submission may have started: the flights count includes
-            // it, as the worker's post-return sample did. The members are
-            // the mutation values the frame sealed, not its batch count.
-            counters
-                .record_leased_frame_shape(frame_members, self.leased_frames_in_flight() as u64);
-        }
+        #[cfg(test)]
+        crate::distributed::nvmeof::live_metrics::observe_peak(
+            &self.live_counters,
+            |c| &c.max_leased_in_flight,
+            self.live_leased.slots.len() as u64,
+        );
+        self.flush_or_defer_page(queue_empty)?;
         self.live_leased.corrupt_adoption_token();
         Ok(id)
     }
@@ -430,14 +410,9 @@ impl super::Client {
         Ok(receipts)
     }
 
-    /// Write the open page for the frame that ends at `end`, or note why its
-    /// write waits.
-    fn flush_or_defer_page(
-        &mut self,
-        end: u64,
-        queue_empty: bool,
-        now: Instant,
-    ) -> Result<(), super::TcpError> {
+    /// Write the open page unless the flush policy or an in-flight page write
+    /// holds it back; a later flush writes it.
+    fn flush_or_defer_page(&mut self, queue_empty: bool) -> Result<(), super::TcpError> {
         // The trigger counts the bytes no submission covers yet: bytes below an
         // in-flight write's fill point wait for its completion, and a page's
         // worth above it starts a fresh page write at once.
@@ -447,19 +422,6 @@ impl super::Client {
         if flush_due && self.live_leased.packed.can_flush(self.packed_page_inflight) {
             return self.flush_packed_page();
         }
-        // Attribute the wait to the gate that stopped the page write: the
-        // accumulation policy, or an in-flight page write blocking a due flush.
-        // The flush that submits this frame's last byte resolves it.
-        let kind = if flush_due {
-            PackedWaitKind::Overlap
-        } else {
-            PackedWaitKind::Accumulation
-        };
-        self.live_leased.packed_waits.push(PackedWait {
-            end,
-            started: now,
-            kind,
-        });
         Ok(())
     }
 }

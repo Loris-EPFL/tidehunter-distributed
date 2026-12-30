@@ -11,7 +11,6 @@ impl PartitionLog {
         &self,
         token: [u8; 16],
         through: u64,
-        profile: &mut tcp::AdoptProfile,
     ) -> Result<nvmeof::live_storage::LiveAdoption, StorageError> {
         let (file, start, end, bytes, mut buffer) = {
             let mut state = self.state.lock();
@@ -47,7 +46,6 @@ impl PartitionLog {
             )
         };
         self.hooks.close_suffix();
-        let scan_started = Instant::now();
         // A never-bound extent closes with through=start and no coordinator
         // skip frame, but the WAL still needs its [255; 8] boundary marker for
         // sealing and replay. The owner has the file open and writes and syncs
@@ -65,8 +63,6 @@ impl PartitionLog {
                 self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
             })
         };
-        profile.close_scan_ns = duration_ns(scan_started.elapsed());
-        profile.close_scan_bytes = end - through;
         let mut state = self.state.lock();
         let open = state
             .open_live_extent
@@ -144,7 +140,7 @@ impl PartitionLog {
         // so it starts at the next page boundary and the zero padding below it
         // is part of the last page write. At a block-aligned frontier the marker
         // starts right there.
-        let marker = if through.is_multiple_of(4096) {
+        let marker = if through.is_multiple_of(BLOCK_BYTES) {
             through
         } else {
             crate::distributed::group::packed::page_ceil(through)
@@ -188,7 +184,7 @@ impl PartitionLog {
     fn finish_live_extent_for_seal(&self) -> Result<(), StorageError> {
         // Revocation has drained external writes. Each retry discovers another
         // frame; the finite extent bounds progress.
-        for _ in 0..2 * (self.config().fragment_bytes / 4096 + 2) {
+        for _ in 0..2 * (self.config().fragment_bytes / BLOCK_BYTES + 2) {
             self.self_adopt_live_extent()?;
             let adopted = self.state.lock().appended_end;
             self.persist_scope()?;
@@ -251,7 +247,7 @@ impl PartitionLog {
                                     .next_live_extent
                                     .as_ref()
                                     .ok_or(StorageError::Poisoned)?;
-                                open.buffer.resize(4096, 0);
+                                open.buffer.resize(LIVE_BLOCK_SIZE, 0);
                                 if let Err(error) = next.allocation.file.read_exact_at(
                                     &mut open.buffer,
                                     next.extent.start % next.extent.segment.bytes,
@@ -385,7 +381,7 @@ impl PartitionLog {
                 format: SEAL_FORMAT,
                 epoch: authority.epoch,
                 generation: self.config().inventory.segment_generation,
-                physical_end: physical_end(&state),
+                physical_end: state.appended_end,
             };
             if let Some(root) = state.wal_root.as_mut().map(Arc::make_mut) {
                 root.generation = root

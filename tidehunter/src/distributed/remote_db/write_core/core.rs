@@ -3,15 +3,16 @@
 //! publication state. Checkpoint persistence owns no foreground lock.
 
 use super::super::{
-    AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
-    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
-    concurrent, failure_context, record_first_failure,
+    AuthorityManifest, LocalDbError, LocalDbStats, ReadCache, ReadService, RecoveryStats,
+    RemoteDatabaseConfig, StreamPosition, concurrent, failure_context, record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
 use super::hooks::CoreHooks;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::sequencer::{Resolution, Sequencer};
+use crate::distributed::hybrid::location::MAX_LOCATIONS;
+use crate::distributed::hybrid::position::{MAX_EPOCH, SEQUENCE_LIMIT};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::distributed::remote_db::owner_sessions::OwnerConnections;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
@@ -28,53 +29,14 @@ use std::sync::{
 use std::time::Duration;
 use tidehunter_sync_core::wake::WaitAt;
 
-/// Disjoint mutable references into the publication state. The actor builds one
-/// per update; nothing outside the actor thread ever holds it, so no lock
-/// guards these fields.
-pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
-    pub positions: &'a mut BTreeMap<(u32, u64), StreamPosition>,
-    pub latest: &'a mut Option<MutationVersion>,
-    pub live_latest: &'a mut Option<MutationVersion>,
-    pub checkpoint_tail_batches: &'a mut usize,
-    pub checkpoint_tail_bytes: &'a mut usize,
-}
-
 pub(in crate::distributed::remote_db) struct PublisherState {
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
     /// Adopted callback starts; they only rise.
     pub callback_starts: BTreeMap<(u32, u64), u64>,
-    pub latest: Option<MutationVersion>,
-    pub live_latest: Option<MutationVersion>,
     pub manifest: AuthorityManifest,
     pub retained_epochs: Vec<Vec<u64>>,
-    pub checkpoint_tail_batches: usize,
-    pub checkpoint_tail_bytes: usize,
     /// Exclusive contiguous publication frontier, including an empty epoch 0.
     pub published_next: u64,
-    pub upper: Option<MutationVersion>,
-}
-
-/// One batch inserted into the index but not yet crossed by the published
-/// prefix: what the crossing still has to record.
-#[derive(Clone, Copy)]
-pub(in crate::distributed::remote_db) struct PendingExtent {
-    pub address: crate::distributed::types::PhysicalValueAddress,
-    /// Canonical encoded length, for `checkpoint_tail_bytes`.
-    pub encoded_len: usize,
-}
-
-impl PublisherState {
-    pub(in crate::distributed::remote_db) fn checkpoint_state(
-        &mut self,
-    ) -> PublisherCheckpoint<'_> {
-        PublisherCheckpoint {
-            positions: &mut self.positions,
-            latest: &mut self.latest,
-            live_latest: &mut self.live_latest,
-            checkpoint_tail_batches: &mut self.checkpoint_tail_batches,
-            checkpoint_tail_bytes: &mut self.checkpoint_tail_bytes,
-        }
-    }
 }
 
 /// The engine's runtime counters.
@@ -110,21 +72,6 @@ impl CoreCounters {
         LocalDbStats {
             admitted_batches: self.admitted_batches.load(Ordering::Relaxed),
             published_batches: self.published_batches.load(Ordering::Relaxed),
-        }
-    }
-
-    pub(in crate::distributed::remote_db) fn write(&self) -> AuthorityWriteStats {
-        let admitted = self.admitted_batches.load(Ordering::Relaxed);
-        AuthorityWriteStats {
-            authority_windows: admitted,
-            authority_batches: admitted,
-        }
-    }
-
-    pub(in crate::distributed::remote_db) fn pipeline(&self) -> super::super::PipelineStats {
-        super::super::PipelineStats {
-            concurrent_admitted: self.admitted_batches.load(Ordering::Relaxed),
-            ..super::super::PipelineStats::default()
         }
     }
 }
@@ -202,11 +149,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// A failed retry of left files was logged since the last relocation run
     /// started.
     pub(crate) retirement_warned: AtomicBool,
-    /// Region stores deferred because a wait for the owners ended first.
-    /// Relaxed: a diagnostic count.
-    pub(crate) store_deferrals: AtomicU64,
-    /// Reasons of a deferred store already logged, one bit each. Relaxed: it
-    /// only limits the log.
+    /// Reasons already logged for a region store deferred because a wait for
+    /// the owners ended first, one bit each. Relaxed: it only limits the log.
     pub(crate) store_deferrals_logged: AtomicU8,
     /// True while a relocation pass runs. The snapshot cadence thread reads it
     /// to turn off the byte trigger (native `Db::relocation_running`): the
@@ -243,7 +187,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub test_hooks: CoreHooks,
-    owner_controls: Vec<(u32, ControlHandle)>,
     pub(super) sequencer: Sequencer,
 }
 
@@ -271,28 +214,16 @@ impl WriteCore {
         let bounds = admission.bounds();
         let range = Arc::new(RangeGate::new(bounds.unfinished));
         let capacity = bounds.ring;
-        let owner_controls = open
-            .clients
-            .iter()
-            .zip(&open.config.endpoints)
-            .map(|(worker, endpoint)| (endpoint.partition, worker.control_handle()))
-            .collect();
-        // The publication actor's evidence counters, registered once so both
-        // the evidence JSON and the Prometheus forwarder carry them. A refused
-        // producer leaves them absent and never fails the open.
-        let publication_counters = open
-            .live_metrics
-            .as_ref()
-            .and_then(|metrics| metrics.register().ok());
         // The state moves into the actor thread as soon as the core exists.
         let publisher_state = open.publisher;
         let publisher = PublisherHandle::new(
             &open.config,
-            publication_counters,
             Arc::clone(&floor),
             Arc::clone(&range),
             publisher_state,
         );
+        #[cfg(test)]
+        let publisher = publisher.with_test_counters(open.live_metrics.as_ref());
         // Fixed once: every caller deadline below reads this field.
         let outcome_timeout = open.config.effective_outcome_timeout();
         let core = Arc::new(Self {
@@ -312,7 +243,6 @@ impl WriteCore {
             admission,
             retirement_left: AtomicU64::new(1),
             retirement_warned: AtomicBool::new(false),
-            store_deferrals: AtomicU64::new(0),
             store_deferrals_logged: AtomicU8::new(0),
             relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
@@ -323,13 +253,12 @@ impl WriteCore {
             stopped: AtomicBool::new(false),
             confirmed_marked: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            owner_controls,
             clients: open.clients,
             durable_cut: OnceLock::new(),
             live_pool: open.live_pool,
             live_metrics: open.live_metrics,
             test_hooks: CoreHooks::default(),
-            sequencer: Sequencer::new(capacity),
+            sequencer: Sequencer::with_next(capacity, published_next),
             publisher,
         });
         // The actor exists before open returns, so the first admitted write
@@ -368,6 +297,26 @@ impl WriteCore {
         Some(self.sequencer.next())
     }
 
+    /// The largest share of a limit that this open or database used, in
+    /// percent: the batch sequences and the stream bytes of this open, the
+    /// fencing generations and location IDs of the database.
+    pub(in crate::distributed::remote_db) fn limit_used_percent(&self) -> u64 {
+        let sequences = self.sequencer.next() / (SEQUENCE_LIMIT / 100);
+        let streams = self
+            .clients
+            .iter()
+            // Relaxed: a gauge.
+            .map(|owner| {
+                self.room
+                    .used_percent(owner.granted_end.load(Ordering::Relaxed))
+            })
+            .max()
+            .unwrap_or(0);
+        let generations = self.epoch * 100 / MAX_EPOCH;
+        let locations = self.table.locations().len() as u64 * 100 / MAX_LOCATIONS as u64;
+        sequences.max(streams).max(generations).max(locations)
+    }
+
     pub(in crate::distributed::remote_db) fn ensure_healthy(&self) -> Result<(), LocalDbError> {
         // SeqCst pairs a writer's draw and then this check with a fail-stop's
         // flag store and then its sweep's read of the next sequence: a sweep
@@ -391,22 +340,19 @@ impl WriteCore {
     /// wake is an unpark for a thread park or an eventfd write for an I/O wait;
     /// both keep a wake that arrives before the wait.
     pub(super) fn wake_owner(&self, owner: usize, at: WaitAt) -> Result<(), LocalDbError> {
-        let handle = &self
-            .owner_controls
+        let worker = self
+            .clients
             .get(owner)
-            .ok_or_else(|| LocalDbError::new("unknown write owner"))?
-            .1;
-        let sender = handle
-            .sender
-            .upgrade()
-            .filter(|sender| !sender.stopped())
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
+            .ok_or_else(|| LocalDbError::new("unknown write owner"))?;
+        if worker.sender.stopped() {
+            return Err(LocalDbError::new("TCP worker stopped"));
+        }
         match at {
             WaitAt::Thread => {
-                sender.unpark_worker();
+                worker.sender.unpark_worker();
                 Ok(())
             }
-            WaitAt::Io => handle.wake_worker(),
+            WaitAt::Io => super::super::signal_worker_wake(&worker.worker_wake),
         }
     }
 
@@ -457,9 +403,9 @@ impl WriteCore {
         self.ensure_healthy()?;
         let deadline = std::time::Instant::now() + self.config.timeout;
         self.wait_floor_covers(next, deadline)?;
-        // Live sequences span at most the ring capacity above reuse_next. The
-        // resolver sets the outcome under slot.data and finalize_slot notifies
-        // slot.done under it: the standard predicate wait, no lost wakeup.
+        // Live sequences span at most the ring capacity above reuse_next. An
+        // outcome is set and slot.done notified under slot.data: the standard
+        // predicate wait, no lost wakeup.
         // Allocation resets the outcome under slot.data before publishing a
         // new generation, so a matching generation never shows a stale outcome.
         for sequence in (self.sequencer.reuse_next()..next).take(self.sequencer.capacity()) {
@@ -539,10 +485,10 @@ impl WriteCore {
         + Send
         + 'static,
     ) -> Result<super::super::Pending<T>, LocalDbError> {
-        self.owner_controls
+        self.clients
             .get(owner)
             .ok_or_else(|| LocalDbError::new("unknown checkpoint owner"))?
-            .1
+            .control_handle()
             .start_control(operation)
     }
 
@@ -578,7 +524,7 @@ impl WriteCore {
 
     /// Idempotent completion. It may run from the publication actor and from
     /// several harvesters at once. That is safe: this path takes only slot, admission and floor leaf
-    /// paths, holds no identity/key/owner/index lock, and each outcome is
+    /// paths, holds no owner or index lock, and each outcome is
     /// installed under the slot lock with its condition predicate (the
     /// resolution CAS and `outcome.is_none()`), so concurrent callers converge
     /// on one `Unknown` outcome and one recorded failure.
@@ -656,11 +602,9 @@ impl WriteCore {
         self.floor.fail();
         // Best effort: a worker whose channel is full or closed has work or is
         // gone.
-        for (_, owner) in &self.owner_controls {
-            if let Some(sender) = owner.sender.upgrade() {
-                let _ = sender.try_send(super::super::Command::QueueReady);
-                let _ = owner.wake_worker();
-            }
+        for worker in &self.clients {
+            let _ = worker.sender.try_send(super::super::Command::QueueReady);
+            let _ = super::super::signal_worker_wake(&worker.worker_wake);
         }
     }
 

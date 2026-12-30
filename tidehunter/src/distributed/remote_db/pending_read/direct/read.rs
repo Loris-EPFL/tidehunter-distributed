@@ -575,12 +575,8 @@ impl DirectReads {
         let mut completion = None;
         loop {
             if now >= io_deadline {
-                if let Err(error) = call
-                    .ring_mut()
-                    .progress_with(|done| completion = Some(done))
-                {
-                    return Err(self.end_failed_reap(call, &error));
-                }
+                call.ring_mut()
+                    .progress_with(|done| completion = Some(done));
                 if completion.is_some() {
                     break;
                 }
@@ -610,12 +606,8 @@ impl DirectReads {
             }
             let pending = call.ring().outstanding();
             if pending == 0 {
-                if let Err(error) = call
-                    .ring_mut()
-                    .progress_with(|done| completion = Some(done))
-                {
-                    return Err(self.end_failed_reap(call, &error));
-                }
+                call.ring_mut()
+                    .progress_with(|done| completion = Some(done));
                 if completion.is_some() {
                     break;
                 }
@@ -625,12 +617,8 @@ impl DirectReads {
             if let Err(error) = call.ring_mut().submit_and_wait_reads(pending, remaining) {
                 return Err(self.end_failed_reap(call, &error));
             }
-            if let Err(error) = call
-                .ring_mut()
-                .progress_after_enter(|done| completion = Some(done))
-            {
-                return Err(self.end_failed_reap(call, &error));
-            }
+            call.ring_mut()
+                .progress_after_enter(|done| completion = Some(done));
             if completion.is_some() {
                 break;
             }

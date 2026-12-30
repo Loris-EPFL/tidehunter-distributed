@@ -108,7 +108,7 @@ fn open_write_reopen_read(fixture: Fixture) {
     assert!(db.epoch() > writing, "a reopen is a new fencing generation");
     assert_reads_back(&mut db);
     assert!(
-        db.recovery_stats().checkpoint_loaded,
+        db.region_loaded(),
         "the clean shutdown stored a control region"
     );
     // New writes land in the new generation and read next to the old ones.
@@ -163,10 +163,7 @@ fn crash_then_reopen(fixture: Fixture) {
     fail_stop_without_checkpoint(db);
     let mut db = fixture.open();
     assert_reads_back(&mut db);
-    assert!(
-        !db.recovery_stats().checkpoint_loaded,
-        "no region was stored before the crash"
-    );
+    assert!(!db.region_loaded(), "no region was stored before the crash");
     assert!(
         db.recovery_stats().tail_batches >= u64::from(KEYS),
         "every acknowledged batch of the Active generation replays: {}",
@@ -312,45 +309,6 @@ fn the_carrier_parses_from_config_and_rejects_unknown_keys() {
     );
 }
 
-/// Recovery diagnostics: a database with a stored region reports it and the
-/// time it took to load; a database without one reports neither.
-#[test]
-fn recovery_stats_report_the_control_region_load() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    assert!(!db.recovery_stats().checkpoint_loaded);
-    assert_eq!(
-        db.recovery_stats().checkpoint_load_ns,
-        db.core.table.region_load_ns(),
-        "the stat is the table's measured load time"
-    );
-    write_keys(&db);
-    db.shutdown().expect("shutdown");
-    drop(db);
-    let db = fixture.open();
-    assert!(db.recovery_stats().checkpoint_loaded);
-    assert!(db.recovery_stats().checkpoint_load_ns > 0);
-}
-
-/// Recovery diagnostics: the table open timer covers the control region load.
-#[test]
-fn recovery_stats_report_the_table_open_timer() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let stats = db.recovery_stats();
-    assert!(
-        stats.table_open_ns > 0,
-        "table open timer must be set, got {}",
-        stats.table_open_ns
-    );
-    assert!(
-        stats.table_open_ns >= stats.checkpoint_load_ns,
-        "table open {} ns must include the control region load {} ns",
-        stats.table_open_ns,
-        stats.checkpoint_load_ns
-    );
-}
-
 /// A commissioning controller whose first `refusals` connects the owner's
 /// target rejects. It counts the namespaces it write-protected.
 struct RefusingCommissioning {
@@ -457,20 +415,12 @@ fn open_names_every_owner_that_could_not_write_protect() {
     fixture.open().shutdown().expect("reopen after the restart");
 }
 
-/// Per owner: the namespaces its permanent exports exposed, then the inline
-/// exports it created while a resolve request waited.
-fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64)> {
+/// Per owner: the namespaces its permanent exports exposed.
+fn owner_exports(fixture: &Fixture) -> Vec<u64> {
     fixture
         .nodes
         .iter()
-        .map(|node| {
-            let exposed = node
-                .with_live_target(|target| target.stats())
-                .expect("target statistics")
-                .namespaces_exposed;
-            let inline = node.live_inline_export_stats();
-            (exposed, inline.resolve)
-        })
+        .map(|node| node.with_live_target(|target| target.hooks.namespaces_exposed))
         .collect()
 }
 
@@ -496,7 +446,7 @@ fn clean_restart(fixture: Fixture, label: &str) {
 
     let sealed = owner_exports(&fixture);
     assert!(
-        sealed.iter().any(|(exposed, _)| *exposed > 0),
+        sealed.iter().any(|&exposed| exposed > 0),
         "{label}: the write path exposed permanent exports: {sealed:?}"
     );
 
@@ -504,7 +454,7 @@ fn clean_restart(fixture: Fixture, label: &str) {
     let reopen_epoch = db.epoch();
     let recovery = db.recovery_stats();
     assert!(
-        recovery.checkpoint_loaded,
+        db.region_loaded(),
         "{label}: the clean close stored a control region"
     );
     assert_eq!(
@@ -553,13 +503,12 @@ fn clean_restart(fixture: Fixture, label: &str) {
     // read-only into the staged archive shard at seal time, so they are
     // counted in `before`; the reopen adds only the first current file. No
     // resolve or replay request created an export.
-    for (index, ((after, (before, _)), node)) in reopened
+    for (index, ((&exposed, before), node)) in reopened
         .iter()
         .zip(sealed.iter())
         .zip(&fixture.nodes)
         .enumerate()
     {
-        let (exposed, resolve) = *after;
         let bindings = node.live_binding_snapshot_for_test();
         let archived = bindings
             .iter()
@@ -582,7 +531,6 @@ fn clean_restart(fixture: Fixture, label: &str) {
             before + 1,
             "{label}: the reopen fence exported only owner {index}'s first file; the {archived} read-only archive namespace(s) were staged at seal time and already counted in before: {reopened:?} from {sealed:?}"
         );
-        assert_eq!(resolve, 0, "{label}: {reopened:?}");
     }
 
     for key in 0..KEYS {

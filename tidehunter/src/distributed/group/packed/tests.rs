@@ -52,7 +52,7 @@ fn batch(value_len: usize, sequence: u64) -> CompleteBatch {
 
 fn frame(value_len: usize, sequence: u64) -> LiveFrame {
     let (_, group_limits) = limits();
-    LiveFrame::new(vec![batch(value_len, sequence)], group_limits).expect("frame")
+    LiveFrame::of(vec![batch(value_len, sequence)], group_limits).expect("frame")
 }
 
 /// The bytes of `frame` at log offset `offset`.
@@ -315,7 +315,7 @@ fn packed_write_amplification_at_64_bytes_to_8_kib() {
         let (_, group_limits) = limits();
         let frames: Vec<LiveFrame> = (0..32u64)
             .map(|sequence| {
-                LiveFrame::new(vec![batch(value, sequence)], group_limits).expect("frame")
+                LiveFrame::of(vec![batch(value, sequence)], group_limits).expect("frame")
             })
             .collect();
         let file_bytes: u64 = frames.iter().map(|frame| frame.len() as u64).sum();

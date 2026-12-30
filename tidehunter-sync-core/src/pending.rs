@@ -99,21 +99,6 @@ impl<T> DirtyQueue<T> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         out.extend(entries.drain(..));
     }
-
-    /// Current depth, for tests and evidence.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
-    }
-
-    /// True when the queue holds no entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 #[cfg(all(test, feature = "loom"))]

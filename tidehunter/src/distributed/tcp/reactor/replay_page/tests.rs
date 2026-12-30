@@ -2,11 +2,11 @@
 
 use super::*;
 
-/// One session entry of a replay page: kind 37, no response yet.
+/// One session entry of a replay page, with no response yet.
 fn page_entry(now: Instant) -> ServerPending {
     ServerPending {
         deadline: now + Duration::from_secs(1),
-        kind: 37,
+        kind: "replay_live_wal",
         timeout: Duration::from_secs(1),
         charge: 0,
         response_queued: false,

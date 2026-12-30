@@ -181,6 +181,7 @@ impl PartitionLog {
         let first_file = self.layout.locate_file(start).as_u64();
         let last_file = self.layout.locate_file(end.saturating_sub(1)).as_u64();
         let namespace_sync = namespace_synced_file.is_none_or(|file| last_file > file.as_u64());
+        #[cfg(test)]
         let mut wal_file_syncs = 0u64;
         let result = (|| -> io::Result<()> {
             for file_id in first_file..=last_file {
@@ -208,7 +209,10 @@ impl PartitionLog {
                 }
                 self.hooks.boundary("file_sync_before");
                 self.wal.persist_frame_file(WalPosition::new(offset, 1))?;
-                wal_file_syncs += 1;
+                #[cfg(test)]
+                {
+                    wal_file_syncs += 1;
+                }
                 self.hooks.boundary("file_sync_after");
             }
             if namespace_sync {
@@ -225,8 +229,11 @@ impl PartitionLog {
         })();
 
         let mut state = self.state.lock();
-        if result.is_ok() {
-            state.stats.wal_file_syncs += wal_file_syncs;
+        #[cfg(test)]
+        {
+            if result.is_ok() {
+                state.stats.wal_file_syncs += wal_file_syncs;
+            }
         }
         result.map_err(|error| {
             state.poison = Some(WriterPoison::Fatal);
@@ -237,8 +244,11 @@ impl PartitionLog {
         }
         debug_assert!(state.durable_end <= end);
         debug_assert!(end <= state.appended_end);
-        state.stats.persistence_barriers += 1;
-        state.stats.namespace_syncs += u64::from(namespace_sync);
+        #[cfg(test)]
+        {
+            state.stats.persistence_barriers += 1;
+            state.stats.namespace_syncs += u64::from(namespace_sync);
+        }
         state.durable_end = end;
         state.progress.synced(captured, end);
         self.durable_frontier.store(end, Ordering::Release);
@@ -272,8 +282,4 @@ fn pending_appended(state: &State) -> Result<Option<u64>, StorageError> {
         return Err(StorageError::Poisoned);
     }
     Ok((state.appended_end > state.durable_end).then_some(state.appended_end))
-}
-
-pub(super) fn physical_end(state: &State) -> u64 {
-    state.appended_end
 }

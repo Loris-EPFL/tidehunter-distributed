@@ -22,7 +22,6 @@ impl CacheHooks {
         _client: &Client,
         _pins: &Arc<OwnerPins>,
         _key: PinKey,
-        _file_bytes: u64,
     ) -> Option<Pinned> {
         None
     }

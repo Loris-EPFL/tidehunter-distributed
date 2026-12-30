@@ -56,7 +56,7 @@ impl PartitionLog {
         metadata: &fs::Metadata,
     ) -> Result<nvmeof::live_storage::LiveWalSegment, StorageError> {
         let config = self.config();
-        if metadata.len() != config.wal_file_bytes || !metadata.len().is_multiple_of(4096) {
+        if metadata.len() != config.wal_file_bytes || !metadata.len().is_multiple_of(BLOCK_BYTES) {
             return Err(StorageError::Invalid("invalid live namespace geometry"));
         }
         Ok(nvmeof::live_storage::LiveWalSegment {
@@ -69,7 +69,7 @@ impl PartitionLog {
             bytes: metadata.len(),
             device: metadata.dev(),
             inode: metadata.ino(),
-            block_size: 4096,
+            block_size: LIVE_BLOCK_SIZE as u32,
         })
     }
 

@@ -9,6 +9,7 @@ mod actor;
 mod crash_cut;
 mod fast_path;
 mod lost_writes;
+mod open_limits;
 mod owner_death;
 mod visibility;
 
@@ -313,7 +314,10 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
 
     // Generation checks: a retired sequence has no outcome or receipt.
     let stale = version(&core, 0);
-    let error = core.sequencer.wait(stale, Instant::now()).unwrap_err();
+    let error = core
+        .sequencer
+        .wait(stale, Instant::now(), WAIT)
+        .unwrap_err();
     assert_eq!(error.uncertain_version, Some(stale));
     assert!(error.message().contains("generation changed"), "{error}");
     assert!(core.durable_receipt(2).is_none());
@@ -2266,7 +2270,6 @@ fn only_a_worker_apply_counts_as_an_inline_install() {
     let installs = || {
         db.live_nvmeof_stats()
             .expect("live metrics")
-            .counts
             .inline_installs
     };
     let worker_idle = || {
@@ -2335,8 +2338,8 @@ fn relocated_copies_in_flight_publish_and_return_their_addresses() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    let first = on_owner(0, || core.submit_relocated(vec![put(1, 1)], true)).unwrap();
-    let second = on_owner(0, || core.submit_relocated(vec![put(2, 2)], false)).unwrap();
+    let first = on_owner(0, || core.submit_relocated(&[put(1, 1)], true)).unwrap();
+    let second = on_owner(0, || core.submit_relocated(&[put(2, 2)], false)).unwrap();
     for (queued, sequence) in [(first.unwrap(), 0), (second.unwrap(), 1)] {
         let (written, address, batch) = core.finish_relocated(queued).unwrap();
         assert_eq!(written, version(&core, sequence));

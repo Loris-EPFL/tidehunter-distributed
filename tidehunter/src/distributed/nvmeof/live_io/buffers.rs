@@ -59,46 +59,38 @@ pub(super) enum WriteData<'a> {
 /// process instead of freeing a buffer the device may still hold, so no
 /// shutdown path leaks or frees a claimed buffer.
 ///
-/// A queue without a configured pool allocates exact-length buffers under the
-/// queue's byte budget, as before; a configured pool fixes the capacity at open
-/// and every buffer holds one maximum frame.
+/// The capacity is fixed at open and every buffer holds one maximum frame; a
+/// queue whose pool was never configured has no write buffers.
 ///
 /// Lock order: `state` is a leaf lock. No other lock is held with it, and no I/O
-/// or allocation runs inside it: a configured acquire reserves its capacity
-/// slot, drops the guard, then allocates.
+/// or allocation runs inside it: an acquire reserves its capacity slot, drops
+/// the guard, then allocates.
 pub(super) struct WritePool {
     state: parking_lot::Mutex<PoolState>,
-    /// Fixed capacity in buffers.
+    /// Capacity in buffers; zero until configured.
     slots: usize,
-    /// Usable bytes of every buffer; `None` keeps the dynamic exact-length mode.
-    frame_bytes: Option<usize>,
+    /// Usable bytes of every buffer.
+    frame_bytes: usize,
     alignment: usize,
-    /// Byte budget of the dynamic mode, the queue's `max_inflight_bytes`.
-    max_bytes: usize,
 }
 
 struct PoolState {
     free: Vec<Buffer>,
-    /// Buffers created. A configured pool creates at most `slots`, dynamically
-    /// at first use, and never frees one, so `created` is also its high-water
-    /// mark.
+    /// Buffers created: at most `slots`, each at its first use, and none is
+    /// freed, so this is also the high-water mark.
     created: usize,
-    /// Bytes of allocated buffers; dynamic mode only.
-    allocated: usize,
 }
 
 impl WritePool {
-    pub(super) fn new(slots: usize, alignment: usize, max_bytes: usize) -> Self {
+    pub(super) fn new(alignment: usize) -> Self {
         Self {
             state: parking_lot::Mutex::new(PoolState {
                 free: Vec::new(),
                 created: 0,
-                allocated: 0,
             }),
-            slots,
-            frame_bytes: None,
+            slots: 0,
+            frame_bytes: 0,
             alignment,
-            max_bytes,
         }
     }
 
@@ -112,12 +104,11 @@ impl WritePool {
         if slots == 0 || !frame_bytes.is_multiple_of(self.alignment) {
             return Err(LiveIoError::Invalid("invalid write pool geometry"));
         }
-        let state = self.state.get_mut();
-        if self.frame_bytes.is_some() || state.created != 0 || !state.free.is_empty() {
+        if self.slots != 0 {
             return Err(LiveIoError::Invalid("write pool already in use"));
         }
         self.slots = slots;
-        self.frame_bytes = Some(frame_bytes);
+        self.frame_bytes = frame_bytes;
         Ok(())
     }
 
@@ -128,40 +119,15 @@ impl WritePool {
         if len == 0 {
             return Err(LiveIoError::Invalid("empty write buffer"));
         }
-        let mut state = self.state.lock();
-        let Some(frame_bytes) = self.frame_bytes else {
-            // Dynamic mode: exact-length buffers under the queue's byte budget.
-            let charge = len
-                .checked_add(self.alignment - 1)
-                .ok_or(LiveIoError::Invalid("write buffer overflow"))?;
-            if let Some(index) = state.free.iter().position(|b| b.data.len() == charge) {
-                let mut buffer = state.free.swap_remove(index);
-                buffer.len = len;
-                return Ok(buffer);
-            }
-            while state
-                .allocated
-                .checked_add(charge)
-                .is_none_or(|bytes| bytes > self.max_bytes)
-            {
-                let Some(buffer) = state.free.pop() else {
-                    return Err(LiveIoError::Invalid("buffer capacity exhausted"));
-                };
-                state.allocated -= buffer.data.len();
-            }
-            state.allocated += charge;
-            state.created += 1;
-            // Charge the budget under the lock, then allocate without it.
-            drop(state);
-            let mut buffer = Buffer::new(len, self.alignment);
-            buffer.len = len;
-            return Ok(buffer);
-        };
-        if len > frame_bytes {
+        if self.slots == 0 {
+            return Err(LiveIoError::Invalid("write pool is not configured"));
+        }
+        if len > self.frame_bytes {
             return Err(LiveIoError::Invalid(
                 "write exceeds the configured frame size",
             ));
         }
+        let mut state = self.state.lock();
         if let Some(mut buffer) = state.free.pop() {
             buffer.len = len;
             return Ok(buffer);
@@ -172,7 +138,7 @@ impl WritePool {
         state.created += 1;
         // Reserve the capacity slot under the lock, then allocate without it.
         drop(state);
-        let mut buffer = Buffer::new(frame_bytes, self.alignment);
+        let mut buffer = Buffer::new(self.frame_bytes, self.alignment);
         buffer.len = len;
         Ok(buffer)
     }
@@ -180,14 +146,12 @@ impl WritePool {
     /// Returns a buffer whose device reference, if any, already retired.
     pub(super) fn release(&self, buffer: Buffer) {
         let mut state = self.state.lock();
-        if let Some(frame_bytes) = self.frame_bytes {
-            // A buffer of another size would let a later SQE read past its
-            // allocation. Only `acquire` adds one, so this guards a bug.
-            if buffer.data.len() != frame_bytes + self.alignment - 1
-                || state.free.len() >= self.slots
-            {
-                return;
-            }
+        // A buffer of another size would let a later SQE read past its
+        // allocation. Only `acquire` adds one, so this guards a bug.
+        if buffer.data.len() != self.frame_bytes + self.alignment - 1
+            || state.free.len() >= self.slots
+        {
+            return;
         }
         state.free.push(buffer);
     }

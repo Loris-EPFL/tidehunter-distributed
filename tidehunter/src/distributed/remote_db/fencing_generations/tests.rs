@@ -12,6 +12,7 @@
 //! ([`Harness::settle`]) and retires the sealed files; a generation whose files
 //! never retire stays retained, which is asserted too.
 
+use super::super::durable_cut;
 use super::super::pipeline_tests::Fixture;
 use super::super::tests::fail_stop_without_checkpoint;
 use super::super::write_core::write::owner_pin::on_owner;
@@ -234,40 +235,46 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
         reserve(&mut exhausted, [0xab; 16])
             .unwrap_err()
             .to_string()
-            .starts_with("fencing generation exhausted for database abab")
+            .starts_with("database abab")
     );
     assert_eq!(exhausted.generations, before.generations);
     assert_eq!(exhausted.next_generation, u64::MAX);
 
-    let mut over_cap = manifest.clone();
-    over_cap.next_generation = u64::from(u32::MAX) + 1;
-    let before = over_cap.clone();
-    assert!(
-        reserve(&mut over_cap, [0xab; 16])
-            .unwrap_err()
-            .to_string()
-            .contains("exceeds the u32 position cap")
-    );
-    assert_eq!(over_cap.generations, before.generations);
-    assert_eq!(over_cap.next_generation, before.next_generation);
-
-    // The last representable generation is accepted; the next reservation is
-    // refused before mutating the manifest.
+    // The last generation a position holds is accepted; the next reservation
+    // is refused before mutating the manifest.
     let mut at_cap = manifest.clone();
-    at_cap.next_generation = u64::from(u32::MAX);
-    assert_eq!(
-        reserve(&mut at_cap, [0xab; 16]).unwrap(),
-        u64::from(u32::MAX)
-    );
+    at_cap.next_generation = MAX_EPOCH;
+    assert_eq!(reserve(&mut at_cap, [0xab; 16]).unwrap(), MAX_EPOCH);
     let before = at_cap.clone();
+    let refused = reserve(&mut at_cap, [0xab; 16]).unwrap_err().to_string();
     assert!(
-        reserve(&mut at_cap, [0xab; 16])
-            .unwrap_err()
-            .to_string()
-            .contains("exceeds the u32 position cap")
+        refused.contains("fencing generations of its life"),
+        "{refused}"
     );
     assert_eq!(at_cap.generations, before.generations);
     assert_eq!(at_cap.next_generation, before.next_generation);
+}
+
+#[test]
+fn a_restarted_refused_open_waits_longer_each_time() {
+    let mut manifest = sample_manifest();
+    let first = reserve(&mut manifest, [0xab; 16]).unwrap();
+    mark_served(&mut manifest, first).unwrap();
+    assert_eq!(unserved_reservations(&manifest), 0);
+    let waits: Vec<u64> = (0..16)
+        .map(|_| {
+            let wait = reopen_wait(&manifest).as_secs();
+            reserve(&mut manifest, [0xab; 16]).unwrap();
+            wait
+        })
+        .collect();
+    assert_eq!(waits, [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 60, 60]);
+    let last = manifest.next_generation - 1;
+    mark_served(&mut manifest, last).unwrap();
+    assert!(
+        reopen_wait(&manifest).is_zero(),
+        "a served open resets the wait"
+    );
 }
 
 #[test]
@@ -304,7 +311,7 @@ fn assert_injected(result: Result<RemoteDatabase, LocalDbError>, marker: &str) {
 }
 
 fn cut_record_entries(harness: &Harness) -> Vec<(u64, u64)> {
-    let path = harness.root.join(super::durable_cut::RECORD);
+    let path = harness.root.join(durable_cut::RECORD);
     if !path.exists() {
         return Vec::new();
     }
@@ -569,7 +576,7 @@ fn retained_generation_unknown_to_the_authority_fails_closed() {
     let harness = Harness::seeded();
     let mut manifest = harness.manifest();
     manifest.generations.retain(|entry| entry.generation != 1);
-    persist_manifest(&harness.root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&harness.root, &manifest).unwrap();
     let error = harness.open().err().unwrap();
     assert!(
         error
@@ -584,13 +591,13 @@ fn exhausted_generation_counter_mutates_nothing() {
     let harness = Harness::seeded();
     let mut manifest = harness.manifest();
     manifest.next_generation = u64::MAX;
-    persist_manifest(&harness.root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&harness.root, &manifest).unwrap();
     let before = fs::read(harness.root.join(MANIFEST)).unwrap();
     let error = harness.open().err().unwrap();
     assert!(
         error
             .to_string()
-            .starts_with("fencing generation exhausted for database"),
+            .contains("fencing generations of its life"),
         "{error}"
     );
     assert_eq!(fs::read(harness.root.join(MANIFEST)).unwrap(), before);
@@ -606,7 +613,7 @@ fn aborted_generation_with_accepted_data_fails_closed() {
     drop(db);
     let mut manifest = harness.manifest();
     manifest.generations[0].state = GenerationState::Aborted;
-    persist_manifest(&harness.root, &manifest, CoordinatorIoCategory::Open).unwrap();
+    persist_manifest(&harness.root, &manifest).unwrap();
     let error = harness.open().err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
     // The error names the generation and the owner that holds the data.

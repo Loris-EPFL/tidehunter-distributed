@@ -13,14 +13,9 @@ fn default_owner_grants_fallocated_files_without_fill() {
     let default = serde_yaml::from_value(value).unwrap();
     let (config, node) = open_live_with(temp.path(), default);
     assert!(config.wal_prewrite);
-    // The fix: the default (knob-on) owner opens a fresh epoch fallocated,
-    // with no whole-file zero fill at open.
-    assert_eq!(
-        node.wal_prewrite_stats(),
-        (0, 0, 0),
-        "a fresh epoch opens fallocated, no whole-file zero fill"
-    );
-    // Native leases expose fallocated extents without a data fill.
+    // The default (knob-on) owner opens a fresh epoch fallocated, with no
+    // whole-file zero fill at open: native leases expose extents without a
+    // data fill.
     let (file, _bytes) = leased_wal_file(&node);
     let extents = crate::wal::fiemap::extents(&file, config.partition.fragment_bytes);
     assert!(
@@ -39,11 +34,6 @@ fn explicit_false_owner_grants_the_fragment_unwritten() {
     native.wal_prewrite = false;
     let (config, node) = open_live_with(temp.path(), native);
     let (file, _bytes) = leased_wal_file(&node);
-    assert_eq!(
-        node.wal_prewrite_stats(),
-        (0, 0, 0),
-        "a native-tier owner writes no fill bytes"
-    );
     let extents = crate::wal::fiemap::extents(&file, config.partition.fragment_bytes);
     assert!(
         extents.iter().all(|&(_, _, unwritten)| unwritten),
@@ -85,10 +75,7 @@ fn prepared_permanent_export_is_reused_and_identity_checked() {
         log.live_file_preparation_stats().live_files_published,
         published
     );
-    let exports = node
-        .with_live_target(|target| target.stats())
-        .unwrap()
-        .namespaces_exposed;
+    let exports = node.with_live_target(|target| target.hooks.namespaces_exposed);
     let mut changed = segment.clone();
     changed.inode += 1;
     assert_eq!(
@@ -111,7 +98,6 @@ fn prepared_permanent_export_is_reused_and_identity_checked() {
             LiveGrant::Prelease {
                 after: first.extent.token,
             },
-            inventory::InlineExport::Prelease,
         )
         .unwrap();
     // Close both empty extents with their skip markers before crossing.
@@ -141,7 +127,6 @@ fn prepared_permanent_export_is_reused_and_identity_checked() {
             LiveGrant::Lease {
                 request: rand::random(),
             },
-            inventory::InlineExport::Lease,
         )
         .unwrap();
     assert_eq!(third.extent.segment.file_index, 1);
@@ -149,9 +134,7 @@ fn prepared_permanent_export_is_reused_and_identity_checked() {
     // Call the same grant handler directly to exclude a later preparation
     // from the export-count assertion.
     assert_eq!(
-        node.with_live_target(|target| target.stats())
-            .unwrap()
-            .namespaces_exposed,
+        node.with_live_target(|target| target.hooks.namespaces_exposed),
         exports
     );
     drop(log);
@@ -222,7 +205,10 @@ fn final_target_shutdown_joins_a_preparer_parked_on_the_lifecycle_gate() {
     let stats = shutdown.join().unwrap().unwrap();
     assert_eq!(node.control.preparer_count(), 0);
     assert_eq!(log.live_file_preparation_stats().live_files_published, 0);
-    assert_eq!(stats.namespaces_exposed, 0);
+    assert_eq!(
+        node.with_live_target(|target| target.hooks.namespaces_exposed),
+        0
+    );
     assert_eq!(stats.owned_namespace_count, 0);
 }
 
@@ -269,9 +255,7 @@ fn final_target_shutdown_drains_preparers_after_a_join_error() {
     assert_eq!(node.control.preparer_count(), 0);
     assert_eq!(log.live_file_preparation_stats().live_files_published, 0);
     assert_eq!(
-        node.with_live_target(|target| target.stats())
-            .unwrap()
-            .namespaces_exposed,
+        node.with_live_target(|target| target.hooks.namespaces_exposed),
         0
     );
 }

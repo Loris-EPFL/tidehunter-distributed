@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::distributed::hybrid::region::HybridControlRegion;
-use crate::distributed::nvmeof::live_metrics::{LiveFenceEvidence, LiveNvmeMetrics};
+use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::tcp::FencePrepareReport;
 
 /// What the owners answered to the fence of a new generation.
@@ -45,15 +45,44 @@ pub(super) fn reserve_and_fence(
         config.endpoints.len(),
         fencing_generations::served_below(manifest, manifest.next_generation).len(),
     )?;
+    // The refusals that need no fence come before the reservation: each open
+    // that reserves uses up one of the generations of the database's life.
+    if let Some(lost) = durable_cut::refused_mark(path)
+        && config.accept_lost_writes != Some(lost)
+    {
+        let record = path.join(durable_cut::REFUSED);
+        return Err(LocalDbError::refuse_recorded_lost_writes(lost, &record));
+    }
+    // The stored fronts say where an owner may start scanning an unsealed
+    // stream and what that scan must reach; the table open reuses them.
+    let region = HybridRegionStore::read(&path.join(CONTROL_REGION_FILE))?;
+    if let Some(region) = &region {
+        let next = manifest.next_generation;
+        let generations = fencing_generations::served_below(manifest, next);
+        region.check_location_room(config.endpoints.iter().flat_map(|endpoint| {
+            generations
+                .iter()
+                .chain([&next])
+                .map(|&generation| (endpoint.partition, generation))
+        }))?;
+    }
+    // A service that restarts a refused open again and again would use up the
+    // generations; each further one waits longer.
+    let wait = fencing_generations::reopen_wait(manifest);
+    if !wait.is_zero() {
+        eprintln!(
+            "the last {} opens reserved a fencing generation and did not serve: waiting {wait:?} \
+             before the next one",
+            fencing_generations::unserved_reservations(manifest)
+        );
+        hooks.wait_before_reservation(wait);
+    }
     // One durable replacement drops a previous reservation, appends Reserved(g)
     // and advances the never-reused counter before ANY owner may activate g.
     // The next successful open trims what a failed one left on owners.
     let epoch = fencing_generations::reserve(manifest, config.storage.database)?;
-    persist_manifest(path, manifest, CoordinatorIoCategory::Open)?;
+    persist_manifest(path, manifest)?;
     hooks.after_reservation()?;
-    // The stored fronts say where an owner may start scanning an unsealed
-    // stream and what that scan must reach; the table open reuses them.
-    let region = HybridRegionStore::read(&path.join(CONTROL_REGION_FILE))?;
     // The authority's served retained generations: the streams this open loads
     // and replays, and one recovery entry per served epoch.
     let served_retained = fencing_generations::served_below(manifest, epoch);
@@ -119,13 +148,12 @@ pub(super) fn reserve_and_fence(
                 ),
             })
             .collect();
-        metrics.record_fence(LiveFenceEvidence {
+        metrics.record_fence(
             partition,
-            authority_epoch: epoch,
-            target: client
+            client
                 .live_target_stats()
                 .map_err(LocalDbError::component)?,
-        });
+        );
         let report = status.fence_prepare.clone();
         Ok(Ok((history, unused, tails, (report, status))))
     })?;
@@ -135,7 +163,7 @@ pub(super) fn reserve_and_fence(
         // the owners, so a later open of it is refused before it fences and
         // takes the database from the open that serves.
         fencing_generations::give_back(manifest, epoch);
-        persist_manifest(path, manifest, CoordinatorIoCategory::Open)?;
+        persist_manifest(path, manifest)?;
     }
     let fenced = answers.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut histories = Vec::with_capacity(fenced.len());

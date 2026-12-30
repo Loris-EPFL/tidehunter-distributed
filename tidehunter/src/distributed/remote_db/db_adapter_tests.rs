@@ -60,7 +60,8 @@ fn db_adapter_pages_reverse_bounds_snapshot_and_reopen() {
         "the iterator resolves a bounded page per owner request, not one live \
          value per row: rpcs={scan_rpcs} rows=259"
     );
-    assert_eq!(db.remote_counters().unwrap().0.inserts, 0);
+    let remote = db.remote_for_test();
+    assert_eq!(remote.write_core().read_cache.probe().inserts, 0);
     let before_short_scan = db.remote_counters().unwrap().2;
     let mut short = db.iterator(ks);
     assert!(short.next().unwrap().is_ok());
@@ -75,35 +76,12 @@ fn db_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     db.visit_timing_metrics(|name, value| {
         timing.insert(name, value);
     });
-    assert!(timing.contains_key("write_authority_batches"));
-    assert!(timing.contains_key("coordinator_io_durable_cut_bytes"));
-    assert!(timing.contains_key("cache_inserts"));
-    assert!(timing.contains_key("value_cache_hits"));
-    for name in [
-        "iterator_next_calls",
-        "iterator_total_ns",
-        "iterator_fetch_ns",
-        "iterator_local_ns",
-        "iterator_index_ns",
-        "iterator_gap_ns",
-        "iterator_refill_pages",
-        "iterator_walked_entries",
-        "iterator_fallback_pages",
-        "iterator_fallback_records",
-    ] {
+    for name in ["iterator_latched_skips", "iterator_fallback_pages"] {
         assert!(
             timing.contains_key(name),
-            "the iterator timing metric {name} is exported: {timing:?}"
+            "the iterator metric {name} is exported: {timing:?}"
         );
     }
-    assert!(
-        timing["iterator_refill_pages"] > 0,
-        "a scanned iterator counts its refill pages: {timing:?}"
-    );
-    assert!(
-        timing["iterator_walked_entries"] >= 259,
-        "the scanned pages walked every yielded row: {timing:?}"
-    );
     db.flush().unwrap();
 
     // Each collected iterator and the checkpoint above release their clone of
@@ -736,10 +714,6 @@ fn iterator_prefetch_falls_back_for_any_page_error() {
         delta("iterator_fallback_pages") >= 1,
         "a retired batch page runs the scalar fallback"
     );
-    assert!(
-        delta("iterator_fallback_records") >= rows.len() as u64,
-        "every position of a failed page goes through the scalar fallback"
-    );
     // Any batch-page failure re-reads through the scalar path; an injected
     // batch-only PermissionDenied therefore yields the rows the scalar
     // iterator would.
@@ -784,9 +758,10 @@ fn iterator_prefetch_refills_at_every_page_boundary() {
                 } else {
                     (None, Some(key_bytes(count)), false)
                 };
-                let before = iterator_timing(&db);
+                let reader = &db.remote_for_test().reader;
+                let walked = reader.fetched_members_for_test();
+                let pages = reader.fetched_pages_for_test();
                 let rows = scan_with_prefetch(&db, ks, prefetch, &bounds);
-                let after = iterator_timing(&db);
                 let expected: Vec<_> = if reverse {
                     (130 - count..130)
                         .rev()
@@ -802,12 +777,12 @@ fn iterator_prefetch_refills_at_every_page_boundary() {
                     "prefetch={prefetch} count={count} reverse={reverse}"
                 );
                 assert_eq!(
-                    after["iterator_walked_entries"] - before["iterator_walked_entries"],
+                    reader.fetched_members_for_test() - walked,
                     u64::from(count),
                     "prefetch={prefetch} count={count} reverse={reverse} walks only the in-bound rows"
                 );
                 assert_eq!(
-                    after["iterator_refill_pages"] - before["iterator_refill_pages"],
+                    reader.fetched_pages_for_test() - pages,
                     window_pages(u64::from(count), window as u64),
                     "prefetch={prefetch} count={count} reverse={reverse} refills at exact page boundaries"
                 );
@@ -932,7 +907,7 @@ fn iterator_full_scan_of_1000_rows_costs_five_pages_more() {
     let reader = &db.remote_for_test().reader;
     for reverse in [false, true] {
         let fetched = reader.fetched_members_for_test();
-        let before = iterator_timing(&db);
+        let pages = reader.fetched_pages_for_test();
         let mut iterator = db.iterator(ks);
         if reverse {
             iterator.reverse();
@@ -940,7 +915,6 @@ fn iterator_full_scan_of_1000_rows_costs_five_pages_more() {
         let keys: Vec<Vec<u8>> = iterator
             .map(|row| row.expect("a scan row").0.to_vec())
             .collect();
-        let after = iterator_timing(&db);
         let mut expected: Vec<Vec<u8>> = (0..1000u32).map(key_bytes).collect();
         if reverse {
             expected.reverse();
@@ -948,7 +922,7 @@ fn iterator_full_scan_of_1000_rows_costs_five_pages_more() {
         assert_eq!(keys, expected, "reverse={reverse}");
         assert_eq!(reader.fetched_members_for_test() - fetched, 1000);
         assert_eq!(
-            after["iterator_refill_pages"] - before["iterator_refill_pages"],
+            reader.fetched_pages_for_test() - pages,
             21,
             "reverse={reverse}: 7 growing pages and 14 pages of 64"
         );
@@ -1332,22 +1306,21 @@ fn iterator_prefetch_prefix_reduction_keeps_equal_prefix_candidates() {
     );
     let reverse_bounds = (Some(vec![0x12, 0x34, 0x18, 0x00]), None, true);
     for prefetch in [1usize, 64] {
-        let before = iterator_timing(&db);
+        let reader = &db.remote_for_test().reader;
+        let walked = reader.fetched_members_for_test();
         let rows = scan_with_prefetch(&db, ks, prefetch, &forward_bounds);
-        let after = iterator_timing(&db);
         assert_eq!(
             rows,
             vec![(vec![0x12, 0x34, 0x30, 0x00], vec![0x30; 32])],
             "prefetch={prefetch} forward excludes whole index keys past the reduced bound"
         );
         assert_eq!(
-            after["iterator_walked_entries"] - before["iterator_walked_entries"],
+            reader.fetched_members_for_test() - walked,
             1,
             "prefetch={prefetch} forward walks only the equal-prefix entry"
         );
-        let before = iterator_timing(&db);
+        let walked = reader.fetched_members_for_test();
         let rows = scan_with_prefetch(&db, ks, prefetch, &reverse_bounds);
-        let after = iterator_timing(&db);
         assert_eq!(
             rows,
             vec![
@@ -1358,7 +1331,7 @@ fn iterator_prefetch_prefix_reduction_keeps_equal_prefix_candidates() {
             "prefetch={prefetch} reverse keeps the candidate whose reduced key equals the bound prefix"
         );
         assert_eq!(
-            after["iterator_walked_entries"] - before["iterator_walked_entries"],
+            reader.fetched_members_for_test() - walked,
             3,
             "prefetch={prefetch} reverse stops below the reduced lower bound"
         );
@@ -1544,26 +1517,23 @@ fn iterator_counters_publish_once_per_refill_page() {
         db.insert(ks, key.to_be_bytes().to_vec(), vec![key as u8; 16])
             .expect("insert a scan row");
     }
-    let before = iterator_timing(&db);
+    let reader = &db.remote_for_test().reader;
+    let pages = reader.fetched_pages_for_test();
+    let walked = reader.fetched_members_for_test();
     let scanned_before = db.scan_records.load(std::sync::atomic::Ordering::Relaxed);
     let mut iterator = db.iterator(ks);
     // The first window holds one row, the second two.
     assert!(iterator.next().expect("the first scan row").is_ok());
     assert!(iterator.next().expect("the second scan row").is_ok());
-    let after_page = iterator_timing(&db);
     assert_eq!(
-        after_page["iterator_refill_pages"] - before["iterator_refill_pages"],
+        reader.fetched_pages_for_test() - pages,
         2,
-        "two refill pages are published"
+        "two refill pages"
     );
     assert_eq!(
-        after_page["iterator_walked_entries"] - before["iterator_walked_entries"],
+        reader.fetched_members_for_test() - walked,
         3,
-        "pages of one and two rows add three walked entries"
-    );
-    assert!(
-        after_page["iterator_next_calls"] > before["iterator_next_calls"],
-        "the page publishes its call counters"
+        "pages of one and two rows"
     );
     let scanned_after_page = scanned_before + 2;
     assert_eq!(
@@ -1571,16 +1541,11 @@ fn iterator_counters_publish_once_per_refill_page() {
         scanned_after_page,
         "the returned rows are published with their pages"
     );
-    let calls_after_page = after_page["iterator_next_calls"];
     assert!(iterator.next().expect("the third scan row").is_ok());
-    let after_second = iterator_timing(&db);
     assert_eq!(
-        after_second["iterator_next_calls"], calls_after_page,
-        "a row inside the page adds no shared counter update"
-    );
-    assert_eq!(
-        after_second["iterator_walked_entries"], after_page["iterator_walked_entries"],
-        "a row inside the page adds no walked-entry update"
+        reader.fetched_pages_for_test() - pages,
+        2,
+        "a row inside the page reads no further page"
     );
     assert_eq!(
         db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
@@ -1588,11 +1553,6 @@ fn iterator_counters_publish_once_per_refill_page() {
         "a row inside the page adds no scan-record update"
     );
     drop(iterator);
-    let after_drop = iterator_timing(&db);
-    assert!(
-        after_drop["iterator_next_calls"] > after_second["iterator_next_calls"],
-        "drop publishes the remaining call counters"
-    );
     assert_eq!(
         db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
         scanned_after_page + 1,

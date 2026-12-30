@@ -25,7 +25,11 @@ impl LiveIo {
         deadline: Instant,
         defer: bool,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), !defer)
+        if defer {
+            self.submit_planned_direct(id, plan, deadline, Instant::now())
+        } else {
+            self.submit_planned_reads(id, plan, deadline)
+        }
     }
 
     /// Bytes currently held by idle blocks in this ring's cache.
@@ -135,7 +139,12 @@ impl LiveIo {
         plan: ReadPlan,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), true)
+        let outcome = self.submit_planned_direct(id, plan, deadline, Instant::now())?;
+        if outcome == LiveSubmitOutcome::Submitted {
+            // Start the I/O now, without waiting for the next progress call.
+            let _ = self.flush_submissions();
+        }
+        Ok(outcome)
     }
 
     /// Plan and submit one read against this queue's own namespace.
@@ -193,6 +202,19 @@ impl LiveIo {
     /// sleep and no device delay are involved.
     pub(crate) fn expire_after_submit(&mut self) {
         self.hooks.expire_after_submit = true;
+    }
+
+    /// The queue as it is after the process stood still for `gap`: its last
+    /// look and every limit are that much older.
+    pub(crate) fn stand_still(&mut self, gap: Duration) {
+        let earlier = |at: Instant| at.checked_sub(gap).expect("an uptime");
+        self.looked = self.looked.map(earlier);
+        for request in self.requests.values_mut() {
+            request.deadline = earlier(request.deadline);
+            request.cancelled_at = request.cancelled_at.map(earlier);
+        }
+        self.shutdown_at = self.shutdown_at.map(earlier);
+        self.fatal_at = self.fatal_at.map(earlier);
     }
 
     /// Override one harvested CQE only after the real kernel operation retires.
@@ -283,6 +305,6 @@ impl LiveIo {
         plan: ReadPlan,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, Instant::now(), false)
+        self.submit_planned_direct(id, plan, deadline, Instant::now())
     }
 }

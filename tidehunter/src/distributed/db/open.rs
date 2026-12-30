@@ -60,10 +60,9 @@ impl Db {
             crate::distributed::storage::LocalDbError,
         >,
     ) -> Result<Arc<Self>> {
-        let mut db = open(path, &shape, config).map_err(remote_error)?;
+        let db = open(path, &shape, config).map_err(remote_error)?;
         let shape = db.key_shape().clone();
         let exposed = db.exposed_keyspaces().clone();
-        db.configure_sui_read_cache();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
         let relocator =
             relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(DbError::from)?;
@@ -88,8 +87,7 @@ impl Db {
                 db,
                 cut_below_confirmed,
                 write_commit_errors: AtomicU64::new(0),
-                latched_skips: Arc::new(AtomicU64::new(0)),
-                iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),
+                iterator_counters: Arc::default(),
             }),
             shape,
             Some(exposed),
@@ -113,9 +111,7 @@ impl Db {
             exposed,
             engine_ops,
             writes: RwLock::new(()),
-            write_gate_wait: Stage::default(),
             durable_native: AtomicBool::new(false),
-            operations: ShardedCounter::new(),
             read_calls: ShardedCounter::new(),
             read_keys: ShardedCounter::new(),
             scan_records: Arc::new(AtomicU64::new(0)),

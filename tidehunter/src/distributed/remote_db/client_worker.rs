@@ -150,13 +150,9 @@ pub(super) fn hand_off(
     reply: GroupCompletion,
     receipts: Receipts,
 ) -> Result<(), crate::distributed::tcp::TcpError> {
-    match reply.send(Ok(receipts)) {
-        Ok(
-            write_core::publisher_actor::Offered::Accepted
-            | write_core::publisher_actor::Offered::Discarded,
-        ) => Ok(()),
-        Err(error) => Err(std::io::Error::other(error.message()).into()),
-    }
+    reply
+        .send(Ok(receipts))
+        .map_err(|error| std::io::Error::other(error.message()).into())
 }
 
 /// The first unresolved leased version of one owner: the oldest frame in
@@ -192,12 +188,13 @@ pub(super) struct ClientWorker {
     pub(super) client: Arc<Mutex<Client>>,
     /// End of the highest extent granted to this owner's writer.
     pub(super) granted_end: Arc<std::sync::atomic::AtomicU64>,
-    pub(super) sender: Option<Arc<OwnerSender>>,
+    pub(super) sender: Arc<OwnerSender>,
     /// The worker owns this fd. Command senders and CQEs add to its counter.
     /// The worker reads it after poll; drop closes it after the queue stops.
     pub(super) worker_wake: Arc<std::os::fd::OwnedFd>,
     pub(super) thread: Mutex<Option<JoinHandle<()>>>,
     pub(super) queue: Arc<OwnerQueue>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
     pub(super) accounting: Arc<WorkerAccounting>,
     #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
     pub(super) hooks: WorkerHooks,
@@ -213,16 +210,13 @@ pub(super) struct WorkerDiagnostics {
 impl ClientWorker {
     pub(super) fn control_handle(&self) -> ControlHandle {
         ControlHandle {
-            sender: self.sender.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            sender: Arc::downgrade(&self.sender),
             worker_wake: Arc::downgrade(&self.worker_wake),
         }
     }
 
     pub(super) fn send(&self, command: Command) -> Result<(), LocalDbError> {
-        self.sender
-            .as_ref()
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-            .send(command)?;
+        self.sender.send(command)?;
         signal_worker_wake(&self.worker_wake)?;
         Ok(())
     }
@@ -234,9 +228,7 @@ impl ClientWorker {
 }
 impl ClientWorker {
     pub(super) fn stop(&self) -> Result<(), LocalDbError> {
-        if let Some(sender) = &self.sender {
-            sender.close();
-        }
+        self.sender.close();
         let worker = self.thread.lock().take();
         if let Some(worker) = worker {
             // The join handle is owned locally; no mutex or allocation-order

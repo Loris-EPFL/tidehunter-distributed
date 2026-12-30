@@ -4,29 +4,9 @@ use std::time::Instant;
 
 use super::{
     BreakKind, Extent, LeasedSubmit, LeasedWriter, PendingClose, PendingTarget, Receipts, Slot,
-    SlotRing, record_write_timing,
+    SlotRing,
 };
-use crate::distributed::tcp::{AdoptProfile, Client, DurableBatch, LiveLeased, TcpError};
-
-/// Publishes the counts and timings of the writes between two statistics
-/// snapshots of one queue.
-pub(super) fn record_write_io(
-    counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
-    before: &crate::distributed::nvmeof::live_io::LiveIoStats,
-    after: &crate::distributed::nvmeof::live_io::LiveIoStats,
-) {
-    use crate::distributed::nvmeof::live_io::WriteStats;
-    let (before, after) = (WriteStats::from(before), WriteStats::from(after));
-    counters.record_write(
-        after
-            .completed_write_ops
-            .saturating_sub(before.completed_write_ops),
-        after
-            .completed_write_bytes
-            .saturating_sub(before.completed_write_bytes),
-    );
-    record_write_timing(counters, &before, &after);
-}
+use crate::distributed::tcp::{Client, DurableBatch, LiveLeased, TcpError};
 
 impl SlotRing {
     /// The frame `offset` places behind the release front.
@@ -103,12 +83,22 @@ impl Client {
         result
     }
 
+    /// `submit_leased_group` over any batch list.
+    pub(crate) fn submit_test_batches(
+        &mut self,
+        epoch: u64,
+        batches: impl crate::distributed::group::IntoFrameBatches,
+        queue_empty: bool,
+    ) -> Result<LeasedSubmit, TcpError> {
+        self.submit_leased_group(epoch, batches.into_frame_batches(), queue_empty)
+    }
+
     pub(crate) fn submit_and_drain_leased_group(
         &mut self,
         epoch: u64,
         batches: impl crate::distributed::group::IntoFrameBatches,
     ) -> Result<Vec<DurableBatch>, TcpError> {
-        let LeasedSubmit::Submitted(id) = self.submit_leased_group(epoch, batches, true)? else {
+        let LeasedSubmit::Submitted(id) = self.submit_test_batches(epoch, batches, true)? else {
             return Err(TcpError::new("test group unexpectedly deferred"));
         };
         let mut released = Vec::new();
@@ -209,9 +199,6 @@ impl Client {
     pub(crate) fn leased_test_lost_prelease(&self) -> Option<LiveLeased> {
         self.live_leased.hooks.lost_prelease.clone()
     }
-    pub(crate) fn leased_test_largest_close_profile(&self) -> AdoptProfile {
-        self.live_leased.hooks.largest_close_profile
-    }
     pub(crate) fn leased_test_packed_seal_withhelds(&self) -> u64 {
         self.live_leased.hooks.packed_seal_withhelds
     }
@@ -220,9 +207,6 @@ impl Client {
     }
     pub(crate) fn leased_test_packed_inflight_len(&self) -> usize {
         self.live_leased.packed.inflight.len()
-    }
-    pub(crate) fn leased_test_packed_waits_len(&self) -> usize {
-        self.live_leased.packed_waits.len()
     }
     pub(crate) fn leased_test_set_window(&mut self, window: usize) {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);

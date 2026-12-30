@@ -39,7 +39,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         request: [u8; 16],
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         self.lease_live_extent_impl(authority, None, false, Some(request))
     }
 
@@ -49,7 +49,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         self.lease_live_extent_impl(authority, Some(after), true, None)
     }
 
@@ -65,8 +65,7 @@ impl PartitionLog {
         after: Option<[u8; 16]>,
         allow_repeated: bool,
         request: Option<[u8; 16]>,
-    ) -> Option<Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError>>
-    {
+    ) -> Option<Result<nvmeof::live_storage::LiveWriteExtent, StorageError>> {
         if let Some(after) = after {
             if !allow_repeated {
                 return None;
@@ -96,7 +95,7 @@ impl PartitionLog {
                 && open.adoption.adopted_end == open.extent.start
         });
         Some(match answer {
-            Some(open) => Ok((open.extent.clone(), open.lease)),
+            Some(open) => Ok(open.extent.clone()),
             None => Err(StorageError::Invalid(
                 "live lease request was already granted",
             )),
@@ -116,7 +115,7 @@ impl PartitionLog {
         state: &State,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Option<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile)> {
+    ) -> Option<nvmeof::live_storage::LiveWriteExtent> {
         let config = self.config();
         if authority.epoch != config.inventory.epoch
             || state.poison.is_some()
@@ -139,21 +138,18 @@ impl PartitionLog {
         {
             return None;
         }
-        Some((next.extent.clone(), next.lease))
+        Some(next.extent.clone())
     }
 
     /// Prepare the next file before the next grant exposes it.
-    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
-        self.prepare_next_live_file_inner()
-    }
-
+    ///
     /// Preallocate the file after the highest prepared one, or the file the
     /// allocator is in when none is (the first file of a fenced epoch). At most
     /// one file beyond the allocator-position file (two beyond the last grant
     /// with two-fragment files). Allocation runs unlocked. Nothing is synced: as
     /// in native, a new file and its name become durable with the first barrier
     /// that covers its bytes.
-    fn prepare_next_live_file_inner(&self) -> Result<Option<u64>, StorageError> {
+    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
         use crate::wal::position::WalFileId;
         let config = self.config();
         let live = |state: &State| {
@@ -194,10 +190,13 @@ impl PartitionLog {
         // Release the sender before seal drops the writer and joins the mapper.
         drop(preparer);
         if allocated.is_err() {
-            self.state
-                .lock()
-                .live_file_preparation
-                .live_file_prepare_failures += 1;
+            #[cfg(test)]
+            {
+                self.state
+                    .lock()
+                    .live_file_preparation
+                    .live_file_prepare_failures += 1;
+            }
             return Ok(None);
         }
         self.hooks.prepare_before_publish();
@@ -207,12 +206,19 @@ impl PartitionLog {
             return Ok(None);
         }
         state.prepared_file = Some(WalFileId::from_u64(target));
-        state.live_file_preparation.live_files_prepared += 1;
+        #[cfg(test)]
+        {
+            state.live_file_preparation.live_files_prepared += 1;
+        }
         Ok(Some(target))
     }
 
+    /// Counts one published file, which only tests observe.
     pub(crate) fn live_file_published(&self) {
-        self.state.lock().live_file_preparation.live_files_published += 1;
+        #[cfg(test)]
+        {
+            self.state.lock().live_file_preparation.live_files_published += 1;
+        }
     }
 
     pub(super) fn lease_live_extent_impl(
@@ -221,7 +227,7 @@ impl PartitionLog {
         after: Option<[u8; 16]>,
         allow_repeated: bool,
         request: Option<[u8; 16]>,
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         let state_timer = Stopwatch::start();
         let mut state = self.state.lock();
         if let Some(answer) =
@@ -367,7 +373,8 @@ impl PartitionLog {
             ));
         }
         let len = config.fragment_bytes - start % config.fragment_bytes;
-        if len >= 1 << 30 || !start.is_multiple_of(4096) || !len.is_multiple_of(4096) {
+        if len >= 1 << 30 || !start.is_multiple_of(BLOCK_BYTES) || !len.is_multiple_of(BLOCK_BYTES)
+        {
             return Err(StorageError::Invalid("invalid live extent geometry"));
         }
         check_stream_end(start, len)?;
@@ -393,7 +400,7 @@ impl PartitionLog {
         range: std::ops::Range<u64>,
         prelease: bool,
         request: Option<[u8; 16]>,
-    ) -> Result<(nvmeof::live_storage::LiveWriteExtent, tcp::LeaseProfile), StorageError> {
+    ) -> Result<nvmeof::live_storage::LiveWriteExtent, StorageError> {
         use nvmeof::live_storage::{LiveAdoption, LiveWalSegment, LiveWriteExtent};
         let config = self.config();
         let start = range.start;
@@ -413,14 +420,12 @@ impl PartitionLog {
             return Err(StorageError::Invalid("live extent file is not prepared"));
         }
         state.poison = Some(WriterPoison::Fatal);
-        let reserve_started = Instant::now();
         let allocation = state
             .writer
             .as_ref()
             .ok_or(StorageError::Sealed)?
             .reserve_external((end - start) as u32)
             .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
-        let reserve_ns = duration_ns(reserve_started.elapsed());
         let metadata = allocation
             .file
             .metadata()
@@ -442,7 +447,7 @@ impl PartitionLog {
                 bytes: metadata.len(),
                 device: metadata.dev(),
                 inode: metadata.ino(),
-                block_size: 4096,
+                block_size: LIVE_BLOCK_SIZE as u32,
             },
             start,
             end,
@@ -460,12 +465,7 @@ impl PartitionLog {
             allocation,
             buffer: Vec::new(),
             round: Arc::new(Mutex::new(AdoptionRound::default())),
-            lease: tcp::LeaseProfile {
-                reserve_ns,
-                publish_ns: 0,
-            },
         };
-        let profile = open.lease;
         state.prepared_file = state.prepared_file.max(Some(file));
         if let Some(request) = request {
             state.plain_lease = Some((request, extent.token));
@@ -476,6 +476,6 @@ impl PartitionLog {
             state.open_live_extent = Some(open);
         }
         state.poison = None;
-        Ok((extent, profile))
+        Ok(extent)
     }
 }

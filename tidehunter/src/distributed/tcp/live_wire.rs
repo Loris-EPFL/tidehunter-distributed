@@ -158,29 +158,11 @@ pub struct ArchiveShardDeleted {
 pub struct LiveLeased {
     pub extent: LiveWriteExtent,
     pub binding: LiveTargetBinding,
-    pub profile: LeaseProfile,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveAdopted {
     pub adoption: LiveAdoption,
-    pub profile: AdoptProfile,
-}
-
-/// Owner-local intervals; they must not be subtracted from coordinator clocks.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct LeaseProfile {
-    pub reserve_ns: u64,
-    pub publish_ns: u64,
-}
-
-/// Adoption time includes close scanning. Frames counts only newly adopted frames.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct AdoptProfile {
-    pub frames: u64,
-    pub adopt_ns: u64,
-    pub close_scan_ns: u64,
-    pub close_scan_bytes: u64,
 }
 
 /// One resolved member: the owner-pinned file range of `member`, the member

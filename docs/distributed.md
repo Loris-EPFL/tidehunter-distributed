@@ -97,15 +97,23 @@ open refused: recovery would drop 4192 batches, versions 60497 to 64688 of gener
 set accept_lost_writes: {epoch: 1, first: 60497, last: 64688}
 ```
 
-Nothing is stored by a refused open, and every further open is refused with the same numbers.
+A refused open drops nothing. It records the loss in the coordinator directory, in
+`refused-lost-writes.v1`, and every further open is refused from that record **without asking
+the servers**, with the same numbers: a service that restarts it again and again then uses up no
+generation.
+
+To **check again** safely, after repairing a server or with a new program, delete that file. The
+next open looks at the servers and is refused again if the writes are still missing.
+
 The versions are an upper bound on what was confirmed: the last one was, the first is the
 missing write. The last one can be a copy made by relocation, which holds nothing of the
 application's.
 
-The writes cannot be recovered. To open without them, add the line of the error to the
-configuration and open once; the loss is then recorded and later opens are normal. The setting
-matches that loss only, since a generation is never used again, so a forgotten line accepts
-nothing else. Find out first what the application must redo.
+Set `accept_lost_writes` only to **give the writes up**: add the line of the error to the
+configuration and open once, and the open drops the writes if they are still missing. The loss
+is then recorded and later opens are normal. The setting matches that loss only, since a
+generation is never used again, so a forgotten line accepts nothing else. Find out first what
+the application must redo.
 
 A coordinator that crashed, or was killed, records nothing and is not refused: it drops what is
 above the first missing write, as described below.
@@ -127,12 +135,14 @@ The coordinator asks each owner about once a second whether it still holds its g
 stops the database when an owner answers that it does not. An owner that does not answer is
 asked again for as long as it takes.
 
-- A coordinator or storage process that is stopped (`SIGSTOP`, a debugger, swapping) and
-  continued goes on without loss. A stalled storage process still fails the writes that wait for
-  it longer than the request timeouts (`timeout`, `live_nvme.io_timeout_ms`). Unlike
-  single-node, a write that was in flight across a pause longer than `timeout` can report an
-  unknown outcome. With `resume_transient_writes: false`, a coordinator pause with a write in
-  flight stops the database.
+- A coordinator that is stopped (`SIGSTOP`, a debugger, swapping) and continued goes on without
+  loss: time limits on writes count only the time in which the process ran. Unlike single-node,
+  a read that was in flight across a pause longer than `timeout` can report a timeout. A request
+  to an owner that was in flight can time out and is then resumed; with
+  `resume_transient_writes: false` that stops the database.
+- A storage process that is stopped and continued goes on without loss, but it still fails the
+  writes that wait for it longer than the request timeouts (`timeout`,
+  `live_nvme.io_timeout_ms`).
 - A pause of a whole host or virtual machine, or a network cut, can still stop the database: the
   kernel gives up its NVMe connections after the keep-alive timeout and does not reconnect them.
   Reopen.

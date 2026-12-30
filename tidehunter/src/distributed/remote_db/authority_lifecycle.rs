@@ -22,7 +22,6 @@ pub(crate) use drop_tx::drop_db;
 use hooks::step;
 pub(crate) use namespace::{NamespaceGuard, NamespaceMode};
 
-use super::coordinator_io::CoordinatorIoCategory;
 use super::fencing_generations::{AUTHORITY_FORMAT, read_authority_manifest};
 use super::{AuthorityManifest, MANIFEST, RemoteDatabaseConfig, RemoteEndpoint, persist_manifest};
 use crate::distributed::shape_compat;
@@ -380,19 +379,19 @@ pub(super) fn open_authority(
             // one durable write before any owner sees the new shape.
             manifest.shape_yaml = canonical_yaml.clone();
             manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
-            persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+            persist_manifest(&path, &manifest)?;
             step(AuthorityStep::ProvisionAfterManifest)?;
             provisioning = true;
         }
         if provisioning {
             if manifest.shape_yaml != canonical_yaml {
                 manifest.shape_yaml = canonical_yaml.clone();
-                persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+                persist_manifest(&path, &manifest)?;
                 step(AuthorityStep::ProvisionAfterManifest)?;
             }
             provision_owners(config, &manifest, &canonical_yaml)?;
             manifest.lifecycle = Some(AuthorityLifecycle::Ready);
-            persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+            persist_manifest(&path, &manifest)?;
             step(AuthorityStep::ProvisionAfterReady)?;
         }
         return Ok(OpenedAuthority {
@@ -448,11 +447,11 @@ pub(super) fn open_authority(
     manifest.format = AUTHORITY_FORMAT;
     manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
     manifest.owner_control = Some(control);
-    persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+    persist_manifest(&path, &manifest)?;
     step(AuthorityStep::ProvisionAfterManifest)?;
     provision_owners(config, &manifest, &canonical_yaml)?;
     manifest.lifecycle = Some(AuthorityLifecycle::Ready);
-    persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+    persist_manifest(&path, &manifest)?;
     step(AuthorityStep::ProvisionAfterReady)?;
     Ok(OpenedAuthority {
         lock,

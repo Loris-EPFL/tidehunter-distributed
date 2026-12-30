@@ -23,9 +23,6 @@ fn a_relocated_copy_never_overrides_a_newer_user_write() {
     );
     assert_eq!(outcome.relocated_skipped, 1);
     assert_eq!(outcome.merged, 3);
-    // The copy's version is a processed no-op: the cut moves past it instead of
-    // stalling at the last published batch.
-    assert_eq!(outcome.applied, Some(version(5)));
 }
 
 #[test]
@@ -94,7 +91,7 @@ fn without_the_relocated_flag_the_stale_copy_resurrects() {
 #[test]
 fn a_relocated_copy_the_filter_refuses_is_discarded_not_skipped() {
     // Version B decides first: a relocated copy above the acknowledged prefix is
-    // a discarded batch, so it neither counts as a skip nor advances `applied`.
+    // a discarded batch, so it does not count as a skip.
     let user = batch(3, &[(KEY, b"new")]);
     let copy = relocated_batch(5, &[(KEY, b"old")]);
     let pages = ScriptedPages::new().page(0, 1, 0, vec![(user, 0), (copy, 128)], None);
@@ -103,5 +100,4 @@ fn a_relocated_copy_the_filter_refuses_is_discarded_not_skipped() {
     assert_eq!(writers.get(KEY.as_slice()), Some(&version(3)));
     assert_eq!(outcome.discarded, 1);
     assert_eq!(outcome.relocated_skipped, 0);
-    assert_eq!(outcome.applied, Some(version(3)));
 }

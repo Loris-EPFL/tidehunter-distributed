@@ -89,14 +89,12 @@ impl<P: IndexPosition> Fixture<P> {
     }
 
     fn replay_with_cap(&self, frames: Vec<ReplayFrame<P>>, spill_cap: usize) -> Option<P> {
-        let mut stats = ReplaySpillStats::default();
         replay_wal(
             &self.table,
             &self.shape,
             Scripted::new(frames),
             &self.metrics,
             &self.loader,
-            &mut stats,
             spill_cap,
         )
         .expect("a scripted source cannot fail")

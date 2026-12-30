@@ -65,12 +65,7 @@ impl StorageNode {
             deferred_archive_revoke: Mutex::new(Vec::new()),
             archive_stager: Mutex::new(Vec::new()),
             failed_archive_stage: Mutex::new(None),
-            archive_stager_epoch: Arc::new(Mutex::new(None)),
             holder: Arc::new(holder::HolderCell::default()),
-            flush_barrier_expired: AtomicU64::new(0),
-            control_slow_requests: AtomicU64::new(0),
-            control_queue_wait_max_ns: AtomicU64::new(0),
-            deadline_closes: std::array::from_fn(|_| AtomicU64::new(0)),
             hooks: Default::default(),
         });
         let control = control::ControlOwner::start(control_context.clone())?;
@@ -139,19 +134,6 @@ impl StorageNode {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.control_context.closed.load(Ordering::Acquire)
-    }
-
-    /// Owner-process preparation totals (bytes, nanoseconds, completed files),
-    /// including streams replaced by fencing. Not part of the wire protocol.
-    pub fn wal_prewrite_stats(&self) -> (u64, u64, u64) {
-        self.inventory.lock().wal_prewrite_stats()
-    }
-
-    /// Owner-process count of live exports that a request created inline, by
-    /// request kind, including epochs replaced by fencing. Not part of the
-    /// wire protocol.
-    pub fn live_inline_export_stats(&self) -> LiveInlineExportStats {
-        self.inventory.lock().inline_exports
     }
 
     /// Release every live read pin the control session `session` owned. A

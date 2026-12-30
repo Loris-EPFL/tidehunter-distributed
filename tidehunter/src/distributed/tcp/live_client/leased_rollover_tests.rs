@@ -13,7 +13,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
             let mut batches: crate::distributed::group::FrameBatches =
                 smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
             loop {
-                match client.submit_leased_group(1, batches, true).unwrap() {
+                match client.submit_test_batches(1, batches, true).unwrap() {
                     LeasedSubmit::Submitted(_) => break,
                     LeasedSubmit::Deferred(deferred) => {
                         batches = deferred;
@@ -40,7 +40,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
                 .eq(0..9),
             "each frame releases once"
         );
-        assert_eq!(fixture.metrics.snapshot().counts.max_leased_in_flight, 4);
+        assert_eq!(fixture.metrics.counts().max_leased_in_flight, 4);
         let current = client.live_leased.current.as_ref().unwrap();
         assert_eq!(current.lease.extent.segment.file_index, 1);
         assert_eq!(current.lease.extent.start, 32768);
@@ -61,9 +61,9 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
         // must adopt every old-file frame while the new queue stays bound.
         client.wait_closing_extent(false).unwrap();
         assert!(client.live_leased.closing.is_none());
-        assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
-        assert_eq!(fixture.metrics.snapshot().counts.extent_switch_waits, 0);
-        assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
+        assert_eq!(fixture.metrics.counts().adoption_sync_exchanges, 0);
+        assert_eq!(fixture.metrics.counts().extent_switch_waits, 0);
+        assert_eq!(fixture.metrics.counts().leased_skip_markers, 0);
         // The close reply covered the whole old-file prefix, and the close made
         // the new-file extent the owner's open extent. The owner's opportunistic
         // self-adoption (`self_adopt_live_extent`, run by the background syncer's
@@ -100,10 +100,9 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
 }
 
 /// per_owner: the queue rebinds to WAL member 2 on the controller that was
-/// connected for member 1. The writer route must name member 2, which the
-/// kernel qualification's member-transition proof requires.
+/// connected for member 1, and that controller must open member 2.
 #[test]
-fn per_owner_rebind_route_names_the_opened_member() {
+fn per_owner_rebind_opens_the_next_member_on_the_shared_controller() {
     use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
@@ -124,15 +123,15 @@ fn per_owner_rebind_route_names_the_opened_member() {
         .unwrap(),
     );
     client.set_live_pool(pool.clone());
-    // The ordinary-file queue caches both members under one shared lease
-    // and records no route; drive it into member 2.
+    // The ordinary-file queue caches both members under one shared lease but
+    // opens neither through it; drive it into member 2.
 
     let mut released = Vec::new();
     for sequence in 0..9 {
         let mut batches: crate::distributed::group::FrameBatches =
             smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
         loop {
-            match client.submit_leased_group(1, batches, true).unwrap() {
+            match client.submit_test_batches(1, batches, true).unwrap() {
                 LeasedSubmit::Submitted(_) => break,
                 LeasedSubmit::Deferred(deferred) => {
                     batches = deferred;
@@ -143,7 +142,6 @@ fn per_owner_rebind_route_names_the_opened_member() {
         }
     }
     client.drain_leased_flights(&mut released).unwrap();
-    assert!(fixture.metrics.snapshot().routes.is_empty());
     let lease = &client.live_leased.current.as_ref().unwrap().lease;
     assert_eq!(lease.extent.segment.file_index, 1);
     let (binding, path) = (lease.binding.clone(), lease.extent.segment.path.clone());
@@ -168,18 +166,13 @@ fn per_owner_rebind_route_names_the_opened_member() {
     client.drain_live_queue().unwrap();
     client.live_write_local_fixture = false;
     client.ensure_leased_queue().unwrap();
-    let routes = fixture.metrics.snapshot().routes;
-    assert_eq!(routes.len(), 1);
-    let writer = routes[0].writer.as_ref().unwrap();
-    let identity = &routes[0].namespace_identity;
-    assert_eq!(writer.file_index, 1);
     assert_eq!(binding.nsid, 2);
-    assert_eq!(
-        (identity.nqn.as_str(), identity.nsid),
-        (binding.nqn.as_str(), 2)
+    let writer = client.live_writer.as_ref().unwrap();
+    assert!(writer.matches(&binding), "the queue serves member 2");
+    assert!(
+        writer.lease.is_some() && pool.holds_member(&binding.nqn, 2),
+        "the rebound queue opens its member through the shared controller"
     );
-    assert_eq!(identity.uuid, binding.uuid);
-    assert_eq!(identity.namespace_path, path);
     client.drain_live_queue().unwrap();
 }
 
@@ -206,9 +199,9 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
             .unwrap()
             .matches(&current.lease.binding)
     );
-    assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
+    assert_eq!(fixture.metrics.counts().leased_skip_markers, 0);
     // Each switch used a pre-leased successor.
-    assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
+    assert_eq!(fixture.metrics.counts().adoption_sync_exchanges, 0);
     for (sequence, receipt) in receipts.into_iter().enumerate() {
         let batch = fixture.page_batch(sequence as u64, 1);
         let reference = batch

@@ -186,10 +186,7 @@ impl Client {
     /// with an outstanding request and force sealed recovery. A reply error
     /// still means the owner answered; only an unreceived reply is drained
     /// until the deadline.
-    pub(in crate::distributed::tcp) fn drain_control(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<(), TcpError> {
+    pub(crate) fn drain_pending_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
         while let Some((id, _)) = self.reactor.control {
             if self.take_control().is_some() {
                 return Ok(());

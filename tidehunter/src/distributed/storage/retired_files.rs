@@ -1,6 +1,6 @@
 //! Compressed retirement history and per-file seals of one owner WAL stream.
 //!
-//! `WalRoot` format 2 stores retired files as one retired prefix plus sorted,
+//! `WalRoot` stores retired files as one retired prefix plus sorted,
 //! disjoint, nonadjacent half-open ranges, so its size grows with the live
 //! holes between retired files, not with lifetime file turnover. A `FileSeal`
 //! proves that one passed file is whole and lease-closed; it never proves that

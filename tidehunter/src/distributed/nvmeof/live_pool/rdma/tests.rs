@@ -27,9 +27,8 @@ fn irdma_budget_admits_102_controllers() {
 #[test]
 fn device_budget_reserves_one_qp_for_base_state() {
     let budget = ControllerResourceBudget::from_device(16383, 2044);
-    assert_eq!(budget.max_mr, 16383 - RDMA_MR_RESERVE);
+    assert_eq!(budget.max_mr, 16383, "every MR is for controller queues");
     assert_eq!(budget.max_qp, 2044 - RDMA_QP_RESERVE);
-    assert_eq!(RDMA_MR_RESERVE, 0);
     assert_eq!(RDMA_QP_RESERVE, 1);
 }
 

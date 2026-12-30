@@ -74,7 +74,7 @@ fn round_trip(len: usize) {
         .lock()
         .leased_test_fail_write_once(-libc::EIO);
     put(&mut db, 2, len);
-    let counts = db.live_nvmeof_stats().expect("live counters").counts;
+    let counts = db.live_nvmeof_stats().expect("live counters");
     assert!(
         counts.resume_attempts >= 1 && counts.write_eio_retries >= 1,
         "the queue open and the page command failed once: {counts:?}"
@@ -163,6 +163,125 @@ fn the_db_adapter_takes_the_largest_native_default_value() {
 #[test]
 fn a_16_mib_value_is_written_read_and_recovered() {
     round_trip(16 * MIB);
+}
+
+/// A position holds the length of a record of 16 MiB or more rounded up to 64
+/// bytes. Records just around that bound read back beside their small
+/// neighbours, whose reads they merge with, and again after a relocation pass
+/// copied them and after a reopen.
+#[cfg(feature = "test_methods")]
+#[test]
+fn records_around_16_mib_read_back_beside_small_ones() {
+    use crate::Decision;
+    use crate::distributed::hybrid::position::LARGE_LEN;
+    use crate::distributed::types::BatchVersion;
+    use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig};
+    use std::time::{Duration, Instant};
+
+    // A record is its header, the put header, the 4-byte key and the value.
+    const OVERHEAD: usize = 8 + 4 + 4;
+    let large = LARGE_LEN as usize;
+    let sizes: Vec<usize> = [large - 1, large, large + 1, large + 63, large + 64]
+        .into_iter()
+        .flat_map(|record| [record - OVERHEAD, 100])
+        .collect();
+    // The write of the second keyspace is where the pass stops: what lies
+    // below it is copied and reclaimed.
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space("v", 4, 1, KeyType::uniform(1));
+    builder.add_key_space_config(
+        "stop",
+        4,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_relocation_filter(|_: &[u8], _: &[u8]| Decision::StopRelocation),
+    );
+    let shape = builder.build();
+    let (ks, stop) = (KeySpace(0), KeySpace(1));
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("rounded-length").expect("scratch directory"),
+        1,
+        1_000_000,
+        shape.clone(),
+        64,
+        |config| {
+            let batch = large + 64 * 1024;
+            config.storage.batch_limits.max_encoded_bytes = batch;
+            config.storage.group_limits.max_encoded_bytes = batch + 4096;
+            config.storage.fragment_bytes = 48 * MIB as u64;
+            config.storage.wal_file_bytes = 96 * MIB as u64;
+            config.max_pending_bytes = 256 * MIB;
+            config.live_nvme.max_inflight_bytes = 2 * batch + 32 * MIB;
+            config.index.relocation_max_reclaim_pct = 100;
+        },
+        |_| {},
+    );
+    let path = fixture.temp.path().join("authority");
+    let open = || {
+        Db::open_remote_local_fixture(&path, shape.clone(), fixture.config.clone())
+            .expect("open the distributed adapter")
+    };
+    let keys: Vec<[u8; 4]> = (0..sizes.len() as u32).map(u32::to_be_bytes).collect();
+    let check = |db: &Db| {
+        for (key, stored) in keys.iter().zip(db.multi_get(ks, &keys)) {
+            let id = u32::from_be_bytes(*key);
+            let stored = stored.expect("multi_get").expect("present");
+            assert!(stored[..] == value(id, sizes[id as usize])[..], "key {id}");
+        }
+    };
+    let offset = |db: &Db, key: &[u8; 4]| {
+        let table = db.remote_for_test().hybrid_table();
+        table
+            .get(ks, key, table.current())
+            .expect("index read")
+            .map(|position| position.offset())
+    };
+    let db = open();
+    for (key, &len) in keys.iter().zip(&sizes) {
+        let id = u32::from_be_bytes(*key);
+        db.insert(ks, key.to_vec(), value(id, len)).expect("put");
+    }
+    check(&db);
+    // Dead values behind them, so the pass finds whole files below its end.
+    for _ in 0..12 {
+        db.insert(ks, 100u32.to_be_bytes().to_vec(), value(100, large))
+            .expect("put");
+    }
+    db.insert(stop, 101u32.to_be_bytes().to_vec(), value(101, 100))
+        .expect("put");
+    db.flush().expect("flush");
+    // The pass scans only what the index applied.
+    let core = db.remote_for_test().write_core();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while core.table.last_processed()
+        != (BatchVersion {
+            epoch: core.epoch,
+            sequence: core.published_next(),
+        })
+    {
+        assert!(Instant::now() < deadline, "the index never caught up");
+        std::thread::yield_now();
+    }
+    let before = offset(&db, &keys[2]).expect("indexed");
+    let (observation, _) = db
+        .start_relocation_for_test(Instant::now() + Duration::from_secs(120))
+        .expect("relocate");
+    let after = offset(&db, &keys[2]);
+    // The observation's callbacks hold whole values: only the streams print.
+    assert!(
+        after.is_some_and(|after| after != before),
+        "the pass copied the record from {before} to {after:?}: {:?} {} {:?}",
+        observation.gate,
+        observation.copied_survivors,
+        observation.streams
+    );
+    check(&db);
+    db.wait_for_background_threads_to_finish()
+        .expect("close the distributed adapter");
+    let db = open();
+    check(&db);
+    db.wait_for_background_threads_to_finish()
+        .expect("close the distributed adapter");
 }
 
 #[test]

@@ -96,8 +96,8 @@ struct StreamStart {
 /// member offset or a batch end) can lie inside one. A front that is not on the
 /// 8-byte frame grid cannot be a member start, so it falls back to the
 /// conservative fragment floor.
-/// Flooring every front to a fragment, as replay did before, re-read up to one
-/// fragment per stream of history the stored blobs already hold.
+/// Flooring every front to a fragment would re-read up to one fragment per
+/// stream of history the stored blobs already hold.
 pub(crate) fn replay_start(front: u64, fragment_bytes: u64) -> u64 {
     if front.is_multiple_of(8) {
         front
@@ -244,22 +244,16 @@ fn replay_pages<P: OwnerPages>(
         !table.flat_promotion_started(),
         "flat promotion started before replay finished"
     );
-    let replay_started = std::time::Instant::now();
-    let mut spill_stats = driver::ReplaySpillStats::default();
     let outcome = driver::replay_wal(
         table.large_table(),
         table.shape(),
         source,
         table.metrics(),
         table.loader(),
-        &mut spill_stats,
         usize::MAX,
     )
     .map_err(LocalDbError::component)?;
-    let tail_replay_ns = u64::try_from(replay_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    // `merged`, `discarded`, `skipped_dead` and `tail_bytes` are read here to
-    // build the report, and the caller folds every field into `RecoveryStats`;
-    // nothing is printed, because stdout is not an operator channel.
+    // Nothing is printed, because stdout is not an operator channel.
     Ok(ReplayReport {
         tail_batches: outcome
             .merged
@@ -268,16 +262,10 @@ fn replay_pages<P: OwnerPages>(
             .saturating_sub(outcome.below_cut_skipped),
         tail_bytes: outcome.tail_bytes,
         tail_value_bytes: outcome.tail_value_bytes,
-        tail_replay_ns,
         discarded: outcome.discarded,
         skipped_dead: outcome.skipped_dead,
         relocated_skipped: outcome.relocated_skipped,
         below_cut_skipped: outcome.below_cut_skipped,
-        tail_entries: spill_stats.entries_replayed,
-        replay_buffer_budget: spill_stats.replay_buffer_budget,
-        spills: spill_stats.spills,
-        spill_total_ns: spill_stats.spill_total_ns,
-        spill_max_ns: spill_stats.spill_max_ns,
     })
 }
 

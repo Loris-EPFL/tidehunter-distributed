@@ -18,10 +18,10 @@
 use super::decode_pool::DecodePool;
 use super::location::LocationTable;
 use super::position::VersionPosition;
+use crate::distributed::codec::MEMBER_HEADER_LEN;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::ReadService;
 use crate::distributed::remote_db::read_cache::ReadCache;
-use crate::distributed::sharded_counter::ShardedCounter;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
@@ -39,12 +39,14 @@ mod hooks;
 pub(super) use decode::{MemberKey, decode_entry_at};
 pub(crate) use decode::{SourceRecord, index_key_sum};
 
-use decode::{MEMBER_HEADER_LEN, decode_member, record_crc};
+use decode::{decode_member, record_crc};
 use hooks::Hooks;
 
 /// True when `position` names a native put record whose value is empty: the
 /// member frame is the 8-byte member header plus the native record header
 /// (`type`, keyspace, 2-byte key length) and `full_key`, with no value bytes.
+/// Such a frame is far below [`super::position::LARGE_LEN`], so its length is
+/// exact.
 /// Native `Db::read_record_check_key` answers this position with `Bytes::new()`
 /// without a WAL read; a keyspace that checks the index key (a reduction) can
 /// share an index entry between full keys, so it keeps the owner read and its
@@ -57,8 +59,9 @@ pub(crate) fn is_empty_value_position(
     position: VersionPosition,
 ) -> bool {
     !desc.need_check_index_key()
-        && usize::try_from(position.len()).ok()
-            == full_key.len().checked_add(MEMBER_HEADER_LEN + 1 + 1 + 2)
+        && position.exact_len().is_some_and(|len| {
+            usize::try_from(len).ok() == full_key.len().checked_add(MEMBER_HEADER_LEN + 1 + 1 + 2)
+        })
 }
 
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
@@ -163,8 +166,6 @@ pub(crate) struct ValueReader {
     /// Created on the first such page, so a point-read workload starts no
     /// threads.
     decode_pool: LazyLock<DecodePool>,
-    hits: ShardedCounter,
-    misses: ShardedCounter,
     decode_failures: AtomicU64,
     hooks: Hooks,
 }
@@ -184,8 +185,6 @@ impl ValueReader {
             locations,
             read_timeout,
             decode_pool: LazyLock::new(DecodePool::new),
-            hits: ShardedCounter::new(),
-            misses: ShardedCounter::new(),
             decode_failures: AtomicU64::new(0),
             hooks: Default::default(),
         }
@@ -342,11 +341,11 @@ impl ValueReader {
     ) -> Result<Option<Bytes>, LocalDbError> {
         Self::check_position(position)?;
         let identity = position.identity();
-        if let Some(value) = self.cache.get(identity, ks.0) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+        let cached = self.cache.get(identity, ks.0);
+        self.hooks.looked_up(cached.is_some());
+        if let Some(value) = cached {
             return Ok(Some(value));
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
         let frame = self.fetch(position)?;
         let value = self.decode(ks, key, position, &frame)?;
         if let Some(value) = &value {
@@ -454,20 +453,21 @@ impl ValueReader {
     }
 
     /// Resolves a position to its owner lane and full owner address with one
-    /// array load of the frozen location table.
+    /// array load of the frozen location table. The address length of a large
+    /// record is a bound ([`VersionPosition::max_len`]) that stops at the end
+    /// of the record's WAL file.
     fn resolve(
         &self,
         position: VersionPosition,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
-        position.resolve(&self.locations)
-    }
-
-    pub(crate) fn cache_hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn cache_misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
+        let (node, mut address) = position.resolve(&self.locations)?;
+        if position.exact_len().is_none() {
+            // A record does not cross a file, so the cut keeps all of it.
+            let file_bytes = self.lanes.wal_file_bytes();
+            let left = file_bytes - address.offset % file_bytes;
+            address.len = address.len.min(u32::try_from(left).unwrap_or(u32::MAX));
+        }
+        Ok((node, address))
     }
 
     pub(crate) fn decode_failure_count(&self) -> u64 {

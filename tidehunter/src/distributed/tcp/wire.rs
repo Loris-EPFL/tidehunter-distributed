@@ -5,7 +5,7 @@ use super::*;
 /// Version of the wire protocol, sent in the connection preface. Both sides of
 /// a connection must have the same version, so every change of a request, of a
 /// reply or of their meaning raises it.
-pub(super) const PROTOCOL: u32 = 67;
+pub(super) const PROTOCOL: u32 = 68;
 
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -217,8 +217,6 @@ pub(super) enum Request {
         max_wait_ms: u32,
         sync: bool,
     },
-    /// Complete owner persistence counters and owner transport counters.
-    PartitionStats,
     ReleaseLiveEpochPin {
         epoch: u64,
         token: [u8; 16],
@@ -396,11 +394,9 @@ impl Request {
             | Self::RelocationPage { .. }
             | Self::ProvisionDatabase { .. }
             | Self::DropDatabase { .. } => true,
-            Self::PartitionStats
             // The reactor answers a holder check and a probe from memory; the
             // data timeout bounds their own flight.
-            | Self::CheckHolder { .. }
-            | Self::SessionProbe { .. } => false,
+            Self::CheckHolder { .. } | Self::SessionProbe { .. } => false,
             // A long-poll parks for its capped wait on top of the data-path SLA.
             Self::DurableProgress { max_wait_ms, .. } => {
                 return data_timeout.saturating_add(durable_progress::capped_wait(*max_wait_ms));
@@ -465,32 +461,6 @@ impl Receipt {
     }
 }
 
-/// Owner persistence and control counters (`PartitionStats`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PartitionStatsReply {
-    pub partition: PartitionStats,
-    /// Owner control counters: liveness evidence for a stalled storage path.
-    pub control: ControlStats,
-}
-
-/// Owner control counters reported by `PartitionStats`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ControlStats {
-    /// Exclusive controls whose owner-wide flush barrier was not answered in
-    /// time, so the caller was told the barrier expired.
-    pub flush_barrier_expired: u64,
-    /// Sessions the owner closed because a request deadline expired, indexed by
-    /// the stable request kind code. Index `0` is an undecoded frame or a
-    /// session that sent no `Status`; unused codes stay zero.
-    pub deadline_closes: Vec<u64>,
-    /// Control requests whose queue wait plus handling passed the slow-log
-    /// threshold; each one logs one timestamped line on the owner.
-    pub control_slow_requests: u64,
-    /// Largest control queue wait (enqueue to dequeue) in nanoseconds, over
-    /// every request this owner admitted.
-    pub control_queue_wait_max_ns: u64,
-}
-
 /// See `Request` for the wire-tag rules.
 #[derive(Serialize, Deserialize, strum::AsRefStr)]
 pub(super) enum Response {
@@ -500,8 +470,6 @@ pub(super) enum Response {
     Sealed,
     Error(WireError),
     DurableProgress(DurableProgressReport),
-    /// Boxed so ordinary responses do not grow.
-    PartitionStats(Box<PartitionStatsReply>),
     /// Live epoch pin released.
     NvmeofEpochReleased,
     LiveRecords(LiveRecordLocations),

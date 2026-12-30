@@ -4,7 +4,7 @@ use super::*;
 
 use crate::distributed::hybrid::loader::{AllocationView, allocation_capacity};
 use crate::distributed::tcp::HeldWrite;
-use crate::distributed::tcp::leased_tests::{Fixture, leased_latencies};
+use crate::distributed::tcp::leased_tests::Fixture;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -142,7 +142,7 @@ fn a_late_ready_group_joins_the_frame_about_to_be_submitted() {
         thread::yield_now();
     }
     let mut guard = worker.client.lock();
-    // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
+    // The next turn drains batch 1 and stops at reserved batch 2. The seam
     // then makes batch 2 READY before that turn forms its frame, so only the
     // re-drain can carry it into the frame.
     let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
@@ -168,7 +168,7 @@ fn a_late_ready_group_joins_the_frame_about_to_be_submitted() {
         "the seam must run in exactly one submitting turn"
     );
     assert_eq!(*worker.accounting.formed_groups.lock(), [[0], [1], [2]]);
-    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 2);
+    assert_eq!(fixture.metrics.counts().leased_frames, 2);
     drop(worker);
     // Acquire observes any fatal outcome the worker published.
     assert!(!failure.load(Ordering::Acquire));
@@ -190,7 +190,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     let metrics = Arc::clone(&fixture.metrics);
     worker
         .send(Command::Control(Box::new(move |_| {
-            let _ = first_observed.send((1, metrics.snapshot().counts.leased_frames));
+            let _ = first_observed.send((1, metrics.counts().leased_frames));
         })))
         .unwrap();
     let (second_owner, _) = worker.queue.reserve(|| second.version().sequence);
@@ -198,7 +198,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
         .queue
         .ready(second_owner, second.version().sequence, second.clone());
     let (entered, parked) = mpsc::sync_channel(1);
-    let sender = worker.sender.as_ref().unwrap();
+    let sender = &worker.sender;
     sender.observe_full_park(entered);
     drop(guard);
     parked.recv_timeout(PROGRESS_CAP).unwrap();
@@ -206,14 +206,14 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     let metrics = Arc::clone(&fixture.metrics);
     worker
         .send(Command::Control(Box::new(move |_| {
-            let _ = observed.send((2, metrics.snapshot().counts.leased_frames));
+            let _ = observed.send((2, metrics.counts().leased_frames));
         })))
         .unwrap();
     assert!(matches!(
         observations.try_recv(),
         Err(mpsc::TryRecvError::Empty)
     ));
-    // The earlier ALLOCATED entry held the local control; the later control
+    // The earlier reserved entry held the local control; the later control
     // fills the bounded channel. READY must wake without a channel permit.
     worker
         .queue
@@ -236,7 +236,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
 }
 
 /// A pending adoption with no leased flight, and full local
-/// controls behind an earlier ALLOCATED owner entry. After the owner replies,
+/// controls behind an earlier reserved owner entry. After the owner replies,
 /// no sender, READY entry or eventfd signal wakes the worker: the reply on the
 /// session socket alone must, and the worker harvests the adoption.
 #[test]
@@ -258,9 +258,9 @@ fn full_local_controls_keep_driving_pending_adoption() {
     // The worker holds its client while it waits for the adoption, so nothing
     // below locks the client until the owner has replied.
     let (parked_entered, parked) = mpsc::sync_channel(1);
-    let sender = worker.sender.as_ref().unwrap();
+    let sender = &worker.sender;
     sender.observe_full_park(parked_entered);
-    // The earlier allocation stays ALLOCATED, so the control behind its
+    // The earlier allocation stays reserved, so the control behind its
     // owner-sequence fence fills the one-entry local control metadata.
     let (fence, _) = worker.queue.reserve(|| 1);
     let (reply, control) = mpsc::sync_channel(1);
@@ -269,13 +269,13 @@ fn full_local_controls_keep_driving_pending_adoption() {
             let _ = reply.send(());
         })))
         .unwrap();
-    let before = fixture.metrics.snapshot().counts.adoption_async_samples;
+    let before = fixture.metrics.counts().adoption_async_samples;
     let parked_full = parked.recv_timeout(PROGRESS_CAP);
     let released = release.send(());
     // Liveness guard only: the harvest needs one worker turn.
     let deadline = Instant::now() + PROGRESS_CAP;
     let harvested = loop {
-        if fixture.metrics.snapshot().counts.adoption_async_samples != before {
+        if fixture.metrics.counts().adoption_async_samples != before {
             break true;
         }
         if Instant::now() >= deadline {
@@ -327,7 +327,7 @@ fn leased_worker_merges_ready_appends_and_splits_receipts_in_order() {
         assert_eq!(receipts[0].appended().id(), batch.id());
         assert_eq!(receipts[0].appended().version(), batch.version());
     }
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(counts.leased_frames, 1);
     let client = worker.client.clone();
     drop(worker);
@@ -344,7 +344,7 @@ fn leased_worker_clean_shutdown_closes_owner_allocation_guard() {
     let client = worker.client.clone();
     drop(worker);
     assert!(!client.lock().leased_test_frontier().1);
-    assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
+    assert_eq!(fixture.metrics.counts().leased_skip_markers, 1);
     // A second real allocation succeeds only if the first guard was released.
     let mut next = fixture.client();
     let extent = next.lease_live_extent(1).unwrap();
@@ -406,8 +406,8 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             ));
             // Acquire observes the worker's fatal-outcome publication.
             assert!(failure.load(Ordering::Acquire));
-            assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 0);
-            assert_eq!(fixture.metrics.snapshot().counts.unknown_writes, 1);
+            assert_eq!(fixture.metrics.counts().leased_frames, 0);
+            assert_eq!(fixture.metrics.counts().unknown_writes, 1);
         }
     }
 }
@@ -424,14 +424,14 @@ fn leased_worker_harvests_last_adoption_while_idle() {
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         let (_, _, pending) = worker.client.lock().leased_test_frontier();
-        if fixture.metrics.snapshot().counts.adoption_async_exchanges == 1 && !pending {
+        if fixture.metrics.counts().adoption_async_exchanges == 1 && !pending {
             break;
         }
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(fixture.node.log_for_test(1).appended_frontier(), 4096);
-    assert_eq!(fixture.metrics.snapshot().counts.adoption_async_samples, 1);
+    assert_eq!(fixture.metrics.counts().adoption_async_samples, 1);
     // Acquire observes the worker's fatal-outcome publication, if any.
     assert!(!failure.load(Ordering::Acquire));
 }
@@ -457,8 +457,8 @@ fn leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle() {
         }
         worker.stop().unwrap();
         assert!(worker.enqueue(1, vec![fixture.page_batch(1, 1)]).is_err());
-        assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 1);
-        let counts = fixture.metrics.snapshot().counts;
+        assert_eq!(fixture.metrics.counts().leased_frames, 1);
+        let counts = fixture.metrics.counts();
         assert_eq!(counts.adoption_async_samples, 0);
         assert_eq!(counts.adoption_settle_samples, 0);
         drop(worker);
@@ -478,11 +478,11 @@ fn leased_typed_commands_keep_the_warm_extent() {
         client.wait_leased_control(&mut Vec::new()).unwrap();
     }
     let (worker, failure) = worker(&fixture, client);
-    let before = fixture.metrics.snapshot().counts;
+    let before = fixture.metrics.counts();
     // A typed command; generic `Control` would close the extent.
     drain_nothing(&worker);
     assert!(worker.client.lock().leased_test_frontier().1);
-    let after = fixture.metrics.snapshot().counts;
+    let after = fixture.metrics.counts();
     assert_eq!(after.leased_skip_markers, before.leased_skip_markers);
     assert_eq!(
         after.adoption_sync_exchanges,
@@ -490,7 +490,7 @@ fn leased_typed_commands_keep_the_warm_extent() {
     );
     let measured = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
     assert_eq!(
-        fixture.metrics.snapshot().counts.lease_exchanges,
+        fixture.metrics.counts().lease_exchanges,
         before.lease_exchanges,
         "the next put leased a new extent"
     );
@@ -546,10 +546,10 @@ fn leased_worker_control_closes_extent_but_a_drain_does_not() {
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     drain_nothing(&worker);
     assert!(worker.client.lock().leased_test_frontier().1);
-    assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
-    worker.control(|client| client.stats()).unwrap();
+    assert_eq!(fixture.metrics.counts().leased_skip_markers, 0);
+    worker.control(|client| client.status()).unwrap();
     assert!(!worker.client.lock().leased_test_frontier().1);
-    assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
+    assert_eq!(fixture.metrics.counts().leased_skip_markers, 1);
     let receipt = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
     assert!(receipt.appended().address().offset >= 16384);
     drop(worker);
@@ -577,7 +577,7 @@ fn leased_worker_queued_drain_then_control_closes_at_dispatch() {
     receive(append).unwrap();
     assert!(drain.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(!control.recv_timeout(PROGRESS_CAP).unwrap());
-    assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
+    assert_eq!(fixture.metrics.counts().leased_skip_markers, 1);
     drop(worker);
     // Acquire observes a fatal outcome, if any, before accepting the test result.
     assert!(!failure.load(Ordering::Acquire));
@@ -599,7 +599,7 @@ fn leased_worker_queued_drain_then_seal_closes_at_dispatch() {
     assert!(drain.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(sealed.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(!worker.client.lock().leased_test_frontier().1);
-    assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
+    assert_eq!(fixture.metrics.counts().leased_skip_markers, 1);
     drop(worker);
     // Acquire observes a fatal outcome, if any, before accepting the test result.
     assert!(!failure.load(Ordering::Acquire));
@@ -628,8 +628,7 @@ fn leased_worker_timeout_detaches_dma_before_blocking_drain() {
         "worker must own the detached DMA queue"
     );
     guard.close_live_writer(&mut Vec::new()).unwrap();
-    assert_eq!(fixture.metrics.snapshot().counts.leased_write_samples, 0);
-    assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
+    assert_eq!(fixture.metrics.counts().adoption_sync_exchanges, 0);
     drop(guard);
     release.send(()).unwrap();
     drop(worker);
@@ -638,15 +637,14 @@ fn leased_worker_timeout_detaches_dma_before_blocking_drain() {
     // The detached drain completes the timed-out write on its own thread:
     // follow its counter instead of assuming the completion already ran.
     let deadline = Instant::now() + PROGRESS_CAP;
-    while fixture.metrics.snapshot().counts.completed_write_ops == 0 {
+    while fixture.metrics.counts().completed_write_ops == 0 {
         assert!(
             Instant::now() < deadline,
             "the timed-out write never completed after the drain"
         );
         thread::sleep(Duration::from_millis(1));
     }
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
+    let counts = fixture.metrics.counts();
     assert_eq!(counts.completed_write_ops, 1);
     assert_eq!(counts.completed_write_bytes, 4096);
     assert_eq!((counts.failed_write_ops, counts.short_write_ops), (0, 0));
@@ -744,7 +742,7 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
         // Progress wait on adoption counters.
         let deadline = Instant::now() + PROGRESS_CAP;
         loop {
-            if metrics.snapshot().counts.adoption_async_exchanges == 1
+            if metrics.counts().adoption_async_exchanges == 1
                 && !client.lock().leased_adoption_pending()
             {
                 break;
@@ -752,7 +750,7 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
-        let before = metrics.snapshot().counts;
+        let before = metrics.counts();
         if already_poisoned {
             // An existing authority failure is visible before shutdown starts;
             // begin_failure is atomic-only and does not wake the idle worker.
@@ -765,8 +763,7 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                     .shutdown_with(|_| panic!("poison cannot seal"))
                     .is_err()
             );
-            let after = metrics.snapshot().counts;
-            assert_eq!(leased_latencies(&after), leased_latencies(&before));
+            let after = metrics.counts();
             assert_eq!(after.completed_write_ops, before.completed_write_ops);
             assert_eq!(after.leased_skip_markers, 0);
             assert_eq!(after.adoption_sync_exchanges, 0);
@@ -803,10 +800,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 .expect("shutdown drain must release the client mutex");
             assert!(guard.take_failed_live_writer().is_none());
             guard.close_live_writer(&mut Vec::new()).unwrap();
-            assert_eq!(
-                leased_latencies(&metrics.snapshot().counts),
-                leased_latencies(&before)
-            );
             drop(guard);
             release.send(()).unwrap();
             let error = shutdown.join().unwrap().unwrap_err();
@@ -817,8 +810,7 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
         });
         // Acquire observes shutdown's poison before any subsequent worker pass.
         assert!(database.core.concurrent_failure.load(Ordering::Acquire));
-        let after = metrics.snapshot().counts;
-        assert_eq!(leased_latencies(&after), leased_latencies(&before));
+        let after = metrics.counts();
         assert_eq!(
             after.completed_write_ops,
             before.completed_write_ops + u64::from(result.is_none())
@@ -832,10 +824,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
             u64::from(result.is_some_and(|n| n < 0))
         );
         assert_eq!(after.short_write_ops, u64::from(result == Some(2048)));
-        assert_eq!(
-            after.short_write_bytes,
-            if result == Some(2048) { 2048 } else { 0 }
-        );
         // A retry may find that the failed queue has already been taken; it must
         // neither strand DMA nor double-publish the eventual terminal outcome.
         assert!(
@@ -844,13 +832,11 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 .shutdown_with(|_| panic!("poison cannot seal"))
                 .is_err()
         );
-        let retried = metrics.snapshot().counts;
-        assert_eq!(leased_latencies(&retried), leased_latencies(&before));
+        let retried = metrics.counts();
         assert_eq!(retried.completed_write_ops, after.completed_write_ops);
         assert_eq!(retried.completed_write_bytes, after.completed_write_bytes);
         assert_eq!(retried.failed_write_ops, after.failed_write_ops);
         assert_eq!(retried.short_write_ops, after.short_write_ops);
-        assert_eq!(retried.short_write_bytes, after.short_write_bytes);
     }
 }
 
@@ -901,7 +887,7 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
     let metrics = database.core.live_metrics.as_ref().unwrap().clone();
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {
-        if metrics.snapshot().counts.adoption_async_exchanges == 1
+        if metrics.counts().adoption_async_exchanges == 1
             && !client.lock().leased_adoption_pending()
         {
             break;
@@ -936,15 +922,14 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
         .unwrap();
     pool.register_local_target(&healthy_target, LiveNamespaceAccess::ReadOnly, healthy_path)
         .unwrap();
-    let (healthy_lease, _, _) = pool
-        .acquire_file(
+    let (healthy_lease, _) = pool
+        .acquire_shared(
             &healthy_target,
             LIVE_HOST_NQN,
             [1; 16],
             LiveNamespaceAccess::ReadOnly,
             None,
             deadline,
-            (0, 1, 0),
         )
         .unwrap();
     drop(healthy_lease);
@@ -1044,7 +1029,7 @@ fn leased_rotation_profile_native_geometry() {
                     panic!(
                         "profile enqueue failed: {error}; first_failure={:?}; counters={:#?}",
                         first_failure.get(),
-                        fixture.metrics.snapshot().counts
+                        fixture.metrics.counts()
                     )
                 });
                 (first + member as u64, started, reply)
@@ -1058,14 +1043,14 @@ fn leased_rotation_profile_native_geometry() {
                     panic!(
                         "profile reply timed out: {error}; first_failure={:?}; counters={:#?}",
                         first_failure.get(),
-                        fixture.metrics.snapshot().counts
+                        fixture.metrics.counts()
                     )
                 })
                 .unwrap_or_else(|error| {
                     panic!(
                         "profile append failed: {error}; first_failure={:?}; counters={:#?}",
                         first_failure.get(),
-                        fixture.metrics.snapshot().counts
+                        fixture.metrics.counts()
                     )
                 });
             assert_eq!(receipts.len(), 1);
@@ -1078,20 +1063,11 @@ fn leased_rotation_profile_native_geometry() {
         panic!(
             "profile settle failed: {error}; first_failure={:?}; counters={:#?}",
             first_failure.get(),
-            fixture.metrics.snapshot().counts
+            fixture.metrics.counts()
         )
     });
-    let counts = fixture.metrics.snapshot().counts;
-    println!(
-        "leased_rotation_profile extent_switch_samples={}",
-        counts.extent_switch_samples
-    );
+    let counts = fixture.metrics.counts();
     println!("leased_rotation_profile counters: {counts:#?}");
-    let largest_close = worker.client.lock().leased_test_largest_close_profile();
-    println!(
-        "leased_rotation_profile largest_close: frames={}, adopt_ns={}",
-        largest_close.frames, largest_close.adopt_ns,
-    );
     calls.sort_unstable_by_key(|(_, ns)| std::cmp::Reverse(*ns));
     for (rank, (sequence, ns)) in calls.into_iter().take(20).enumerate() {
         println!(
@@ -1100,9 +1076,7 @@ fn leased_rotation_profile_native_geometry() {
         );
     }
     assert_eq!(counts.leased_frames, 512);
-    assert!(counts.extent_switch_samples >= 3);
-    assert!(counts.lease_reserve_ns > 0);
-    assert!(counts.extent_preleases >= counts.extent_switch_samples);
+    assert!(counts.extent_preleases >= 3);
     // A debug owner can validate the old backlog more slowly than callers fill
     // the next extent. Report waits rather than changing the approved driver.
     assert_eq!(counts.adoption_sync_exchanges, 1);
@@ -1135,17 +1109,14 @@ fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
     }
     let log = fixture.node.log_for_test(1);
     let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
-    let before = fixture.metrics.snapshot().counts.adoption_sync_exchanges;
+    let before = fixture.metrics.counts().adoption_sync_exchanges;
     receive(worker.enqueue(1, vec![fixture.page_batch(4, 1)]).unwrap()).unwrap();
     // The pause handshake follows owner close progress.
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     // The old close holds no state lock or coordinator reply. New-extent data
     // reaches its CQE while that close is deliberately blocked.
     receive(worker.enqueue(1, vec![fixture.page_batch(5, 1)]).unwrap()).unwrap();
-    assert_eq!(
-        fixture.metrics.snapshot().counts.adoption_sync_exchanges,
-        before
-    );
+    assert_eq!(fixture.metrics.counts().adoption_sync_exchanges, before);
     // The close is still paused, so the worker may hold its client until the
     // reply: nothing here may lock it before `resume`.
     resume.send(()).unwrap();
@@ -1162,8 +1133,8 @@ fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(fixture.metrics.snapshot().counts.extent_preleases >= 2);
-    assert_eq!(fixture.metrics.snapshot().counts.extent_switch_waits, 0);
+    assert!(fixture.metrics.counts().extent_preleases >= 2);
+    assert_eq!(fixture.metrics.counts().extent_switch_waits, 0);
     assert_eq!(log.receipt_count(), 6);
     assert!(!failure.load(Ordering::Acquire));
 }
@@ -1189,7 +1160,7 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
             assert!(
                 Instant::now() < deadline,
                 "the four held frames were never written: {:?}",
-                fixture.metrics.snapshot().counts
+                fixture.metrics.counts()
             );
             thread::yield_now();
         }
@@ -1204,7 +1175,7 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
                 fixture.batch(sequence as u64).version()
             );
         }
-        let counts = fixture.metrics.snapshot().counts;
+        let counts = fixture.metrics.counts();
         assert_eq!(counts.max_leased_in_flight, 4);
         assert_eq!(counts.leased_frames, 8);
         drop(worker);
@@ -1213,11 +1184,9 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
 }
 
 /// The slot ring keeps K = 2 frames in flight with one submitter and resumes
-/// submission as soon as the release walk frees a slot. This pins the counters
-/// `max_leased_in_flight` and
-/// `leased_slots_in_flight_mean = leased_slots_in_flight / samples`.
+/// submission as soon as the release walk frees a slot.
 #[test]
-fn leased_worker_reports_two_slot_window_and_seal_shape() {
+fn leased_worker_holds_a_two_slot_window() {
     {
         let fixture = Fixture::new(64 * 1024);
         let mut client = fixture.writer();
@@ -1231,41 +1200,24 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
             .collect();
         drop(guard);
         let deadline = Instant::now() + PROGRESS_CAP;
-        // Peak occupancy and its per-submission sample are two atomic updates,
-        // and both precede the page write of a packed frame: wait until the
-        // counters name the frames and the held writes are submitted.
-        while {
-            let counts = fixture.metrics.snapshot().counts;
-            !(counts.max_leased_in_flight >= 2
-                && counts.leased_slots_in_flight_samples >= 2
-                && holds.iter().all(|hold| hold.matched()))
-        } {
+        // The peak precedes the page write of a packed frame: wait until the
+        // held writes are submitted too.
+        while !(fixture.metrics.counts().max_leased_in_flight >= 2
+            && holds.iter().all(|hold| hold.matched()))
+        {
             assert!(
                 Instant::now() < deadline,
                 "the two-slot window never filled: {:?}",
-                fixture.metrics.snapshot().counts
+                fixture.metrics.counts()
             );
             thread::yield_now();
         }
-        let counts = fixture.metrics.snapshot().counts;
+        let counts = fixture.metrics.counts();
         assert_eq!(
             counts.max_leased_in_flight, 2,
             "the window admitted more frames than its bound"
         );
-        assert_eq!(
-            counts.leased_slots_in_flight_samples, 2,
-            "occupancy was not sampled once per submitted frame"
-        );
-        assert_eq!(
-            counts.leased_slots_in_flight, 3,
-            "inflight occupancy after each submit is 1, 2"
-        );
         assert_eq!(counts.leased_frames, 0, "a frame released before its front");
-        assert_eq!(
-            counts.leased_seal_members, 2,
-            "each single-group frame reports one member"
-        );
-        assert_eq!(counts.max_leased_seal_members, 1);
         worker.client.lock().leased_test_release_held();
         for (sequence, reply) in replies.into_iter().enumerate() {
             let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
@@ -1275,7 +1227,7 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
                 "release order differs at frame {sequence}"
             );
         }
-        assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
+        assert_eq!(fixture.metrics.counts().leased_frames, 4);
         drop(worker);
         assert!(!failure.load(Ordering::Acquire));
     }
@@ -1301,26 +1253,14 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         .collect();
     drop(guard);
     let deadline = Instant::now() + PROGRESS_CAP;
-    while {
-        let counts = fixture.metrics.snapshot().counts;
-        !(counts.max_leased_in_flight >= 4 && counts.leased_slots_in_flight_samples >= 4)
-    } {
+    while fixture.metrics.counts().max_leased_in_flight < 4 {
         assert!(
             Instant::now() < deadline,
             "the window never filled behind the held front: {:?}",
-            fixture.metrics.snapshot().counts
+            fixture.metrics.counts()
         );
         thread::yield_now();
     }
-    let held = fixture.metrics.snapshot().counts;
-    assert_eq!(
-        held.leased_slots_in_flight_samples, 4,
-        "every frame was submitted once"
-    );
-    assert_eq!(
-        held.leased_slots_in_flight, 10,
-        "inflight occupancy after each submit is 1, 2, 3, 4"
-    );
     assert!(
         matches!(replies[0].try_recv(), Err(mpsc::TryRecvError::Empty)),
         "the held front stays unreleased"
@@ -1333,7 +1273,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
             "later completion {sequence} releases while the front is held"
         );
     }
-    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 3);
+    assert_eq!(fixture.metrics.counts().leased_frames, 3);
     assert!(
         matches!(replies[0].try_recv(), Err(mpsc::TryRecvError::Empty)),
         "the held front is still unreleased after later completions"
@@ -1353,7 +1293,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         fixture.page_batch(0, 1).version(),
         "frame 1 releases after its completion"
     );
-    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
+    assert_eq!(fixture.metrics.counts().leased_frames, 4);
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
 }
@@ -1377,7 +1317,7 @@ fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_ord
         // only fails a stalled worker, so it is generous against host load.
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let in_flight = fixture.metrics.snapshot().counts.max_leased_in_flight;
+            let in_flight = fixture.metrics.counts().max_leased_in_flight;
             if in_flight >= 16 {
                 break;
             }
@@ -1403,7 +1343,7 @@ fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_ord
             assert!(position.offset >= previous_end);
             previous_end = position.offset + u64::from(position.len);
         }
-        let counts = fixture.metrics.snapshot().counts;
+        let counts = fixture.metrics.counts();
         assert_eq!(counts.max_leased_in_flight, 16);
         assert_eq!(counts.leased_frames, 16);
         drop(worker);
@@ -1432,7 +1372,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
             .collect();
         drop(guard);
         let deadline = Instant::now() + PROGRESS_CAP;
-        while fixture.metrics.snapshot().counts.max_leased_in_flight < 4 {
+        while fixture.metrics.counts().max_leased_in_flight < 4 {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
@@ -1461,7 +1401,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         }
         assert!(middle_unknown, "the failed middle frame reports unknown");
         assert!(failure.load(Ordering::Acquire));
-        let released_before_stop = fixture.metrics.snapshot().counts.leased_frames;
+        let released_before_stop = fixture.metrics.counts().leased_frames;
         assert!(confirmed_frames <= released_before_stop);
         let client = Arc::clone(&worker.client);
         drop(worker);
@@ -1472,7 +1412,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
                 .is_err()
         );
         assert_eq!(
-            fixture.metrics.snapshot().counts.leased_frames,
+            fixture.metrics.counts().leased_frames,
             released_before_stop,
             "no frame releases after the failed submit"
         );

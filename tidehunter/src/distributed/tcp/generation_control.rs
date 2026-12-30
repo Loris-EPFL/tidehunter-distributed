@@ -157,15 +157,9 @@ impl Client {
                 }
             };
             if let Err(detail) = check_page(&request, &reply) {
-                let detail = if detail == "inventory changed during pagination" {
-                    format!(
-                        "owner {} inventory changed during pagination",
-                        self.expected.partition
-                    )
-                } else {
-                    detail.to_owned()
-                };
-                return self.wrong_response("InventoryPage", detail);
+                let partition = self.expected.partition;
+                return self
+                    .wrong_response("InventoryPage", format_args!("owner {partition} {detail}"));
             }
             entries.extend_from_slice(&reply.entries);
             match reply.next {

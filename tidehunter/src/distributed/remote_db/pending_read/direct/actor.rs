@@ -242,11 +242,5 @@ pub(super) fn prefetch_owner(
             .prefetch_archive_grants(&client_guard, epoch, connect_timeout)
             .map_err(transport_error)?;
     }
-    if exports.is_ok() {
-        state
-            .diagnostics
-            .live_exports_prefetched
-            .fetch_add(1, Ordering::Relaxed);
-    }
     Ok(())
 }

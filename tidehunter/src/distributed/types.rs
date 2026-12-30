@@ -122,6 +122,7 @@ pub struct RecordDescriptor {
 /// must compare this reference to metadata retained from validated append/replay
 /// before serving it, including address generation.
 /// Possessing a reference does not prove durability, publication or a GC lease.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ValueRecordReference {
     pub batch_id: BatchId,

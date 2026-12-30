@@ -67,7 +67,7 @@ fn a_superseded_writer_writes_no_closing_skip_frame() {
     let superseded = Arc::new(AtomicBool::new(false));
     client.set_superseded_flag(Arc::clone(&superseded));
     superseded.store(true, Ordering::Release);
-    let before = fixture.metrics.snapshot().counts.leased_skip_markers;
+    let before = fixture.metrics.counts().leased_skip_markers;
     let refused = client
         .write_leased_skip()
         .expect_err("a superseded writer refuses the closing skip frame");
@@ -76,7 +76,7 @@ fn a_superseded_writer_writes_no_closing_skip_frame() {
         "{refused}"
     );
     assert_eq!(
-        fixture.metrics.snapshot().counts.leased_skip_markers,
+        fixture.metrics.counts().leased_skip_markers,
         before,
         "no skip marker is written after a takeover"
     );

@@ -22,7 +22,6 @@ fn batches_below_the_region_cut_are_read_and_not_yielded() {
     assert_eq!(outcome.merged, 3);
     assert_eq!(outcome.below_cut_skipped, 2);
     assert_eq!(outcome.discarded, 0);
-    assert_eq!(outcome.applied, Some(version(3)));
     assert_eq!(
         outcome.tail_bytes, tail_bytes,
         "only the batch at the cut counts as tail bytes"

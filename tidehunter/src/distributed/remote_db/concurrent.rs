@@ -41,7 +41,6 @@ type LiveTargetReports = Vec<(u32, super::super::nvmeof::LiveTargetStats)>;
 
 /// Evidence collected only after the final sealed authority and initiator drain.
 pub struct LiveFinalShutdownEvidence {
-    pub metrics: super::super::nvmeof::live_metrics::LiveNvmeStats,
     pub targets: LiveTargetReports,
 }
 
@@ -61,13 +60,6 @@ pub struct ConcurrentRemoteDatabase {
 }
 
 impl ConcurrentRemoteDatabase {
-    /// Owner persistence counters summed over owners.
-    pub fn storage_stats(
-        &self,
-    ) -> Result<crate::distributed::storage::PartitionStats, LocalDbError> {
-        self.database.storage_stats()
-    }
-
     /// The provisioned database identity of the wrapped authority.
     pub fn database_id(&self) -> [u8; 16] {
         self.database.database_id()
@@ -265,7 +257,7 @@ impl ConcurrentRemoteDatabase {
                 // Waits for admission only when no copy of this call is
                 // unfinished: an unfinished one holds a slot until this thread
                 // finishes it.
-                let chunk = mutations[start..start + take].to_vec();
+                let chunk = &mutations[start..start + take];
                 let Some(queued) = core.submit_relocated(chunk, in_flight.is_empty())? else {
                     break;
                 };
@@ -340,6 +332,12 @@ impl ConcurrentRemoteDatabase {
             .load(Ordering::Relaxed)
     }
 
+    /// The largest share of a limit of the open or the database used, in
+    /// percent; exported as the `open_limit_used_percent` gauge.
+    pub(crate) fn limit_used_percent(&self) -> u64 {
+        self.write_core().limit_used_percent()
+    }
+
     /// Older-generation rows stored without a known durable end; exported as
     /// the `older_rows_without_end` gauge. Zero unless an invariant broke.
     pub(crate) fn older_rows_without_end(&self) -> u64 {
@@ -371,21 +369,6 @@ impl ConcurrentRemoteDatabase {
     pub fn stats(&self) -> LocalDbStats {
         self.database.core.stats.database()
     }
-    pub(super) fn pipeline_stats(&self) -> PipelineStats {
-        self.database.core.pipeline_stats()
-    }
-
-    /// One snapshot of the write counters, the owner pipeline and the value
-    /// cache. It reads local counters only: no owner is asked.
-    pub fn write_metrics(&self) -> WriteMetricsSnapshot {
-        // Each domain is copied on its own: metrics must not introduce a
-        // reverse stats/admission → slot lock order.
-        WriteMetricsSnapshot {
-            authority: self.database.core.stats.write(),
-            pipeline: self.pipeline_stats(),
-            read_cache: self.cache.stats(),
-        }
-    }
     /// Explicit flush: wait until every batch allocated before the call is
     /// published, synced on its owner and covered by the durable cut. It waits
     /// on the cut; it runs no owner control barrier.
@@ -401,7 +384,7 @@ impl ConcurrentRemoteDatabase {
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.database.recovery_stats()
     }
-    /// Durable-cut progress of this epoch; `enabled` is false when untracked.
+    /// Durable-cut progress of this epoch.
     pub fn durable_cut_stats(&self) -> super::DurableCutStats {
         self.database.core.durable_cut_stats()
     }
@@ -414,16 +397,12 @@ impl ConcurrentRemoteDatabase {
     /// Final teardown of the owners' live targets, distinct from ordinary
     /// close and reopen.
     /// Returns only owner-reported target evidence after successful drain and seal.
-    pub fn shutdown_live_target_final(mut self) -> Result<LiveFinalShutdownEvidence, LocalDbError> {
-        let metrics = self
-            .live_metrics
-            .take()
-            .ok_or_else(|| LocalDbError::new("live NVMe is not configured"))?;
+    pub fn shutdown_live_target_final(self) -> Result<LiveFinalShutdownEvidence, LocalDbError> {
+        if self.live_metrics.is_none() {
+            return Err(LocalDbError::new("live NVMe is not configured"));
+        }
         let targets = self.database.shutdown_live_target_final()?;
-        Ok(LiveFinalShutdownEvidence {
-            metrics: metrics.snapshot(),
-            targets,
-        })
+        Ok(LiveFinalShutdownEvidence { targets })
     }
     fn stop(&mut self) -> Result<(), LocalDbError> {
         self.database.shutdown()

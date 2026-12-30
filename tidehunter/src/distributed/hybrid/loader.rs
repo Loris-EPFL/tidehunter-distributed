@@ -46,7 +46,7 @@ pub(super) const BLOB_TAG_LEN: usize = 12;
 
 const BLOB_TAG_MAGIC: [u8; 4] = *b"THIX";
 
-const BLOB_FORMAT_VERSION: u32 = 6;
+const BLOB_FORMAT_VERSION: u32 = 7;
 
 fn blob_tag(position_len: usize) -> [u8; BLOB_TAG_LEN] {
     let mut tag = [0u8; BLOB_TAG_LEN];

@@ -58,7 +58,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 /// Default bound of the read-ahead window: the most index entries one refill
 /// walks and fetches ahead.
@@ -69,133 +68,32 @@ const MAX_PREFETCH: usize = 256;
 /// iterator buffers at most this and one record. Native holds one record.
 const PAGE_BYTES: u64 = 1 << 20;
 
-/// Cumulative clocks and batch counters of distributed iterators, exported as
-/// `iterator_*` metrics.
-///
-/// `fetch_ns` is the wall time of the value fetch, batched or scalar fallback:
-/// the owner wait plus the inline value decode that call returns. `local_ns`
-/// is the rest of `next_entry` (index walk, queue and refill bookkeeping), and
-/// `index_ns` is the index-walk part of it. `gap_ns` is the time between two
-/// `next_entry` calls: the caller's own local work per record (a scan's value
-/// decode, digest and accumulator). Local serial work per record is
-/// `local_ns + gap_ns`, remote wait is `fetch_ns`. All stores and loads are
-/// `Relaxed`: these are independent statistics, never a data hand-off. Each
-/// iterator accumulates its counters locally and publishes them once per
-/// refill page and once more when the walk is dropped; a concurrent scrape
-/// loads the cumulative counters independently, so it is not a global cut
-/// across calls, and `local_ns` is accumulated per call rather than derived
-/// at read time.
+/// Counters of distributed iterators, exported as `iterator_*` metrics. Both
+/// are `Relaxed`: independent statistics, never a data hand-off.
 #[derive(Default)]
-pub(super) struct IteratorScanMetrics {
-    next_calls: AtomicU64,
-    total_ns: AtomicU64,
-    fetch_ns: AtomicU64,
-    local_ns: AtomicU64,
-    index_ns: AtomicU64,
-    gap_ns: AtomicU64,
-    refill_pages: AtomicU64,
-    walked_entries: AtomicU64,
+pub(super) struct IteratorCounters {
+    /// Entries a held checkpoint skipped after the bounded re-resolve ran (the
+    /// file under the position was retired and the same walk step no longer
+    /// finds the entry). Native skips these silently too, but a latch is
+    /// supposed to keep every visible row readable, so a rise here is the
+    /// observable symptom of a latch that failed. Plain tombstones are routine
+    /// and not counted, and a live view counts nothing: a concurrent delete is
+    /// an ordinary reason to skip there.
+    latched_skips: AtomicU64,
+    /// Pages whose batched read failed and were read entry by entry.
     fallback_pages: AtomicU64,
-    fallback_records: AtomicU64,
 }
 
-impl IteratorScanMetrics {
+impl IteratorCounters {
     pub(super) fn visit(&self, set: &mut impl FnMut(&'static str, u64)) {
         set(
-            "iterator_next_calls",
-            self.next_calls.load(Ordering::Relaxed),
-        );
-        set("iterator_total_ns", self.total_ns.load(Ordering::Relaxed));
-        set("iterator_fetch_ns", self.fetch_ns.load(Ordering::Relaxed));
-        set("iterator_local_ns", self.local_ns.load(Ordering::Relaxed));
-        set("iterator_index_ns", self.index_ns.load(Ordering::Relaxed));
-        set("iterator_gap_ns", self.gap_ns.load(Ordering::Relaxed));
-        set(
-            "iterator_refill_pages",
-            self.refill_pages.load(Ordering::Relaxed),
-        );
-        set(
-            "iterator_walked_entries",
-            self.walked_entries.load(Ordering::Relaxed),
+            "iterator_latched_skips",
+            self.latched_skips.load(Ordering::Relaxed),
         );
         set(
             "iterator_fallback_pages",
             self.fallback_pages.load(Ordering::Relaxed),
         );
-        set(
-            "iterator_fallback_records",
-            self.fallback_records.load(Ordering::Relaxed),
-        );
-    }
-}
-
-/// Counters accumulated by one `next_entry` call and merged into the
-/// iterator's local counters at its end.
-#[derive(Default)]
-struct CallTiming {
-    fetch_ns: u64,
-    index_ns: u64,
-    refill_pages: u64,
-    walked_entries: u64,
-    fallback_pages: u64,
-    fallback_records: u64,
-}
-
-/// Counters owned by one iterator for the whole walk. They touch no shared
-/// cache line per record; `publish` adds them to the database metrics once per
-/// refill page and once when the iterator is dropped.
-#[derive(Default)]
-struct LocalScanMetrics {
-    next_calls: u64,
-    total_ns: u64,
-    fetch_ns: u64,
-    local_ns: u64,
-    index_ns: u64,
-    gap_ns: u64,
-    refill_pages: u64,
-    walked_entries: u64,
-    fallback_pages: u64,
-    fallback_records: u64,
-    scanned: u64,
-}
-
-impl LocalScanMetrics {
-    fn publish(&mut self, metrics: &IteratorScanMetrics, scanned: &AtomicU64) {
-        if self.next_calls == 0 && self.scanned == 0 {
-            return;
-        }
-        let published = std::mem::take(self);
-        metrics
-            .next_calls
-            .fetch_add(published.next_calls, Ordering::Relaxed);
-        metrics
-            .total_ns
-            .fetch_add(published.total_ns, Ordering::Relaxed);
-        metrics
-            .fetch_ns
-            .fetch_add(published.fetch_ns, Ordering::Relaxed);
-        metrics
-            .local_ns
-            .fetch_add(published.local_ns, Ordering::Relaxed);
-        metrics
-            .index_ns
-            .fetch_add(published.index_ns, Ordering::Relaxed);
-        metrics
-            .gap_ns
-            .fetch_add(published.gap_ns, Ordering::Relaxed);
-        metrics
-            .refill_pages
-            .fetch_add(published.refill_pages, Ordering::Relaxed);
-        metrics
-            .walked_entries
-            .fetch_add(published.walked_entries, Ordering::Relaxed);
-        metrics
-            .fallback_pages
-            .fetch_add(published.fallback_pages, Ordering::Relaxed);
-        metrics
-            .fallback_records
-            .fetch_add(published.fallback_records, Ordering::Relaxed);
-        scanned.fetch_add(published.scanned, Ordering::Relaxed);
     }
 }
 
@@ -259,14 +157,8 @@ struct HybridIterSource {
     /// Held for a checkpoint only: promotion may not pass `cut` while it
     /// exists, so every version the view could see stays answerable.
     _latch: Option<CutLatch>,
-    /// Entries a held checkpoint skipped after the bounded re-resolve ran (the
-    /// file under the position was retired and the same walk step no longer
-    /// finds the entry). Native skips these silently too, but a latch is
-    /// supposed to keep every visible row readable, so a rise here is the
-    /// observable symptom of a latch that failed. Plain tombstones are routine
-    /// and not counted. Shared with the database's timing metrics; `None` for a
-    /// live view, where a concurrent delete is an ordinary reason to skip.
-    latched_skips: Option<Arc<AtomicU64>>,
+    /// Shared with the database's metrics.
+    counters: Arc<IteratorCounters>,
     /// Rows returned by iterators of this database: the adapter's
     /// `scan_records` counter.
     scanned: Arc<AtomicU64>,
@@ -276,19 +168,16 @@ struct HybridIterSource {
     failure: Option<(io::ErrorKind, String)>,
     /// Maximum index entries of one page.
     prefetch: usize,
-    /// Cumulative iterator timing and batch counters, published per refill page
-    /// and at walk end.
-    metrics: Arc<IteratorScanMetrics>,
-    /// This iterator's counters waiting for the next page publication or drop;
-    /// no per-record shared writes.
-    local: LocalScanMetrics,
+    /// Rows returned and not yet added to `scanned`: that happens once per
+    /// refill page and at drop, so no row writes a shared line.
+    unpublished_rows: u64,
+    /// The running step read a page.
+    refilled: bool,
     /// The values this iterator fetched ahead.
     state: PrefetchState,
     /// Full-key stop bound for an unreduced keyspace (`None` when unbounded or
     /// when the index key is not the full key).
     stop_bound: Option<Bytes>,
-    /// End of the previous `next_entry` call, for the caller-work clock.
-    last_call_end: Option<Instant>,
     hooks: ScanHooks,
 }
 
@@ -297,10 +186,10 @@ struct HybridIterSource {
 pub(super) fn live_iterator(
     db: &Arc<ConcurrentRemoteDatabase>,
     scanned: Arc<AtomicU64>,
-    metrics: Arc<IteratorScanMetrics>,
+    counters: Arc<IteratorCounters>,
     ks: KeySpace,
 ) -> DbIterator {
-    live_iterator_with_prefetch(db, scanned, metrics, ks, DEFAULT_PREFETCH)
+    live_iterator_with_prefetch(db, scanned, counters, ks, DEFAULT_PREFETCH)
 }
 
 /// The live ordered view with an explicit bound of the read-ahead window,
@@ -308,7 +197,7 @@ pub(super) fn live_iterator(
 pub(super) fn live_iterator_with_prefetch(
     db: &Arc<ConcurrentRemoteDatabase>,
     scanned: Arc<AtomicU64>,
-    metrics: Arc<IteratorScanMetrics>,
+    counters: Arc<IteratorCounters>,
     ks: KeySpace,
     prefetch: usize,
 ) -> DbIterator {
@@ -316,15 +205,14 @@ pub(super) fn live_iterator_with_prefetch(
         db: Arc::clone(db),
         cut: None,
         _latch: None,
-        latched_skips: None,
+        counters,
         scanned,
         failure: None,
         prefetch: prefetch.clamp(1, MAX_PREFETCH),
-        metrics,
-        local: LocalScanMetrics::default(),
+        unpublished_rows: 0,
+        refilled: false,
         state: PrefetchState::default(),
         stop_bound: None,
-        last_call_end: None,
         hooks: ScanHooks::default(),
     };
     DbIterator::new(IterationSource::Distributed(Box::new(source)), ks)
@@ -348,8 +236,7 @@ impl RemoteCheckpoint {
     pub(super) fn new(
         db: Arc<ConcurrentRemoteDatabase>,
         scanned: Arc<AtomicU64>,
-        latched_skips: Arc<AtomicU64>,
-        metrics: Arc<IteratorScanMetrics>,
+        counters: Arc<IteratorCounters>,
     ) -> Self {
         // The checkpoint must cover every acknowledged write. In `native`
         // visibility an acknowledgement does not wait for the published floor,
@@ -365,15 +252,14 @@ impl RemoteCheckpoint {
                 db,
                 cut: Some(cut),
                 _latch: Some(latch),
-                latched_skips: Some(latched_skips),
+                counters,
                 scanned,
                 failure,
                 prefetch: DEFAULT_PREFETCH,
-                metrics,
-                local: LocalScanMetrics::default(),
+                unpublished_rows: 0,
+                refilled: false,
                 state: PrefetchState::default(),
                 stop_bound: None,
-                last_call_end: None,
                 hooks: ScanHooks::default(),
             }),
         }
@@ -385,10 +271,6 @@ impl RemoteCheckpoint {
 }
 
 impl HybridIterSource {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors DistributedIterSource::next_entry plus the call timing accumulator"
-    )]
     fn next_entry_inner(
         &mut self,
         ks: KeySpace,
@@ -397,7 +279,6 @@ impl HybridIterSource {
         end_cell_exclusive: &Option<CellId>,
         reverse: bool,
         cache: &mut IndexIterCaches,
-        timing: &mut CallTiming,
     ) -> Result<Option<IteratorResult<Bytes>>, LocalDbError> {
         if let Some((kind, message)) = &self.failure {
             return Err(LocalDbError::with_kind(*kind, message.clone()));
@@ -411,7 +292,7 @@ impl HybridIterSource {
             reverse,
         };
         loop {
-            let found = self.walk_one(step, cell, prev_key, cache, timing)?;
+            let found = self.walk_one(step, cell, prev_key, cache)?;
             let Some(found) = found else {
                 return Ok(None);
             };
@@ -422,9 +303,9 @@ impl HybridIterSource {
                 }
                 ResolvedValue::Position(position) => position,
             };
-            let row = match self.buffered(step, &found.key, position, found.cell.as_ref(), timing) {
+            let row = match self.buffered(step, &found.key, position, found.cell.as_ref()) {
                 Some(row) => Some(row),
-                None => self.read_alone(step, &found.key, position, timing)?,
+                None => self.read_alone(step, &found.key, position)?,
             };
             if let Some((full_key, value)) = row {
                 let table = self.db.hybrid_table();
@@ -449,8 +330,13 @@ impl HybridIterSource {
         key: Bytes,
         value: Bytes,
     ) -> IteratorResult<Bytes> {
-        self.local.scanned = self.local.scanned.saturating_add(1);
+        self.unpublished_rows += 1;
         IteratorResult { cell, key, value }
+    }
+
+    fn publish_rows(&mut self) {
+        let rows = std::mem::take(&mut self.unpublished_rows);
+        self.scanned.fetch_add(rows, Ordering::Relaxed);
     }
 
     /// The index entry after `prev_key` as of now, or `None` at the end of the
@@ -461,14 +347,12 @@ impl HybridIterSource {
         cell: CellId,
         prev_key: Option<Bytes>,
         cache: &mut IndexIterCaches,
-        timing: &mut CallTiming,
     ) -> Result<Option<IteratorResult<ResolvedValue>>, LocalDbError> {
         let table = self.db.hybrid_table();
         let prefix_reduced = matches!(
             table.ks_desc(step.ks).key_indexing(),
             KeyIndexing::Reduction(_, range) if range.start == 0
         );
-        let started = Instant::now();
         let found = table.next_entry(
             step.ks,
             cell,
@@ -478,7 +362,6 @@ impl HybridIterSource {
             cache,
             self.cut,
         );
-        timing.index_ns = timing.index_ns.saturating_add(nanos_since(started));
         Ok(found?.filter(|found| {
             !stops_before_bound(
                 &found.key,
@@ -499,22 +382,21 @@ impl HybridIterSource {
         mut prev_key: Bytes,
         limit: usize,
         rows: &mut Vec<(Bytes, VersionPosition)>,
-        timing: &mut CallTiming,
     ) {
         let mut cache = std::mem::take(&mut self.state.refill_cache);
         let mut walked = 0;
         let mut bytes: u64 = rows
             .iter()
-            .map(|(_, position)| u64::from(position.len()))
+            .map(|(_, position)| u64::from(position.max_len()))
             .sum();
         while walked < limit && bytes < PAGE_BYTES {
-            let found = self.walk_one(step, cell, Some(prev_key), &mut cache, timing);
+            let found = self.walk_one(step, cell, Some(prev_key), &mut cache);
             let Ok(Some(found)) = found else {
                 break;
             };
             walked += 1;
             if let ResolvedValue::Position(position) = found.value {
-                bytes += u64::from(position.len());
+                bytes += u64::from(position.max_len());
                 rows.push((found.key.clone(), position));
             }
             let Some(next_cell) = found.cell else {
@@ -524,7 +406,6 @@ impl HybridIterSource {
             prev_key = found.key;
         }
         self.state.refill_cache = cache;
-        timing.walked_entries = timing.walked_entries.saturating_add(walked as u64);
     }
 
     /// The buffered value of the entry the step found: the slot of the same
@@ -537,11 +418,10 @@ impl HybridIterSource {
         key: &Bytes,
         position: VersionPosition,
         cell: Option<&CellId>,
-        timing: &mut CallTiming,
     ) -> Option<(Bytes, Bytes)> {
         self.state.pass(key, step.reverse);
         if self.state.page.is_empty() {
-            self.refill(step, key, position, cell, timing);
+            self.refill(step, key, position, cell);
         }
         if self.state.page.front()?.key != *key {
             return None;
@@ -558,25 +438,16 @@ impl HybridIterSource {
         key: &Bytes,
         position: VersionPosition,
         cell: Option<&CellId>,
-        timing: &mut CallTiming,
     ) {
         let window = (self.state.window * 2).clamp(1, self.prefetch);
         self.state.window = window;
         let mut rows = Vec::with_capacity(window);
         rows.push((key.clone(), position));
-        timing.walked_entries = timing.walked_entries.saturating_add(1);
         if let Some(cell) = cell {
-            self.walk_page(
-                step,
-                cell.clone(),
-                key.clone(),
-                window - 1,
-                &mut rows,
-                timing,
-            );
+            self.walk_page(step, cell.clone(), key.clone(), window - 1, &mut rows);
         }
-        let values = self.fetch(step.ks, &rows, timing);
-        self.install(rows, values, timing);
+        let values = self.fetch(step.ks, &rows);
+        self.install(rows, values);
     }
 
     /// One batched read on this thread. After a missed deadline every entry is
@@ -585,15 +456,11 @@ impl HybridIterSource {
         &self,
         ks: KeySpace,
         rows: &[(Bytes, VersionPosition)],
-        timing: &mut CallTiming,
     ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
         if !self.state.late.is_empty() {
             return Ok(Vec::new());
         }
-        let started = Instant::now();
-        let values = self.db.value_reader().read_many_entries(ks, rows);
-        timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(started));
-        values
+        self.db.value_reader().read_many_entries(ks, rows)
     }
 
     /// Buffer `rows` with what their read returned. A failed page leaves every
@@ -602,12 +469,10 @@ impl HybridIterSource {
         &mut self,
         rows: Vec<(Bytes, VersionPosition)>,
         values: Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError>,
-        timing: &mut CallTiming,
     ) {
-        timing.refill_pages = timing.refill_pages.saturating_add(1);
+        self.refilled = true;
         let values = values.unwrap_or_else(|error| {
-            timing.fallback_pages = timing.fallback_pages.saturating_add(1);
-            timing.fallback_records = timing.fallback_records.saturating_add(rows.len() as u64);
+            self.counters.fallback_pages.fetch_add(1, Ordering::Relaxed);
             if error.kind() == io::ErrorKind::TimedOut {
                 self.state.late.extend_from_slice(error.late_owners());
             }
@@ -631,7 +496,6 @@ impl HybridIterSource {
         step: Step<'_>,
         key: &Bytes,
         position: VersionPosition,
-        timing: &mut CallTiming,
     ) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
         let table = self.db.hybrid_table();
         let reader = self.db.value_reader();
@@ -651,7 +515,6 @@ impl HybridIterSource {
             re_resolved = true;
             table.resolve_value(step.ks, key, cut)
         };
-        let started = Instant::now();
         let row = match self.hooks.missing_row() {
             Some(injected) => {
                 re_resolved = injected;
@@ -659,13 +522,9 @@ impl HybridIterSource {
             }
             None => reader.read_entry_with_resolve(step.ks, key, position, resolve),
         };
-        timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(started));
         let row = row?;
-        if row.is_none()
-            && re_resolved
-            && let Some(counter) = &self.latched_skips
-        {
-            counter.fetch_add(1, Ordering::Relaxed);
+        if row.is_none() && re_resolved && self.cut.is_some() {
+            self.counters.latched_skips.fetch_add(1, Ordering::Relaxed);
         }
         Ok(row)
     }
@@ -689,40 +548,9 @@ impl DistributedIterSource for HybridIterSource {
         reverse: bool,
         cache: &mut IndexIterCaches,
     ) -> DbResult<Option<IteratorResult<Bytes>>> {
-        let started = Instant::now();
-        let gap_ns = self
-            .last_call_end
-            .map_or(0, |previous| nanos_between(previous, started));
-        let mut timing = CallTiming::default();
-        let result = self.next_entry_inner(
-            ks,
-            cell,
-            prev_key,
-            end_cell_exclusive,
-            reverse,
-            cache,
-            &mut timing,
-        );
-        let finished = Instant::now();
-        self.last_call_end = Some(finished);
-        let total_ns = nanos_between(started, finished);
-        let fetch_ns = timing.fetch_ns.min(total_ns);
-        let local_ns = total_ns.saturating_sub(fetch_ns);
-        let local = &mut self.local;
-        local.next_calls = local.next_calls.saturating_add(1);
-        local.total_ns = local.total_ns.saturating_add(total_ns);
-        local.fetch_ns = local.fetch_ns.saturating_add(fetch_ns);
-        local.local_ns = local.local_ns.saturating_add(local_ns);
-        local.index_ns = local.index_ns.saturating_add(timing.index_ns.min(local_ns));
-        local.gap_ns = local.gap_ns.saturating_add(gap_ns);
-        local.refill_pages = local.refill_pages.saturating_add(timing.refill_pages);
-        local.walked_entries = local.walked_entries.saturating_add(timing.walked_entries);
-        local.fallback_pages = local.fallback_pages.saturating_add(timing.fallback_pages);
-        local.fallback_records = local
-            .fallback_records
-            .saturating_add(timing.fallback_records);
-        if timing.refill_pages != 0 {
-            self.local.publish(&self.metrics, &self.scanned);
+        let result = self.next_entry_inner(ks, cell, prev_key, end_cell_exclusive, reverse, cache);
+        if std::mem::take(&mut self.refilled) {
+            self.publish_rows();
         }
         result.map_err(remote_error)
     }
@@ -737,7 +565,7 @@ impl DistributedIterSource for HybridIterSource {
 
 impl Drop for HybridIterSource {
     fn drop(&mut self) {
-        self.local.publish(&self.metrics, &self.scanned);
+        self.publish_rows();
     }
 }
 
@@ -761,12 +589,4 @@ fn stops_before_bound(
     } else {
         key >= bound
     }
-}
-
-fn nanos_since(started: Instant) -> u64 {
-    nanos_between(started, Instant::now())
-}
-
-fn nanos_between(started: Instant, ended: Instant) -> u64 {
-    u64::try_from(ended.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
 }

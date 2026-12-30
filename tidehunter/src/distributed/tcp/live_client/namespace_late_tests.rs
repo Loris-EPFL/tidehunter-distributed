@@ -216,7 +216,7 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
     }));
     let batch = fixture.batch(0);
     let id = match client
-        .submit_leased_group(1, vec![batch.clone()], true)
+        .submit_test_batches(1, vec![batch.clone()], true)
         .expect("the late namespace batch submits")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -247,7 +247,7 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
         !client.live_write_failed,
         "a late namespace wait is not a write failure"
     );
-    let counts = fixture.metrics.snapshot().counts;
+    let counts = fixture.metrics.counts();
     assert_eq!(
         counts.resume_attempts, 0,
         "a namespace wait within the deadline needs no transient resume"

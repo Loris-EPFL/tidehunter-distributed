@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::distributed::nvmeof::live_io::{LiveCompletion, LiveIoError, LiveIoResult, WriteStats};
-use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveWriteFailure};
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 /// EWMA shift of one leased write span: alpha is 1/8.
 ///
@@ -28,19 +29,11 @@ pub(super) fn leased_write_span_ewma(previous: Option<u64>, sample: u64) -> u64 
     }
 }
 
-/// Record the span of one completed frame.
-fn record_write_span(
-    ewma: &mut Option<u64>,
-    counters: Option<&Arc<LiveNvmeCounters>>,
-    completed_at: Instant,
-    submitted_at: Instant,
-) {
+/// Fold the span of one completed frame into the EWMA.
+fn record_write_span(ewma: &mut Option<u64>, completed_at: Instant, submitted_at: Instant) {
     let elapsed = completed_at.saturating_duration_since(submitted_at);
     let elapsed = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     *ewma = Some(leased_write_span_ewma(*ewma, elapsed));
-    if let Some(counters) = counters {
-        counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
-    }
 }
 
 /// What one harvest pass saw, for the completions it delivered.
@@ -55,15 +48,9 @@ struct Harvest {
 }
 
 impl Harvest {
-    /// The counter class of a failed write of this pass.
-    fn failure(&self) -> LiveWriteFailure {
-        if self.after.timeouts > self.before.timeouts {
-            LiveWriteFailure::TimedOut
-        } else if self.after.short_write_ops > self.before.short_write_ops {
-            LiveWriteFailure::Short
-        } else {
-            LiveWriteFailure::Failed
-        }
+    /// Whether a write of this pass passed its deadline.
+    fn timed_out(&self) -> bool {
+        self.after.timeouts > self.before.timeouts
     }
 }
 
@@ -127,7 +114,9 @@ impl super::Client {
         // The check before the harvest and the one after it take separate
         // samples: a flight that expires during the harvest must fail this
         // pass, before it advances the prefix or replies for another flight.
-        if self.leased_flight_expired(Instant::now()) {
+        let now = Instant::now();
+        self.retime_after_stall(now);
+        if self.leased_flight_expired(now) {
             // A deadline is a probe, not a verdict: the owner may be overloaded,
             // so the first one keeps the queue and grants one more window. An
             // expiry while `probe_unhealed` is set means that window passed
@@ -146,16 +135,13 @@ impl super::Client {
             });
         }
         let harvest = self.harvest_write_completions()?;
-        let harvested = !self.live_leased.completions.is_empty();
         let packed_completed = self.apply_write_completions(&harvest)?;
-        if self.leased_flight_expired(Instant::now()) {
+        let now = Instant::now();
+        if !self.retime_after_stall(now) && self.leased_flight_expired(now) {
             return Err(super::TcpError::with_kind(
                 std::io::ErrorKind::TimedOut,
                 "leased write deadline expired",
             ));
-        }
-        if harvested && let Some(counters) = &self.live_counters {
-            record_write_timing(counters, &harvest.before, &harvest.after);
         }
         self.release_completed_slots(released);
         self.advance_written_end();
@@ -177,6 +163,22 @@ impl super::Client {
         Ok(())
     }
 
+    /// Gives the flights a new window if the process stood still since the last
+    /// call: their deadlines say nothing about the owner then, and the kernel's
+    /// completions are collected before any of them is judged.
+    fn retime_after_stall(&mut self, now: Instant) -> bool {
+        let Some(writer) = self.live_writer.as_mut() else {
+            return false;
+        };
+        writer.io.look(now);
+        let total = writer.io.stalled();
+        let stalled = total > std::mem::replace(&mut writer.retimed, total);
+        if stalled {
+            self.retime_leased_work();
+        }
+        stalled
+    }
+
     /// Whether the oldest flight or a page write passed its deadline, counted
     /// as a timeout of unknown outcome.
     fn leased_flight_expired(&self, now: Instant) -> bool {
@@ -189,14 +191,17 @@ impl super::Client {
             .is_some_and(|slot| now >= slot.deadline)
             || packed_write_deadline(packed).is_some_and(|at| now >= at);
         if expired {
-            self.record_write_failure(LiveWriteFailure::TimedOut);
+            self.record_write_failure(true);
         }
         expired
     }
 
-    fn record_write_failure(&self, failure: LiveWriteFailure) {
+    /// Count a write of unknown outcome.
+    fn record_write_failure(&self, timed_out: bool) {
         if let Some(counters) = &self.live_counters {
-            counters.record_leased_write_failure(failure);
+            if timed_out {
+                counters.record_timed_out_write();
+            }
             counters.record_unknown_write();
         }
     }
@@ -213,7 +218,7 @@ impl super::Client {
             .as_ref()
             .map_or_else(|| writer.io.write_stats(), |accounting| accounting.before);
         self.live_leased.completions.clear();
-        let progress = writer.io.progress_into(&mut self.live_leased.completions);
+        writer.io.progress_into(&mut self.live_leased.completions);
         let after = writer.io.write_stats();
         // Publish a rewrite that spanned this pass now. The failed CQE of the
         // first pass delivers no completion, so a per-pass statistics delta
@@ -230,12 +235,6 @@ impl super::Client {
                     .saturating_sub(writer.write_eio_published.1),
             );
             writer.write_eio_published = (after.write_eio_retries, after.write_eio_exhausted);
-        }
-        if let Err(error) = progress {
-            let errno = writer.io.last_write_errno();
-            let lost = writer.pinned_controller_lost(&error);
-            self.record_write_failure(LiveWriteFailure::Failed);
-            return Err(resume::classify_io_error(error, errno, lost));
         }
         // Read once under the queue borrow: a lost controller is transient, a
         // rejected or short write is not. The controller probe is paid only
@@ -266,9 +265,6 @@ impl super::Client {
                         .failed_write_ops
                         .saturating_sub(before.failed_write_ops),
                     after.short_write_ops.saturating_sub(before.short_write_ops),
-                    after
-                        .short_write_bytes
-                        .saturating_sub(before.short_write_bytes),
                 );
                 accounting.before = after;
             } else if let Some(counters) = &self.live_counters {
@@ -313,7 +309,7 @@ impl super::Client {
         harvest: &Harvest,
     ) -> Result<bool, super::TcpError> {
         if !matches!(completion.result, Ok(LiveIoResult::Written)) {
-            self.record_write_failure(harvest.failure());
+            self.record_write_failure(harvest.timed_out());
             // The page write failed: its bytes are unknown, so no frame it
             // covers may be released. A page-write retry holds this id until
             // its last page finishes, so a failed CQE never frees the page
@@ -341,7 +337,6 @@ impl super::Client {
                 slot.completed = true;
                 record_write_span(
                     &mut leased.leased_write_span_ewma_ns,
-                    self.live_counters.as_ref(),
                     completion.completed_at,
                     slot.submitted_at,
                 );
@@ -369,7 +364,7 @@ impl super::Client {
     ) -> Result<(), super::TcpError> {
         let leased = &mut self.live_leased;
         let Some(slot) = leased.slots.find_mut(completion.id) else {
-            self.record_write_failure(LiveWriteFailure::Failed);
+            self.record_write_failure(false);
             // The queue lost this frame's completion: a lost controller is
             // transient, a rejected or short write is not.
             return Err(resume::classify_io_error(
@@ -379,7 +374,7 @@ impl super::Client {
             ));
         };
         if !matches!(completion.result, Ok(LiveIoResult::Written)) {
-            self.record_write_failure(harvest.failure());
+            self.record_write_failure(harvest.timed_out());
             // Classify with this completion's own errno: a pass that reaps
             // several writes clears the queue-level record on each success, so
             // the pass value may belong to a later frame.
@@ -387,7 +382,6 @@ impl super::Client {
         }
         record_write_span(
             &mut leased.leased_write_span_ewma_ns,
-            self.live_counters.as_ref(),
             completion.completed_at,
             slot.submitted_at,
         );
@@ -409,7 +403,6 @@ impl super::Client {
     /// until the contiguous front passes it, so adoption and `written_end` stay
     /// contiguous.
     fn release_completed_slots(&mut self, released: &mut Vec<(u64, Receipts)>) {
-        let counters = self.live_counters.as_ref();
         let released_members = &mut self.live_leased.released_members;
         let ring = &mut self.live_leased.slots;
         let len = ring.slots.len() as u64;
@@ -434,16 +427,14 @@ impl super::Client {
                 continue;
             }
             let id = slot.id;
-            if let Some(counters) = counters {
-                counters.record_leased_frame(slot.frame_len as u64, slot.receipts.len() as u64);
-                counters.record_leased_frame_evidence(
-                    slot.encoded_len as u64,
-                    slot.payload_bytes,
-                    slot.frame_members,
-                    slot.receipts.len() as u64,
-                    None,
-                );
-            }
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.leased_frames, 1);
+            #[cfg(test)]
+            observe(
+                &self.live_counters,
+                |c| &c.leased_bytes,
+                slot.frame_len as u64,
+            );
             released.push((id, std::mem::take(&mut slot.receipts)));
             if !slot.members.is_empty() {
                 released_members.push((id, std::mem::take(&mut slot.members)));

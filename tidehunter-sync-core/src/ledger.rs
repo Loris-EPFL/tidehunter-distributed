@@ -146,13 +146,6 @@ struct Owner {
     bytes: AtomicUsize,
 }
 
-/// Highest requests and bytes of any grant; diagnostics.
-#[derive(Debug, Default)]
-struct Peaks {
-    requests: AtomicUsize,
-    bytes: AtomicUsize,
-}
-
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
 #[derive(Debug)]
@@ -160,7 +153,6 @@ pub struct Ledger {
     total: CacheLine<Total>,
     owners: Box<[CacheLine<Owner>]>,
     gate: CacheLine<AtomicUsize>,
-    peaks: CacheLine<Peaks>,
 }
 
 impl Ledger {
@@ -170,7 +162,6 @@ impl Ledger {
             total: CacheLine::default(),
             owners: (0..owners).map(|_| CacheLine::default()).collect(),
             gate: CacheLine::default(),
-            peaks: CacheLine::default(),
         }
     }
 
@@ -225,14 +216,6 @@ impl Ledger {
         {
             self.subtract(charge);
             return false;
-        }
-        // Relaxed: diagnostics. The load keeps the line shared once warm.
-        let (requests, bytes) = (requests + charge.requests, bytes + charge.bytes);
-        if requests > self.peaks.requests.load(Ordering::Relaxed) {
-            self.peaks.requests.fetch_max(requests, Ordering::Relaxed);
-        }
-        if bytes > self.peaks.bytes.load(Ordering::Relaxed) {
-            self.peaks.bytes.fetch_max(bytes, Ordering::Relaxed);
         }
         true
     }
@@ -349,15 +332,6 @@ impl Ledger {
     pub fn batches_of(&self, owner: usize) -> usize {
         // Relaxed: a hint; the grant checks the share.
         unpack(self.owners[owner].work.load(Ordering::Relaxed)).0
-    }
-
-    /// Highest requests and bytes of any grant.
-    #[must_use]
-    pub fn peaks(&self) -> (usize, usize) {
-        (
-            self.peaks.requests.load(Ordering::Relaxed),
-            self.peaks.bytes.load(Ordering::Relaxed),
-        )
     }
 
     /// One more waiter or watcher. Under the queue mutex.

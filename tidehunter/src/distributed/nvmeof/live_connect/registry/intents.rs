@@ -26,15 +26,9 @@ impl LiveConnectionRegistry {
         host_nqn: &str,
         host_id: [u8; 16],
     ) -> io::Result<Vec<(PathBuf, Intent)>> {
-        Ok(self
-            .intents()?
-            .into_iter()
-            .filter(|(_, intent)| {
-                intent.target.nqn == target.nqn
-                    && intent.host_nqn == host_nqn
-                    && intent.host_id == host_id
-            })
-            .collect())
+        let mut intents = self.intents()?;
+        intents.retain(|(_, intent)| intent.is_of(target, host_nqn, host_id));
+        Ok(intents)
     }
 
     /// Whether this identity's durable intent records the owner incarnation
@@ -161,19 +155,11 @@ impl LiveConnectionRegistry {
         if self.inner.uncertain.load(Ordering::Acquire) {
             return Err(invalid("registry durability is uncertain"));
         }
-        for entry in std::fs::read_dir(&self.inner.directory)? {
-            let entry = entry?;
-            if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let previous: Intent = serde_json::from_slice(&std::fs::read(entry.path())?)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if previous.target.nqn == intent.target.nqn && previous.host_nqn == intent.host_nqn {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "connection intent remains active or quarantined",
-                ));
-            }
+        if self.names_intent(&intent.target.nqn, &intent.host_nqn)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "connection intent remains active or quarantined",
+            ));
         }
         let path = self.write_intent(intent)?;
         self.remember_own_intent(&path);
@@ -185,7 +171,7 @@ impl LiveConnectionRegistry {
     pub(in super::super) fn write_intent(&self, intent: &Intent) -> io::Result<PathBuf> {
         let mut nonce = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-        let nonce = uuid_string(nonce);
+        let nonce = uuid_text(nonce);
         let path = self.inner.directory.join(format!("{nonce}.json"));
         let temporary = self.inner.directory.join(format!("{nonce}.tmp"));
         let mut file = OpenOptions::new()
@@ -210,17 +196,15 @@ impl LiveConnectionRegistry {
         if self.inner.uncertain.load(Ordering::Acquire) {
             return Err(invalid("registry durability is uncertain"));
         }
-        for entry in std::fs::read_dir(&self.inner.directory)? {
-            let entry = entry?;
-            if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let intent: Intent = serde_json::from_slice(&std::fs::read(entry.path())?)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if intent.target.nqn == nqn && intent.host_nqn == host_nqn {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.names_intent(nqn, host_nqn)
+    }
+
+    /// Whether a durable intent names this subsystem and host. The caller holds
+    /// the admission lock.
+    fn names_intent(&self, nqn: &str, host_nqn: &str) -> io::Result<bool> {
+        Ok(self
+            .intents()?
+            .iter()
+            .any(|(_, intent)| intent.target.nqn == nqn && intent.host_nqn == host_nqn))
     }
 }

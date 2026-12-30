@@ -199,7 +199,6 @@ fn allocation_fronts_are_the_minimum_of_front_and_tail() {
     let view = view(7);
     view.publish_tail(0, 30);
     view.publish_front(0, Some(10));
-    view.publish_outstanding(0, 2);
     assert_eq!(
         view.fronts(),
         vec![StreamFront {
@@ -245,14 +244,14 @@ fn an_interleaved_reservation_is_never_behind_the_returned_front() {
     view.publish_tail(0, 0);
     view.publish_front(0, None);
 
-    let (tail_seen, front_before, _) = view.raw(0);
+    let (tail_seen, front_before) = view.raw(0);
     assert_eq!(front_before, UNSET_OFFSET);
 
     // The worker reserves offset 50 (end 100): front = min(MAX, 50), then tail.
     view.publish_front(0, Some(front_before.min(50)));
     view.publish_tail(0, 100);
 
-    let (_, front_after, _) = view.raw(0);
+    let (_, front_after) = view.raw(0);
     let replay_from = tail_seen.min(front_after);
     assert!(
         replay_from <= 50,

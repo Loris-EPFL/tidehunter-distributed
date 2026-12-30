@@ -21,22 +21,11 @@ impl LiveIo {
                 self.ring.submit_and_wait_n_timeout(wait_nr, timeout)
             }
         };
-        self.enter_returned = Some(self.account_submissions(pending, started));
-        match result {
-            Ok(_) => Ok(self.completion_ready()),
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => {
-                self.mark_submission_error(&error);
-                Err(LiveIoError::Io(error))
-            }
-        }
+        let returned = Instant::now();
+        self.account_submissions(pending, started);
+        self.slept(started, timeout, returned);
+        self.enter_returned = Some(returned);
+        self.settle_wait(result)
     }
 
     /// Submit queued SQEs and sleep until a CQE or the timeout.
@@ -51,9 +40,16 @@ impl LiveIo {
         // is a submission error and not a wait timeout.
         let result = match self.hooks.wait_enter() {
             Some(result) => result,
-            None => self.ring.submit_and_wait_timeout(timeout),
+            None => self.ring.submit_and_wait_n_timeout(1, timeout),
         };
         self.account_submissions(pending, started);
+        self.slept(started, timeout, Instant::now());
+        self.settle_wait(result)
+    }
+
+    /// Whether a timed wait left a completion to harvest. A timeout or a
+    /// transient refusal left none; any other error fails the queue.
+    fn settle_wait(&mut self, result: io::Result<usize>) -> Result<bool, LiveIoError> {
         match result {
             Ok(_) => Ok(self.completion_ready()),
             Err(error)
@@ -105,18 +101,11 @@ impl LiveIo {
         Ok(())
     }
 
-    /// Returns the clock it read after the enter.
-    fn account_submissions(&mut self, pending: usize, started: Instant) -> Instant {
-        // One enter per call: both callers issue exactly one ring enter.
-        self.stats.enters += 1;
+    fn account_submissions(&mut self, pending: usize, started: Instant) {
         // Even ETIME/EINTR may follow consumed SQEs. With no SQPOLL and one
         // queue owner, the SQ head gives the exact number consumed by this enter.
         let submitted = pending - self.ring.queued();
-        // Stop the submission clock before the per-token bookkeeping: this
-        // interval is the enter syscall, not the work done after it.
-        let returned = Instant::now();
-        let elapsed = returned.duration_since(started);
-        let mut requests = 0usize;
+        let mut requests = 0u64;
         for _ in 0..submitted {
             let Some(token) = self.queued.pop_front() else {
                 eprintln!("live io: submitted SQE has no queued token");
@@ -134,26 +123,15 @@ impl LiveIo {
                 eprintln!("live io: queued token {token} has no operation");
                 std::process::abort()
             };
-            self.stats.queue_ns += started.duration_since(op.queued).as_nanos();
             op.submitted = Some(started);
             self.hooks.sqe_submitted(op.write);
         }
-        self.stats.submit_ns += elapsed.as_nanos();
-        if requests != 0 {
-            // An inline flight's I/O stage starts when the enter that posts it
-            // starts, so a merged submit-and-wait enter stays inside the stage
-            // exactly as the separate wait enter did before.
-            self.last_submit_at = Some(started);
-        }
-        // Wake-poll entries are not data submissions: keep the per-frame
-        // submission counters on the request SQEs only.
-        self.stats.submissions += requests as u64;
-        self.stats.submit_calls += u64::from(requests != 0);
-        returned
+        // Wake-poll entries are not data submissions.
+        self.stats.note_enter(requests);
     }
 
     fn mark_submission_error(&mut self, error: &io::Error) {
-        self.stats.errors += 1;
+        self.stats.note_error();
         self.fatal_at.get_or_insert_with(Instant::now);
         self.submit_failure
             .get_or_insert_with(|| (error.kind(), error.to_string()));

@@ -129,7 +129,8 @@ fn open_live_exports_are_permanent_and_idempotent() {
             assert_eq!(info.exported_files, if permanent { 2 } else { 0 });
             assert_eq!(info.wal_file_bytes, 32768);
             let stats = node.with_live_target(|target| target.stats()).unwrap();
-            assert_eq!(stats.namespaces_exposed, expected_namespaces);
+            let exposed = node.with_live_target(|target| target.hooks.namespaces_exposed);
+            assert_eq!(exposed, expected_namespaces);
             assert_eq!(stats.owned_namespace_count, expected_namespaces);
             assert!(leased.binding.permanent);
         }

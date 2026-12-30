@@ -37,7 +37,8 @@ use super::{Extent, LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget
 use crate::distributed::nvmeof::live_io::LiveIoError;
 
 use super::super::{
-    Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, wall_clock_ms,
+    Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, millis,
+    wall_clock_ms,
 };
 
 /// One reconnect after the first break. A link that flaps twice inside one
@@ -55,15 +56,15 @@ const RESUME_IO_TIMEOUTS: u32 = 2;
 const CLOSE_REPROBE_FIRST: Duration = Duration::from_micros(200);
 const CLOSE_REPROBE_MAX: Duration = Duration::from_millis(10);
 
-/// The resume steps a failed attempt can name. The numbers match the order in
-/// [`Client::resume_once`] and the step counts the tests observe.
+/// The resume steps a failed attempt can name, in the order of
+/// [`Client::resume_once`].
 #[derive(Clone, Copy)]
 enum ResumeStep {
-    Session = 1,
-    Probe = 3,
-    Data = 4,
-    Declare = 5,
-    Bound = 7,
+    Session,
+    Probe,
+    Data,
+    Declare,
+    Bound,
 }
 
 impl ResumeStep {
@@ -76,15 +77,6 @@ impl ResumeStep {
             Self::Bound => "bound",
         }
     }
-
-    fn index(self) -> u8 {
-        self as u8
-    }
-}
-
-/// Bounded milliseconds of a duration for a diagnostic record.
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Which side of the write path lost its transport. It decides one thing: a

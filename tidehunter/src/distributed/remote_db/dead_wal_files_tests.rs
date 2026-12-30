@@ -243,6 +243,8 @@ impl Fixture {
             page_write_window: None,
             tracker_linger_us: 200,
             read_cache_bytes: 0,
+            read_cache_protected_percent: Default::default(),
+            read_cache_no_warm_key_spaces: Default::default(),
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
             read_grants_per_owner: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
             cpu_dma_latency: false,
@@ -607,8 +609,7 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         };
         assert!(!files.contains(&0), "file 0 still present: {files:?}");
         let stats = fixture.node().file_maintenance_stats();
-        assert!(stats.sealed_files >= stats.retired_files && stats.retired_files >= 1);
-        assert_eq!(stats.prepared_gate_waits, 0, "{stats:?}");
+        assert!(stats.retired_files >= 1, "{stats:?}");
         assert!(db.ensure_healthy().is_ok());
         assert_eq!(db.epoch, generation, "no authority restart");
         // A checkpoint adopts the newest writes before reading them back.

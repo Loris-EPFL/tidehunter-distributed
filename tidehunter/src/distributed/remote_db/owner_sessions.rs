@@ -63,13 +63,6 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
         self.connections
     }
 
-    /// Drops the session of the owner at `node`; its next use opens a new one.
-    pub(super) fn close(&mut self, node: usize) {
-        if let Some(slot) = self.connections.sessions.get_mut(node) {
-            *slot = None;
-        }
-    }
-
     /// The sessions of the owners `wanted` names, in endpoint order, opened one
     /// by one as needed: one borrow per owner, so that each runs on its own
     /// thread. An owner that cannot be reached is left out, and the first such
@@ -141,10 +134,8 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
             &self.core.shape,
         )
         .map_err(failed)?;
-        // A retirement request first disconnects the coordinator's own idle
-        // read controllers of the victim files (`evict_retirement_files`). A
-        // session without the pool skips that step and the owner then finds
-        // the lanes' cached connection pins on the victims.
+        // After a sealed retirement the session closes the pool's cached
+        // namespace handles of the retired files.
         if let Some(pool) = &self.core.live_pool {
             client.set_live_pool(pool.clone());
         }

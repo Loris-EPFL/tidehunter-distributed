@@ -3,17 +3,6 @@
 use super::*;
 
 impl NodeInventory {
-    /// Count one export that `kind` created inline.
-    pub(in crate::distributed::tcp) fn record_inline_export(&mut self, kind: InlineExport) {
-        let stats = &mut self.inline_exports;
-        let count = match kind {
-            InlineExport::Lease => &mut stats.lease,
-            InlineExport::Prelease => &mut stats.prelease,
-            InlineExport::Resolve => &mut stats.resolve,
-        };
-        *count = count.saturating_add(1);
-    }
-
     /// Return the permanent binding of `segment`, creating it if needed. A
     /// sealed segment can only be resolved read-only. The caller holds the
     /// lifecycle gate; the export runs with the inventory released.
@@ -142,19 +131,6 @@ impl NodeInventory {
             .as_mut()
             .ok_or_else(|| TcpError::new("live target not configured"))?;
         Self::finish_target_shutdown(inventory, target)
-    }
-
-    pub(in crate::distributed::tcp) fn wal_prewrite_stats(&self) -> (u64, u64, u64) {
-        let mut bytes = self.retired_prewrite_bytes;
-        let mut ns = self.retired_prewrite_ns;
-        let mut files = self.retired_prewrite_files;
-        for log in self.logs.values() {
-            let preparation = log.live_file_preparation_stats();
-            bytes = bytes.saturating_add(preparation.live_file_prewrite_bytes);
-            ns = ns.saturating_add(preparation.live_file_prewrite_ns);
-            files = files.saturating_add(preparation.live_file_prewrite_files);
-        }
-        (bytes, ns, files)
     }
 
     fn finish_target_shutdown<H: InventoryAccess>(

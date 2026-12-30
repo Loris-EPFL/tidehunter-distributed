@@ -3,15 +3,15 @@
 //! WAL replay keeps a bounded retry window.
 //! Recovery permanently seals an old epoch and scans from its owner position.
 //! Whole-file retirement requires a durable recovery/reachability decision;
-//! no live values move and physical addresses are never reused.
+//! relocation copies live values first, and physical addresses are never reused.
 
 use super::MAX_FRAME_BYTES;
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
 use super::frame::{self, Kind, Stream};
-use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
+use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits, LIVE_BLOCK_SIZE};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
-use super::{durability, nvmeof, tcp};
+use super::{durability, nvmeof};
 use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
@@ -32,7 +32,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
@@ -41,11 +43,13 @@ pub(super) const SEAL: &str = "partition-seal-v5";
 /// stream bound: about 8 MiB.
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
-/// Exclusive end of the 45-bit stream offset space: a frame must end below
-/// this bound so its start offset fits the V5 packed address.
-pub(crate) const MAX_STREAM_END: u64 = 1u64 << 45;
+/// [`LIVE_BLOCK_SIZE`] for offsets and lengths.
+const BLOCK_BYTES: u64 = LIVE_BLOCK_SIZE as u64;
+/// Exclusive end of the 59-bit stream offset space: a frame must end below
+/// this bound so its member offsets fit an index position.
+pub(crate) const MAX_STREAM_END: u64 = 1u64 << 59;
 
-/// Refuses a frame whose exclusive end reaches the 45-bit offset bound.
+/// Refuses a frame whose exclusive end reaches [`MAX_STREAM_END`].
 fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {
     let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
     if end >= MAX_STREAM_END {
@@ -73,9 +77,10 @@ pub(crate) use metadata::{
 use metadata::{highest_wal_end, wal_file_entry, wal_file_id};
 mod open;
 mod partition;
-pub use partition::{NATIVE_FRAGMENT_BYTES, PartitionConfig, StaticInventory};
+#[cfg(test)]
+pub use partition::NATIVE_FRAGMENT_BYTES;
+pub use partition::{PartitionConfig, StaticInventory};
 mod persist;
-use persist::physical_end;
 mod receipt;
 use receipt::validate_batch;
 pub use receipt::{AppendedBatch, DurableBatch};
@@ -84,9 +89,11 @@ mod frame_limit;
 mod record_lease;
 pub(crate) use frame_limit::check_frame_capacity;
 mod wal_replay;
+pub use wal_replay::DecodedGroup;
+#[cfg(test)]
+pub use wal_replay::ReplayPage;
 use wal_replay::WalRoot;
 pub(crate) use wal_replay::aligned_replay_start;
-pub use wal_replay::{DecodedGroup, ReplayPage};
 #[cfg_attr(test, path = "storage/tests/hooks.rs")]
 mod hooks;
 use hooks::{BatchExtent, LogHooks, RoundHooks, StateHooks, Stopwatch};
@@ -119,6 +126,7 @@ use lifecycle::Lifecycle;
 #[cfg(test)]
 pub(crate) use test_access::member_address_of_reference;
 
+#[cfg(test)]
 fn duration_ns(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -131,10 +139,6 @@ struct OpenLiveExtent {
     // Independent scratch for close and the revoked-tail seal scan.
     buffer: Vec<u8>,
     round: Arc<Mutex<AdoptionRound>>,
-    /// The lease timings this grant was answered with. A repeated prelease
-    /// answers from them, so its reply repeats the grant instead of measuring
-    /// a new one.
-    lease: super::tcp::LeaseProfile,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -179,13 +183,15 @@ struct State {
     prepared_file: Option<crate::wal::position::WalFileId>,
     poison: Option<WriterPoison>,
     sealed: bool,
+    #[cfg(test)]
     stats: PartitionStats,
     live_file_preparation: LiveFilePreparationStats,
     hooks: StateHooks,
 }
 
-/// Counters for this open handle, not recovered durability or publication proof.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// What this open handle appended and synced, which tests observe.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PartitionStats {
     pub appended_groups: u64,
     /// Completed explicit per-group file persistence calls. Creation and sealing
@@ -198,19 +204,10 @@ pub struct PartitionStats {
     /// failed barrier does not add to it. Cold-read scoped proofs, creation and
     /// recovery are excluded.
     pub wal_file_syncs: u64,
-    /// Stays 0: an owner read requests no persistence. Leaves the wire with the
-    /// next format change.
-    pub read_persist_requests: u64,
-    /// Retirement finish passes deferred because the allocator had not passed
-    /// a victim. Exported from the owner's file maintenance counters.
-    pub deferred_retirements: u64,
-    /// Both stay 0: the owner retains no record descriptors. They leave the
-    /// wire with the next format change.
-    pub registered_records: usize,
-    pub reference_metadata_bytes: usize,
 }
 
-/// Owner-local preparation counters; not carried by the statistics protocol.
+/// Owner-local preparation totals. The three file counts are kept in test
+/// builds only; the prewrite totals come from the WAL.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LiveFilePreparationStats {
     pub live_files_prepared: u64,
@@ -279,7 +276,8 @@ impl PartitionLog {
         self
     }
 
-    pub fn stats(&self) -> PartitionStats {
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PartitionStats {
         self.state.lock().stats
     }
 

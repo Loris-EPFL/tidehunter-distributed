@@ -19,13 +19,12 @@ impl CutCell {
 }
 
 impl AllocationView {
-    /// Raw `(tail, front, outstanding)`, to model a reader's interleaving.
-    pub(crate) fn raw(&self, stream: u32) -> (u64, u64, u32) {
+    /// Raw `(tail, front)`, to model a reader's interleaving.
+    pub(crate) fn raw(&self, stream: u32) -> (u64, u64) {
         let state = self.state(stream);
         (
             state.tail.load(Ordering::Acquire),
             state.front.load(Ordering::Acquire),
-            state.outstanding.load(Ordering::Acquire),
         )
     }
 }

@@ -6,6 +6,7 @@ use super::super::core::WriteCore;
 use super::super::sequencer::Resolution;
 use super::PublisherHandle;
 use super::guards::{ChargeToken, HandoffGuard};
+use crate::distributed::restarted_limit;
 use crate::distributed::types::BatchVersion;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -26,7 +27,7 @@ impl PublisherHandle {
         core: &WriteCore,
         version: BatchVersion,
         source: &[Mutation],
-        deadline: Instant,
+        mut deadline: Instant,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = core.sequencer.slot(version.sequence);
         core.test_hooks.handoff_wait(slot);
@@ -81,15 +82,19 @@ impl PublisherHandle {
                     )));
                 }
                 core.test_hooks.caller_parks();
-                expired = slot.done.wait_until(&mut data, deadline).timed_out();
+                if slot.done.wait_until(&mut data, deadline).timed_out() {
+                    match restarted_limit(deadline, core.outcome_timeout) {
+                        Some(again) => deadline = again,
+                        None => expired = true,
+                    }
+                }
                 core.test_hooks.caller_woke(&mut data, slot);
             }
         };
         match step {
             CallerWaitStep::Outcome(outcome) => outcome,
             CallerWaitStep::Apply => {
-                let (Some((durable, publication)), Some(guard)) =
-                    (claimed.take(), apply_guard.take())
+                let (Some((durable, batch)), Some(guard)) = (claimed.take(), apply_guard.take())
                 else {
                     return Err(LocalDbError::unknown(version, "claim lost its payload"));
                 };
@@ -97,7 +102,7 @@ impl PublisherHandle {
                 self.apply_claimed(
                     core,
                     version.sequence,
-                    (durable, publication),
+                    (durable, batch),
                     source,
                     guard,
                     returns,
@@ -161,11 +166,10 @@ impl PublisherHandle {
             }
         };
         match (claimed, apply_guard) {
-            (Ok(Some((durable, publication))), Some(guard)) => {
+            (Ok(Some(payload)), Some(guard)) => {
                 let returns = &mut ChargeToken::new(core);
                 // Nobody waits any more; an error here has already fail-stopped.
-                let _ =
-                    self.apply_claimed(core, sequence, (durable, publication), &[], guard, returns);
+                let _ = self.apply_claimed(core, sequence, payload, &[], guard, returns);
             }
             (Err(error), _) => {
                 let failure = LocalDbError::unknown(

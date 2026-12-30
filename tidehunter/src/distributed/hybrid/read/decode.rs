@@ -1,15 +1,12 @@
 //! Verifying and decoding one fetched member frame.
 
 use crate::db::decode_record_frame;
+use crate::distributed::codec::MEMBER_HEADER_LEN;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::LocalDbError;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
 use std::io;
-
-/// Bytes of the per-member frame header: entry length and entry CRC. The
-/// hybrid read verifies the position's CRC.
-pub(super) const MEMBER_HEADER_LEN: usize = 8;
 
 /// The key a member must carry.
 #[derive(Clone, Copy, Debug)]
@@ -105,13 +102,20 @@ pub(in crate::distributed::hybrid) fn decode_entry_at(
         .ok_or_else(|| member_error(position, "member frame shorter than its header"))?;
     let declared = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
     let crc = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-    let payload = frame.slice(MEMBER_HEADER_LEN..);
-    if frame.len() != position.len() as usize || declared != payload.len() {
+    let len = MEMBER_HEADER_LEN + declared;
+    // A large record's position bounds its length, so the fetched bytes may
+    // run past it by at most `LEN_SLACK`.
+    let agrees = match position.exact_len() {
+        Some(exact) => frame.len() == exact as usize && len == frame.len(),
+        None => len <= frame.len() && position.names_len(len),
+    };
+    if !agrees {
         return Err(member_error(
             position,
             "member frame length disagrees with its position or header",
         ));
     }
+    let payload = frame.slice(MEMBER_HEADER_LEN..len);
     if crc32fast::hash(&payload) != crc {
         return Err(member_error(position, "member record CRC mismatch"));
     }

@@ -7,6 +7,7 @@ use crate::distributed::types::BatchVersion;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
+use std::path::Path;
 
 /// Static placement and bounded resident authority windows.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -53,6 +54,8 @@ pub struct LocalDbError {
     /// poisoned, so the cut can never cover the wait. Distinct from a timeout,
     /// which is a retryable deferral.
     cut_failed: bool,
+    /// Set only by [`LocalDbError::evicted_during_read`].
+    evicted: bool,
     /// Set only by [`LocalDbError::defer_relocation`]: a relocation filter
     /// read failed on a deadline or a refused request.
     defers_relocation: bool,
@@ -74,6 +77,7 @@ impl LocalDbError {
             uncertain_version: None,
             exact_era_manifest: false,
             cut_failed: false,
+            evicted: false,
             defers_relocation: false,
             late_owners: Vec::new(),
             lost_writes: None,
@@ -93,6 +97,29 @@ impl LocalDbError {
                      the database stopped. Nothing was dropped. To open without them, set \
                      accept_lost_writes: {{epoch: {epoch}, first: {first}, last: {last}}}",
                     last - first + 1
+                ),
+            )
+        }
+    }
+
+    /// The refusal of [`Self::refuse_lost_writes`], repeated from the `record`
+    /// an earlier open left, without asking the servers.
+    pub(crate) fn refuse_recorded_lost_writes(lost: LostWrites, record: &Path) -> Self {
+        let LostWrites { epoch, first, last } = lost;
+        Self {
+            lost_writes: Some(lost),
+            ..Self::with_kind(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "open refused without asking the servers: an earlier open found that \
+                     recovery would drop {} batches, versions {first} to {last} of generation \
+                     {epoch}. To check again, after repairing the server or with a new program, \
+                     delete {}: the next open looks at the servers and is refused again if the \
+                     writes are still missing. Only to give the writes up, set \
+                     accept_lost_writes: {{epoch: {epoch}, first: {first}, last: {last}}}: the \
+                     open then drops them if they are still missing",
+                    last - first + 1,
+                    record.display()
                 ),
             )
         }
@@ -145,15 +172,17 @@ impl LocalDbError {
     ) -> Self {
         // `Other`, not `NotFound`: `NotFound` is the value path's "retry this
         // once" marker, and a typed eviction is terminal.
-        Self::with_kind(
-            io::ErrorKind::Other,
-            format!("value evicted during read: {version:?}: {first}; re-resolve: {second}"),
-        )
+        Self {
+            evicted: true,
+            ..Self::new(format!(
+                "value evicted during read: {version:?}: {first}; re-resolve: {second}"
+            ))
+        }
     }
 
     /// True for [`Self::evicted_during_read`].
     pub(crate) fn is_evicted_during_read(&self) -> bool {
-        self.message.starts_with("value evicted during read:")
+        self.evicted
     }
 
     /// The durable cut cannot cover the wait because an owner reported a
@@ -173,14 +202,10 @@ impl LocalDbError {
 
     pub(crate) fn unknown(version: BatchVersion, error: impl fmt::Display) -> Self {
         Self {
-            message: format!("outcome requires recovery for {version:?}: {error}"),
-            kind: io::ErrorKind::Other,
             uncertain_version: Some(version),
-            exact_era_manifest: false,
-            cut_failed: false,
-            defers_relocation: false,
-            late_owners: Vec::new(),
-            lost_writes: None,
+            ..Self::new(format!(
+                "outcome requires recovery for {version:?}: {error}"
+            ))
         }
     }
 

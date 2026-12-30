@@ -425,13 +425,13 @@ fn drop_evicts_cached_values_and_a_pinned_cut_sees_only_surviving_rows() {
         assert!(db.get(ks, &key(n)).unwrap().is_some());
     }
     wait_cache_warmed(&db);
-    let cache = db.remote_for_test().read_cache_stats();
+    let cache = db.remote_for_test().write_core().read_cache.probe();
     assert!(cache.entries > 0, "post-publish warming caches the puts");
     let checkpoint = db.checkpoint();
     let (from, to) = integer_bounds(&db, ks, 0, 7);
     db.drop_cells_in_range(ks, &from, &to).unwrap();
     wait_cache_warmed(&db);
-    let after = db.remote_for_test().read_cache_stats();
+    let after = db.remote_for_test().write_core().read_cache.probe();
     assert!(after.entries <= 8, "dropped entries stay cached: {after:?}");
     assert_eq!(
         after.entries + (after.evictions - cache.evictions) as usize,

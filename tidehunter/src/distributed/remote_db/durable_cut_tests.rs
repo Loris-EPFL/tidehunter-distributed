@@ -289,9 +289,7 @@ fn assert_owner_persist_failure(fixture: &Fixture, owner: usize, epoch: u64) {
     log.self_adopt_live_extent()
         .expect("adopt the unsynced live extent");
     let frontier = log.frontier().expect("live owner frontier").clone();
-    let failed = crate::distributed::durability::frontier::flush_all(&[frontier], None)
-        .into_synced()
-        .is_err();
+    let failed = crate::distributed::durability::frontier::flush_all(&[frontier], None).is_err();
     assert!(
         failed,
         "the injected owner persist failure must fire before the unsynced frames are lost"
@@ -1123,8 +1121,8 @@ fn writes_without_a_store_or_flush_ask_no_owner_to_sync() {
     // An age bound of the order of the removed 1 s default would have asked by
     // now; a slow machine can only let a regression pass, never fail this.
     std::thread::sleep(Duration::from_millis(1_200));
-    let idle = db.durable_cut_stats();
-    assert_eq!((idle.targeted_syncs, idle.nudges, idle.reports), (0, 0, 0));
+    assert_eq!(db.core.durable_cut_owner_nudges(0), 0, "no wait asked");
+    assert_eq!(db.durable_cut_stats().persisted_next, 0);
     db.core.flush_durable().unwrap();
     let flushed = db.durable_cut_stats();
     assert_eq!(flushed.persisted_next, 8, "{flushed:?}");

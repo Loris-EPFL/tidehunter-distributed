@@ -42,7 +42,6 @@ fn merges_two_owners_by_version() {
     assert_eq!(sequences(&frames), vec![1, 2, 3]);
     assert_eq!(frames.len(), 6);
     assert_eq!(outcome.merged, 3);
-    assert_eq!(outcome.applied, Some(version(3)));
     assert_eq!(outcome.discarded, 0);
 }
 
@@ -54,7 +53,6 @@ fn the_acknowledgement_filter_drops_later_batches() {
     let source = source(pages, below(2), &[front(0, 1, 0)]).expect("source");
     let (frames, outcome) = drain(source);
     assert_eq!(sequences(&frames), vec![1]);
-    assert_eq!(outcome.applied, Some(version(1)));
     assert_eq!(outcome.discarded, 1);
 }
 
@@ -93,7 +91,6 @@ fn a_recorded_truncation_drops_an_older_generations_tail() {
     .expect("source");
     let (frames, outcome) = drain(source);
     assert_eq!(sequences(&frames), vec![1], "only the new epoch survives");
-    assert_eq!(outcome.applied, Some(version_of(2, 1)));
     assert_eq!(outcome.discarded, 2);
 }
 
@@ -119,16 +116,12 @@ fn without_the_recorded_truncation_the_old_tail_resurrects() {
 }
 
 #[test]
-fn a_rejected_batch_never_becomes_the_applied_cut() {
-    // `applied` is the highest *kept* batch. A rejected batch must
-    // not be reported as applied, or the served cut would pass data the index
-    // never received.
+fn a_rejected_batch_yields_no_frame() {
     let e1_tail = batch_of(1, 9, &[([9, 0, 0, 0], b"lost")]);
     let pages = ScriptedPages::new().page(0, 1, 0, vec![(e1_tail, 0)], None);
     let source = source(pages, |_| false, &[front(0, 1, 0)]).expect("source");
     let (frames, outcome) = drain(source);
     assert!(frames.is_empty());
-    assert_eq!(outcome.applied, None);
     assert_eq!(outcome.merged, 1);
     assert_eq!(outcome.discarded, 1);
 }
@@ -153,15 +146,13 @@ fn three_owners_interleave_in_version_order() {
         &[front(0, 1, 0), front(1, 1, 0), front(2, 1, 0)],
     )
     .expect("source");
-    let (frames, outcome) = drain(source);
+    let (frames, _) = drain(source);
     assert_eq!(sequences(&frames), vec![1, 2, 3, 4, 5, 6]);
-    assert_eq!(outcome.applied, Some(version(6)));
 }
 
 #[test]
 fn a_discarded_batch_between_two_kept_ones_does_not_stop_the_drain() {
-    // Version B refused v2 only. v1 and v3 must both reach the index and the
-    // applied cut must land on v3, not on the rejected middle batch.
+    // Version B refused v2 only. v1 and v3 must both reach the index.
     let a1 = batch(1, &[([1, 0, 0, 0], b"a1")]);
     let a2 = batch(2, &[([2, 0, 0, 0], b"a2")]);
     let a3 = batch(3, &[([3, 0, 0, 0], b"a3")]);
@@ -169,7 +160,6 @@ fn a_discarded_batch_between_two_kept_ones_does_not_stop_the_drain() {
     let source = source(pages, |version| version.sequence != 2, &[front(0, 1, 0)]).expect("source");
     let (frames, outcome) = drain(source);
     assert_eq!(sequences(&frames), vec![1, 3]);
-    assert_eq!(outcome.applied, Some(version(3)));
     assert_eq!(outcome.merged, 3);
     assert_eq!(outcome.discarded, 1);
 }
@@ -197,7 +187,6 @@ fn a_front_for_a_dead_generation_is_skipped() {
     let (frames, outcome) = drain(source);
     assert_eq!(sequences(&frames), vec![1]);
     assert_eq!(outcome.skipped_dead, 1);
-    assert_eq!(outcome.applied, Some(version_of(2, 1)));
 }
 
 #[test]
@@ -240,9 +229,8 @@ fn stored_front_is_the_replay_start() {
     // unexpected page and fail the test.
     let pages = ScriptedPages::new().page(0, 1, 128, vec![(later, 128)], None);
     let source = source(pages, |_| true, &[front(0, 1, 128)]).expect("source");
-    let (frames, outcome) = drain(source);
+    let (frames, _) = drain(source);
     assert_eq!(sequences(&frames), vec![2]);
-    assert_eq!(outcome.applied, Some(version(2)));
 }
 
 #[test]
@@ -252,13 +240,12 @@ fn over_wide_start_is_read_again_by_the_source() {
     let pages = ScriptedPages::new().page(0, 1, 0, vec![(earlier, 0), (later, 128)], None);
     // One batch wider than the exact start at 128.
     let source = source(pages, |_| true, &[front(0, 1, 0)]).expect("source");
-    let (frames, outcome) = drain(source);
+    let (frames, _) = drain(source);
     // The early batch is read a second time. With no region cut the source
     // yields it; the cut filter is what keeps it out of the index (see the
     // `below_the_region_cut` tests at the end of this file).
     assert_eq!(sequences(&frames), vec![1, 2]);
     assert_eq!(frames.len(), 4);
-    assert_eq!(outcome.applied, Some(version(2)));
 }
 
 #[test]
@@ -343,9 +330,8 @@ fn uneven_streams_keep_the_lagging_suffix() {
         .page(0, 1, 0, vec![(a1, 0), (a6, 128)], None)
         .page(1, 1, 64, vec![(b2, 64), (b3, 192)], None);
     let source = source(pages, |_| true, &[front(0, 1, 0), front(1, 1, 64)]).expect("source");
-    let (frames, outcome) = drain(source);
+    let (frames, _) = drain(source);
     assert_eq!(sequences(&frames), vec![1, 2, 3, 6]);
-    assert_eq!(outcome.applied, Some(version(6)));
 }
 
 #[test]
@@ -373,9 +359,8 @@ fn allocation_floor_fronts_recover_dropped_extents() {
     let d2 = batch(7, &[([7, 0, 0, 0], b"d2")]);
     let pages = ScriptedPages::new().page(0, 1, 128, vec![(d1, 128), (d2, 320)], None);
     let source = source(pages, |_| true, &[front(0, 1, 128)]).expect("source");
-    let (frames, outcome) = drain(source);
+    let (frames, _) = drain(source);
     assert_eq!(sequences(&frames), vec![5, 7]);
-    assert_eq!(outcome.applied, Some(version(7)));
 }
 
 #[test]
@@ -386,9 +371,8 @@ fn narrow_front_loses_the_dropped_extent() {
     let d2 = batch(7, &[([7, 0, 0, 0], b"d2")]);
     let pages = ScriptedPages::new().page(0, 1, 320, vec![(d2, 320)], None);
     let source = source(pages, |_| true, &[front(0, 1, 320)]).expect("source");
-    let (frames, outcome) = drain(source);
+    let (frames, _) = drain(source);
     assert_eq!(sequences(&frames), vec![7]);
-    assert_eq!(outcome.applied, Some(version(7)));
 }
 
 #[test]
@@ -575,8 +559,7 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
         source.next().expect("end of stream").is_none(),
         "no member frames follow a range clear"
     );
-    let outcome = source.finish(None).expect("clean end");
-    assert_eq!(outcome.applied, Some(version(2)));
+    source.finish(None).expect("clean end");
 }
 
 #[test]
@@ -590,9 +573,8 @@ fn fronts_at_a_cut_below_the_head_recover_the_published_but_unstored_extent() {
     let v5 = batch(5, &[([5, 0, 0, 0], b"v5")]);
     let pages = ScriptedPages::new().page(0, 1, 128, vec![(v3, 128), (v4, 320), (v5, 512)], None);
     let source = source(pages, below(6), &[front(0, 1, 128)]).expect("source");
-    let (frames, outcome) = drain(source);
+    let (frames, _) = drain(source);
     assert_eq!(sequences(&frames), vec![3, 4, 5]);
-    assert_eq!(outcome.applied, Some(version(5)));
 }
 
 #[test]

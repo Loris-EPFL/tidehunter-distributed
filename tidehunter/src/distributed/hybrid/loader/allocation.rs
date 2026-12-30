@@ -34,8 +34,7 @@ pub(crate) fn allocation_capacity(
 /// Only the owner worker writes these atomics; the snapshot reads them. The
 /// extent queue and its `drain_to(target)` are local to that worker. `front` is
 /// the minimum outstanding offset, or [`UNSET_OFFSET`] when nothing is
-/// outstanding; `tail` is the highest published end; `outstanding` is for
-/// metrics and is not part of the reader's gate.
+/// outstanding; `tail` is the highest published end.
 #[derive(Debug)]
 pub(super) struct StreamState {
     /// Published partition id; initialised to the dense slot index and
@@ -43,7 +42,6 @@ pub(super) struct StreamState {
     partition: AtomicU32,
     pub(super) front: AtomicU64,
     pub(super) tail: AtomicU64,
-    pub(super) outstanding: AtomicU32,
     /// Fencing generation of this stream (immutable while serving).
     generation: AtomicU64,
 }
@@ -54,7 +52,6 @@ impl StreamState {
             partition: AtomicU32::new(partition),
             front: AtomicU64::new(UNSET_OFFSET),
             tail: AtomicU64::new(0),
-            outstanding: AtomicU32::new(0),
             generation: AtomicU64::new(0),
         }
     }
@@ -66,9 +63,8 @@ impl StreamState {
 /// `fronts()` is `min(front, tail)` per stream. Independent atomic stores are
 /// safe: the reader takes `tail` first, so a tail load that observes a new
 /// reservation is followed by a load that observes its front store (the worker
-/// stores front before tail); an older/stale front only makes the result older, never newer. `outstanding` is not a gate: a
-/// stale zero with a new tail would return the tail above an allocated but
-/// unapplied extent.
+/// stores front before tail); an older/stale front only makes the result older,
+/// never newer.
 #[derive(Debug)]
 pub(crate) struct AllocationView {
     streams: Box<[StreamState]>,
@@ -114,13 +110,6 @@ impl AllocationView {
         self.state(stream)
             .front
             .store(front.unwrap_or(UNSET_OFFSET), Ordering::Release);
-    }
-
-    /// Publishes the queue length for evidence (not a correctness gate).
-    pub(crate) fn publish_outstanding(&self, stream: u32, outstanding: u32) {
-        self.state(stream)
-            .outstanding
-            .store(outstanding, Ordering::Release);
     }
 
     /// Publishes the owner fencing generation of this stream.

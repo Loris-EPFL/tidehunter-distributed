@@ -46,7 +46,6 @@ use crate::control::RelocateFiles;
 use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
-use crate::index::position::IndexCut;
 use crate::large_table::{LargeTableSnapshot, SnapshotEntryData};
 use crate::metrics::TimerExt;
 use crate::wal::Wal;
@@ -221,51 +220,12 @@ pub(crate) struct StoredSnapshot {
 /// fixed by then: writes that arrive later do not move it. `Ok(true)` once the
 /// owners synced it, `Ok(false)` when the pass must store nothing. No region
 /// lock is held while it runs.
+///
+/// `forced` holds the scan cut and the promotion cut of the forced store that
+/// covers a relocation stripe; the scan cut may be below the flush frontier.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
-    force_store: bool,
-    promotion_cut: Option<BatchVersion>,
-    older: &[OlderStream],
-    durable_ends: &[(u32, &AtomicU64)],
-    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
-) -> Result<StoredSnapshot, LocalDbError> {
-    // A forced store without a relocation scan covers its whole frontier.
-    let scan_cut = promotion_cut.unwrap_or(<BatchVersion as IndexCut>::NONE);
-    rebuild(
-        table,
-        force_store.then_some(scan_cut),
-        promotion_cut,
-        older,
-        durable_ends,
-        durable,
-    )
-}
-
-/// The forced store that covers a relocation stripe: [`rebuild_control_region`]
-/// with the pass's scan cut, which may be below the flush frontier.
-pub(super) fn rebuild_control_region_for_scan(
-    table: &HybridTable,
-    scan_cut: BatchVersion,
-    promotion_cut: BatchVersion,
-    older: &[OlderStream],
-    durable_ends: &[(u32, &AtomicU64)],
-    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
-) -> Result<StoredSnapshot, LocalDbError> {
-    rebuild(
-        table,
-        Some(scan_cut),
-        Some(promotion_cut),
-        older,
-        durable_ends,
-        durable,
-    )
-}
-
-/// `forced` holds the scan cut of a forced store.
-fn rebuild(
-    table: &HybridTable,
-    forced: Option<BatchVersion>,
-    promotion_cut: Option<BatchVersion>,
+    forced: Option<(BatchVersion, BatchVersion)>,
     older: &[OlderStream],
     durable_ends: &[(u32, &AtomicU64)],
     durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
@@ -288,12 +248,7 @@ fn rebuild(
     table.hooks.after_head_chosen();
     // The frontier the flush actually covers: the relocation clamp on a forced
     // pass, the head otherwise.
-    let flush_frontier = promotion_cut.unwrap_or(head);
-    if force_store && promotion_cut.is_none() {
-        return Err(LocalDbError::new(
-            "forced store requires a promotion frontier",
-        ));
-    }
+    let flush_frontier = forced.map_or(head, |(_, promotion_cut)| promotion_cut);
     // A frontier above the head would flush cells past the cut the region stores,
     // so the stored region would name positions its own head excludes. Above the
     // published floor it is a caller defect and is refused. At or below it, only a
@@ -336,7 +291,7 @@ fn rebuild(
     // with an unwritten re-point.
     let threshold = stale_threshold(table.value_bytes(), config.snapshot_unload_threshold);
     let alive_bytes = match forced {
-        Some(scan_cut) => {
+        Some((scan_cut, _)) => {
             large_table.flush_and_accumulate_for_relocation(loader, &layout, threshold, scan_cut)
         }
         None => large_table.flush_and_accumulate(loader, &layout, threshold),
@@ -447,11 +402,7 @@ fn rebuild(
     if !force_store && cut <= stored {
         if cut < stored {
             // A dirty cell whose own frontier is below the stored head lowered
-            // the cut (a reader latch no longer lowers a clean cell: pinned by
-            // `a_latch_below_the_stored_cut_does_not_lower_a_clean_cell`; the
-            // dirty case by
-            // `two_deferrals_under_a_dirty_cell_below_stored_are_counted`,
-            // both in `snapshot_tests`).
+            // the cut (a reader latch does not lower a clean cell).
             // The pass stores nothing, so the no-op is safe, but it must not
             // be silent: such a cell holds every later snapshot back the same
             // way until it is flushed. The table counts each deferral

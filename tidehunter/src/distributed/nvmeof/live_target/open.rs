@@ -1,6 +1,10 @@
 //! Opening the manager: the state directory and its identity, the scope lock
 //! and the commissioning of host and ports.
 use super::*;
+use crate::distributed::nvmeof::live_namespace::transport_name;
+
+/// The configfs attributes a port publishes, by name.
+type PortAttributes = [(&'static str, String); 4];
 
 /// Exclusive, non-blocking ownership of one configfs scope. A second process
 /// with the same database and partition cannot scan or delete this owner's
@@ -28,18 +32,14 @@ pub(super) fn acquire_scope_lock(configfs: &Path, scope: &str, fixture: bool) ->
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
         .map_err(|e| path_error("open configfs scope lock", &path, e))?;
-    // SAFETY: flock operates on the live lock file descriptor.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("another live target owns configfs scope {scope}"),
-            ));
-        }
-        return Err(path_error("lock configfs scope", &path, error));
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("another live target owns configfs scope {scope}"),
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(path_error("lock configfs scope", &path, error)),
     }
-    Ok(file)
 }
 
 /// Read the registry identity and the sealed-marker directory identity, which
@@ -222,60 +222,56 @@ impl LiveTargetManager {
             ));
         }
         let sealed_path = config.state_dir.join("sealed");
-        let (registry_id, sealed_meta) = match read_target_id(&config.state_dir, fixture)? {
-            Some((registry_id, sealed_device, sealed_inode)) => {
-                let sealed = open_sealed_directory(&sealed_path, fixture)?;
-                let meta = sealed
-                    .metadata()
-                    .map_err(|e| path_error("inspect sealed marker directory", &sealed_path, e))?;
-                if meta.dev() != sealed_device || meta.ino() != sealed_inode {
-                    return Err(invalid("sealed marker directory identity changed"));
-                }
-                (registry_id, meta)
-            }
-            None => {
-                if expected.is_some() {
-                    return Err(invalid("target state directory identity changed"));
-                }
-                // A crashed first open may have created the directory before
-                // any namespace was exposed. No marker can be owed then, so
-                // reuse it only if it is a real, empty directory.
-                if fs::symlink_metadata(&sealed_path).is_ok() {
-                    let empty = fs::symlink_metadata(&sealed_path).is_ok_and(|m| m.is_dir())
-                        && fs::read_dir(&sealed_path)
-                            .is_ok_and(|mut entries| entries.next().is_none());
-                    if !empty {
+        let inspect = |sealed: &File| {
+            sealed
+                .metadata()
+                .map_err(|e| path_error("inspect sealed marker directory", &sealed_path, e))
+        };
+        let (registry_id, sealed_directory, sealed_meta) =
+            match read_target_id(&config.state_dir, fixture)? {
+                Some((registry_id, sealed_device, sealed_inode)) => {
+                    let sealed = open_sealed_directory(&sealed_path, fixture)?;
+                    let meta = inspect(&sealed)?;
+                    if meta.dev() != sealed_device || meta.ino() != sealed_inode {
                         return Err(invalid("sealed marker directory identity changed"));
                     }
-                } else {
-                    fs::DirBuilder::new()
-                        .mode(0o700)
-                        .create(&sealed_path)
-                        .map_err(|e| {
-                            path_error("create sealed marker directory", &sealed_path, e)
-                        })?;
-                    directory.sync_all().map_err(|e| {
-                        path_error("sync target state directory", &config.state_dir, e)
-                    })?;
+                    (registry_id, sealed, meta)
                 }
-                let sealed = open_sealed_directory(&sealed_path, fixture)?;
-                let meta = sealed
-                    .metadata()
-                    .map_err(|e| path_error("inspect sealed marker directory", &sealed_path, e))?;
-                let registry_id =
-                    create_target_id(&config.state_dir, &directory, meta.dev(), meta.ino())?;
-                (registry_id, meta)
-            }
-        };
+                None => {
+                    if expected.is_some() {
+                        return Err(invalid("target state directory identity changed"));
+                    }
+                    // A crashed first open may have created the directory before
+                    // any namespace was exposed. No marker can be owed then, so
+                    // reuse it only if it is a real, empty directory.
+                    if fs::symlink_metadata(&sealed_path).is_ok() {
+                        let empty = fs::symlink_metadata(&sealed_path).is_ok_and(|m| m.is_dir())
+                            && fs::read_dir(&sealed_path)
+                                .is_ok_and(|mut entries| entries.next().is_none());
+                        if !empty {
+                            return Err(invalid("sealed marker directory identity changed"));
+                        }
+                    } else {
+                        fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&sealed_path)
+                            .map_err(|e| {
+                                path_error("create sealed marker directory", &sealed_path, e)
+                            })?;
+                        directory.sync_all().map_err(|e| {
+                            path_error("sync target state directory", &config.state_dir, e)
+                        })?;
+                    }
+                    let sealed = open_sealed_directory(&sealed_path, fixture)?;
+                    let meta = inspect(&sealed)?;
+                    let registry_id =
+                        create_target_id(&config.state_dir, &directory, meta.dev(), meta.ino())?;
+                    (registry_id, sealed, meta)
+                }
+            };
         if expected.is_some_and(|e| e.registry_id != registry_id) {
             return Err(invalid("target state directory identity changed"));
         }
-        if !sealed_meta.is_dir()
-            || (!fixture && (sealed_meta.uid() != 0 || sealed_meta.mode() & 0o077 != 0))
-        {
-            return Err(invalid("invalid sealed marker directory"));
-        }
-        let sealed_directory = open_sealed_directory(&sealed_path, fixture)?;
         // Markers a dead process staged and never named.
         for entry in fs::read_dir(&sealed_path)
             .map_err(|e| path_error("read sealed marker directory", &sealed_path, e))?
@@ -344,49 +340,58 @@ impl LiveTargetManager {
         for p in [&host, &private, &public_port, &private_port] {
             self.create_dir(p)?;
         }
-        let (af, addr) = match self
-            .config
-            .address
-            .parse::<IpAddr>()
-            .map_err(|_| invalid("invalid address"))?
-        {
-            IpAddr::V4(a) => ("ipv4", a.to_string()),
-            IpAddr::V6(a) => ("ipv6", a.to_string()),
-        };
-        let transport = match self.config.transport {
-            NvmeofTransport::Tcp => "tcp",
-            NvmeofTransport::Rdma => "rdma",
-        };
-        for (p, tr, family, address, service) in [
-            (
-                &public_port,
-                transport,
-                af,
-                addr.as_str(),
-                self.config.service,
-            ),
-            (
-                &private_port,
-                "tcp",
-                "ipv4",
-                "127.0.0.1",
-                self.config.commissioning_service,
-            ),
-        ] {
-            let service = service.to_string();
-            for (key, value) in [
-                ("addr_trtype", tr),
-                ("addr_adrfam", family),
-                ("addr_traddr", address),
-                ("addr_trsvcid", service.as_str()),
-            ] {
-                self.put(&p.join(key), value)?;
+        for (port_id, attributes) in self.ports()? {
+            let port = PathBuf::from("ports").join(port_id.to_string());
+            for (key, value) in attributes {
+                self.put(&port.join(key), &value)?;
             }
         }
         if matches!(self.config.transport, NvmeofTransport::Rdma) {
             self.raise_inline_data_size(&public_port)?;
         }
         Ok(())
+    }
+
+    /// Both ports of this owner with the attributes they publish, the public
+    /// one first.
+    pub(super) fn ports(&self) -> io::Result<[(u16, PortAttributes); 2]> {
+        let address = self
+            .config
+            .address
+            .parse::<IpAddr>()
+            .map_err(|_| invalid("invalid address"))?;
+        let family = match address {
+            IpAddr::V4(_) => "ipv4",
+            IpAddr::V6(_) => "ipv6",
+        };
+        let attributes = |transport: &str, family: &str, address: String, service: u16| {
+            [
+                ("addr_trtype", transport.to_owned()),
+                ("addr_adrfam", family.to_owned()),
+                ("addr_traddr", address),
+                ("addr_trsvcid", service.to_string()),
+            ]
+        };
+        Ok([
+            (
+                self.config.port_id,
+                attributes(
+                    transport_name(self.config.transport),
+                    family,
+                    address.to_string(),
+                    self.config.service,
+                ),
+            ),
+            (
+                self.config.commissioning_port_id,
+                attributes(
+                    "tcp",
+                    "ipv4",
+                    "127.0.0.1".to_owned(),
+                    self.config.commissioning_service,
+                ),
+            ),
+        ])
     }
 
     /// The port must not be enabled yet. A kernel that refuses the value keeps

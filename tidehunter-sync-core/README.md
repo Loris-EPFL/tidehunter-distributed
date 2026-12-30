@@ -59,8 +59,8 @@ the model must detect, or the test fails.
 - **Loom** explores the C11 orderings, so a model fails when an ordering that
   carries the argument is weakened. It treats `SeqCst` accesses as `AcqRel`
   (only `fence(SeqCst)` is modelled), so it cannot check the handshakes that
-  rest on a single total order. Loom models cover `floor`, `pending` and
-  `range_flag`.
+  rest on a single total order. Loom models cover `floor`, `pending`,
+  `range_flag` and the unsaturated checkout of `read`.
 - **Miri** runs the unit tests and reports data races and weak-memory outcomes
   that it happens to sample.
 

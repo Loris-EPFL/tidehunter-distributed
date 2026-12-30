@@ -327,13 +327,6 @@ fn accept_session(
     ))
 }
 
-/// An established client transport session before its first request.
-pub(super) struct ClientSession {
-    pub(super) session: reactor::Session,
-    pub(super) connect_ns: u64,
-    pub(super) tls_ns: u64,
-}
-
 /// Connect and run the transport handshake of `tls.transport` against one
 /// numeric endpoint. Shared by database and host-scope clients.
 pub(super) fn open_client_session(
@@ -341,7 +334,7 @@ pub(super) fn open_client_session(
     tls: &TlsFiles,
     client_config: ClientTlsConfig,
     deadline: Instant,
-) -> Result<ClientSession, TcpError> {
+) -> Result<reactor::Session, TcpError> {
     let address: SocketAddr = endpoint.parse().map_err(|_| {
         TcpError::new("endpoint must be numeric IP:port; set TLS server_name separately")
     })?;
@@ -352,14 +345,11 @@ pub(super) fn open_client_session(
             "client connect deadline expired",
         ));
     }
-    let began = Instant::now();
     let socket = TcpStream::connect_timeout(&address, budget)?;
-    let connect_ns = elapsed_ns(began);
     let mut io = DeadlineIo::new_until(socket, deadline)?;
-    let setup_started = Instant::now();
-    let (session, tls_ns) = if tls.transport.is_native() {
+    if tls.transport.is_native() {
         write_transport_mode(&mut io, &tls.transport)?;
-        (reactor::Session::new_plain(io)?, 0)
+        reactor::Session::new_plain(io)
     } else {
         let name = ServerName::try_from(tls.server_name.clone()).map_err(TcpError::component)?;
         let client_tls_config = client_config
@@ -371,21 +361,12 @@ pub(super) fn open_client_session(
         while conn.is_handshaking() {
             conn.complete_io(&mut io)?;
         }
-        let tls_ns = elapsed_ns(setup_started);
         if conn.alpn_protocol() != Some(tls.transport.alpn().as_slice()) {
             return Err(TcpError::new(
                 "required authenticated transport was not negotiated",
             ));
         }
         let stream = StreamOwned::new(conn, io);
-        (
-            reactor::Session::new(stream.conn.into(), stream.sock)?,
-            tls_ns,
-        )
-    };
-    Ok(ClientSession {
-        session,
-        connect_ns,
-        tls_ns,
-    })
+        reactor::Session::new(stream.conn.into(), stream.sock)
+    }
 }

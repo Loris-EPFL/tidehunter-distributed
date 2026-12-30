@@ -159,20 +159,12 @@ pub(crate) struct ReadBatch {
 impl ReadBatch {
     /// `wanted` holds `(owner node, result slot, address)` of each member.
     pub(crate) fn new(
-        service: &ReadService,
         values: Vec<Option<Bytes>>,
         mut wanted: Vec<(usize, usize, PhysicalValueAddress)>,
         deadline: Instant,
     ) -> Result<Self, LocalDbError> {
         for (_, _, position) in &wanted {
             check_frame_bound(position)?;
-        }
-        if !wanted.is_empty() {
-            service
-                .state
-                .diagnostics
-                .batch_pages
-                .fetch_add(1, Ordering::Relaxed);
         }
         // The one grouping of the page: one owner's members are adjacent, in
         // slot order, so that a wave split at an owner boundary keeps each
@@ -254,6 +246,11 @@ impl ReadService {
         self.direct.request_budget(self.max_bytes)
     }
 
+    /// Bytes of one owner WAL file.
+    pub(crate) fn wal_file_bytes(&self) -> u64 {
+        self.direct.wal_file_bytes()
+    }
+
     /// Count a relocation pass deferred by a filter read.
     pub(crate) fn note_relocation_deferral(&self) {
         self.state
@@ -270,7 +267,6 @@ impl ReadService {
         config: &RemoteDatabaseConfig,
         epoch: u64,
         clients: Vec<Client>,
-        recovery_stats: &mut RecoveryStats,
         first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     ) -> Result<Self, LocalDbError> {
         let owners = config.endpoints.len().max(1);
@@ -289,13 +285,11 @@ impl ReadService {
         let mut startups = Vec::with_capacity(owners);
         for _ in 0..owners {
             let pin_client = clients.next().expect("sized client list");
-            recovery_stats.add_connection(pin_client.connect_profile());
             if let Some(pool) = pin_client.read_context().2 {
                 *state.live_pool.lock() = Some(pool);
             }
             let owner_pins = Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, Some(pin_client)));
             let control_client = clients.next().expect("sized client list");
-            recovery_stats.add_connection(control_client.connect_profile());
             startups.push(direct::OwnerStartup {
                 client: Arc::new(Mutex::new(control_client)),
                 owner_pins,

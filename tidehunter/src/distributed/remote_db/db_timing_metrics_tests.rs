@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 /// wait is on the visitor's own success, never on a fixed delay.
 const SCRAPE_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Four-byte keys over four uniform cells with a native per-cell value cache:
-/// the value reader's hit and miss counters are live in this shape.
+/// Four-byte keys over four uniform cells with a native per-cell value cache.
 fn cached_shape(cache: usize) -> KeyShape {
     KeyShape::new_single_config(
         4,
@@ -55,13 +54,12 @@ fn fallible_scrape_exports_every_infallible_counter() {
     // gauge the visitor forwards to its own sink.
     for name in [
         "relocation_files_left",
+        "open_limit_used_percent",
         "older_rows_without_end",
         "retained_streams",
         "retained_stream_pressure",
         "retirement_missing_rows",
         "retirement_busy_replies",
-        "value_cache_hits",
-        "value_cache_misses",
         "value_decode_failures",
     ] {
         assert!(

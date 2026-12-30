@@ -1,6 +1,6 @@
 //! Control-region and byte-cadence contract.
 
-use super::super::location::StreamLocation;
+use super::super::location::{MAX_LOCATIONS, StreamLocation};
 use super::{
     HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
     max_region_cells, older_replay_from, snapshot_due, stale_threshold,
@@ -80,6 +80,26 @@ fn region(cut: BatchVersion) -> HybridControlRegion {
     )
 }
 
+/// An open that needs more location IDs than the database has left is refused
+/// before it reserves a fencing generation.
+#[test]
+fn streams_past_the_last_location_id_are_refused() {
+    let mut region = region(v(1, 1));
+    region.locations = (0..MAX_LOCATIONS - 1)
+        .map(|id| StreamLocation {
+            partition: u32::try_from(id % 1024).expect("partition"),
+            generation: u64::try_from(id / 1024).expect("generation"),
+        })
+        .collect();
+    region
+        .check_location_room([(0, 0), (1023, 1023)].into_iter())
+        .expect("one known stream and one new");
+    let error = region
+        .check_location_room([(0, 1023), (1023, 1023)].into_iter())
+        .expect_err("two new streams for one ID");
+    assert!(error.to_string().contains("exhausted"), "{error}");
+}
+
 fn path() -> (tempdir::TempDir, PathBuf) {
     let dir = tempdir::TempDir::new("hybrid-region").expect("temp dir");
     let path = dir.path().join(CONTROL_REGION_FILE);
@@ -88,7 +108,7 @@ fn path() -> (tempdir::TempDir, PathBuf) {
 
 #[test]
 fn an_older_hybrid_region_version_is_refused_with_the_load_again_error() {
-    for version in [6u32, 7, 8] {
+    for version in [6u32, 7, 8, 9] {
         let (_dir, path) = path();
         let mut bytes = super::SENTINEL.to_le_bytes().to_vec();
         bytes.extend_from_slice(&version.to_le_bytes());
@@ -151,7 +171,7 @@ fn native_v3_is_refused_with_a_named_error() {
     let error = HybridRegionStore::read(&path).expect_err("must refuse V3");
     let message = error.to_string();
     assert!(message.contains("version 3"), "{message}");
-    assert!(message.contains("requires version 9"), "{message}");
+    assert!(message.contains("requires version 10"), "{message}");
 }
 
 #[test]
@@ -164,11 +184,11 @@ fn newer_versions_are_refused() {
     fs::write(&path, bytes).expect("write");
 
     let error = HybridRegionStore::read(&path).expect_err("must refuse newer");
-    assert!(error.to_string().contains("requires version 9"), "{error}");
+    assert!(error.to_string().contains("requires version 10"), "{error}");
 }
 
 #[test]
-#[should_panic(expected = "Unsupported control region version 9")]
+#[should_panic(expected = "Unsupported control region version 10")]
 fn the_native_v3_reader_refuses_v6() {
     // The other direction of the I9 format gate: the native reader must
     // refuse a hybrid directory instead of reinterpreting its rows.
@@ -518,7 +538,7 @@ fn a_v4_region_is_refused_without_modifying_the_file() {
     let error = HybridRegionStore::read(&path).expect_err("V4 must be refused");
     let message = error.to_string();
     assert!(message.contains("version 4"), "{message}");
-    assert!(message.contains("requires version 9"), "{message}");
+    assert!(message.contains("requires version 10"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -539,7 +559,7 @@ fn a_v5_hybrid_region_is_refused_without_migration() {
     assert!(message.contains("version 5"), "{message}");
     assert!(message.contains("older hybrid format"), "{message}");
     assert!(message.contains("load the database again"), "{message}");
-    assert!(message.contains("requires version 9"), "{message}");
+    assert!(message.contains("requires version 10"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,

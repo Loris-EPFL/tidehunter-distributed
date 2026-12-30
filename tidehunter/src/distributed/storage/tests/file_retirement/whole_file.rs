@@ -899,7 +899,7 @@ fn prepared_grant_completes_while_maintenance_holds_persistence() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
     fill(&log, &config, 0, 1);
-    let current = log.lease_live_extent(authority(&config)).unwrap().0;
+    let current = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
     let paused = log.persistence.lock();
     let (done, finished) = std::sync::mpsc::sync_channel(1);
@@ -907,7 +907,7 @@ fn prepared_grant_completes_while_maintenance_holds_persistence() {
     let config_copy = config.clone();
     let worker = std::thread::spawn(move || {
         let next = owner.prelease_live_extent(authority(&config_copy), current.token);
-        done.send(next.map(|(extent, _)| extent.segment.file_index))
+        done.send(next.map(|extent| extent.segment.file_index))
             .expect("grant completion receiver");
     });
     let granted = finished

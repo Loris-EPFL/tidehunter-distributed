@@ -53,9 +53,6 @@ impl CoreHooks {
     }
 
     #[inline]
-    pub(in crate::distributed::remote_db) fn progress(&self, _core: &WriteCore) {}
-
-    #[inline]
     pub(in crate::distributed::remote_db) fn drain_waits(&self, _core: &WriteCore, _next: u64) {}
 
     #[inline]
@@ -153,7 +150,16 @@ pub(crate) struct FormedGroups {}
 
 impl FormedGroups {
     #[inline]
-    pub(crate) fn record(&self, _sequences: &[u64]) {}
+    pub(crate) fn record(&self, _sequences: &[u64], _outstanding: usize) {}
+}
+
+/// Whether the worker's extent queue was full.
+#[derive(Default)]
+pub(crate) struct ExtentMerges {}
+
+impl ExtentMerges {
+    #[inline]
+    pub(crate) fn record(&self, _span: u64) {}
 }
 
 /// Tells a test that a thread reached a wait.

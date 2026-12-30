@@ -21,7 +21,7 @@ fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
             metrics(),
         )
         .unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let mut end = 0;
         for (sequence, size) in sizes.into_iter().enumerate() {
             let (_, frame) = encoded(
@@ -34,8 +34,7 @@ fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
         }
         let adoption = log
             .adopt_live_extent(authority(&config), extent.token, end, false)
-            .unwrap()
-            .0;
+            .unwrap();
         assert_eq!(adoption.receipt_count, 2);
         assert_eq!(adoption.adopted_end, end);
         let diagnostics = log.live_test_diagnostics().adoption;
@@ -48,7 +47,7 @@ fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
 fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
     let (temp, config, log) = fixture();
     let log = Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
     let through = frame.len() as u64;
     write(&extent, 0, &frame);
@@ -66,7 +65,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
     );
     assert_eq!(log.receipt_count(), 0);
     resume.send(()).unwrap();
-    assert_eq!(adopt.join().unwrap().unwrap().0.receipt_count, 1);
+    assert_eq!(adopt.join().unwrap().unwrap().receipt_count, 1);
     assert!(log.state.lock().poison.is_none());
 }
 
@@ -74,7 +73,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
 fn leased_read_waits_for_validated_prefix_publication() {
     let (_temp, config, log) = adoption_fixture();
     log.attach_frontier().unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     let mut reference = None;
     for sequence in 0..2 {
@@ -105,7 +104,7 @@ fn leased_read_waits_for_validated_prefix_publication() {
     read_snapshot.recv_timeout(PROGRESS_CAP).unwrap();
     resume_read.send(()).unwrap();
     resume.send(()).unwrap();
-    assert_eq!(adopt.join().unwrap().unwrap().0.receipt_count, 2);
+    assert_eq!(adopt.join().unwrap().unwrap().receipt_count, 2);
     assert_eq!(
         read.join().unwrap().unwrap(),
         sized_batch(&config, 1, 600 * 1024).mutations()[0]
@@ -131,7 +130,7 @@ fn leased_seal_self_adoption_adopts_and_syncs_every_frame() {
         )
         .unwrap(),
     );
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let mut end = 0;
     for sequence in 0..4 {
         let (_, frame) = encoded(&config, vec![batch(&config, sequence)], end);
@@ -149,7 +148,7 @@ fn leased_seal_self_adoption_adopts_and_syncs_every_frame() {
 #[test]
 fn leased_many_small_frames_respect_the_round_frame_budget() {
     let (_temp, config, log) = adoption_fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let count = ADOPTION_ROUND_FRAMES + 8;
     let mut end = 0;
     let mut receipts = Vec::new();
@@ -168,8 +167,7 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
     assert!(end < crate::distributed::storage::adopt::ADOPTION_ROUND_BYTES);
     let adoption = log
         .adopt_live_extent(authority(&config), extent.token, end, false)
-        .unwrap()
-        .0;
+        .unwrap();
     assert_eq!(adoption.adopted_end, end);
     assert_eq!(adoption.receipt_count, count as u64);
     assert_eq!(adoption.receipt_digest, digest);
@@ -196,7 +194,7 @@ fn fresh_live_files_are_ready_before_inline_and_background_grants() {
         true,
     )
     .unwrap();
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     let file = File::open(&first.segment.path).unwrap();
     let mut bytes = vec![1; config.wal_file_bytes as usize];
     file.read_exact_at(&mut bytes, 0).unwrap();
@@ -205,7 +203,7 @@ fn fresh_live_files_are_ready_before_inline_and_background_grants() {
     let mut written = vec![0; config.wal_file_bytes as usize];
     file.read_exact_at(&mut written, 0).unwrap();
     assert!(written.iter().any(|byte| *byte != 0));
-    let second = log.lease_live_extent(authority(&config)).unwrap().0;
+    let second = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(second.segment.file_index, 0);
     file.read_exact_at(&mut bytes, 0).unwrap();
     assert_eq!(
@@ -237,14 +235,13 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
         log.attach_frontier().unwrap();
         let log = Arc::new(log);
         if next_file {
-            let initial = log.lease_live_extent(authority(&config)).unwrap().0;
+            let initial = log.lease_live_extent(authority(&config)).unwrap();
             close_for_preparation(&log, &config, &initial, 0);
         }
-        let current = log.lease_live_extent(authority(&config)).unwrap().0;
+        let current = log.lease_live_extent(authority(&config)).unwrap();
         let next = log
             .prelease_live_extent(authority(&config), current.token)
-            .unwrap()
-            .0;
+            .unwrap();
         assert_eq!(
             current.segment.file_index != next.segment.file_index,
             next_file
@@ -342,7 +339,7 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
 fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
     let (reference, frame) = cold_record(&config, &extent, 0);
     let mut invalid = Vec::new();
     let mut changed = reference;
@@ -398,7 +395,7 @@ fn cold_grant_uses_existing_owner_coverage_and_native_never_syncs() {
         let (_temp, config, log) = fixture();
         log.attach_frontier().unwrap();
         let log = Arc::new(log);
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (reference, frame) = cold_record(&config, &extent, 0);
         if covered {
             log.persist_wal_through(frame.len() as u64).unwrap();
@@ -424,7 +421,7 @@ fn cold_grant_failure_cuts_discard_authority_and_pins() {
         for sealing in [false, true] {
             let (_temp, config, log) = fixture();
             let log = Arc::new(log);
-            let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+            let extent = log.lease_live_extent(authority(&config)).unwrap();
             let (reference, _) = cold_record(&config, &extent, 0);
             let before = cold_frontiers(&log);
             let (entered, resume) = log.pause_live(point);
@@ -449,11 +446,10 @@ fn cold_grant_failure_cuts_discard_authority_and_pins() {
 fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first = log.lease_live_extent(authority(&config)).unwrap();
     let next = log
         .prelease_live_extent(authority(&config), first.token)
-        .unwrap()
-        .0;
+        .unwrap();
     let (_, bytes) = cold_record(&config, &first, 0);
     skip(&first, first.start + bytes.len() as u64);
     let (reference, next_frame) = cold_record(&config, &next, 1);
@@ -505,7 +501,7 @@ fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
         let log = Arc::new(log);
         // As in the owner: the appended frontier releases adopted frames.
         log.attach_frontier().unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (reference, frame) = cold_record(&config, &extent, 0);
         skip(&extent, extent.start + frame.len() as u64);
         let (entered, resume) = log.pause_live(point);
@@ -519,7 +515,7 @@ fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
             true,
         )
         .unwrap();
-        let next = log.lease_live_extent(authority(&config)).unwrap().0;
+        let next = log.lease_live_extent(authority(&config)).unwrap();
         assert_ne!(next.token, extent.token);
         resume.send(()).unwrap();
         let lease = read.join().unwrap().unwrap();
@@ -548,7 +544,7 @@ fn cold_grant_rejects_completed_seal_instead_of_reloading_authority() {
     ] {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let extent = log.lease_live_extent(authority(&config)).unwrap();
         let (reference, _) = cold_record(&config, &extent, 0);
         let (entered, resume) = log.pause_live(point);
         let reader = log.clone();

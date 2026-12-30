@@ -72,7 +72,6 @@ pub(super) struct ExtentQueue {
     span: u64,
     /// Runs not yet below a drained target, in offset order.
     pending: VecDeque<Extent>,
-    cap_hits: u64,
 }
 
 impl ExtentQueue {
@@ -104,7 +103,6 @@ impl ExtentQueue {
             limit: (capacity.get() / 2).clamp(2, MAX_ENTRIES),
             span: 1,
             pending: VecDeque::new(),
-            cap_hits: 0,
         }
     }
 
@@ -138,8 +136,6 @@ impl ExtentQueue {
         if was_empty {
             self.publish_head();
         }
-        self.view
-            .publish_outstanding(self.stream, len_u32(self.pending.len()));
         self.view.publish_tail(self.stream, end);
     }
 
@@ -169,7 +165,6 @@ impl ExtentQueue {
         }
         self.pending.truncate(len.div_ceil(2));
         self.span *= 2;
-        self.cap_hits += 1;
     }
 
     /// Drops every queued extent strictly below the snapshot's stored target.
@@ -195,8 +190,6 @@ impl ExtentQueue {
                 self.span = (self.span / 2).max(1);
             }
             self.publish_head();
-            self.view
-                .publish_outstanding(self.stream, len_u32(self.pending.len()));
         }
     }
 
@@ -209,17 +202,11 @@ impl ExtentQueue {
             .publish_front(self.stream, self.pending.front().map(|head| head.offset));
     }
 
-    /// Passes over a full queue since open. Sustained growth is a finding for
-    /// the capacity report, never a correctness issue.
-    pub(super) fn cap_hits(&self) -> u64 {
-        self.cap_hits
+    /// Batches a queued run takes. Above one, the queue was full and merged
+    /// neighbours, which only coarsens the replay start.
+    pub(super) fn span(&self) -> u64 {
+        self.span
     }
-}
-
-/// Saturating `u32` count for the evidence atomic; a queue never holds more than
-/// `usize::MAX` extents in practice, and the value is diagnostics only.
-fn len_u32(len: usize) -> u32 {
-    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

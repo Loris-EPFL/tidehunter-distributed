@@ -1,9 +1,6 @@
 //! Frame budget and allocation accounting for the leased writer.
 //!
 //! Both answer "what may one leased frame carry, and what did it allocate".
-//! Keeping them out of `live_client.rs` holds that file under its length ratchet
-//! without changing the writer's surface: the methods stay inherent on `Client`
-//! and keep their `pub(crate)` visibility.
 
 use super::super::*;
 
@@ -99,40 +96,5 @@ impl Client {
         for (version, address) in queue.drain(..) {
             sink(version, address);
         }
-    }
-}
-
-/// Publish the submit and completion timing stages of one harvested pass.
-///
-/// Callers publish error-pass counts without timing: a failed leased write
-/// must not add queue, submit or completion latency samples.
-pub(super) fn record_write_timing(
-    counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
-    before: &crate::distributed::nvmeof::live_io::WriteStats,
-    after: &crate::distributed::nvmeof::live_io::WriteStats,
-) {
-    use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
-    let ns = |n: u128| n.min(u64::MAX as u128) as u64;
-    counters.record_write_submit_calls(after.submit_calls.saturating_sub(before.submit_calls));
-    let submissions = after.submissions.saturating_sub(before.submissions);
-    if submissions != 0 {
-        counters.record_timing(
-            LiveTimingStage::Queue,
-            ns(after.queue_ns.saturating_sub(before.queue_ns)),
-            submissions,
-        );
-        counters.record_timing(
-            LiveTimingStage::Submit,
-            ns(after.submit_ns.saturating_sub(before.submit_ns)),
-            submissions,
-        );
-    }
-    let completions = after.completions.saturating_sub(before.completions);
-    if completions != 0 {
-        counters.record_timing(
-            LiveTimingStage::Completion,
-            ns(after.submit_to_cq_ns.saturating_sub(before.submit_to_cq_ns)),
-            completions,
-        );
     }
 }

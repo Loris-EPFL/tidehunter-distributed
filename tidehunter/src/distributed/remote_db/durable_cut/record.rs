@@ -8,8 +8,7 @@ use super::*;
 /// name stays fixed across formats, so an older record fails to load instead of
 /// reading as absent.
 pub(in crate::distributed::remote_db) const RECORD: &str = "durable-cut.v1";
-/// 2: the old record also held a periodic live cut and owner continuity marks.
-/// 3: `format`, `database` and `truncations` only.
+/// Format 3 holds `format`, `database` and `truncations`.
 pub(super) const FORMAT: u32 = 3;
 
 /// Every batch of `epoch` with a sequence below `next` is covered.
@@ -112,20 +111,19 @@ impl CutRecord {
         Ok(Some(record))
     }
 
-    pub(super) fn persist(&self, path: &Path) -> Result<(), LocalDbError> {
+    /// A crash after this and before the epoch activates is safe: the next
+    /// open finds the same truncation and an empty tracked epoch.
+    pub(in crate::distributed::remote_db) fn persist(
+        &self,
+        path: &Path,
+    ) -> Result<(), LocalDbError> {
         let bytes = encode_metadata(self).map_err(LocalDbError::component)?;
         install_metadata(path, RECORD, &bytes).map_err(|error| {
             LocalDbError::new(format!(
                 "durable cut record {}: {error}",
                 path.join(RECORD).display()
             ))
-        })?;
-        // Coordinator device attribution: not Exact output.
-        super::super::coordinator_io::record_installed(
-            bytes.len(),
-            super::super::coordinator_io::CoordinatorIoCategory::DurableCut,
-        );
-        Ok(())
+        })
     }
 
     /// Drop the truncation of a trimmed fencing generation. Offline open only:
@@ -145,6 +143,35 @@ impl CutRecord {
 /// failure path so that an open that recovers less says so. It decides nothing.
 const CONFIRMED: &str = "confirmed-at-fail-stop.v1";
 
+/// The loss for which an open was refused, so that the next one refuses before
+/// it fences and reserves no generation, until the configuration names that
+/// loss. An open that names it fences and recovers again.
+pub(in crate::distributed::remote_db) const REFUSED: &str = "refused-lost-writes.v1";
+
+pub(in crate::distributed::remote_db) fn mark_refused(
+    path: &Path,
+    lost: LostWrites,
+) -> Result<(), LocalDbError> {
+    let bytes = encode_metadata(&lost).map_err(LocalDbError::component)?;
+    install_metadata(path, REFUSED, &bytes).map_err(LocalDbError::component)
+}
+
+/// `None` when no open was refused for lost writes, or the mark cannot be read.
+pub(in crate::distributed::remote_db) fn refused_mark(path: &Path) -> Option<LostWrites> {
+    read_mark(&path.join(REFUSED))
+}
+
+fn read_mark<T: serde::de::DeserializeOwned>(file: &Path) -> Option<T> {
+    match read_metadata(file) {
+        Ok(mark) => Some(mark),
+        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!("unreadable {}: {error}", file.display());
+            None
+        }
+    }
+}
+
 pub(in crate::distributed::remote_db) fn mark_confirmed(
     path: &Path,
     version: BatchVersion,
@@ -155,34 +182,20 @@ pub(in crate::distributed::remote_db) fn mark_confirmed(
 
 /// `None` when no fail-stop left a mark, or it cannot be read.
 pub(in crate::distributed::remote_db) fn confirmed_mark(path: &Path) -> Option<BatchVersion> {
-    let file = path.join(CONFIRMED);
-    match read_metadata(&file) {
-        Ok(version) => Some(version),
-        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            eprintln!("unreadable {}: {error}", file.display());
-            None
+    read_mark(&path.join(CONFIRMED))
+}
+
+/// The next open need not report the same loss again: removes the mark of the
+/// fail-stop and that of a refused open.
+pub(in crate::distributed::remote_db) fn clear_confirmed_mark(path: &Path) {
+    for name in [CONFIRMED, REFUSED] {
+        let file = path.join(name);
+        if let Err(error) = std::fs::remove_file(&file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cannot remove {}: {error}", file.display());
         }
     }
-}
-
-/// The next open need not report the same loss again.
-pub(in crate::distributed::remote_db) fn clear_confirmed_mark(path: &Path) {
-    let file = path.join(CONFIRMED);
-    if let Err(error) = std::fs::remove_file(&file)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("cannot remove {}: {error}", file.display());
-    }
-}
-
-/// Persist the open-time record. A crash after this and before activation is
-/// safe: the next open finds the same truncation and an empty tracked epoch.
-pub(in crate::distributed::remote_db) fn persist_open_record(
-    path: &Path,
-    record: &CutRecord,
-) -> Result<(), LocalDbError> {
-    record.persist(path)
 }
 
 /// Refuse an authority directory written under the `committed_witness` recovery

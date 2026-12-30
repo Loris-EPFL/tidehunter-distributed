@@ -48,9 +48,10 @@ use index::IndexRegion;
 const HEADER_LEN: usize = 12;
 /// Native sentinel ("this is a versioned control region, not V1 bincode").
 const SENTINEL: u64 = u64::MAX;
-/// Format 9 of the remote index's control region (native keeps 3 and 4). Rows
-/// carry no value CRC; `StreamFront` carries `synced_end`.
-pub(super) const CONTROL_REGION_VERSION: u32 = 9;
+/// Format 10 of the remote index's control region (native keeps 3 and 4). Rows
+/// carry 59-bit offsets, 25-bit length codes, 18-bit epochs and 49-bit
+/// sequences; `StreamFront` carries `synced_end`.
+pub(super) const CONTROL_REGION_VERSION: u32 = 10;
 
 /// Upper bound on the owner streams one control region (and the coordinator's
 /// position and callback-start tables) may name.
@@ -313,7 +314,7 @@ impl HybridRegionStore {
     ///
     /// The caller **MUST** call [`HybridControlRegion::prepare_for_open`]
     /// (native `verify_shape` plus the snapshot extension for newly declared
-    /// keyspaces) before trusting the snapshot; [`Self::open`] does it.
+    /// keyspaces) before trusting the snapshot; [`Self::loaded`] does it.
     pub(crate) fn read(path: &Path) -> Result<Option<HybridControlRegion>, LocalDbError> {
         // No size limit, as native: the file is one this engine stored.
         let bytes = match fs::read(path) {
@@ -344,7 +345,7 @@ impl HybridRegionStore {
         let found = read_u32(&bytes, 8);
         let expected = CONTROL_REGION_VERSION;
         if found != expected {
-            let reason = if matches!(found, 5..=8) {
+            let reason = if matches!(found, 5..=9) {
                 "an older hybrid format is refused without migration; load the database \
                  again into a new directory"
             } else {
@@ -513,6 +514,28 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
     let mut raw = [0u8; 4];
     raw.copy_from_slice(&bytes[at..at + 4]);
     u32::from_le_bytes(raw)
+}
+
+impl HybridControlRegion {
+    /// Refuses, as the table open would, `streams` that need more location IDs
+    /// than the database has left, and warns when 90 percent are used.
+    pub(crate) fn check_location_room(
+        &self,
+        streams: impl Iterator<Item = (u32, u64)>,
+    ) -> Result<(), LocalDbError> {
+        let mut builder = LocationTableBuilder::new(self.locations.clone())?;
+        for (partition, generation) in streams {
+            builder.allocate(partition, generation)?;
+        }
+        let used = builder.len();
+        if used >= MAX_LOCATIONS / 10 * 9 {
+            eprintln!(
+                "warning: the database used {used} of the {MAX_LOCATIONS} location IDs of its \
+                 life (one per owner and open); load it into a new database before it uses them all"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Native root trigger: `written > snapshot_written_bytes` (strictly greater),

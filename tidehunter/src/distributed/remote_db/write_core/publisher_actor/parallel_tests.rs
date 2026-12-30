@@ -33,6 +33,29 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<Vec<u8>> {
         .map(|v| v.to_vec())
 }
 
+/// A publication and a new cold waiter cannot both miss each other. Only Miri
+/// sees a too weak load in `ColdWaiters::any`: x86-64 hides it.
+#[test]
+fn a_publication_and_a_new_cold_waiter_see_one_of_them() {
+    for _ in 0..200 {
+        let published_seq = AtomicU64::new(0);
+        let waiters = ColdWaiters::default();
+        let start = std::sync::Barrier::new(2);
+        let (harvester_saw_waiter, pass_saw_publication) = thread::scope(|scope| {
+            let harvester = scope.spawn(|| {
+                start.wait();
+                published_seq.fetch_add(1, Ordering::SeqCst);
+                waiters.any()
+            });
+            start.wait();
+            waiters.register();
+            let seen = published_seq.load(Ordering::SeqCst) != 0;
+            (harvester.join().unwrap(), seen)
+        });
+        assert!(harvester_saw_waiter || pass_saw_publication);
+    }
+}
+
 /// Eight writes through the harvesters: every write acknowledges without the
 /// tracker, the database settles (slot credits and partition charges all
 /// returned), every value reads back, and the tracker's evidence sampled.
@@ -61,17 +84,11 @@ fn parallel_writes_publish_settle_and_drain() {
         .live_metrics
         .as_ref()
         .expect("the open registers the live metrics")
-        .snapshot()
-        .counts;
+        .counts();
     assert!(
-        counts.parallel_publish_one_samples >= 1,
-        "sequence 0 of {writes} writes samples its publish time: {}",
-        counts.parallel_publish_one_samples
-    );
-    assert!(
-        counts.parallel_tracker_lag_samples > 0,
-        "the tracker sampled its lag: {}",
-        counts.parallel_tracker_lag_samples
+        counts.parallel_tracker_passes > 0,
+        "the tracker ran a pass: {}",
+        counts.parallel_tracker_passes
     );
     db.shutdown().expect("the database shuts down");
 }
@@ -424,14 +441,12 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let before = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
-        .parallel_tracker_lag_samples;
+        .parallel_tracker_passes;
     thread::sleep(Duration::from_millis(50));
     let after = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
-        .parallel_tracker_lag_samples;
+        .parallel_tracker_passes;
     assert_eq!(
         after, before,
         "the idle database with a hole woke periodically"
@@ -444,8 +459,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let woken = db
         .live_nvmeof_stats()
         .expect("the live counters")
-        .counts
-        .parallel_tracker_lag_samples;
+        .parallel_tracker_passes;
     assert_eq!(woken, before, "a write above the hole woke the tracker");
     // Release the hole and clean up.
     let _ = resume.send(());

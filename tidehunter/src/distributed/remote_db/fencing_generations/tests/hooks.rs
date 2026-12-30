@@ -1,4 +1,4 @@
-use crate::distributed::remote_db::archive_retirement::transport_error;
+use crate::distributed::remote_db::pending_read::transport_error;
 use crate::distributed::remote_db::write_core::core::WriteCore;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::{ArchiveRetirementVictim, Client};

@@ -94,6 +94,7 @@ impl PartitionLog {
                 prepared_file: None,
                 poison: None,
                 sealed: false,
+                #[cfg(test)]
                 stats: PartitionStats::default(),
                 live_file_preparation: LiveFilePreparationStats::default(),
                 hooks: Default::default(),
@@ -129,11 +130,11 @@ impl PartitionLog {
         let max_frame = config
             .group_limits
             .max_encoded_bytes
-            .checked_add(8 + 4095)
-            .map(|n| n & !4095)
+            .checked_add(8)
+            .and_then(|n| n.checked_next_multiple_of(LIVE_BLOCK_SIZE))
             .ok_or(StorageError::Capacity)?;
-        if !config.fragment_bytes.is_multiple_of(4096)
-            || !config.wal_file_bytes.is_multiple_of(4096)
+        if !config.fragment_bytes.is_multiple_of(BLOCK_BYTES)
+            || !config.wal_file_bytes.is_multiple_of(BLOCK_BYTES)
             || config.wal_file_bytes > i64::MAX as u64
             || config.wal_file_bytes >= MAX_STREAM_END
             || max_frame >= (1 << 30)

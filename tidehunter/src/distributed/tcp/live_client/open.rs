@@ -1,8 +1,5 @@
 use super::*;
-use crate::distributed::nvmeof::live_metrics::{
-    LiveNamespaceIdentity, LiveNvmeMetrics, LiveRouteEvidence, LiveWriterRoute,
-};
-use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LiveControllerPool};
+use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 
 /// The class of a failed controller acquisition. A first connect can fail while
 /// it verifies the controller it created, before any entry is cached; a cached
@@ -36,48 +33,6 @@ fn acquisition_error(
     }
 }
 
-/// Publish the route of the queue just opened. A shared controller serves every
-/// member of its subsystem: name the member this queue opened, not the one used
-/// to connect.
-fn record_writer_route(
-    metrics: &LiveNvmeMetrics,
-    config: &LiveClientConfig,
-    leased: &super::LiveLeased,
-    opened: &crate::distributed::nvmeof::live_namespace::LiveNamespaceBinding,
-    lease: &LiveControllerLease,
-) {
-    let binding = &leased.binding;
-    let segment = &leased.extent.segment;
-    metrics.record_route(LiveRouteEvidence {
-        transport: opened.transport,
-        address: binding.address.clone(),
-        service: binding.service,
-        host_nqn: config.host_nqn.clone(),
-        host_id: config.host_id,
-        writer: Some(LiveWriterRoute {
-            epoch: segment.epoch,
-            file_index: segment.file_index,
-            file_identity: Some(crate::distributed::nvmeof::live_target::LiveFileIdentity {
-                path: segment.path.clone(),
-                device: segment.device,
-                inode: segment.inode,
-                bytes: segment.bytes,
-                block_size: segment.block_size,
-            }),
-        }),
-        namespace_identity: LiveNamespaceIdentity {
-            namespace_path: opened.namespace_path.clone(),
-            controller_instance: lease.controller_instance(),
-            nqn: opened.nqn.clone(),
-            uuid: opened.uuid,
-            nsid: opened.nsid,
-            bytes: opened.bytes,
-            block_size: opened.block_size,
-            controller: lease.evidence(),
-        },
-    });
-}
-
 impl super::Client {
     /// Open the next extent's file in the background once its binding is known
     /// and it is not the file of the queue, so that the switch to it and its
@@ -106,7 +61,7 @@ impl super::Client {
         let owner_incarnation = Some(self.connected_status().incarnation);
         self.live_leased.attacher.start(binding.uuid, move || {
             let deadline = std::time::Instant::now() + timeout;
-            let Ok((lease, ..)) = pool.acquire_shared(
+            let Ok((lease, _)) = pool.acquire_shared(
                 &target,
                 &host_nqn,
                 host_id,
@@ -217,6 +172,7 @@ impl super::Client {
         io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
             .map_err(super::TcpError::component)?;
         Ok(LiveWriteQueue {
+            retimed: std::time::Duration::ZERO,
             target,
             io,
             lease,
@@ -359,7 +315,7 @@ impl super::Client {
                 )
             },
         );
-        let (lease, acquisition, _) = match acquired {
+        let (lease, _) = match acquired {
             Ok(found) => found,
             Err(error) => return Err(acquisition_error(pool, &target.nqn, error)),
         };
@@ -369,7 +325,7 @@ impl super::Client {
         if let Some(wait) = self.late_namespace_wait.take() {
             wait(deadline)?;
         }
-        let (namespace, opened) = lease
+        let (namespace, _) = lease
             .namespace(
                 binding.nsid,
                 binding.uuid,
@@ -381,17 +337,6 @@ impl super::Client {
             // evicts the dead lease and reconnects. A live identity mismatch
             // keeps its fatal class.
             .map_err(super::namespace_open_error)?;
-        if let Some(counters) = &self.live_counters
-            && matches!(
-                acquisition,
-                crate::distributed::nvmeof::live_pool::LivePoolAcquisition::Connected
-            )
-        {
-            counters.record_namespace_connect();
-        }
-        if let Some(metrics) = &self.live_metrics {
-            record_writer_route(metrics, config, leased, &opened, &lease);
-        }
         // A bind can take as long as its retries: an open that lost the
         // database during it writes nothing.
         self.ensure_held()?;

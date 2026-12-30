@@ -5,7 +5,6 @@ use super::file_retirement::{RetireProof, RetirementOutcome, RetirementWitness};
 use super::wal_replay::{ReplayStart, StartProof};
 use super::*;
 use crate::distributed::nvmeof::live_storage::{LiveRecordLease, LiveWriteExtent};
-use crate::distributed::tcp::LeaseProfile;
 use crate::distributed::types::{RecordDescriptor, RequestAuthority, ValueRecordReference};
 
 pub(super) mod events;
@@ -172,7 +171,7 @@ impl PartitionLog {
     pub fn lease_live_extent(
         &self,
         authority: RequestAuthority,
-    ) -> Result<(LiveWriteExtent, LeaseProfile), StorageError> {
+    ) -> Result<LiveWriteExtent, StorageError> {
         self.lease_live_extent_impl(authority, None, false, None)
     }
 
@@ -180,7 +179,7 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: [u8; 16],
-    ) -> Result<(LiveWriteExtent, LeaseProfile), StorageError> {
+    ) -> Result<LiveWriteExtent, StorageError> {
         self.lease_live_extent_impl(authority, Some(after), false, None)
     }
 

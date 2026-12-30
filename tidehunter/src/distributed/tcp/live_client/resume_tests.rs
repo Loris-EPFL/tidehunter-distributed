@@ -36,7 +36,7 @@ fn resumed_writer(fixture: &Fixture) -> Client {
 
 fn submit(client: &mut Client, fixture: &Fixture, sequence: u64) -> u64 {
     match client
-        .submit_leased_group(1, vec![fixture.batch(sequence)], true)
+        .submit_test_batches(1, vec![fixture.batch(sequence)], true)
         .expect("leased submission")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -94,7 +94,7 @@ fn extent_bytes(path: &std::path::Path, start: u64, end: u64, segment_bytes: u64
 }
 
 fn counters(fixture: &Fixture) -> crate::distributed::nvmeof::live_metrics::LiveNvmeCounts {
-    fixture.metrics.snapshot().counts
+    fixture.metrics.counts()
 }
 
 /// Frames release on their own completion, so pair each released receipt with
@@ -445,7 +445,7 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
     // every earlier write completed, so the resume runs.
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
+    let error = match client.submit_test_batches(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("the resume must fail after the takeover"),
     };
@@ -565,7 +565,7 @@ fn eio_from_a_deleting_controller_is_a_data_break() {
     // controller is not live: a stopped controller, not a media verdict.
     client.leased_test_controller_lost(true);
     client.leased_test_fail_submit(libc::EIO);
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
+    let error = match client.submit_test_batches(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("a data break with an outstanding write fail-stops"),
     };
@@ -791,7 +791,7 @@ fn open_break_resume_fails_stop_when_taken_over_mid_episode() {
     client.leased_test_supersede_after_step(3, superseded);
     client.live_writer = None;
     client.leased_test_fail_next_queue_open();
-    let error = match client.submit_leased_group(1, vec![fixture.batch(1)], true) {
+    let error = match client.submit_test_batches(1, vec![fixture.batch(1)], true) {
         Err(error) => error,
         Ok(_) => panic!("a superseded open refuses the resume"),
     };
@@ -814,6 +814,42 @@ fn open_break_resume_fails_stop_when_taken_over_mid_episode() {
         pool.cached_lease(&nqn).is_none(),
         "the lost controller was evicted, and the refused resume cached nothing"
     );
+}
+
+/// A flight whose deadline passed while the process stood still gets a new
+/// window instead of a probe: no resume, and the frame completes.
+#[test]
+fn a_deadline_that_passed_while_the_process_stood_still_is_not_judged() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let hold = client.leased_test_hold(HeldWrite::Frame(0));
+    submit(&mut client, &fixture, 0);
+    let now = Instant::now();
+    let minute = std::time::Duration::from_secs(60);
+    let writer = client.live_writer.as_mut().expect("a bound queue");
+    writer.io.stand_still(minute);
+    client
+        .live_leased
+        .slots
+        .front_mut()
+        .expect("one outstanding flight")
+        .deadline = now;
+    let mut released = Vec::new();
+    client
+        .progress_leased_flights(&mut released)
+        .expect("a pause is not the owner's");
+    let deadline = client
+        .live_leased
+        .slots
+        .front()
+        .expect("in flight")
+        .deadline;
+    assert!(deadline >= now + minute, "the window starts again");
+    client.leased_test_release(hold);
+    client
+        .drain_leased_flights(&mut released)
+        .expect("the held frame completes");
+    assert_eq!(counters(&fixture).resume_attempts, 0);
 }
 
 /// A deadline that expires after a probe completed no frame is not probed a
@@ -841,10 +877,7 @@ fn timeout_probe_escalates_to_a_fail_stop_when_the_queue_stalls() {
         );
         let writer = client.live_writer.as_mut().expect("a bound queue");
         let mut completions = Vec::new();
-        writer
-            .io
-            .progress_into(&mut completions)
-            .expect("the queue reaps the write");
+        writer.io.progress_into(&mut completions);
     }
     assert_eq!(
         client.leased_test_slots_len(),
@@ -1373,7 +1406,7 @@ fn resumed_control_close_closes_the_harvested_successor_and_admits() {
     );
     client.fail_connection_for_test();
     client
-        .close_leased_extent_for_control(&mut released)
+        .close_leased_extent(&mut released)
         .expect("the control close resumes and finishes");
     assert!(
         client.live_leased.current.is_none() && client.live_leased.next.is_none(),
@@ -1574,7 +1607,7 @@ fn submit_big(
 ) {
     for _ in 0..8 {
         let submitted = client
-            .submit_leased_group(1, vec![fixture.big_batch(sequence)], true)
+            .submit_test_batches(1, vec![fixture.big_batch(sequence)], true)
             .expect("leased submission");
         client
             .drain_leased_flights(released)
@@ -2331,7 +2364,7 @@ impl PooledWriter {
 
     fn submit_refused(&mut self, fixture: &Fixture, sequence: u64) -> TcpError {
         self.client
-            .submit_leased_group(1, vec![fixture.batch(sequence)], true)
+            .submit_test_batches(1, vec![fixture.batch(sequence)], true)
             .map(|_| ())
             .expect_err("every connect is refused")
     }

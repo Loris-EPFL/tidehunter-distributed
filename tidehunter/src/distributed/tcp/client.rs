@@ -16,7 +16,6 @@ pub struct Client {
     pub(super) page_limit: usize,
     pub(super) reactor: reactor::ClientState,
     pub(super) connected_status: Option<NodeStatus>,
-    pub(super) connect_profile: ClientConnectProfile,
     /// The authenticated route of this session, kept so the read lane can
     /// rebuild an aborted session on the same owner. It carries no pin state.
     pub(super) route: connect_shared::ReconnectRoute,
@@ -197,9 +196,6 @@ impl Client {
             .expect("connected client status")
     }
 
-    pub(crate) fn connect_profile(&self) -> ClientConnectProfile {
-        self.connect_profile
-    }
     pub(super) fn request(&mut self, request: Request) -> Result<Response, TcpError> {
         #[cfg(test)]
         if let Some(reply) = self.test_replies.pop_front() {
@@ -209,11 +205,6 @@ impl Client {
         self.exchange_correlated(&request)
     }
 
-    /// Drain the reply of an accepted asynchronous control request before
-    /// closing the control session, bounded by `deadline`.
-    pub(crate) fn drain_pending_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        self.drain_control(deadline)
-    }
     pub(super) fn wrong_response<T>(
         &mut self,
         request: &str,
@@ -429,17 +420,6 @@ impl Client {
         match self.request(Request::Seal { epoch })? {
             Response::Sealed => Ok(()),
             response => self.wrong_variant("Seal", &response, "Sealed"),
-        }
-    }
-    /// Complete owner persistence counters.
-    pub fn stats(&mut self) -> Result<PartitionStats, TcpError> {
-        self.partition_stats().map(|reply| reply.partition)
-    }
-    /// Owner persistence counters with the owner's control counters.
-    pub fn partition_stats(&mut self) -> Result<PartitionStatsReply, TcpError> {
-        match self.request(Request::PartitionStats)? {
-            Response::PartitionStats(reply) => Ok(*reply),
-            response => self.wrong_variant("PartitionStats", &response, "PartitionStats"),
         }
     }
 }

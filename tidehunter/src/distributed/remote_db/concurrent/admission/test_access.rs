@@ -71,6 +71,7 @@ impl Admission {
         bytes: usize,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<WriteCredit<'_>, LocalDbError> {
-        self.reserve_grant(one_request(bytes), true, healthy)
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        self.reserve_grant(one_request(bytes), true, deadline, healthy)
     }
 }

@@ -41,7 +41,17 @@ fn sealed_member_resolution_reuses_the_binding_without_an_export() {
     let log = node.source_log_for_test(2, 1);
     let address = log.receipt_page(0, 1).unwrap()[0].address();
     drop(log);
-    let before = node.inventory.lock().inline_exports.resolve;
+    let key = (
+        address.segment_generation,
+        address.offset / config.partition.wal_file_bytes,
+    );
+    let stored = || {
+        node.inventory
+            .lock()
+            .live_binding_snapshot_for(key)
+            .map(|(binding, _)| binding)
+    };
+    let before = stored().expect("the sealed file has a binding before the resolve");
     let Response::LiveRecords(records) = extent_exchange(
         &node,
         Request::ResolveLiveRecords {
@@ -54,20 +64,11 @@ fn sealed_member_resolution_reuses_the_binding_without_an_export() {
     assert_eq!(records.entries.len(), 1);
     assert_eq!(records.entries[0].member, address);
     assert!(records.entries[0].binding.readonly);
-    let stored = node
-        .inventory
-        .lock()
-        .live_binding_snapshot_for((
-            address.segment_generation,
-            address.offset / config.partition.wal_file_bytes,
-        ))
-        .map(|(binding, _)| binding);
-    assert_eq!(stored, Some(records.entries[0].binding.clone()));
     assert_eq!(
-        node.inventory.lock().inline_exports.resolve,
-        before,
-        "a sealed member created an export instead of reusing its binding"
+        records.entries[0].binding, before,
+        "a sealed member was not served from its binding"
     );
+    assert_eq!(stored(), Some(before));
     assert!(matches!(
         extent_exchange(
             &node,
@@ -123,7 +124,17 @@ fn owner_restart_creates_one_readonly_export_on_the_first_resolve() {
     // the sealed member recreates exactly one read-only export.
     let node = reopen();
     fence(&node, 3).unwrap();
-    let before = node.inventory.lock().inline_exports.resolve;
+    let key = (
+        address.segment_generation,
+        address.offset / config.partition.wal_file_bytes,
+    );
+    let stored = || {
+        node.inventory
+            .lock()
+            .live_binding_snapshot_for(key)
+            .map(|(binding, _)| binding)
+    };
+    assert_eq!(stored(), None, "the restart kept an export of the member");
     let Response::LiveRecords(records) = extent_exchange(
         &node,
         Request::ResolveLiveRecords {
@@ -136,9 +147,9 @@ fn owner_restart_creates_one_readonly_export_on_the_first_resolve() {
     assert_eq!(records.entries.len(), 1);
     assert!(records.entries[0].binding.readonly);
     assert_eq!(
-        node.inventory.lock().inline_exports.resolve,
-        before + 1,
-        "the restart did not create exactly one read-only export"
+        stored().as_ref(),
+        Some(&records.entries[0].binding),
+        "the resolve did not create the member's read-only export"
     );
     assert!(matches!(
         extent_exchange(

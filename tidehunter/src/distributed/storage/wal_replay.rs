@@ -309,12 +309,11 @@ impl PartitionLog {
         ))
     }
 
-    /// Replay whole groups; the cursor is a WAL offset, never a receipt ordinal.
-    /// `max_bytes` bounds the sum of member frame lengths plus 256 bytes per
-    /// receipt. A first group larger than either page bound is returned whole.
-    ///
-    /// Replay bounded by the committed-prefix witness, starting at the largest
-    /// group boundary at or below `from`.
+    /// Replay whole groups, bounded by the committed-prefix witness and starting
+    /// at the largest group boundary at or below `from`; the cursor is a WAL
+    /// offset, never a receipt ordinal. `max_bytes` bounds the sum of member
+    /// frame lengths plus 256 bytes per receipt. A first group larger than
+    /// either page bound is returned whole.
     ///
     /// A stored stream front is a per-stream lower bound: a member offset, a
     /// published tail, or a dropped floor. A group frame holds one or more
@@ -453,9 +452,8 @@ impl PartitionLog {
                     .map_err(boundary_error)?;
                 boundary = decoded
                     .frame_end
-                    .checked_add(7)
-                    .ok_or(StorageError::Capacity)?
-                    & !7;
+                    .checked_next_multiple_of(8)
+                    .ok_or(StorageError::Capacity)?;
                 if boundary > from {
                     return Err(StorageError::Invalid(FRAME_BOUNDARY));
                 }
@@ -545,9 +543,8 @@ impl PartitionLog {
             }
             cursor = decoded
                 .frame_end
-                .checked_add(7)
-                .ok_or(StorageError::Capacity)?
-                & !7;
+                .checked_next_multiple_of(8)
+                .ok_or(StorageError::Capacity)?;
             count += decoded.receipts.len();
             bytes = next_bytes;
             groups.push(decoded);

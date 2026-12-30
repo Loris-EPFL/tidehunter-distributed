@@ -19,6 +19,7 @@
 //! `Q` was applied to the index when `Q` was frozen.
 
 use super::*;
+use crate::distributed::hybrid::position::MAX_EPOCH;
 use crate::distributed::hybrid::read::index_key_sum;
 
 /// Most survivors one stripe lists, at 40 bytes each: 640 MiB at this bound.
@@ -37,48 +38,76 @@ const PART_SHIFT: u32 = if cfg!(test) { 20 } else { 30 };
 /// it at once, where key order holds one cell's survivors.
 const MAX_CHUNK_BYTES: usize = 4 << 20;
 
-/// [`Survivor::new`] before the copy.
-const PENDING: u64 = u64::MAX;
-/// [`Survivor::new`] of an entry with no record to copy: a delete, or a stale
-/// entry whose record an earlier pass reclaimed. It is met as it is.
-const NOTHING_TO_MOVE: u64 = u64::MAX - 1;
+/// [`Survivor::new_address`] before the copy. Like [`NOTHING_TO_MOVE`], above
+/// every address and within the 80 bits a survivor keeps.
+const PENDING: u128 = (1 << 80) - 1;
+/// [`Survivor::new_address`] of an entry with no record to copy: a delete, or a
+/// stale entry whose record an earlier pass reclaimed. It is met as it is.
+const NOTHING_TO_MOVE: u128 = PENDING - 1;
 
-/// One index entry below its stream's target.
+/// One index entry below its stream's target. Its two addresses
+/// ([`VersionPosition::address`]) are split so that it stays 40 bytes.
 #[derive(Clone, Copy)]
 struct Survivor {
-    /// Address word of the entry; words order by stream, then by offset.
-    old: u64,
-    /// Address word of the verified copy.
-    new: u64,
-    /// The version of the entry, whose batch is the group it was written in.
+    old_low: u64,
+    new_low: u64,
+    /// The sequence of the entry's version, whose batch is the group it was
+    /// written in.
     sequence: u64,
-    epoch: u32,
+    /// The epoch of that version above the keyspace in the low 8 bits.
+    epoch_keyspace: u32,
+    /// [`VersionPosition::max_len`] of the entry.
     len: u32,
     /// [`index_key_sum`] of the entry's index key.
     sum: u32,
-    keyspace: u8,
+    old_high: u16,
+    new_high: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<Survivor>() == 40);
+// `Survivor::epoch_keyspace` keeps the epoch above the keyspace.
+const _: () = assert!(MAX_EPOCH < 1 << 24);
 
 impl Survivor {
-    fn position(&self) -> Result<VersionPosition, LocalDbError> {
-        let batch = BatchVersion {
-            epoch: u64::from(self.epoch),
+    /// The address of the entry; addresses order by stream, then by offset.
+    fn old(&self) -> u128 {
+        (u128::from(self.old_high) << 64) | u128::from(self.old_low)
+    }
+
+    /// The address of the verified copy.
+    fn new_address(&self) -> u128 {
+        (u128::from(self.new_high) << 64) | u128::from(self.new_low)
+    }
+
+    fn set_new_address(&mut self, address: u128) {
+        (self.new_high, self.new_low) = ((address >> 64) as u16, address as u64);
+    }
+
+    fn keyspace(&self) -> KeySpace {
+        KeySpace(self.epoch_keyspace as u8)
+    }
+
+    fn batch(&self) -> BatchVersion {
+        BatchVersion {
+            epoch: u64::from(self.epoch_keyspace >> 8),
             sequence: self.sequence,
-        };
-        Ok(VersionPosition::from_parts(batch, 0, 0, 0, 0)?.with_address(self.old, self.len))
+        }
+    }
+
+    fn position(&self) -> Result<VersionPosition, LocalDbError> {
+        Ok(VersionPosition::from_parts(self.batch(), 0, 0, 0, 0)?
+            .with_address(self.old(), self.len))
     }
 
     fn same_group(&self, other: &Self) -> bool {
-        (self.epoch, self.sequence) == (other.epoch, other.sequence)
+        self.batch() == other.batch()
     }
 }
 
 /// The survivors of one stripe and what became of them.
 #[derive(Default)]
 struct Listed {
-    /// `(address word >> PART_SHIFT, its survivors)`, both sorted once all are
+    /// `(address >> PART_SHIFT, its survivors)`, both sorted once all are
     /// listed: the parts in turn are the log order of each stream.
     parts: Vec<(u64, Vec<Survivor>)>,
     /// The cells that have survivors.
@@ -99,13 +128,13 @@ impl Listed {
     }
 
     /// The listed survivor at `address`.
-    fn find(&self, address: u64) -> Option<&Survivor> {
+    fn find(&self, address: u128) -> Option<&Survivor> {
         let part = self
             .parts
-            .binary_search_by_key(&(address >> PART_SHIFT), |part| part.0)
+            .binary_search_by_key(&part_of(address), |part| part.0)
             .ok()?;
         let rows = &self.parts[part].1;
-        let at = rows.binary_search_by_key(&address, |row| row.old).ok()?;
+        let at = rows.binary_search_by_key(&address, Survivor::old).ok()?;
         Some(&rows[at])
     }
 
@@ -115,6 +144,11 @@ impl Listed {
             .map(|(_, rows)| rows.capacity() * std::mem::size_of::<Survivor>())
             .sum()
     }
+}
+
+/// The part of the list that holds `address`; an address is below `2^78`.
+fn part_of(address: u128) -> u64 {
+    (address >> PART_SHIFT) as u64
 }
 
 /// `(part, index in it)` of a listed survivor.
@@ -258,16 +292,17 @@ impl ConcurrentRemoteDatabase {
                     }
                     count += 1;
                     let version = position.batch();
-                    let old = position.address_bits();
-                    parts.entry(old >> PART_SHIFT).or_default().push(Survivor {
-                        old,
-                        new: PENDING,
+                    let old = position.address();
+                    parts.entry(part_of(old)).or_default().push(Survivor {
+                        old_low: old as u64,
+                        old_high: (old >> 64) as u16,
+                        new_low: PENDING as u64,
+                        new_high: (PENDING >> 64) as u16,
                         sequence: version.sequence,
-                        // A position holds its epoch in 32 bits.
-                        epoch: version.epoch as u32,
-                        len: position.len(),
+                        // A position holds its epoch in 18 bits.
+                        epoch_keyspace: (version.epoch as u32) << 8 | u32::from(keyspace.0),
+                        len: position.max_len(),
                         sum: index_key_sum(descriptor, &key),
-                        keyspace: keyspace.0,
                     });
                 }
                 if count > before {
@@ -277,7 +312,7 @@ impl ConcurrentRemoteDatabase {
         }
         listed.parts = parts.into_iter().collect();
         for (_, rows) in &mut listed.parts {
-            rows.sort_unstable_by_key(|row| row.old);
+            rows.sort_unstable_by_key(Survivor::old);
         }
         self.write_core().relocation_listed(&mut listed.parts);
         Ok(Some(listed))
@@ -288,8 +323,9 @@ impl ConcurrentRemoteDatabase {
         let limit = self.relocation_batch_max_bytes().min(MAX_CHUNK_BYTES);
         // Every page takes from each stream in turn, so that all owners read
         // at once.
-        let location =
-            |part: &(u64, Vec<Survivor>)| VersionPosition::location_of(part.0 << PART_SHIFT);
+        let location = |part: &(u64, Vec<Survivor>)| {
+            VersionPosition::location_of(u128::from(part.0) << PART_SHIFT)
+        };
         let mut streams: Vec<Stream> = Vec::new();
         let mut start = 0;
         for run in listed.parts.chunk_by(|a, b| location(a) == location(b)) {
@@ -358,11 +394,7 @@ impl ConcurrentRemoteDatabase {
         rows.clear();
         for &row in page {
             let survivor = listed.survivor(row);
-            rows.push((
-                KeySpace(survivor.keyspace),
-                survivor.position()?,
-                survivor.sum,
-            ));
+            rows.push((survivor.keyspace(), survivor.position()?, survivor.sum));
         }
         // One read per owner for the page. A failed page is read again row by
         // row, so only a failing row is rejected.
@@ -388,12 +420,12 @@ impl ConcurrentRemoteDatabase {
                     chunk.copies.push((keyspace, key, value, position.batch()));
                     chunk.sources.push((at, crc));
                 }
-                Ok((None, _)) => listed.survivor_mut(at).new = NOTHING_TO_MOVE,
+                Ok((None, _)) => listed.survivor_mut(at).set_new_address(NOTHING_TO_MOVE),
                 Err(error)
                     if member_read_is_retired(&error)
                         && self.value_reader().may_be_reclaimed(position) =>
                 {
-                    listed.survivor_mut(at).new = NOTHING_TO_MOVE;
+                    listed.survivor_mut(at).set_new_address(NOTHING_TO_MOVE);
                 }
                 Err(_) => {
                     listed.rejected += 1;
@@ -419,12 +451,12 @@ impl ConcurrentRemoteDatabase {
             let position = listed.survivor(at).position()?;
             let new = self.copy_position(position, &member.address, last_stream)?;
             // As in `flush_relocated`: the copy must be the record read.
-            if member.payload_crc != source_crc || new.len() != position.len() {
+            if member.payload_crc != source_crc || new.max_len() != position.max_len() {
                 listed.rejected += 1;
                 listed.blocked.insert(self.position_stream(position)?);
                 continue;
             }
-            listed.survivor_mut(at).new = new.address_bits();
+            listed.survivor_mut(at).set_new_address(new.address());
             listed.copied += 1;
         }
         chunk.copies.clear();
@@ -471,7 +503,7 @@ impl ConcurrentRemoteDatabase {
                 };
                 updates.clear();
                 for (key, position) in view.iter().filter(|(_, p)| resolved.below(p)) {
-                    match listed.find(position.address_bits()).map(|row| row.new) {
+                    match listed.find(position.address()).map(Survivor::new_address) {
                         Some(NOTHING_TO_MOVE) => {}
                         Some(PENDING) | None => {
                             let stream = self.position_stream(position)?;
@@ -491,7 +523,7 @@ impl ConcurrentRemoteDatabase {
                             updates.push((
                                 key,
                                 position,
-                                position.with_address(new, position.len()),
+                                position.with_address(new, position.max_len()),
                             ));
                         }
                     }

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 /// Spin budget before the leased write worker blocks in the ring enter.
 ///
@@ -128,13 +130,13 @@ impl super::Client {
                     let _ = writer.io.submit_pending_write();
                 }
                 if self.spin_leased_completion(remaining.min(LEASED_WAIT_SPIN_BUDGET)) {
-                    if let Some(counters) = &self.live_counters {
-                        counters.record_leased_worker_spin_hit();
-                    }
+                    #[cfg(test)]
+                    observe(&self.live_counters, |c| &c.leased_worker_spin_hits, 1);
                     return Ok(());
                 }
-            } else if let Some(counters) = &self.live_counters {
-                counters.record_leased_worker_spin_skip();
+            } else {
+                #[cfg(test)]
+                observe(&self.live_counters, |c| &c.leased_worker_spin_skips, 1);
             }
         }
         // A flight leaves a CQE due, so the ring is ground truth and the enter
@@ -148,7 +150,7 @@ impl super::Client {
         let waited = writer
             .io
             .wait(window_end.saturating_duration_since(Instant::now()));
-        let completed = match waited {
+        let _completed = match waited {
             Ok(completed) => completed,
             Err(error) => {
                 // A wait on a lost queue is a transient break; keep its class so
@@ -159,8 +161,11 @@ impl super::Client {
                 return Err(resume::classify_io_error(error, errno, lost));
             }
         };
-        if let Some(counters) = &self.live_counters {
-            counters.record_leased_worker_wait(!completed);
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.leased_worker_waits, 1);
+        #[cfg(test)]
+        if !_completed {
+            observe(&self.live_counters, |c| &c.leased_worker_wait_timeouts, 1);
         }
         Ok(())
     }

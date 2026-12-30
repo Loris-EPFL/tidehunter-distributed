@@ -21,10 +21,10 @@
 //! draws its sequence; the ordering proof is at [`RangeFlag`] and its
 //! shuttle model.
 //!
-//! Lock order: this gate is taken by a fresh `DropCells` caller before its key
-//! shards and owner order (the allocate transaction), and by the actor *alone*,
-//! never while it holds a key shard, an owner order or a slot. So no cycle can
-//! form: the actor releases the gate before it touches the index.
+//! Lock order: this gate is taken by a fresh `DropCells` caller before its
+//! owner order (the allocate transaction), and by the actor *alone*, never
+//! while it holds an owner order or a slot. So no cycle can form: the actor
+//! releases the gate before it touches the index.
 
 use super::super::LocalDbError;
 use crate::cell::CellId;

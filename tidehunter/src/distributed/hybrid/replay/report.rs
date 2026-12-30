@@ -2,7 +2,6 @@
 
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::TcpError;
-use crate::distributed::types::BatchVersion;
 
 /// Why a stream could not be read. The replay driver wraps these in
 /// `ReplayError::Source`. A torn or absent tail is not an error: the owner
@@ -85,11 +84,9 @@ impl std::error::Error for ReplaySourceError {
     }
 }
 
-/// What one replay pass produced. `applied` is the highest batch the index
-/// consumed whole; the caller serves at that cut.
+/// What one replay pass counted.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReplayOutcome {
-    pub(crate) applied: Option<BatchVersion>,
     /// Batches merged from owner pages.
     pub(crate) merged: u64,
     /// Merged batches the acknowledgement filter rejected; they stay in their
@@ -132,8 +129,6 @@ pub(crate) struct ReplayReport {
     /// relocated copies at or above the stored published floor; range clears
     /// add nothing, as they add nothing to the live counter.
     pub(crate) tail_value_bytes: u64,
-    /// Time spent inside the replay driver.
-    pub(crate) tail_replay_ns: u64,
     /// Batches the recovery filter refused; still in their owner WALs.
     pub(crate) discarded: u64,
     /// Dead-generation fronts skipped.
@@ -144,14 +139,4 @@ pub(crate) struct ReplayReport {
     /// Batches below the region cut that were read again and not indexed; not
     /// part of the tail.
     pub(crate) below_cut_skipped: u64,
-    /// Records and tombstones the replay driver processed.
-    pub(crate) tail_entries: u64,
-    /// Replay-buffer entry budget at the last spill, or at replay start.
-    pub(crate) replay_buffer_budget: usize,
-    /// Number of replay-buffer spills.
-    pub(crate) spills: u64,
-    /// Total wall time spent in replay-buffer spills.
-    pub(crate) spill_total_ns: u64,
-    /// Longest single replay-buffer spill.
-    pub(crate) spill_max_ns: u64,
 }

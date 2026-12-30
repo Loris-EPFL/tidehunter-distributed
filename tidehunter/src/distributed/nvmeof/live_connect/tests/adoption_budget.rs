@@ -349,7 +349,7 @@ fn partial_shutdown_with_busy_entry_preserves_seeded_intent() {
         pool.register_local_target(target, LiveNamespaceAccess::ReadWrite, path)
             .unwrap();
         let deadline = Instant::now() + PROGRESS_CAP;
-        let (lease, _, _) = pool
+        let (lease, _) = pool
             .acquire_shared(
                 target,
                 ADOPT_HOST,

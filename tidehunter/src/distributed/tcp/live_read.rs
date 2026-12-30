@@ -11,11 +11,11 @@ use super::live_control::local_fixture;
 use super::{Client, TcpError, controller_teardown_deadline, namespace_open_error};
 use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
 use crate::distributed::nvmeof::live_io::ReadIoDelta;
-use crate::distributed::nvmeof::live_metrics::{
-    LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
-};
+use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use crate::distributed::nvmeof::live_namespace::{LiveNamespace, LiveNamespaceAccess};
-use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LivePoolAcquisition};
+use crate::distributed::nvmeof::live_pool::LiveControllerLease;
 use crate::distributed::nvmeof::live_storage::{
     FILES_PER_SUBSYSTEM, WalExportName, wal_export_name,
 };
@@ -35,59 +35,14 @@ pub(crate) const LIVE_READ_CACHE_CAPACITY: usize = 32;
 pub(crate) const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
 /// Bounded metadata charged for one cached file pin.
 pub(crate) const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
-pub(super) struct LiveReadTiming {
-    counters: Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
-    stage: LiveTimingStage,
-    started: Instant,
-}
-impl LiveReadTiming {
-    pub(super) fn start(
-        counters: &Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>>,
-        stage: LiveTimingStage,
-    ) -> Option<Self> {
-        counters.as_ref().map(|counters| Self {
-            counters: counters.clone(),
-            stage,
-            started: Instant::now(),
-        })
-    }
-}
-impl Drop for LiveReadTiming {
-    fn drop(&mut self) {
-        self.counters.record_timing(
-            self.stage,
-            self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            1,
-        );
-    }
-}
-
 /// Record one pre-computed delta of a read ring's counters.
-pub(crate) fn record_read_io_delta(
-    counters: &LiveNvmeCounters,
-    delta: ReadIoDelta,
-    recovery: bool,
-) {
-    if !delta.active {
-        return;
-    }
-    if recovery {
-        counters.record_recovery_read(delta.operations, delta.bytes);
-    } else {
+pub(crate) fn record_read_io_delta(counters: &LiveNvmeCounters, delta: ReadIoDelta) {
+    if delta.operations != 0 {
         counters.record_read(delta.operations, delta.bytes);
     }
-    counters.record_copy_bytes_avoided(delta.copy_bytes_avoided);
     if delta.read_eio_retries | delta.read_eio_exhausted != 0 {
         counters.record_read_eio(delta.read_eio_retries, delta.read_eio_exhausted);
     }
-    counters.record_read_enters(delta.enters);
-    counters.record_timing(LiveTimingStage::Queue, delta.queue_ns, delta.submissions);
-    counters.record_timing(LiveTimingStage::Submit, delta.submit_ns, delta.submissions);
-    counters.record_timing(
-        LiveTimingStage::Completion,
-        delta.submit_to_cq_ns,
-        delta.completions,
-    );
 }
 
 /// Direct-read owner control cache: file grants, attached file slots and
@@ -154,7 +109,7 @@ impl LiveReadCache {
             grant_lookup: HashMap::new(),
             archive_lookup: HashMap::new(),
             wal_file_bytes: 0,
-            owner_pins: Arc::new(OwnerPins::new_without_client(OWNER_PIN_CAPACITY)),
+            owner_pins: Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, None)),
             lost_pins: 0,
             read_counters: None,
             connect_timeout_ms: 0,
@@ -197,9 +152,6 @@ impl LiveReadCache {
                 break;
             };
             self.retire(client, victim)?;
-            if let Some(counters) = &client.live_counters {
-                counters.record_grant_eviction();
-            }
         }
         Ok(())
     }

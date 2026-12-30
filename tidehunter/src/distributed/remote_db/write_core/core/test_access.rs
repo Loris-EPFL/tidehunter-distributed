@@ -91,11 +91,8 @@ impl WriteCore {
             .count()
     }
 
-    /// Canonical encoded length of a READY or DURABLE generation whose
-    /// publication payload has not yet been consumed by the publisher.
-    /// Parallel publication consumes `publication` at the claim and carries
-    /// the length in the slot's `pending` extent until the tracker's
-    /// crossing consumes it, so both holders answer here.
+    /// Canonical encoded length of a READY or DURABLE generation whose batch
+    /// no applier has claimed yet.
     pub(in crate::distributed::remote_db) fn pending_encoded_len(
         &self,
         sequence: u64,
@@ -104,10 +101,7 @@ impl WriteCore {
         if self.sequencer.generation(sequence) != Some(sequence) {
             return None;
         }
-        data.publication
-            .as_ref()
-            .map(|publication| publication.batch.encoded().len())
-            .or_else(|| data.pending.as_ref().map(|pending| pending.encoded_len))
+        data.publication.as_ref().map(|batch| batch.encoded().len())
     }
 
     /// True once a worker has done all it does for this generation: it is

@@ -119,7 +119,9 @@ impl LeaseTiming {
 
     pub(in crate::distributed::tcp) fn log_found(&mut self) {}
 
-    pub(in crate::distributed::tcp) fn gate_acquired(&mut self, _since: Instant) {}
+    pub(in crate::distributed::tcp) fn granted(&mut self) {}
+
+    pub(in crate::distributed::tcp) fn gate_acquired(&mut self) {}
 
     pub(in crate::distributed::tcp) fn published(&mut self) {}
 
