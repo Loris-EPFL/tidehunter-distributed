@@ -278,6 +278,8 @@ use test_access::prelude::*;
 mod tests;
 
 #[cfg(test)]
+mod dead_wal_files_tests;
+#[cfg(test)]
 mod large_value_tests;
 #[cfg(test)]
 mod leased_tests;
@@ -288,10 +290,19 @@ mod copy_durable_pass_tests;
 mod crash_image;
 
 #[cfg(test)]
+mod relocation_copy_cas_tests;
+
+#[cfg(test)]
+mod relocation_tests;
+
+#[cfg(test)]
 mod pipeline_tests;
 
 #[cfg(test)]
 mod packing_bytes_tests;
+
+#[cfg(test)]
+mod retained_generation_tests;
 
 #[cfg(test)]
 mod stream_bound_tests;
@@ -310,3 +321,6 @@ mod sealed_read_pin_tests;
 
 #[cfg(test)]
 mod pending_limit_tests;
+
+#[cfg(test)]
+mod archive_tests;

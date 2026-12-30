@@ -572,3 +572,6 @@ fn victims(
 }
 
 mod hooks;
+
+#[cfg(test)]
+mod tests;
