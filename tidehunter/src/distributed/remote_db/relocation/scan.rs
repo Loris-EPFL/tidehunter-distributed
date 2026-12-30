@@ -214,7 +214,7 @@ impl ConcurrentRemoteDatabase {
             let Ok(position) = VersionPosition::from_owner(put.position, locations) else {
                 break;
             };
-            bytes = bytes.saturating_add(position.max_len() as usize);
+            bytes = bytes.saturating_add(position.len() as usize);
             positions.push(put.position);
             rows.push((put.reduced_key.clone(), position));
         }

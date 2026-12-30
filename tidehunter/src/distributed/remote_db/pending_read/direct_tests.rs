@@ -242,8 +242,9 @@ fn position(batch: &CompleteBatch, batch_address: PhysicalValueAddress) -> Versi
 
 fn member_frame(batch: &CompleteBatch, position: &VersionPosition) -> Bytes {
     let descriptor = batch.record_descriptors()[0];
-    assert!(
-        position.names_len(descriptor.len as usize),
+    assert_eq!(
+        descriptor.len,
+        position.len(),
         "the position names this member"
     );
     Bytes::copy_from_slice(
@@ -1291,17 +1292,12 @@ fn large_values_are_written_and_read_back() {
         let fixture = Fixture::large_values(len);
         let batch = fixture.value_batch(1, len);
         let case = Case::on(fixture, vec![batch], 256, 64 * 1024 * 1024, WAIT);
-        // A record of 16 MiB or more is fetched up to its rounded length.
-        let record = |frames: &super::Frames| frames[0].slice(..case.frames[0].len());
         let frames = read_first(&case).expect("the value reads with the default budget");
-        assert!(record(&frames) == case.frames[0], "{len} bytes read back");
+        assert!(frames[0] == case.frames[0], "{len} bytes read back");
         // A budget below the value: the read takes all of it and runs alone.
         case.reads.set_limits_for_test(Some(1 << 20));
         let frames = read_first(&case).expect("the value reads alone");
-        assert!(
-            record(&frames) == case.frames[0],
-            "{len} bytes read back alone"
-        );
+        assert!(frames[0] == case.frames[0], "{len} bytes read back alone");
         assert_eq!(case.reads.state.gate.used(), 0, "every byte is released");
     }
 }

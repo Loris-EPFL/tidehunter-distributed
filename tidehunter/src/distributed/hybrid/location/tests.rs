@@ -48,7 +48,7 @@ fn allocation_fails_closed_at_the_19_bit_bound() {
         .expect_err("the 19-bit table must refuse a new stream");
     assert!(error.to_string().contains("exhausted"), "{error}");
     assert_eq!(MAX_LOCATION_ID, (MAX_LOCATIONS - 1) as u32);
-    assert_eq!(MAX_OFFSET, (1u64 << 59) - 1);
+    assert_eq!(MAX_OFFSET, (1u64 << 57) - 1);
 }
 
 #[test]

@@ -27,7 +27,7 @@ pub(crate) const MAX_LOCATIONS: usize = 1 << 19;
 /// Largest valid location ID.
 pub(super) const MAX_LOCATION_ID: u32 = (MAX_LOCATIONS - 1) as u32;
 /// Bits of a stream offset in an index row.
-pub(super) const OFFSET_BITS: u32 = 59;
+pub(super) const OFFSET_BITS: u32 = 57;
 /// Largest valid stream offset (512 PiB per stream and open).
 pub(super) const MAX_OFFSET: u64 = (1u64 << OFFSET_BITS) - 1;
 // An owner refuses a frame that would pass the offsets a position holds.

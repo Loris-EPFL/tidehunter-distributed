@@ -126,7 +126,7 @@ impl ConcurrentRemoteDatabase {
             }
             let mut page_bytes = 0usize;
             for row in survivors.by_ref() {
-                page_bytes = page_bytes.saturating_add(row.1.max_len() as usize);
+                page_bytes = page_bytes.saturating_add(row.1.len() as usize);
                 page.push(row);
                 if page.len() == MAX_PAGE_RECORDS || page_bytes >= limit {
                     break;

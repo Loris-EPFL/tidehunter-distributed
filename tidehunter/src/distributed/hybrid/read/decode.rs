@@ -102,20 +102,13 @@ pub(in crate::distributed::hybrid) fn decode_entry_at(
         .ok_or_else(|| member_error(position, "member frame shorter than its header"))?;
     let declared = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
     let crc = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-    let len = MEMBER_HEADER_LEN + declared;
-    // A large record's position bounds its length, so the fetched bytes may
-    // run past it by at most `LEN_SLACK`.
-    let agrees = match position.exact_len() {
-        Some(exact) => frame.len() == exact as usize && len == frame.len(),
-        None => len <= frame.len() && position.names_len(len),
-    };
-    if !agrees {
+    let payload = frame.slice(MEMBER_HEADER_LEN..);
+    if frame.len() != position.len() as usize || declared != payload.len() {
         return Err(member_error(
             position,
             "member frame length disagrees with its position or header",
         ));
     }
-    let payload = frame.slice(MEMBER_HEADER_LEN..len);
     if crc32fast::hash(&payload) != crc {
         return Err(member_error(position, "member record CRC mismatch"));
     }

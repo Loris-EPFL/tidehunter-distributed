@@ -44,9 +44,9 @@ pub(super) use hooks::{ACK_STALL, TrimCrash};
 /// checkpoint that this one cannot read. The open refuses every earlier manifest
 /// before any fence, and an older binary refuses this format by its own ceiling.
 /// Raising the constant is the only gate: a database must never open with such a
-/// checkpoint ignored. Format 12 has index rows with 59-bit offsets, 25-bit
-/// length codes, 18-bit epochs and 49-bit sequences.
-pub(super) const AUTHORITY_FORMAT: u32 = 12;
+/// checkpoint ignored. Format 13 has index rows with 57-bit offsets, 18-bit
+/// epochs and 46-bit sequences; format 12 split those bits differently.
+pub(super) const AUTHORITY_FORMAT: u32 = 13;
 
 /// Unserved reservations in a row before an open waits (see [`reopen_wait`]).
 const FREE_RETRIES: u64 = 8;

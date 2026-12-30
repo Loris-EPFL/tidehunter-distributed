@@ -200,8 +200,8 @@ bounds the write bandwidth, and the index bounds the number of keys.
 
 A database is meant to stay open for months. What one open can use up:
 
-* 576 PiB of log per owner and 2^49 batches: years at any device speed. Past them writes are
-  refused, and a reopen starts new logs.
+* 144 PiB of log per owner (4 years at 1.1 GB/s) and 2^46 batches (2 years at a million a
+  second). Past them writes are refused, and a reopen starts new logs.
 * With RDMA, the data a coordinator can hold in one owner's current log is what its network
   card's controllers reach: at least the memory regions and queue pairs for the subsystems of
   1024 WAL files each, counted from the oldest file that relocation has not retired. A

@@ -45,8 +45,6 @@ use hooks::Hooks;
 /// True when `position` names a native put record whose value is empty: the
 /// member frame is the 8-byte member header plus the native record header
 /// (`type`, keyspace, 2-byte key length) and `full_key`, with no value bytes.
-/// Such a frame is far below [`super::position::LARGE_LEN`], so its length is
-/// exact.
 /// Native `Db::read_record_check_key` answers this position with `Bytes::new()`
 /// without a WAL read; a keyspace that checks the index key (a reduction) can
 /// share an index entry between full keys, so it keeps the owner read and its
@@ -59,9 +57,8 @@ pub(crate) fn is_empty_value_position(
     position: VersionPosition,
 ) -> bool {
     !desc.need_check_index_key()
-        && position.exact_len().is_some_and(|len| {
-            usize::try_from(len).ok() == full_key.len().checked_add(MEMBER_HEADER_LEN + 1 + 1 + 2)
-        })
+        && usize::try_from(position.len()).ok()
+            == full_key.len().checked_add(MEMBER_HEADER_LEN + 1 + 1 + 2)
 }
 
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
@@ -453,21 +450,12 @@ impl ValueReader {
     }
 
     /// Resolves a position to its owner lane and full owner address with one
-    /// array load of the frozen location table. The address length of a large
-    /// record is a bound ([`VersionPosition::max_len`]) that stops at the end
-    /// of the record's WAL file.
+    /// array load of the frozen location table.
     fn resolve(
         &self,
         position: VersionPosition,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
-        let (node, mut address) = position.resolve(&self.locations)?;
-        if position.exact_len().is_none() {
-            // A record does not cross a file, so the cut keeps all of it.
-            let file_bytes = self.lanes.wal_file_bytes();
-            let left = file_bytes - address.offset % file_bytes;
-            address.len = address.len.min(u32::try_from(left).unwrap_or(u32::MAX));
-        }
-        Ok((node, address))
+        position.resolve(&self.locations)
     }
 
     pub(crate) fn decode_failure_count(&self) -> u64 {

@@ -165,22 +165,20 @@ fn a_16_mib_value_is_written_read_and_recovered() {
     round_trip(16 * MIB);
 }
 
-/// A position holds the length of a record of 16 MiB or more rounded up to 64
-/// bytes. Records just around that bound read back beside their small
-/// neighbours, whose reads they merge with, and again after a relocation pass
-/// copied them and after a reopen.
+/// Records of 16 MiB read back beside their small neighbours, whose reads they
+/// merge with, and again after a relocation pass copied them and after a
+/// reopen.
 #[cfg(feature = "test_methods")]
 #[test]
-fn records_around_16_mib_read_back_beside_small_ones() {
+fn large_records_read_back_beside_small_ones() {
     use crate::Decision;
-    use crate::distributed::hybrid::position::LARGE_LEN;
     use crate::distributed::types::BatchVersion;
     use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig};
     use std::time::{Duration, Instant};
 
     // A record is its header, the put header, the 4-byte key and the value.
     const OVERHEAD: usize = 8 + 4 + 4;
-    let large = LARGE_LEN as usize;
+    let large = 16 * MIB;
     let sizes: Vec<usize> = [large - 1, large, large + 1, large + 63, large + 64]
         .into_iter()
         .flat_map(|record| [record - OVERHEAD, 100])
@@ -199,7 +197,7 @@ fn records_around_16_mib_read_back_beside_small_ones() {
     let shape = builder.build();
     let (ks, stop) = (KeySpace(0), KeySpace(1));
     let fixture = Fixture::new_with_root(
-        tempdir::TempDir::new("rounded-length").expect("scratch directory"),
+        tempdir::TempDir::new("large-records").expect("scratch directory"),
         1,
         1_000_000,
         shape.clone(),
