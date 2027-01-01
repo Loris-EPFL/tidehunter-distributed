@@ -188,6 +188,13 @@ seconds (20 passes at the default), and a pass copies at most that percent of th
 in single-node, the application asks for passes (`start_relocation`): ask often enough for that
 size to fit the disk, or raise the percent, which makes each pass copy more.
 
+Every open writes a new log on each owner, in preallocated WAL files of its own. Once a newer
+open has fenced a log, its owner gives back the blocks above the log's end by punching holes;
+names and lengths stay. What a reopen leaves behind is the data that was written, as on a single
+node, which writes on in the same files. This needs a file system that punches holes, such as
+ext4 or XFS; on another one the files stay whole. A build without this refuses punched files, so
+a database cannot go back to it.
+
 ## Guarantees compared with single-node
 
 The goal is the single-node contract.

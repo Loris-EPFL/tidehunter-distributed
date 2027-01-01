@@ -51,6 +51,10 @@ pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
     Err(unsupported())
 }
 
+pub(crate) fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(unsupported())
+}
+
 /// Uninhabited: [`Ring::new`] always fails, so no other method can run.
 pub(crate) enum Ring {}
 
