@@ -249,6 +249,11 @@ The node prints `listening on <address>` and stops on SIGTERM or SIGINT, after i
 its targets. `root` and every directory above it must belong to root and be writable by root
 only.
 
+`limits.max_connections` bounds the control sessions of all databases on the node. A connection
+above it is closed, and the node logs that. Without a `limits` section it is 12 per database of
+`host.max_databases` (16 by default, so 192), at least 40 and at most 256; a `limits` section
+names all of its fields.
+
 For plain TCP on an isolated network, set `kind: tcp-trusted`, leave `ca`, `cert` and `key`
 out, and give `host` a `trusted_coordinator_id` of 32 bytes, the identity under which the node
 admits its coordinator.
