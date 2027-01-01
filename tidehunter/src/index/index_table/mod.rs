@@ -1722,7 +1722,42 @@ impl<P: IndexPosition> IndexTable<P> {
     pub fn flat_key_bytes(&self) -> usize {
         self.flat.len()
     }
+}
 
+impl IndexTable {
+    /// Promote BTreeMap entries below `last_processed` into the flat array,
+    /// merging with any existing flat content. Entries at or above
+    /// `last_processed` are unprocessed (still in flight in the WAL) and remain
+    /// in the BTreeMap. BTreeMap entries override flat entries for the same key.
+    ///
+    /// This is the only path that grows `flat`, so it establishes the invariant
+    /// that **every flat entry has WAL offset < the `last_processed` snapshot
+    /// observed at its most recent promote**. Callers downstream (`has_unprocessed`,
+    /// `retain_unprocessed`, `clean_self` tombstone stripping) rely on this:
+    /// because `last_processed` is monotonically non-decreasing, any later call
+    /// observing a `LastProcessed` value L sees all flat entries as processed
+    /// (offset < L).
+    ///
+    /// Pass `LastProcessed::new(u64::MAX)` to promote unconditionally (used by
+    /// the test-only `promote_to_flat_force`).
+    #[cfg(not(test))]
+    const PROMOTE_THRESHOLD: usize = 128;
+    #[cfg(test)]
+    const PROMOTE_THRESHOLD: usize = 0;
+
+    /// A cell with few unique keys never crosses `PROMOTE_THRESHOLD`, yet its
+    /// per-key position lists grow by one entry per write until a promote or
+    /// flush drains them. Promote once the drainable positions cross this
+    /// bound, keeping the overlay small regardless of key cardinality.
+    ///
+    /// Best-effort: a pinned frontier (checkpoint latch, in-flight flush)
+    /// makes new positions undrainable, so the overlay can outgrow the bound
+    /// until the pin releases; the paths that then traverse the backlog
+    /// (`unmerge_flushed`, flush snapshot/clone) are linear in it.
+    const PROMOTE_POSITIONS_THRESHOLD: usize = 1024;
+}
+
+impl<P: IndexPosition> IndexTable<P> {
     /// Whether [`Self::promote_to_flat`] would drain this table. Lets
     /// `promote_flat_job` skip the deep clone of tables a promote would leave
     /// unchanged.
@@ -1759,22 +1794,6 @@ impl<P: IndexPosition> IndexTable<P> {
             .sum()
     }
 
-    /// Promote BTreeMap entries below `last_processed` into the flat array,
-    /// merging with any existing flat content. Entries at or above
-    /// `last_processed` are unprocessed (still in flight in the WAL) and remain
-    /// in the BTreeMap. BTreeMap entries override flat entries for the same key.
-    ///
-    /// This is the only path that grows `flat`, so it establishes the invariant
-    /// that **every flat entry has WAL offset < the `last_processed` snapshot
-    /// observed at its most recent promote**. Callers downstream (`has_unprocessed`,
-    /// `retain_unprocessed`, `clean_self` tombstone stripping) rely on this:
-    /// because `last_processed` is monotonically non-decreasing, any later call
-    /// observing a `LastProcessed` value L sees all flat entries as processed
-    /// (offset < L).
-    ///
-    /// Pass `LastProcessed::new(u64::MAX)` to promote unconditionally (used by
-    /// the test-only `promote_to_flat_force`).
-    ///
     /// Returns `true` if the flat buffer was updated, `false` if nothing changed.
     ///
     /// Folds only processed overlay positions (offset `< last_processed`) into
@@ -2130,24 +2149,6 @@ impl<P: IndexPosition> IndexTable<P> {
     }
 }
 
-impl IndexTable {
-    #[cfg(not(test))]
-    const PROMOTE_THRESHOLD: usize = 128;
-    #[cfg(test)]
-    const PROMOTE_THRESHOLD: usize = 0;
-
-    /// A cell with few unique keys never crosses `PROMOTE_THRESHOLD`, yet its
-    /// per-key position lists grow by one entry per write until a promote or
-    /// flush drains them. Promote once the drainable positions cross this
-    /// bound, keeping the overlay small regardless of key cardinality.
-    ///
-    /// Best-effort: a pinned frontier (checkpoint latch, in-flight flush)
-    /// makes new positions undrainable, so the overlay can outgrow the bound
-    /// until the pin releases; the paths that then traverse the backlog
-    /// (`unmerge_flushed`, flush snapshot/clone) are linear in it.
-    const PROMOTE_POSITIONS_THRESHOLD: usize = 1024;
-}
-
 impl IndexWalPosition {
     /// Logical recency across WAL generations for two same-key positions.
     ///
@@ -2176,7 +2177,7 @@ impl IndexWalPosition {
         WalPosition::offset_newer_than(self.offset, other.offset)
     }
 
-    pub(super) fn new_clean(w: WalPosition) -> Self {
+    fn new_clean(w: WalPosition) -> Self {
         debug_assert_ne!(w, WalPosition::INVALID);
         Self {
             offset: w.offset(),
@@ -2217,7 +2218,7 @@ impl IndexWalPosition {
     /// two bits of `encoded_len` without colliding with the real len bits
     /// (see `encode_kind_in_len` — it requires `len < 2^30`; the on-disk
     /// tombstone sentinel uses `len = u32::MAX`, which would violate that).
-    pub(super) fn from_disk(w: WalPosition) -> Self {
+    fn from_disk(w: WalPosition) -> Self {
         if w.offset() == WalPosition::INVALID.offset() {
             Self {
                 offset: w.offset(),
@@ -2237,7 +2238,7 @@ impl IndexWalPosition {
     /// `INVALID`. Decoding already turns such entries from blobs into
     /// Removed ones (`flat::decode_entry`, `from_disk`); this covers one
     /// inserted into the overlay from such a position.
-    pub(super) fn into_wal_position(self) -> WalPosition {
+    fn into_wal_position(self) -> WalPosition {
         match self.kind {
             IndexEntryKind::Removed => WalPosition::INVALID,
             _ if self.offset == WalPosition::INVALID.offset() => WalPosition::INVALID,
@@ -2252,7 +2253,7 @@ impl IndexWalPosition {
         self.len = position.frame_len_u32();
     }
 
-    pub(super) fn into_update_position(self) -> WalPosition {
+    fn into_update_position(self) -> WalPosition {
         WalPosition::new(self.offset, self.len)
     }
 
@@ -2261,7 +2262,7 @@ impl IndexWalPosition {
     }
 
     /// A tombstone at this entry's offset.
-    pub(super) fn into_removed(self) -> Self {
+    fn into_removed(self) -> Self {
         Self {
             kind: IndexEntryKind::Removed,
             ..self
