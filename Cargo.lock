@@ -4395,6 +4395,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "walrus-store"
+version = "0.1.0"
+dependencies = [
+ "blake2",
+ "libc",
+ "prometheus 0.14.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempdir",
+ "tidehunter",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

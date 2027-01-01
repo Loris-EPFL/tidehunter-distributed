@@ -2,6 +2,7 @@
 members = [
     "tidehunter",
     "tidehunter-sync-core",
+    "integrations/walrus-store",
     "benchmarks/random_access_speed_test",
     "benchmarks/benchmark",
     "benchmarks/paper-benchmark",

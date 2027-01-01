@@ -24,7 +24,7 @@ fastbloom = "0.17"
 lru = "0.12.2"
 blake2 = { version = "0.10.6" }
 blake2b_simd = { version = "1.0.2", optional = true }
-rustls = { version = "=0.23.31", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rayon = "1.5.3"
 libc = {workspace = true}
 typenum = "1.16.0"
