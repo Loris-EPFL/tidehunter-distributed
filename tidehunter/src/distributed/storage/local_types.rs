@@ -103,7 +103,7 @@ impl LocalDbError {
     }
 
     /// The refusal of [`Self::refuse_lost_writes`], repeated from the `record`
-    /// an earlier open left, without asking the servers.
+    /// an earlier open left, before it fences any server.
     pub(crate) fn refuse_recorded_lost_writes(lost: LostWrites, record: &Path) -> Self {
         let LostWrites { epoch, first, last } = lost;
         Self {
@@ -111,7 +111,7 @@ impl LocalDbError {
             ..Self::with_kind(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "open refused without asking the servers: an earlier open found that \
+                    "open refused before it fences any server: an earlier open found that \
                      recovery would drop {} batches, versions {first} to {last} of generation \
                      {epoch}. To check again, after repairing the server or with a new program, \
                      delete {}: the next open looks at the servers and is refused again if the \

@@ -88,7 +88,7 @@ fn an_open_that_would_drop_confirmed_writes_is_refused_until_named() {
     }
 }
 
-/// A refusal from the record asks no server: with the writes all there, as
+/// A refusal from the record fences no server: with the writes all there, as
 /// after a repair, deleting the record lets the next open look and serve.
 #[test]
 fn a_recorded_refusal_is_checked_again_once_its_record_is_deleted() {
@@ -113,7 +113,7 @@ fn a_recorded_refusal_is_checked_again_once_its_record_is_deleted() {
     let record = root.join(REFUSED);
     let text = error.to_string();
     assert!(
-        text.starts_with("open refused without asking the servers")
+        text.starts_with("open refused before it fences any server")
             && text.contains(&format!("delete {}", record.display())),
         "{text}"
     );
