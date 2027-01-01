@@ -162,6 +162,12 @@ impl LocalDbError {
         Self::new(error.to_string())
     }
 
+    /// Adds what the caller must know beside the cause.
+    pub(crate) fn note(mut self, note: &str) -> Self {
+        self.message = format!("{}; {note}", self.message);
+        self
+    }
+
     /// A value read failed for good: the member's file was retired between the
     /// index lookup and the fetch, and no further lookup found a live address. Both causes stay in the message; the kind is fixed so a
     /// caller can tell this apart from corruption without matching prose.

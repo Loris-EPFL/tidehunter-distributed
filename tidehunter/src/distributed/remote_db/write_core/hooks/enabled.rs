@@ -56,6 +56,8 @@ pub(crate) struct TestHooks {
     pub before_terminal_drop: Option<Rendezvous>,
     /// Pauses after READY/enqueue and before the owning wait.
     pub before_wait: Option<Rendezvous>,
+    /// Parks the write of the confirmed versions of a fail-stop.
+    pub before_confirmed_mark: Option<Rendezvous>,
     /// Panics after the Published install, before dependent dispatch.
     pub panic_after_published: Option<u64>,
     /// Leaves this durable sequence unpublished until cleared.
@@ -303,6 +305,11 @@ impl CoreHooks {
         self.lock()
             .terminal_returns
             .push((owner.owner, owner.batches));
+    }
+
+    pub(crate) fn before_confirmed_mark(&self) -> impl Fn() + Clone + Send + 'static {
+        let hook = std::sync::Arc::new(Mutex::new(self.lock().before_confirmed_mark.take()));
+        move || pause(hook.lock().take())
     }
 
     pub(crate) fn claim_won(&self, sequence: u64) {
