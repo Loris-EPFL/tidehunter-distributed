@@ -3,11 +3,14 @@
 //! end of the older ones. Single-node writes on in the same files.
 
 use super::pipeline_tests::Fixture;
-use super::tests::checkpoint_put;
+use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
 use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::storage::{SealedSpace, punch_above, trim_sealed_end};
 use crate::distributed::test_bounds::PROGRESS_CAP;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -410,4 +413,69 @@ fn relocation_retires_a_punched_generation() {
     );
     assert_values(&mut db, &expected);
     db.shutdown().expect("shutdown");
+}
+
+/// One seeded run: rounds of writes that end with a close or a crash of the
+/// coordinator, then some sealed files punched as a sweep that was killed
+/// before, between or after them would leave them, and some owners killed.
+/// Every value reads after each of two reopens.
+fn crash_around_the_punch(seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut fixture = Fixture::new();
+    let file_bytes = fixture.config.storage.wal_file_bytes;
+    let mut expected = BTreeMap::new();
+    for _ in 0..rng.gen_range(1..=3) {
+        let mut db = fixture.open();
+        assert_values(&mut db, &expected);
+        for _ in 0..rng.gen_range(1..=16) {
+            let key = rng.gen_range(0..40_u32);
+            let value = rng.r#gen::<u8>();
+            on_owner(rng.gen_range(0..2), || {
+                db.write_batch(vec![checkpoint_put(key, value)])
+            })
+            .unwrap_or_else(|error| panic!("seed {seed}: write: {error}"));
+            expected.insert(key, value);
+        }
+        if rng.gen_bool(0.5) {
+            db.shutdown().expect("shutdown");
+        } else {
+            fail_stop_without_checkpoint(db);
+        }
+        // None, a part, or all of the sealed files.
+        let mut files = sealed_files(&fixture);
+        files.shuffle(&mut rng);
+        let punched = match rng.gen_range(0..3) {
+            0 => 0,
+            1 => rng.gen_range(0..=files.len()),
+            _ => files.len(),
+        };
+        for file in &files[..punched] {
+            punch_above(&file.path, file.below_end, file_bytes)
+                .unwrap_or_else(|error| panic!("seed {seed}: {:?}: {error}", file.path));
+        }
+        if rng.gen_bool(0.5) {
+            fixture.stop_owners();
+            fixture.restart_owners().expect("restart the owners");
+        }
+    }
+    for _ in 0..2 {
+        let mut db = fixture.open();
+        assert_values(&mut db, &expected);
+        wait_given_back(&fixture);
+        assert_values(&mut db, &expected);
+        db.shutdown().expect("shutdown");
+    }
+}
+
+#[test]
+#[ignore = "long crash sweep; TH_MODEL_START=0 TH_MODEL_ITERATIONS=25"]
+fn space_crash_sweep() {
+    let number = |name: &str, default| {
+        std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
+    };
+    let start = number("TH_MODEL_START", 0_u64);
+    for seed in start..start + number("TH_MODEL_ITERATIONS", 25) {
+        println!("seed {seed}");
+        crash_around_the_punch(seed);
+    }
 }
