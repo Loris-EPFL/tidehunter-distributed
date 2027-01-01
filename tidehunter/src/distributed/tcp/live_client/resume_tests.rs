@@ -162,6 +162,36 @@ fn session_reset_mid_flight_resumes_without_a_rewrite() {
     assert_released_read_back(&fixture, &released);
 }
 
+/// The window a resume grants covers the queued write itself: a write that
+/// lands inside it succeeded, it is not late with an unknown outcome.
+#[test]
+fn a_write_that_lands_in_the_resumed_window_succeeds() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    client.leased_test_open_queue();
+    // The queued write and its flight are past their first deadline.
+    client
+        .live_writer
+        .as_mut()
+        .expect("a bound queue")
+        .io
+        .expire_after_submit();
+    submit(&mut client, &fixture, 0);
+    let expired = Instant::now();
+    for slot in client.live_leased.slots.iter_mut() {
+        slot.deadline = expired;
+    }
+    for write in &mut client.live_leased.packed.inflight {
+        write.deadline = expired;
+    }
+    let mut released = Vec::new();
+    client
+        .drain_leased_flights(&mut released)
+        .expect("the write lands in the resumed window");
+    assert_eq!(released.len(), 1);
+    assert_eq!(counters(&fixture).resume_attempts, 1);
+}
+
 /// A Session resume on a kept queue must not settle the zero-length skip
 /// marker: its own CQE is still owed, and only a rewritten queue may settle a
 /// flight whose CQE died with the detached queue.
@@ -170,13 +200,17 @@ fn kept_queue_resume_leaves_the_skip_marker_owed_its_cqe() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     client.leased_test_open_queue();
-    client.leased_test_timeout_write();
+    // The marker's flight is submitted expired, its CQE never arrives and the
+    // probe's window is empty: no step waits for a clock.
+    client.leased_test_set_retime_window(std::time::Duration::ZERO);
+    client.leased_test_expire_flight();
+    let _hold = client.leased_test_hold(HeldWrite::Every);
     let error = client
         .write_leased_skip()
-        .expect_err("the timed-out skip marker fails with an unknown outcome");
+        .expect_err("a probe that completes nothing stops the writer");
     assert!(
-        error.to_string().contains("unknown"),
-        "the failure must name the unknown write: {error}"
+        error.to_string().contains("reopen required"),
+        "the failure must stop the database: {error}"
     );
     assert!(
         counters(&fixture).resume_attempts >= 1,

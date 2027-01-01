@@ -102,6 +102,15 @@ impl LiveIo {
         self.fatal_at = self.fatal_at.map(|at| at + stall);
     }
 
+    /// Gives every accepted write `deadline` as its limit: its caller granted
+    /// the outstanding work a new window, so a write that lands in it is not
+    /// late.
+    pub(crate) fn retime_writes(&mut self, deadline: Instant) {
+        for request in self.requests.values_mut().filter(|request| request.write) {
+            request.deadline = deadline;
+        }
+    }
+
     /// How long looks found the process standing still, in total.
     pub(crate) fn stalled(&self) -> Duration {
         self.stalled
