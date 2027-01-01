@@ -75,10 +75,13 @@ impl NodeInventory {
                 .get(&sealed_epoch)
                 .ok_or_else(|| TcpError::new("sealed archive generation missing"))?;
             let file_bytes = log.config().wal_file_bytes;
-            let end = crate::distributed::storage::sealed_end(
+            // A record that cannot be read fails the open: taken for a missing
+            // one, a punched file would be left out without a word.
+            let end = crate::distributed::storage::trim_sealed_end(
                 &epoch_path(&self.config.root, sealed_epoch),
                 sealed_epoch,
-            );
+            )
+            .map_err(TcpError::component)?;
             for file_index in log.retained_file_indices().map_err(TcpError::component)? {
                 let Some((path, metadata)) = log
                     .live_file_metadata(file_index)

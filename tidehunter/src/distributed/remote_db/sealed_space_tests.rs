@@ -271,6 +271,27 @@ fn an_unsealed_or_wrongly_marked_generation_is_left_alone() {
     db.shutdown().expect("shutdown");
 }
 
+/// A file wholly below the sealed end is left alone, also when it holds more
+/// blocks than its length, as a large file does for the file system's records.
+#[test]
+fn a_file_below_the_end_that_holds_more_than_its_length_is_left_alone() {
+    let directory = tempdir::TempDir::new("sealed-space").unwrap();
+    let path = directory.path().join("wal_0000000000000000");
+    let file = std::fs::File::create(&path).unwrap();
+    crate::distributed::sys::allocate(&file, 8192).unwrap();
+    // Blocks past the length, as `st_blocks` counts the extent records.
+    let status = std::process::Command::new("fallocate")
+        .args(["--keep-size", "--offset", "8192", "--length", "4096"])
+        .arg(&path)
+        .status()
+        .expect("run fallocate");
+    assert!(status.success());
+    assert!(allocated(&path) > 8192);
+
+    punch_above(&path, 8192, 8192).expect("nothing to punch");
+    assert!(allocated(&path) > 8192);
+}
+
 /// A sealed file with fewer blocks than its end needs is still refused.
 #[test]
 fn a_sealed_file_punched_below_its_end_fails_the_open() {

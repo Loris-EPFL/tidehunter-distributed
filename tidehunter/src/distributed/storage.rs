@@ -78,9 +78,7 @@ use metadata::{highest_wal_end, wal_file_entry, wal_file_id};
 mod sealed_space;
 #[cfg(test)]
 pub(crate) use sealed_space::punch_above;
-pub(crate) use sealed_space::{
-    SealedSpace, required_allocation, required_allocation_of, sealed_end,
-};
+pub(crate) use sealed_space::{SealedSpace, required_allocation, required_allocation_of};
 mod open;
 mod partition;
 #[cfg(test)]

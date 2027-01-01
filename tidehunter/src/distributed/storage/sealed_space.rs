@@ -73,7 +73,8 @@ pub(crate) struct SealedSpace {
 impl SealedSpace {
     /// Punches a hole from the sealed end to the end of every WAL file. It
     /// does nothing unless the seal record names the log's frontier. A file or
-    /// the directory may go away meanwhile, by a retirement or a trim.
+    /// the directory may go away meanwhile, by a retirement or a trim. One
+    /// file's failure does not stop the others; the first one is returned.
     pub(crate) fn give_back(&self, stop: &AtomicBool) -> io::Result<()> {
         let end = sealed_end(&self.directory, self.generation);
         if end != Some(self.frontier) {
@@ -84,6 +85,7 @@ impl SealedSpace {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
+        let mut result = Ok(());
         for entry in entries {
             // Relaxed: it only ends the sweep early; the join orders the rest.
             if stop.load(Ordering::Relaxed) {
@@ -94,20 +96,25 @@ impl SealedSpace {
                 continue;
             };
             let keep = required_allocation(end, file_index, self.file_bytes);
-            punch_above(&entry.path(), keep, self.file_bytes)?;
+            result = result.and(punch_above(&entry.path(), keep, self.file_bytes));
         }
-        Ok(())
+        result
     }
 }
 
 /// Gives back the blocks of the WAL file at `path` from `keep` to its end.
 pub(crate) fn punch_above(path: &Path, keep: u64, file_bytes: u64) -> io::Result<()> {
+    let above = file_bytes.saturating_sub(keep);
+    // The whole file lies below the end. It can hold more than its length,
+    // for the file system's records, and an empty hole is refused.
+    if above == 0 {
+        return Ok(());
+    }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let above = file_bytes.saturating_sub(keep);
     // A file that was punched holds at most the file system's records above
     // `keep`, so a later open costs it one `stat`.
     if !metadata.is_file()
