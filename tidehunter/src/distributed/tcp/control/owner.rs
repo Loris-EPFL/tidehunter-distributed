@@ -185,14 +185,28 @@ impl Shared {
         let frontier = log.attach_frontier().map_err(TcpError::component)?;
         let worker = log.clone();
         let progress = self.progress.clone();
-        let syncer = Syncer::spawn("value-wal-syncer", frontier.clone(), move |_end| {
-            let result = worker.sync_for_frontier();
-            // After the publication, so a woken poll sees this sync. A WAL I/O failure
-            // has already failed the frontier (`PartitionLog::persist_scope`); any other
-            // failure fails it after this call and a parked nudge sees it at its deadline.
-            progress.advanced();
-            result
-        })?;
+        let spawned = self.hooks.spawn_syncer().and_then(|()| {
+            Syncer::spawn("value-wal-syncer", frontier.clone(), move |_end| {
+                let result = worker.sync_for_frontier();
+                // After the publication, so a woken poll sees this sync. A WAL I/O
+                // failure has already failed the frontier
+                // (`PartitionLog::persist_scope`); any other failure fails it after
+                // this call and a parked nudge sees it at its deadline.
+                progress.advanced();
+                result
+            })
+        });
+        let syncer = match spawned {
+            Ok(syncer) => syncer,
+            Err(error) => {
+                drop(slots);
+                // The log holds its frontier now, so a later request would take
+                // it and grant extents that nothing ever syncs.
+                log.poison_writer();
+                self.context.poison_readers();
+                return Err(error.into());
+            }
+        };
         slots.push(SyncerSlot {
             log: log.clone(),
             syncer,

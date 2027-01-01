@@ -77,6 +77,10 @@ impl OwnerHooks {
 
     pub(in crate::distributed::tcp) fn barrier_enqueued(&self) {}
 
+    pub(in crate::distributed::tcp) fn spawn_syncer(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     pub(in crate::distributed::tcp) fn before_target_shutdown(&self) {}
 
     pub(in crate::distributed::tcp) fn owner_failed_answer(&self) {}

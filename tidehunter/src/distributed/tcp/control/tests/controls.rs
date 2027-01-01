@@ -23,6 +23,28 @@ fn a_stale_poison_read_does_not_end_a_recovered_authority() {
     assert!(!context.terminal.load(Ordering::Acquire));
 }
 
+/// A log whose syncer thread cannot start must not grant extents: nothing
+/// would ever sync them.
+#[test]
+fn a_failed_syncer_spawn_poisons_the_log() {
+    let temp = tempdir::TempDir::new("control-syncer-spawn").unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
+    let log = node.inventory.lock().active(1).unwrap();
+    node.control
+        .shared
+        .hooks
+        .fail_syncer_spawn
+        .store(true, Ordering::Release);
+    assert!(node.control.shared.frontier_for(&log).is_err());
+    assert!(
+        log.lease_live_extent(crate::distributed::types::RequestAuthority { epoch: 1 })
+            .is_err()
+    );
+    assert!(node.control_context.poison_pending.load(Ordering::Acquire));
+}
+
 #[test]
 fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
     let temp = tempdir::TempDir::new("control-retirement-authority").unwrap();
