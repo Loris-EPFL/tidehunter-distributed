@@ -13,6 +13,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -136,6 +139,16 @@ jobs:
           cargo test -p tidehunter-sync-core --features shuttle
           cargo test -p tidehunter-sync-core --features loom
 
+      # These run the test program again under strace.
+      - name: Check the sync system calls
+        if: matrix.name == 'engine'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y strace
+          cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods --lib -- sync_trace --ignored --test-threads=1 | tee sync.log
+          # A renamed test must not pass as an empty selection.
+          grep -q '^test result: ok\. 2 passed;' sync.log
+
   kernel-nvme-tcp:
     name: Kernel NVMe/TCP Tests
     runs-on: ubuntu-24.04
@@ -148,7 +161,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev clang pkg-config
+          sudo apt-get install -y libfontconfig1-dev clang pkg-config iproute2 nftables
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
@@ -163,5 +176,17 @@ jobs:
           # Only the test programs run as root, not the build.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: |
-          cargo test -p tidehunter --features experimental-distributed --lib -- nvmeof::kernel_write_protect_tests --ignored --test-threads=1
-          cargo test -p tidehunter --features experimental-distributed --test kernel_nvme_tcp -- --ignored --test-threads=1
+          set -euo pipefail
+          # Runs ignored tests and checks how many ran: a renamed module must
+          # not pass as an empty selection.
+          run() {
+            local expected=$1
+            shift
+            cargo test -p tidehunter --features experimental-distributed "$@" --test-threads=1 | tee kernel.log
+            grep -q "^test result: ok\. $expected passed;" kernel.log
+          }
+          # First: it refuses a host whose nvmet has ports or subsystems.
+          run 1 --lib -- distributed::nvmeof::live_connect::tests::kernel::real_commissioning_disconnect_repeats_without_failed_block_io --ignored --exact
+          run 5 --lib -- nvmeof::kernel_write_protect_tests --ignored
+          run 8 --test kernel_nvme_tcp -- --ignored
+          run 1 --lib -- distributed::tcp::reactor::tests::silent_peer::a_silent_peer_keeps_its_session_and_a_lost_one_does_not --ignored --exact
