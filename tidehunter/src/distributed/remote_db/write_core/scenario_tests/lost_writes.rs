@@ -3,7 +3,9 @@
 //! parent's.
 
 use super::*;
-use crate::distributed::remote_db::durable_cut::{REFUSED, mark_refused};
+use crate::distributed::remote_db::durable_cut::{
+    CONFIRMED, REFUSED, mark_confirmed, mark_refused,
+};
 use crate::distributed::remote_db::fencing_generations::read_authority_manifest;
 use crate::distributed::remote_db::manifest::MANIFEST;
 use crate::distributed::storage::LostWrites;
@@ -115,6 +117,39 @@ fn a_recorded_refusal_is_checked_again_once_its_record_is_deleted() {
     let mut db = fixture.open();
     assert_eq!(value(&mut db, 1), Some(vec![3; 32]));
     db.shutdown().unwrap();
+}
+
+/// A record that cannot be read fails the open and stays.
+#[test]
+fn an_unreadable_record_of_confirmed_writes_fails_the_open() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    on_owner(0, || db.core.write(vec![put(1, 3)])).unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+    let root = fixture.authority();
+    mark_confirmed(
+        &root,
+        BatchVersion {
+            epoch: 1,
+            sequence: 0,
+        },
+    )
+    .unwrap();
+    let record = root.join(CONFIRMED);
+    let mut bytes = std::fs::read(&record).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&record, &bytes).unwrap();
+
+    let error = fixture
+        .try_open_with(fixture.config.clone())
+        .err()
+        .expect("refused");
+    let text = error.to_string();
+    assert!(text.contains(&record.display().to_string()), "{text}");
+    assert_eq!(std::fs::read(&record).unwrap(), bytes, "the record stays");
+    std::fs::remove_file(record).unwrap();
+    fixture.open().shutdown().unwrap();
 }
 
 /// A coordinator that crashed recorded no confirmed version, and its open drops
