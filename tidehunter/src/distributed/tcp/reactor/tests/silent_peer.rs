@@ -4,6 +4,7 @@
 use super::super::listener::{self, SessionHandler};
 use super::super::*;
 use crate::distributed::test_bounds::PROGRESS_CAP;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::sync::mpsc;
 
@@ -17,16 +18,20 @@ fn run(program: &str, arguments: &str) {
     assert!(status.success(), "{program} {arguments}: {status}");
 }
 
-/// Needs user namespaces and `nft`, and takes four minutes, so it runs with
-/// `--ignored` only. It runs itself in a network namespace of its own, where it
-/// may drop every packet.
+/// Needs root or user namespaces, and `nft`, and takes four minutes, so it runs
+/// with `--ignored` only. It runs itself in a network namespace of its own, where
+/// it may drop every packet.
 #[test]
-#[ignore = "needs user namespaces and nft, takes four minutes"]
+#[ignore = "needs root or user namespaces, and nft; takes four minutes"]
 fn a_silent_peer_keeps_its_session_and_a_lost_one_does_not() {
     if std::env::var_os(INSIDE).is_none() {
         let (_, module) = module_path!().split_once("::").expect("a crate path");
+        // Root takes the network namespace alone: a user namespace maps only
+        // uid 0, so root could no longer reach a binary in another user's
+        // directory.
+        let root = std::fs::metadata("/proc/self").expect("this process").uid() == 0;
         let status = Command::new("unshare")
-            .arg("-rn")
+            .arg(if root { "-n" } else { "-rn" })
             .arg(std::env::current_exe().expect("this test binary"))
             .arg(format!(
                 "{module}::a_silent_peer_keeps_its_session_and_a_lost_one_does_not"
