@@ -30,6 +30,8 @@ impl ContextHooks {
 
     pub(in crate::distributed::tcp) fn before_fence(&self) {}
 
+    pub(in crate::distributed::tcp) fn before_poison_publication(&self) {}
+
     pub(in crate::distributed::tcp) fn open_live_exports(&self) -> Result<(), TcpError> {
         Ok(())
     }

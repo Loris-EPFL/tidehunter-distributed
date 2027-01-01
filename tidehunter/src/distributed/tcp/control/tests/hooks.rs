@@ -29,6 +29,9 @@ pub(in crate::distributed::tcp) struct ContextHooks {
     /// before its handler reads the extent.
     pub(in crate::distributed::tcp) adopt_pause: Mutex<Option<AdoptPause>>,
     pub(in crate::distributed::tcp) before_fence: Once,
+    /// Runs after a poison publication read the pending flag and before it
+    /// takes its gates.
+    pub(in crate::distributed::tcp) before_poison_publication: Once,
     /// Parks an admitted `OpenLiveExports` inside its handler.
     pub(in crate::distributed::tcp) before_open_live_exports: Once,
     /// The next `OpenLiveExports` fails.
@@ -75,6 +78,10 @@ impl ContextHooks {
 
     pub(in crate::distributed::tcp) fn before_fence(&self) {
         run_once(&self.before_fence);
+    }
+
+    pub(in crate::distributed::tcp) fn before_poison_publication(&self) {
+        run_once(&self.before_poison_publication);
     }
 
     pub(in crate::distributed::tcp) fn open_live_exports(&self) -> Result<(), TcpError> {

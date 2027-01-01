@@ -3,6 +3,26 @@
 
 use super::*;
 
+/// The fence that recovers a failed stream clears the poison under the
+/// live-control gate. A session release that read the poison before must not
+/// end the recovered authority.
+#[test]
+fn a_stale_poison_read_does_not_end_a_recovered_authority() {
+    let temp = tempdir::TempDir::new("control-stale-poison").unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
+    let context = &node.control_context;
+    context.poison_pending.store(true, Ordering::Release);
+    // The fence finishes between the read and the gate.
+    let cleared = context.poison_pending.clone();
+    *context.hooks.before_poison_publication.lock() = Some(Box::new(move || {
+        cleared.store(false, Ordering::Release)
+    }));
+    context.finish_poison_if_quiescent();
+    assert!(!context.terminal.load(Ordering::Acquire));
+}
+
 #[test]
 fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
     let temp = tempdir::TempDir::new("control-retirement-authority").unwrap();
