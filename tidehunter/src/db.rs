@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::context::{DbOpKind, KsContext, ReadType, WalEntryKind};
 use crate::control::{ControlRegion, ControlRegionStore, RelocateFiles, SideWalState};
 use crate::crc::IntoBytesFixed;
-use crate::flusher::{FlusherHost, IndexFlusher, RelocationFlush};
+use crate::flusher::{IndexFlusher, RelocationFlush};
 use crate::gen_watermark;
 use crate::index::index_format::{IndexFormat, IndexIterCaches};
 use crate::index::index_table::IndexTable;
@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "experimental-distributed")]
 mod distributed;
+mod flusher_host;
 #[cfg(feature = "experimental-distributed")]
 pub(crate) use distributed::{TaggedIndexEntry, decode_record_frame};
 
@@ -3059,30 +3060,6 @@ impl Loader for Db {
 
     fn min_wal_position(&self) -> u64 {
         self.wal.min_wal_position()
-    }
-}
-
-impl FlusherHost<WalPosition> for Db {
-    fn update_flushed_index(
-        &self,
-        ks: KeySpace,
-        cell: CellId,
-        original: Arc<IndexTable>,
-        new_levels: IndexLevels,
-    ) {
-        Db::update_flushed_index(self, ks, cell, original, new_levels)
-    }
-
-    fn update_relocated_index(&self, ks: KeySpace, cell: CellId, new_levels: IndexLevels) {
-        Db::update_relocated_index(self, ks, cell, new_levels)
-    }
-
-    fn ks_context(&self, ks: KeySpace) -> &KsContext {
-        Db::ks_context(self, ks)
-    }
-
-    fn before_flush_completion(&self) {
-        self.large_table.fp.fp_flush_before_completion();
     }
 }
 
