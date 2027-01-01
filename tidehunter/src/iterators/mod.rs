@@ -1,11 +1,11 @@
-#[cfg(feature = "experimental-distributed")]
-mod distributed_source;
-#[cfg(feature = "experimental-distributed")]
-pub(crate) use distributed_source::DistributedIterSource;
 use crate::cell::CellId;
 use minibytes::Bytes;
 
 pub mod db_iterator;
+#[cfg(feature = "experimental-distributed")]
+mod distributed_source;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use distributed_source::DistributedIterSource;
 
 pub(crate) struct IteratorResult<T> {
     pub cell: Option<CellId>,
