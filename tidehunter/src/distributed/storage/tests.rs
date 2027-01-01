@@ -683,6 +683,8 @@ fn failed_new_file_namespace_sync_never_acknowledges_or_advances_proof() {
     };
     let before = log.stats();
     let durable_end = log.state.lock().durable_end;
+    // The namespace sync is the last call: nothing is published before it.
+    let published = (log.synced_frontier(), log.durable_progress());
     log.hooks
         .fail_namespace_persist
         .store(true, Ordering::Release);
@@ -692,6 +694,7 @@ fn failed_new_file_namespace_sync_never_acknowledges_or_advances_proof() {
     ));
     assert_eq!(log.stats(), before);
     assert_eq!(log.state.lock().durable_end, durable_end);
+    assert_eq!((log.synced_frontier(), log.durable_progress()), published);
     assert_eq!(log.state.lock().namespace_synced_file, Some(first_file));
     assert!(matches!(
         log.persist_through(pending),

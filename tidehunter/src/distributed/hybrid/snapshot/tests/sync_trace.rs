@@ -2,13 +2,13 @@
 //! names them.
 
 use super::*;
-use crate::distributed::test_strace::{self, file_names, mark, marked};
+use crate::distributed::test_strace::{self, mark, marked};
 
 const NAME: &str = "index_files_are_synced_before_the_region_that_names_them";
 
 /// A power cut must not leave a stored control region that names index bytes no
-/// disk has. The pass syncs the index files on its own thread before it renames
-/// the region into place.
+/// disk has. The pass syncs the index files and their directory on its own
+/// thread before it renames the region into place.
 #[test]
 #[ignore = "needs strace; CI runs it"]
 fn index_files_are_synced_before_the_region_that_names_them() {
@@ -23,13 +23,21 @@ fn index_files_are_synced_before_the_region_that_names_them() {
     let synced = trace.synced_between(&marked(scratch.path(), "pass-begins"), |call| {
         call.starts_with("rename") && call.contains(&renamed)
     });
-    let synced = file_names(&synced);
     let named = read("index-files");
     assert!(!named.is_empty(), "premise: the region names index files");
     for file in named.lines() {
+        let path = synced
+            .iter()
+            .find(|path| path.file_name() == Some(std::ffi::OsStr::new(file)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{file} is named by the region and was not synced before its rename: {synced:?}"
+                )
+            });
+        let directory = path.parent().expect("an index directory");
         assert!(
-            synced.contains(std::ffi::OsStr::new(file)),
-            "{file} is named by the region and was not synced before its rename: {synced:?}"
+            synced.contains(directory),
+            "the name of {file} was not synced before the region's rename: {synced:?}"
         );
     }
 }

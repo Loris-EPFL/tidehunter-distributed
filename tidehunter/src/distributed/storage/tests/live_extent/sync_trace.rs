@@ -8,7 +8,9 @@ const NAME: &str = "a_reported_synced_frontier_was_synced_by_the_syncer";
 /// The other barrier tests count beside the sync calls; a power cut test cuts
 /// above what the owner reports. Neither notices a call that is gone. Here the
 /// syncer's round must have synced the WAL file it wrote to and, for a new
-/// file, its directory, before it returns the frontier it reports.
+/// file, its directory, before it returns the frontier it reports. That nothing
+/// is published before the last sync returned is checked by
+/// `failed_new_file_namespace_sync_never_acknowledges_or_advances_proof`.
 #[test]
 #[ignore = "needs strace; CI runs it"]
 fn a_reported_synced_frontier_was_synced_by_the_syncer() {

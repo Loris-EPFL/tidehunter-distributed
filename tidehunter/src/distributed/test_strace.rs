@@ -4,7 +4,6 @@
 //! `sync_trace`.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -86,9 +85,4 @@ impl Trace {
             })
             .collect()
     }
-}
-
-/// The file names of `paths`.
-pub(crate) fn file_names(paths: &BTreeSet<PathBuf>) -> BTreeSet<&OsStr> {
-    paths.iter().filter_map(|path| path.file_name()).collect()
 }
