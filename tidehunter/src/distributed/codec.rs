@@ -2,7 +2,7 @@
 //!
 //! A batch is encoded as the log frame carries it (`super::frame`): its
 //! 12-byte header, then each member as the native WAL record, its length and
-//! the CRC-32 of its entry, which is the CRC the index keeps. The frame around
+//! the CRC-32 of its entry, which a point read checks. The frame around
 //! the batches establishes completeness at append and replay. A point read uses
 //! trusted membership metadata and verifies only its own member, so the index
 //! points into the value WAL as in single-node Tidehunter: no sibling value is

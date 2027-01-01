@@ -53,9 +53,9 @@ pub struct Client {
     pub(super) live_leased: live_client::LeasedWriter,
     pub(super) live_write_failed: bool,
     /// Distinct packed page writes the pack layout may keep in flight per
-    /// extent. The default admits two, so a rewrite of an
-    /// open page overlaps a write of a fresh page above it; one reproduces the
-    /// single-page-write sequence exactly.
+    /// extent. The default is `PACKED_PAGE_INFLIGHT_DEFAULT`, so a rewrite of
+    /// an open page overlaps a write of a fresh page above it; one reproduces
+    /// the single-page-write sequence exactly.
     pub(super) packed_page_inflight: usize,
     #[cfg(any(test, feature = "test-utils"))]
     pub(super) live_write_local_fixture: bool,

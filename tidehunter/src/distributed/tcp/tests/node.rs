@@ -216,9 +216,6 @@ impl StorageNode {
         self.inventory.lock().pause_after_serving_reserve()
     }
 
-    /// park the next `ResolveLiveRecords` after its file leases
-    /// exist (counters incremented) and before its token is published.
-    /// Returns `(entered, resume)`.
     pub(crate) fn join_archive_revoker_for_test(&self) -> Result<(), TcpError> {
         self.control_context.join_archive_revoker()
     }
@@ -280,6 +277,9 @@ impl StorageNode {
         *self.control_context.hooks.after_first_teardown_step.lock() = Some(hook);
     }
 
+    /// Park the next `ResolveLiveRecords` after its file leases exist (counters
+    /// incremented) and before its token is published. Returns
+    /// `(entered, resume)`.
     pub(crate) fn pause_before_publish_live_leases(
         &self,
     ) -> (

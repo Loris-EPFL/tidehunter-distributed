@@ -1,7 +1,7 @@
 //! Read-only owner WAL file inventory, the page the coordinator's dead-file
 //! retirement pass reads.
 //!
-//! Neither `State` nor any inventory lock is held across `readdir`/`lstat`:
+//! Neither `State` nor any inventory lock is held across `readdir`/`fstat`:
 //! the stream identity and cursors are snapshotted before enumeration and
 //! rechecked after it, and a changed snapshot marks the page unstable. The
 //! page never installs a root, unlinks, revokes or validates by rewriting.
