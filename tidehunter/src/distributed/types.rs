@@ -28,9 +28,9 @@ pub struct BatchVersion {
 }
 
 impl BatchId {
-    /// The id of the batch at `version`: the 16 header bytes are its epoch and
-    /// sequence. A version names one batch, so no two batches of a database
-    /// share an id.
+    /// The id of the batch at `version`: the 16 bytes of `operation` are its
+    /// epoch and sequence. A version names one batch, so no two batches of a
+    /// database share an id.
     pub fn of_version(database: [u8; 16], version: BatchVersion) -> Self {
         let mut operation = [0; 16];
         operation[..8].copy_from_slice(&version.epoch.to_le_bytes());

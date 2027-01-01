@@ -27,10 +27,10 @@
 //!
 //! Failure: `WriteCore::fail` publishes the fail-stop state with
 //! `begin_failure` (atomic only, on the calling thread) and then asks this
-//! thread to run `finish_failure`, the only other writer of slot outcomes. Any
-//! thread that fails a publication runs the same sequence itself after
-//! releasing its slot guard, so no two threads ever install outcomes for the
-//! same slot.
+//! thread to run `finish_failure`. Any thread that fails a publication runs
+//! the same sequence itself after releasing its slot guard, so several threads
+//! can sweep at once; the slot lock, the resolution CAS and the check that no
+//! outcome is there leave each slot one outcome.
 //!
 //! Crash consistency: publication writes no disk bytes. The state this thread
 //! owns is rebuilt by WAL replay after a crash, and the ordered on-disk events

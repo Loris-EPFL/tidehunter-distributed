@@ -13,8 +13,9 @@ pub mod db_iterator;
 /// does not live in a native [`crate::db::Db`].
 ///
 /// This is the complete surface [`db_iterator::IterationSource`] uses: the same
-/// three calls the native `Db` and `DbCheckpoint` sources answer. Keeping it to
-/// exactly those three is what makes a distributed iterator a *native* iterator
+/// three calls the native `Db` and `DbCheckpoint` sources answer, and
+/// `set_stop_bound` for its read-ahead. Keeping the walk to those three is what
+/// makes a distributed iterator a *native* iterator
 /// — bounds, key reduction, reversal and the skip/stop rules stay in
 /// `DbIterator` alone, so a remote database cannot drift from native iteration
 /// semantics, and no second walk implementation exists to keep in step.
@@ -30,9 +31,10 @@ pub(crate) trait DistributedIterSource: Send + Sync {
     /// Next cell after `cell` in iteration order, or `None` past the end.
     fn next_cell(&self, ks: &KeySpaceDesc, cell: &CellId, reverse: bool) -> Option<CellId>;
 
-    /// Next entry at or after `prev_key` within `cell`, reading the value
-    /// itself (a distributed index stores positions, not values). The source
-    /// owns its read-ahead state, so the iterator hands it `&mut self`.
+    /// Next entry strictly after `prev_key` in iteration order within `cell`,
+    /// or the first one without it, reading the value itself (a distributed
+    /// index stores positions, not values). The source owns its read-ahead
+    /// state, so the iterator hands it `&mut self`.
     fn next_entry(
         &mut self,
         ks: KeySpace,
