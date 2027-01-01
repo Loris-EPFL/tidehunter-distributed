@@ -129,6 +129,50 @@ fn recoverable_live_fence_releases_used_wal_after_an_incomplete_leased_frame() {
     shutdown(&node, 2);
 }
 
+/// Two requests of one stream can run at once. The one that meets a log the
+/// other poisoned for an incomplete frame keeps that failure recoverable.
+#[test]
+fn a_second_request_on_an_incomplete_stream_keeps_the_failure_recoverable() {
+    for prelease in [false, true] {
+        let temp = tempdir::TempDir::new("live-incomplete-overlap").unwrap();
+        let (_, node) = open_live(temp.path());
+        let leased = lease(&node, 1);
+        let token = leased.extent.token;
+        let log = node.inventory.lock().active(1).unwrap();
+        // The other request: it has poisoned the log and not yet reported.
+        let first = log.adopt_live_extent(
+            RequestAuthority { epoch: 1 },
+            token,
+            leased.extent.start + 2 * 4096,
+            true,
+        );
+        assert!(first.is_err());
+        drop(log);
+        let request = if prelease {
+            Request::PreleaseLiveExtent {
+                epoch: 1,
+                after: token,
+            }
+        } else {
+            Request::AdoptLiveExtent {
+                epoch: 1,
+                token,
+                through: leased.extent.start + 4096,
+                close: false,
+            }
+        };
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(command(&node, 1, request, 4096, &completed).is_ok());
+        assert!(receive(&completions, 1).response.is_err());
+        assert!(
+            node.control_context
+                .recoverable_live_failure
+                .load(Ordering::Acquire),
+            "prelease {prelease}"
+        );
+    }
+}
+
 #[test]
 fn live_fence_keeps_the_external_handle_guard_after_joining_the_syncer() {
     let temp = tempdir::TempDir::new("live-fence-external-handle").unwrap();
