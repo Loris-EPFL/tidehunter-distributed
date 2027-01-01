@@ -565,7 +565,7 @@ fn environment(base: &Path) -> Value {
 }
 fn markdown(rows: &[Row], environment: &Value) -> String {
     let mut text = String::from(
-        "# P11 workstation regular-file fixture latency\n\nReal coordinator/authority actor, publication and index (`ConcurrentRemoteDatabase::write_batch`), real owner control service over trusted loopback TCP; reads use public `RemoteDatabase::get/get_many`. This measures software, control exchanges, copies, thread hops and local file synchronization. No fabric, nvmet or hardware FUA mapping is exercised. Differences are NOT hardware results. No coordinator value cache. C uses an O_DIRECT regular-file namespace; C-buf uses a buffered regular-file namespace. Read fixtures use O_DIRECT, even after a warming pass; media/cache-hit fractions are unmeasured. O_DIRECT rows must not be described as owner-page-cache-served I/O.\n\nNative buffered writes acknowledge host-page-cache bytes without a power-loss guarantee; native O_DIRECT completion is only the regular-file fixture's completion contract, not the nvmet buffered target contract. Synchronous C/C-buf waits for RWF_DSYNC completion, not a current owner frontier root. FUA counters count Data/RWF_DSYNC requests, NOT observed hardware FUA. Async adoption is submitted after append replies, but synchronous adoption exchanges are reported rather than assumed absent. Quantiles are exact nearest rank per row, without pooling or outlier removal.\n\n",
+        "# P11 workstation regular-file fixture latency\n\nReal coordinator/authority actor, publication and index (`ConcurrentRemoteDatabase::write_batch`), real owner control service over trusted loopback TCP; reads use public `RemoteDatabase::get/get_many`. This measures software, control exchanges, copies, thread hops and local file synchronization. No fabric, nvmet or hardware FUA mapping is exercised. Differences are NOT hardware results. No coordinator value cache. C uses an O_DIRECT regular-file namespace; C-buf uses a buffered regular-file namespace. Read fixtures use O_DIRECT, even after a warming pass; media/cache-hit fractions are unmeasured. O_DIRECT rows must not be described as owner-page-cache-served I/O.\n\nNative buffered writes acknowledge host-page-cache bytes without a power-loss guarantee; native O_DIRECT completion is only the regular-file fixture's completion contract, not the nvmet buffered target contract. Synchronous C/C-buf waits for RWF_DSYNC completion, not a current owner frontier root. Async adoption is submitted after append replies, but synchronous adoption exchanges are reported rather than assumed absent. Quantiles are exact nearest rank per row, without pooling or outlier removal.\n\n",
     );
     text.push_str(&format!("Environment: `{environment}`\n\n"));
     for (title, writes) in [("Write API latency", true), ("Read API latency", false)] {
@@ -588,7 +588,7 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
             ));
         }
     }
-    text.push_str("\n## Route counters (measured phase)\n\nLive writes are namespace io_uring SQEs, not all owner WAL writes. `n/a` means no counter or not applicable. Syncer fsync calls include background AND demanded calls and can overlap explicit barriers; DO NOT add them. No background-only or total fdatasync counter exists. F/P is frames/put, SQE/C is read SQEs/API call.\n\n| Case | Cache contract | Lease | Adopt async | Adopt sync | Live block writes | Data/FUA requests | Skip | Extents | Frames | F/P or SQE/C | Owner explicit barriers | Syncer fsync calls | Background-only calls | Inline | Fallbacks |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|\n");
+    text.push_str("\n## Route counters (measured phase)\n\nLive writes are namespace io_uring SQEs, not all owner WAL writes. `n/a` means no counter or not applicable. Syncer fsync calls include background AND demanded calls and can overlap explicit barriers; DO NOT add them. No background-only or total fdatasync counter exists. F/P is frames/put, SQE/C is read SQEs/API call.\n\n| Case | Cache contract | Lease | Adopt async | Adopt sync | Live block writes | Skip | Extents | Frames | F/P or SQE/C | Owner explicit barriers | Syncer fsync calls | Background-only calls | Inline | Fallbacks |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n");
     for r in rows {
         let c = &r.counters;
         let mut cells = vec![r.case.clone(), r.cache.clone()];
@@ -657,7 +657,7 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
             counter(&r.counters, "adoption_history_full_settles"),
         ));
     }
-    text.push_str("\n## Whole-case leased counters (warm-up + measurement, before close)\n\n| Case | Cache contract | Lease | Extents | Frames | Data/FUA requests | Async adopt | Sync adopt | Skip |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    text.push_str("\n## Whole-case leased counters (warm-up + measurement, before close)\n\n| Case | Cache contract | Lease | Extents | Frames | Async adopt | Sync adopt | Skip |\n|---|---|---:|---:|---:|---:|---:|---:|\n");
     for r in rows
         .iter()
         .filter(|r| matches!(r.arm.as_str(), "C" | "C-buf"))
@@ -1221,7 +1221,7 @@ fn write_overhead_attribution() {
     let writers = selection("TH_OVERHEAD_WRITERS", "16,64,256", &["16", "64", "256"]);
     let arms = selection(
         "TH_OVERHEAD_ARMS",
-        "C-buf-base,C-buf,C-buf-pre-base,C-buf-pre",
+        "C-buf,C-buf-pre",
         &["C-buf", "C-buf-pre"],
     );
     let setting = |name: &str, default: usize| {

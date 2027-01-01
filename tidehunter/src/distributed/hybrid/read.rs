@@ -1,11 +1,10 @@
 //! Reading a value by native index position over the leased value WAL.
 //!
 //! The native index resolves a key to a [`VersionPosition`]; the position
-//! carries the exact member frame on its owner and the CRC-32 of that member's
-//! native entry. This module fetches precisely those bytes through the existing
-//! asynchronous read lanes, verifies the CRC the coordinator computed when it
-//! published the member, decodes the native [`WalEntry`] with the native helper,
-//! and caches only the value bytes.
+//! carries the address and length of the member frame on its owner. This module
+//! fetches precisely those bytes through the existing asynchronous read lanes,
+//! checks the CRC-32 stored in the frame, decodes the native [`WalEntry`] with
+//! the native helper, and caches only the value bytes.
 //!
 //! There is no reference descriptor, no batch digest, no index pin and no
 //! retained cut here. A read at an older cut is resolved by the native index

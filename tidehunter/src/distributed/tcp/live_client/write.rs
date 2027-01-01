@@ -190,11 +190,11 @@ impl super::Client {
     /// Write the 4 KiB tail marker of the extent that is about to stop taking
     /// frames, so the owner's scan can bridge the unused tail.
     ///
-    /// The marker consumes the block at the extent's reservation front, above
-    /// every frame already in flight, so it is reserved with the same cursor
-    /// CAS and released in the same prefix order. It does not wait for those
-    /// frames: waiting would serialize a rollover that the slot ring makes
-    /// safe, and the marker cannot overtake a frame below it.
+    /// The marker is written above the reservation front, above every frame
+    /// already in flight, without advancing the front; its slot is released in
+    /// the same prefix order. It does not wait for those frames: waiting would
+    /// serialize a rollover that the slot ring makes safe, and the marker
+    /// cannot overtake a frame below it.
     pub(crate) fn write_leased_skip(&mut self) -> Result<(), super::TcpError> {
         let Some(current) = self.live_leased.current.as_ref() else {
             return Ok(());

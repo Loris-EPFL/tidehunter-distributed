@@ -4,6 +4,9 @@ name: Crash Sweeps
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: never
   RUST_BACKTRACE: 1
@@ -53,6 +56,8 @@ jobs:
             test: distributed::remote_db::large_value_tests::values_of_64_and_256_mib_are_written_read_and_recovered
           - name: The largest native default value through the adapter
             test: distributed::remote_db::large_value_tests::the_db_adapter_takes_the_largest_native_default_value
+          - name: Cleanup on, process crashes and power cuts
+            test: distributed::remote_db::copy_durable_pass_tests::cleanup_save_tests::cleanup_sweep_tests::cleanup_crash_sweep
     steps:
       # The cleaner of temporary files locks directories while it walks them;
       # opening a database below a locked directory fails.
@@ -68,6 +73,9 @@ jobs:
 
       - name: Run the sweep
         working-directory: tidehunter
+        env:
+          # Only the cleanup sweep reads it.
+          TH_CLEANUP_SEEDS: "20"
         run: |
           set -euo pipefail
           # Test data in memory: the sweeps test process crashes, not the disk.

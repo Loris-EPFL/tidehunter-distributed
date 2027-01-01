@@ -651,17 +651,16 @@ fn a_replay_page_refuses_unmarked_zero_padding() {
         &[2, 3],
     );
     assert!(first_fill < 4096 && later_fill < 4096);
-    let forged_end = extent.start + 2 * 4096 + later_fill as u64;
-    // The forged scan end is above the hole the page rewrite left: without the
-    // marker rule the scan would read the later page as the next frame.
+    // The scan ends above the hole the page rewrite left: without the marker
+    // rule it would skip the rest of the fragment, the later page included.
     let page = log.replay_groups(
         ReplayStart {
             at: 0,
-            end: forged_end,
+            end: extent.end,
             proof: StartProof::Walk,
             live: true,
         },
-        forged_end,
+        extent.end,
         None,
         None,
         256,
@@ -875,11 +874,11 @@ fn a_torn_page_before_the_marker_is_refused() {
         &log,
         ReplayStart {
             at: extent.start,
-            end: marker,
+            end: extent.end,
             proof: StartProof::Resolved,
             live: true,
         },
-        marker,
+        extent.end,
     );
     assert!(
         matches!(page, Err(StorageError::Invalid(BOUNDARY))),
@@ -1068,11 +1067,11 @@ fn a_non_live_stream_does_not_cross_packed_padding() {
         &log,
         ReplayStart {
             at: extent.start,
-            end: marker,
+            end: extent.end,
             proof: StartProof::Resolved,
             live: false,
         },
-        marker,
+        extent.end,
     );
     assert!(
         matches!(page, Err(StorageError::Invalid(BOUNDARY))),

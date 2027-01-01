@@ -12,31 +12,17 @@ use crate::distributed::group::LiveFrame;
 use crate::distributed::group::packed;
 use crate::distributed::storage::DurableBatch;
 use std::collections::BTreeMap;
-use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 
 struct Scenario {
     fixture: Fixture,
     client: Client,
     released: Vec<(u64, crate::distributed::tcp::Receipts)>,
     batches: Vec<CompleteBatch>,
-    closing_path: PathBuf,
-    segment_bytes: u64,
-    marker: u64,
 }
 
 impl Scenario {
     fn counters(&self) -> crate::distributed::nvmeof::live_metrics::LiveNvmeCounts {
         self.fixture.metrics.counts()
-    }
-
-    fn marker_bytes(&self) -> Vec<u8> {
-        let mut bytes = vec![0u8; 4096];
-        std::fs::File::open(&self.closing_path)
-            .expect("owner WAL file")
-            .read_exact_at(&mut bytes, self.marker % self.segment_bytes)
-            .expect("read the marker block");
-        bytes
     }
 
     fn receipts(&self) -> BTreeMap<u64, DurableBatch> {
@@ -95,7 +81,6 @@ struct FullExtent {
     /// The batches of the closing extent, in order.
     batches: Vec<CompleteBatch>,
     switch: Vec<CompleteBatch>,
-    marker: u64,
 }
 
 fn fill_extent(fixture: &Fixture) -> FullExtent {
@@ -187,7 +172,6 @@ fn fill_extent(fixture: &Fixture) -> FullExtent {
         released,
         batches,
         switch,
-        marker,
     }
 }
 
@@ -197,7 +181,6 @@ fn rollover_state(fixture: Fixture) -> Scenario {
         released,
         mut batches,
         switch,
-        marker,
     } = fill_extent(&fixture);
     let expected_closing_token = client
         .live_leased
@@ -215,29 +198,20 @@ fn rollover_state(fixture: Fixture) -> Scenario {
         LeasedSubmit::Submitted(_) => {}
         LeasedSubmit::Deferred(_) => panic!("switch frame was deferred with spare capacity"),
     }
-    let (closing_path, segment_bytes) = {
-        let closing = client
-            .live_leased
-            .closing
-            .as_ref()
-            .expect("a closing extent");
-        assert_eq!(
-            closing.lease.extent.token, expected_closing_token,
-            "the closing extent is the one that wrote the marker"
-        );
-        (
-            closing.lease.extent.segment.path.clone(),
-            closing.lease.extent.segment.bytes,
-        )
-    };
+    let closing = client
+        .live_leased
+        .closing
+        .as_ref()
+        .expect("a closing extent");
+    assert_eq!(
+        closing.lease.extent.token, expected_closing_token,
+        "the closing extent is the one that wrote the marker"
+    );
     Scenario {
         fixture,
         client,
         released,
         batches,
-        closing_path,
-        segment_bytes,
-        marker,
     }
 }
 
@@ -354,7 +328,6 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
             closing.lease.extent.token,
             closing.cursor(),
         );
-        let marker_before = scenario.marker_bytes();
         let closed = scenario
             .client
             .adopt_live_extent(epoch, token, cursor, true)
@@ -367,14 +340,18 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
             .client
             .leased_test_mark_closing_close_in_flight(epoch, token, cursor);
         scenario.client.fail_connection_for_test();
+        // The queue's writes, not the file's bytes: a second marker write
+        // leaves the same bytes.
+        let written = scenario.client.leased_test_write_submissions();
+        assert!(!written.is_empty(), "premise: the queue records its writes");
         scenario
             .client
             .progress_session()
             .expect("the session break resumes");
         assert_eq!(
-            scenario.marker_bytes(),
-            marker_before,
-            "at_file_end={at_file_end}: the closed marker was not written again"
+            scenario.client.leased_test_write_submissions(),
+            written,
+            "at_file_end={at_file_end}: nothing of the closed extent was written again"
         );
         scenario
             .client

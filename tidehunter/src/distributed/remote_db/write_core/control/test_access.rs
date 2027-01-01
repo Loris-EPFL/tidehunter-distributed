@@ -23,7 +23,7 @@ impl WriteCore {
         }
     }
 
-    /// How many times the poller of `owner` has entered its idle park (a
+    /// How many times the poller of `owner` has completed its idle park (a
     /// `DurableCut` is open only on the Native tier).
     pub(in crate::distributed::remote_db) fn durable_cut_park_samples(&self, owner: usize) -> u64 {
         self.durable_cut

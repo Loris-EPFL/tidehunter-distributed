@@ -422,7 +422,7 @@ impl Db {
             db.drop_cells_in_range(ks, from, to)?;
             return self.native_barrier();
         }
-        // One singleton DropCells batch under the commit gate; see
+        // One singleton DropCells batch; remote writes take no gate. See
         // `drop_cells::drop_remote_cells`.
         self.drop_remote_cells(ks, from, to)
     }

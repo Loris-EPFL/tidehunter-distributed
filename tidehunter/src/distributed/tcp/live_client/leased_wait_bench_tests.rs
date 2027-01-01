@@ -151,7 +151,7 @@ fn leased_wait_no_wake_reaction() {
         assert!(
             matches!(
                 client
-                    .submit_test_batches(1, vec![fixture.batch(sequence as u64)], true,)
+                    .submit_test_batches(1, vec![fixture.batch((SAMPLES + sequence) as u64)], true,)
                     .expect("the fixture submits one frame"),
                 LeasedSubmit::Submitted(_)
             ),
