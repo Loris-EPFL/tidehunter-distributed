@@ -232,7 +232,7 @@ fn report_cut(
     accepted: Option<LostWrites>,
     stats: &mut RecoveryStats,
 ) -> Result<(), LocalDbError> {
-    if let Some(confirmed) = durable_cut::confirmed_mark(path)
+    if let Some(confirmed) = durable_cut::confirmed_mark(path)?
         && let Some(cut) = recovery
             .recovered
             .iter()

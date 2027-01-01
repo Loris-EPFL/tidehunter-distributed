@@ -39,7 +39,7 @@ mod hooks;
 pub(crate) use hooks::ScalarTestFault;
 use hooks::ScanHooks;
 
-use super::remote_error;
+use super::call_error;
 use crate::cell::CellId;
 use crate::db::DbResult;
 use crate::distributed::hybrid::loader::CutLatch;
@@ -552,7 +552,7 @@ impl DistributedIterSource for HybridIterSource {
         if std::mem::take(&mut self.refilled) {
             self.publish_rows();
         }
-        result.map_err(remote_error)
+        result.map_err(|e| call_error(&self.db, e))
     }
 
     fn set_stop_bound(&mut self, stop: Option<Bytes>) {

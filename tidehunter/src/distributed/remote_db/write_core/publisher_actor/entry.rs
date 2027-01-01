@@ -60,14 +60,12 @@ impl WriteCore {
         });
     }
 
-    /// Serialised fail-stop: publish the atomic failure state here, then let the
-    /// actor install the slot outcomes, so exactly one thread writes them while
-    /// the actor is alive. The sticky flag is raised unconditionally, before the
+    /// Fail-stop: publish the atomic failure state here, then have the actor run
+    /// `finish_failure`. The sticky flag is raised unconditionally, before the
     /// request: a request that cannot be enqueued loses nothing, because the
     /// actor services the flag between passes. Only a *confirmed* actor exit
-    /// permits the local fallback; a timed-out request means the actor was busy,
-    /// and it may still be inserting — running `finish_failure` then could
-    /// overwrite an outcome it is about to publish.
+    /// needs the call here; after a request that timed out the actor is busy and
+    /// services the flag next. Harvesters and guards may sweep at the same time.
     pub(in crate::distributed::remote_db) fn fail(&self, cause: LocalDbError) {
         self.begin_failure(&cause);
         self.publisher.signal_failure();

@@ -17,6 +17,9 @@ mod tests;
 /// not spin, and it logs at most ten lines a second.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
+/// Time between two lines about refused connections.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Keepalive probes of an accepted connection: the first after a minute of
 /// silence, then every ten seconds, and six without an answer end it. A host
 /// that died or was cut off sends nothing more, and until its sessions end the
@@ -67,6 +70,7 @@ pub(super) fn serve_listener(
     let sockets = Arc::new(Mutex::new(sockets));
     let mut threads: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut accept_error = None;
+    let mut refusal_logged: Option<std::time::Instant> = None;
     // This service loop intentionally lives until shutdown. Workers grow
     // only to the admitted peak, never beyond max_connections. Do not join
     // individual sessions here: is_finished does not mean OS thread exit
@@ -81,6 +85,13 @@ pub(super) fn serve_listener(
                 let active = connections.load(Ordering::Acquire);
                 if active >= limits.max_connections {
                     drop(socket);
+                    if refusal_logged.is_none_or(|at| at.elapsed() >= REFUSAL_LOG_INTERVAL) {
+                        eprintln!(
+                            "refused a connection: all {} of limits.max_connections are open",
+                            limits.max_connections
+                        );
+                        refusal_logged = Some(std::time::Instant::now());
+                    }
                     continue;
                 }
                 if active >= threads.len() {

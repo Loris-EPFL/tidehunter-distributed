@@ -455,16 +455,17 @@ impl ValueReader {
     /// Resolves a position to its owner lane and full owner address with one
     /// array load of the frozen location table. The address length of a large
     /// record is a bound ([`VersionPosition::max_len`]) that stops at the end
-    /// of the record's WAL file.
+    /// of the record's fragment.
     fn resolve(
         &self,
         position: VersionPosition,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
         let (node, mut address) = position.resolve(&self.locations)?;
         if position.exact_len().is_none() {
-            // A record does not cross a file, so the cut keeps all of it.
-            let file_bytes = self.lanes.wal_file_bytes();
-            let left = file_bytes - address.offset % file_bytes;
+            // A record does not cross a fragment, so the cut keeps all of it. A
+            // file holds whole fragments.
+            let fragment_bytes = self.lanes.fragment_bytes();
+            let left = fragment_bytes - address.offset % fragment_bytes;
             address.len = address.len.min(u32::try_from(left).unwrap_or(u32::MAX));
         }
         Ok((node, address))

@@ -135,8 +135,8 @@ impl PublisherActor {
                 self.drain_and_stop(Some(reply), &mut state);
                 break;
             }
-            // A sticky failure is serviced here and nowhere else: between
-            // passes, never inside one, so exactly one thread writes outcomes.
+            // The tracker services a sticky failure between its passes, never
+            // inside one. Harvesters and guards sweep on their own threads.
             if self.shared.fail_requested.swap(false, Ordering::AcqRel) {
                 self.finish_failure();
                 continue;

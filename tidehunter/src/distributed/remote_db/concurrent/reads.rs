@@ -61,9 +61,10 @@ impl ConcurrentRemoteDatabase {
             .get_at_cut(ks, key, self.table.live_cut(), true)
     }
 
-    /// Any number of keys at one publication cut: a resident value answers with
-    /// no owner contact and every miss is fetched in one batched owner read per
-    /// owner (see `RemoteDatabase::get_many_at_cut`). A retired member is retried
+    /// Any number of keys, each looked up at the live cut as [`Self::get`] does,
+    /// so the call is not a snapshot: a resident value answers with no owner
+    /// contact and every miss is fetched in one batched owner read per owner
+    /// (see `RemoteDatabase::get_many_at_cut`). A retired member is retried
     /// per slot through the scalar path, as native `multi_get`'s per-key
     /// `Db::get` does. An invalid key fails only its own slot.
     ///

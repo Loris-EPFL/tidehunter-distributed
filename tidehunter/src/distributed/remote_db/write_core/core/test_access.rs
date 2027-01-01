@@ -25,7 +25,9 @@ impl WriteCore {
     /// A fail-stop from here on records no confirmed version, as a crashed
     /// coordinator records none.
     pub(in crate::distributed::remote_db) fn forget_confirmed_for_test(&self) {
-        self.confirmed_marked.store(true, Ordering::Relaxed);
+        if self.confirmed.claim() {
+            self.confirmed.finish(true);
+        }
     }
 
     /// The actor's authoritative frontier. Tests compare it with

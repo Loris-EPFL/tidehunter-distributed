@@ -4,6 +4,25 @@
 
 use super::*;
 
+/// A listing runs beside a removal: an intent that is gone between the listing
+/// and its read is skipped.
+#[test]
+fn an_intent_removed_while_listing_is_skipped() {
+    let temp = tempdir::TempDir::new("intent-gone").unwrap();
+    let (registry, _) = adoption_registry(temp.path());
+    let target = adoption_target("nqn.2026-01.test:wal", 1);
+    let mut recorded = adoption_intent(&target);
+    recorded.owner_incarnation = Some([5; 16]);
+    let kept = registry.reserve(&recorded).unwrap();
+    // Listed, and gone when it is read.
+    let gone = kept.with_file_name("gone.json");
+    std::os::unix::fs::symlink(temp.path().join("absent"), gone).unwrap();
+    let matches = registry
+        .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some([5; 16]))
+        .unwrap();
+    assert!(matches, "the other intent is still read");
+}
+
 /// Seeds `count` live controllers with their intents, as a killed process
 /// leaves them. Returns `(intent, controller directory)`.
 fn leftovers(
