@@ -181,6 +181,13 @@ A file is deleted only below both the start of relocation and the replay start o
 region, and only when no reader holds it. A crash at any step leaves the old entries with their
 old files or the new entries with synced copies.
 
+A pass frees at most `index.relocation_max_reclaim_pct` percent (5 by default, as single-node)
+of each owner's log, oldest files first, and copies what is still live in it. With a pass every
+*T* seconds a log settles near its live data plus what is written to it in *T* × 100 / percent
+seconds (20 passes at the default), and a pass copies at most that percent of the live data. As
+in single-node, the application asks for passes (`start_relocation`): ask often enough for that
+size to fit the disk, or raise the percent, which makes each pass copy more.
+
 ## Guarantees compared with single-node
 
 The goal is the single-node contract.
