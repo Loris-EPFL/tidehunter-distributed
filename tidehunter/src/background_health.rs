@@ -17,6 +17,25 @@ pub enum BackgroundThread {
     WalUnlinker,
 }
 
+/// A thread body that [`BackgroundHealth::run`] runs, behind the `run` a spawn
+/// call makes. A thread that binds it to the name of its own state keeps its
+/// spawn call as a single-node database has it.
+pub(crate) struct Supervised<F> {
+    health: Arc<BackgroundHealth>,
+    role: BackgroundThread,
+    body: F,
+}
+
+impl<F: FnOnce()> Supervised<F> {
+    pub(crate) fn new(health: Arc<BackgroundHealth>, role: BackgroundThread, body: F) -> Self {
+        Self { health, role, body }
+    }
+
+    pub(crate) fn run(self) {
+        self.health.run(self.role, self.body)
+    }
+}
+
 /// Original failure, before the worker's panic is resumed.
 #[derive(Debug, Eq, PartialEq)]
 pub enum BackgroundFailureReason {

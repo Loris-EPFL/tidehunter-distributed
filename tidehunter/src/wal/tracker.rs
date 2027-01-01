@@ -2,7 +2,7 @@ use super::WalPosition;
 use super::position::LastProcessed;
 use crate::WalLayout;
 #[cfg(feature = "experimental-distributed")]
-use crate::background_health::BackgroundThread;
+use crate::background_health::{BackgroundThread, Supervised};
 use crate::latch::LatchGuard;
 use crate::metrics::{MetricIntGauge, Metrics, TimerExt};
 use crate::wal::allocator::AllocationResult;
@@ -237,12 +237,11 @@ impl WalTracker {
             metric_internal,
             metric_active_latches,
         };
-        let run = move || thread.run();
         #[cfg(feature = "experimental-distributed")]
-        let run = move || health.run(BackgroundThread::WalTracker, run);
+        let thread = Supervised::new(health, BackgroundThread::WalTracker, move || thread.run());
         let jh = thread::Builder::new()
             .name(format!("{label}-tracker"))
-            .spawn(run)
+            .spawn(move || thread.run())
             .expect("failed to start wal-tracker thread");
         Self {
             jh: Some(jh),
