@@ -267,13 +267,17 @@ fn torn_rewrite_at_every_logical_block_preserves_acknowledged_frames() {
             );
             offset += frame.len() as u64;
         }
-        // The third frame is never acknowledged before the rewrite completes,
-        // so the scan may stop at it or accept it; it must never expose bytes
-        // past a break in the stream.
-        assert!(
-            scan.accepted_end <= page_ceil(old_fill as u64).max(old_fill as u64)
-                || scan.accepted_end >= old_fill as u64 + frames[2].len() as u64,
-            "boundary={boundary_sector}: scan accepted a torn partial frame"
+        // The third frame is never acknowledged before the rewrite completes.
+        // All three lie in the first sector, so the scan accepts the third
+        // exactly when that sector is new and otherwise stops before it.
+        let expected = if boundary_sector == 0 {
+            old_fill + frames[2].len()
+        } else {
+            old_fill
+        };
+        assert_eq!(
+            scan.accepted_end, expected as u64,
+            "boundary={boundary_sector}"
         );
     }
 }
