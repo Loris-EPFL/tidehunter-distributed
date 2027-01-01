@@ -438,14 +438,21 @@ fn close_waiter_wakes_when_the_last_bound_session_drops() {
         .route_for_session(&id)
         .expect("the provisioned database is routed");
     let (done, waited) = sync_channel(1);
+    let (started, starting) = sync_channel(1);
     let core = Arc::clone(&served.host.core);
     let waiter = std::thread::spawn(move || {
+        let _ = started.send(());
         let released = core.wait_sessions(
             &id,
             std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP * 5,
         );
         let _ = done.send(released);
     });
+    starting
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+        .expect("the close waiter started");
+    // Let it park: a drop before that would end the wait without any wake.
+    std::thread::sleep(std::time::Duration::from_millis(100));
     drop(node);
     drop(lease);
     assert!(

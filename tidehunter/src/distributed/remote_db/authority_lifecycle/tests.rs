@@ -180,9 +180,13 @@ fn quarantines_are_reaped_only_when_they_hold_the_matching_drop() {
         AuthorityLifecycle::Dropping { generation: 1 },
         id,
     );
+    // A fresh database at the original name, there while the reaper runs.
+    let fresh = temp.path().join("epoch_1");
+    fs::create_dir(&fresh).unwrap();
+    write_lifecycle(&fresh, AuthorityLifecycle::Ready, [3; 16]);
     drop_tx::reap_quarantines(temp.path()).unwrap();
     assert!(!quarantine.exists());
-    // A foreign identity or extra data is corruption, never reaped.
+    // A foreign identity is corruption, never reaped.
     fs::create_dir(&quarantine).unwrap();
     write_lifecycle(
         &quarantine,
@@ -193,13 +197,12 @@ fn quarantines_are_reaped_only_when_they_hold_the_matching_drop() {
         drop_tx::reap_quarantines(temp.path()).unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
-    // A fresh database at the original name is never touched.
-    let fresh = temp.path().join("epoch_1");
-    fs::create_dir(&fresh).unwrap();
-    write_lifecycle(&fresh, AuthorityLifecycle::Ready, [3; 16]);
     assert!(drop_tx::is_quarantine_name(&name));
     assert!(!drop_tx::is_quarantine_name("epoch_1"));
-    assert!(fresh.join(MANIFEST).exists());
+    assert!(
+        fresh.join(MANIFEST).exists(),
+        "the reaper leaves a database at the original name alone"
+    );
 }
 
 /// Public `Db::drop_db`: an unmarked directory with a remote descendant is
