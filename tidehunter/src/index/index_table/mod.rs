@@ -1,6 +1,7 @@
 #[cfg(feature = "experimental-distributed")]
 mod distributed_access;
 pub(crate) mod flat;
+mod settled;
 use flat::{
     FlatIter, append_flat_varlen, build_flat_bytes, flat_count, flat_entry_at, flat_lower_bound,
     flat_upper_bound, merge_into_flat_for,
@@ -203,29 +204,6 @@ impl<P: IndexPosition> IndexTable<P> {
     /// Records the removal of `k` at `v`; see `insert`.
     pub fn remove(&mut self, k: Bytes, v: P) -> WriteOrder {
         self.remove_settled(k, v, || P::Cut::NONE)
-    }
-
-    /// [`Self::insert`] that also drops the key's superseded versions, for a
-    /// position type with [`IndexPosition::DROP_SUPERSEDED`]. `settled` is the
-    /// loader's `last_processed`, now or earlier; it is read only when the key
-    /// already has a version here.
-    pub(crate) fn insert_settled(
-        &mut self,
-        k: Bytes,
-        v: P,
-        settled: impl FnOnce() -> P::Cut,
-    ) -> WriteOrder {
-        self.checked_insert(k, v.tag(IndexEntryKind::Modified), settled)
-    }
-
-    /// [`Self::remove`] that also drops superseded versions.
-    pub(crate) fn remove_settled(
-        &mut self,
-        k: Bytes,
-        v: P,
-        settled: impl FnOnce() -> P::Cut,
-    ) -> WriteOrder {
-        self.checked_insert(k, v.tag(IndexEntryKind::Removed), settled)
     }
 
     /// Records a live write in the `data` overlay.
@@ -1897,22 +1875,6 @@ impl<P: IndexPosition> IndexTable<P> {
             w[0].into_update_position()
                 .precedes(w[1].into_update_position())
         })
-    }
-
-    /// Drops the versions of one key no read can reach any more: those with a
-    /// newer version below `settled`. A cut at or above `settled` resolves that
-    /// newer one or a later one.
-    fn drop_superseded(positions: &mut DataPositions<P::Tagged>, settled: P::Cut) {
-        let below = positions.partition_point(|p| p.below(settled));
-        if below > 1 {
-            positions.drain(..below - 1);
-            // Give back the memory of a list that grew under a held cut. A
-            // list of up to four slots is kept, so a hot key does not
-            // reallocate.
-            if positions.capacity() > 4 && positions.len() <= 2 {
-                positions.shrink_to_fit();
-            }
-        }
     }
 
     /// Latest `IndexWalPosition` recorded in `data` for `key` that is processed
