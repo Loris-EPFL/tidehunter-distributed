@@ -122,7 +122,11 @@ impl NodeInventory {
             .manifest
             .epochs
             .last()
-            .filter(|entry| entry.state == EpochState::Active)
+            // After a restart an unsealed epoch has no log until its fence
+            // scan: nothing writes it, and that fence still recovers it.
+            .filter(|entry| {
+                entry.state == EpochState::Active && inventory.logs.contains_key(&entry.epoch)
+            })
             .map(|entry| entry.epoch)
         {
             Self::seal_epoch(inventory, slot, epoch, |_| Ok(()))?;
