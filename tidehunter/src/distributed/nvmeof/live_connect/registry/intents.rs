@@ -2,7 +2,7 @@ use super::*;
 
 impl LiveConnectionRegistry {
     /// Every durable intent, in stable path order so a multi-intent registry
-    /// reconciles deterministically.
+    /// reconciles deterministically. A removal can run beside the listing.
     pub(super) fn intents(&self) -> io::Result<Vec<(PathBuf, Intent)>> {
         let mut intents = Vec::new();
         for entry in std::fs::read_dir(&self.inner.directory)? {
@@ -11,7 +11,12 @@ impl LiveConnectionRegistry {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let intent: Intent = serde_json::from_slice(&std::fs::read(&path)?)
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let intent: Intent = serde_json::from_slice(&bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             intents.push((path, intent));
         }
