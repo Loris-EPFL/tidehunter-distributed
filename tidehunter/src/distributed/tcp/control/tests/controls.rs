@@ -16,9 +16,8 @@ fn a_stale_poison_read_does_not_end_a_recovered_authority() {
     context.poison_pending.store(true, Ordering::Release);
     // The fence finishes between the read and the gate.
     let cleared = context.poison_pending.clone();
-    *context.hooks.before_poison_publication.lock() = Some(Box::new(move || {
-        cleared.store(false, Ordering::Release)
-    }));
+    *context.hooks.before_poison_publication.lock() =
+        Some(Box::new(move || cleared.store(false, Ordering::Release)));
     context.finish_poison_if_quiescent();
     assert!(!context.terminal.load(Ordering::Acquire));
 }
