@@ -1,3 +1,8 @@
+#[cfg(feature = "experimental-distributed")]
+mod external;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use external::ExternalWalGuard;
+
 use super::WalPosition;
 use super::position::LastProcessed;
 use crate::WalLayout;
@@ -13,12 +18,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-
-#[cfg(feature = "experimental-distributed")]
-mod external;
-
-#[cfg(feature = "experimental-distributed")]
-pub(crate) use external::ExternalWalGuard;
 
 /// The externally observed `last_processed` position. The tracker is its
 /// only writer; it is read through [`WalTracker::last_processed`] or by
@@ -488,24 +487,8 @@ impl WalTrackerThread {
                 }
                 #[cfg(feature = "experimental-distributed")]
                 WalTrackerMessage::ExternalAllocation { release, result } => {
-                    // Disconnect means the external write is unknown. Never
-                    // advance or finalize a fragment across that allocation.
-                    if release.recv().is_err() {
+                    if !self.external_allocation(release, result) {
                         return;
-                    }
-                    let advanced = self.state.add_processed(result, |processed| {
-                        if let Some(frag) =
-                            self.layout.is_first_in_frag(processed.allocated_position())
-                            && let Some(prev_frag) = frag.prev_map()
-                        {
-                            self.mapper.map_finalized(prev_frag);
-                        }
-                    });
-                    if advanced.is_some() {
-                        if !self.pending_requests.is_empty() {
-                            self.fulfill_pending_requests();
-                        }
-                        self.publish();
                     }
                 }
                 WalTrackerMessage::LatchRequest(response) => {
