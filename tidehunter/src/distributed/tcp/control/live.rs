@@ -75,10 +75,18 @@ impl ControlContext {
         }
         // Optional preparation timed out; a later grant publishes the file.
     }
-    fn map_lease_error(&self, error: StorageError) -> TcpError {
-        if matches!(error, StorageError::Unknown(_) | StorageError::Poisoned) {
+    /// Ends the authority after a stream request on `log` failed with an unknown
+    /// outcome or met a poisoned log. Requests of one stream overlap: one that
+    /// meets the incomplete frame another one found keeps it recoverable.
+    fn poison_after(&self, log: &PartitionLog, error: &StorageError) {
+        if matches!(error, StorageError::Poisoned) && log.poisoned_by_incomplete_frame() {
+            self.poison_incomplete_live();
+        } else if matches!(error, StorageError::Unknown(_) | StorageError::Poisoned) {
             self.poison_readers();
         }
+    }
+    fn map_lease_error(&self, log: &PartitionLog, error: StorageError) -> TcpError {
+        self.poison_after(log, &error);
         match error {
             StorageError::CurrentFileCapExhausted(cap) => TcpError::current_file_cap(cap),
             error => TcpError::component(error),
@@ -101,7 +109,7 @@ impl ControlContext {
             LiveGrant::Lease { request } => log.lease_live_extent_or_repeated(authority, request),
             LiveGrant::Prelease { after } => log.prelease_live_extent_or_repeated(authority, after),
         }
-        .map_err(|error| self.map_lease_error(error))?;
+        .map_err(|error| self.map_lease_error(&log, error))?;
         timing.granted();
         // Prepared file: answer from its published binding with only the
         // inventory mutex. No reap, no target work, no lifecycle gate, so a
@@ -218,9 +226,8 @@ impl ControlContext {
                         }
                         if matches!(error, StorageError::IncompleteLiveFrame) {
                             self.poison_incomplete_live();
-                        } else if matches!(error, StorageError::Unknown(_) | StorageError::Poisoned)
-                        {
-                            self.poison_readers();
+                        } else {
+                            self.poison_after(&log, &error);
                         }
                         TcpError::component(error)
                     })?;

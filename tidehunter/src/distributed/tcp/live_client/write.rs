@@ -35,7 +35,9 @@ impl super::Client {
                 .live_config
                 .as_ref()
                 .ok_or_else(|| super::TcpError::new("live config missing"))?;
-            let deadline = Instant::now() + std::time::Duration::from_millis(config.io_timeout_ms);
+            let deadline = self.live_leased.hooks.flight_deadline(
+                Instant::now() + std::time::Duration::from_millis(config.io_timeout_ms),
+            );
             let id = self
                 .live_leased
                 .next_flight_id

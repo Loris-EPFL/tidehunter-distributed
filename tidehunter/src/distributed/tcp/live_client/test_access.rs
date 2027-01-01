@@ -415,6 +415,9 @@ impl Client {
             through,
         });
     }
+    pub(crate) fn leased_test_expire_flight(&mut self) {
+        self.live_leased.hooks.expire_flight = true;
+    }
     pub(crate) fn leased_test_timeout_write(&mut self) {
         if let Some(config) = &mut self.live_config {
             // Not 1 ms: the deadline must still admit the submission when a
