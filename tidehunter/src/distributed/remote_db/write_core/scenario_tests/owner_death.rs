@@ -83,6 +83,103 @@ fn owners_killed_with_a_write_queued_lose_no_confirmed_write() {
     assert_recovered(&fixture, &confirmed);
 }
 
+/// Frames a full history holds, which one extent takes.
+const HISTORY: u32 = 1024;
+
+/// Fills owner 0's prefix history with confirmed writes while its adoptions are
+/// held, and queues one more write for it behind a locked client. Returns the
+/// confirmed keys, the client's guard and the queued write's reply.
+fn full_history<'a>(
+    fixture: &Fixture,
+    core: &'a Arc<WriteCore>,
+) -> (
+    Vec<u32>,
+    impl std::ops::Deref<Target = crate::distributed::tcp::Client> + 'a,
+    mpsc::Receiver<Result<BatchVersion, LocalDbError>>,
+) {
+    // Owner 0 holds its adoptions, so no proof shortens the history.
+    let (release, held) = mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    fixture.nodes[0].set_adopt_pause_for_test(Some(Arc::new(move |kind| {
+        if kind == 34 {
+            let _ = held.lock().unwrap().recv_timeout(WAIT);
+        }
+    })));
+    let confirmed: Vec<u32> = (10_000..10_000 + HISTORY).collect();
+    for &key in &confirmed {
+        on_owner(0, || core.write(vec![put(key, 1)])).unwrap();
+    }
+    let stalled = core.clients[0].client.lock();
+    assert_eq!(stalled.leased_test_history(), HISTORY as usize);
+    let queued = spawn_write(core, 0, vec![put(1000, 1)]);
+    wait_for("the queued version is allocated", || {
+        core.next_sequence() == u64::from(HISTORY) + 1
+    });
+    // The client stays locked, so no reply is taken before the failure.
+    drop(release);
+    fixture.nodes[0].set_adopt_pause_for_test(None);
+    (confirmed, stalled, queued)
+}
+
+fn full_history_fixture() -> Fixture {
+    Fixture::new_with_config(128, shape(), 2, |config| {
+        config.live_nvme.io_timeout_ms = 5_000;
+        config.storage.fragment_bytes = 1 << 20;
+        config.storage.wal_file_bytes = 4 << 20;
+    })
+}
+
+/// A full prefix history would need the owner's proof of the adopted frames,
+/// over a session a dead owner no longer serves. The last writes need none:
+/// the queued write is written out, and every confirmed write above it stays.
+#[test]
+fn owners_killed_with_a_full_history_lose_no_confirmed_write() {
+    let mut fixture = full_history_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (mut confirmed, stalled, queued) = full_history(&fixture, &core);
+    confirmed.extend(confirm_elsewhere(&core));
+    fixture.stop_owners();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let mut key = 3000;
+    while on_owner(1, || core.write(vec![put(key, 1)])).is_ok() {
+        confirmed.push(key);
+        key += 1;
+        assert!(
+            Instant::now() < deadline,
+            "the database never noticed the dead owners"
+        );
+    }
+    assert!(queued.recv_timeout(WAIT).unwrap().is_err());
+    drop(stalled);
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    fixture.restart_owners().unwrap();
+    confirmed.push(1000);
+    assert_recovered(&fixture, &confirmed);
+}
+
+/// The same with every owner alive, as when another failure stops the
+/// database: the queued write is written out and stays.
+#[test]
+fn a_failure_with_a_full_history_and_live_owners_loses_no_confirmed_write() {
+    let fixture = full_history_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (mut confirmed, stalled, queued) = full_history(&fixture, &core);
+    confirmed.extend(confirm_elsewhere(&core));
+    core.begin_failure(&LocalDbError::new("test: failure"));
+    core.finish_failure();
+    assert!(queued.recv_timeout(WAIT).unwrap().is_err());
+    drop(stalled);
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    confirmed.push(1000);
+    assert_recovered(&fixture, &confirmed);
+}
+
 /// Every owner process restarts while one write waits for its owner's worker,
 /// and the holder check notices first: a restarted owner holds nobody's
 /// generation, which is no takeover, so the queued write is still written out.

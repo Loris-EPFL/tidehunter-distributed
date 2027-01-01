@@ -113,6 +113,23 @@ impl super::Client {
                     || self.leased_history_full()))
     }
 
+    /// Clears a full prefix history, for the last writes of a fail-stop only. A
+    /// full one needs the owner's proof of adoption before the next frame, over
+    /// a control session a dead owner no longer serves, and the last writes are
+    /// proven to nobody: the owner scans its log when it seals.
+    ///
+    /// A live owner loses that proof too. An adoption already requested for the
+    /// current extent is then checked against the shorter history if a second
+    /// extent switch waits for it in the same last writes, fails, and ends
+    /// them there.
+    pub(crate) fn forget_full_leased_history(&mut self) {
+        if self.leased_history_full()
+            && let Some(current) = self.live_leased.current.as_mut()
+        {
+            current.prefixes.clear();
+        }
+    }
+
     fn leased_history_full(&self) -> bool {
         self.live_leased
             .current
