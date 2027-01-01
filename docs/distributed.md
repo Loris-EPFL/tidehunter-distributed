@@ -283,4 +283,5 @@ version and use the same transport.
 | Interleavings of the lock-free cores | `cargo test -p tidehunter-sync-core --features shuttle` (and `loom`) |
 | Storage node process | `cargo test -p tidehunter --features experimental-distributed --test storage_node` |
 | Kernel NVMe/TCP | The same with `--test kernel_nvme_tcp -- --ignored --test-threads=1`, as root (see the README) |
+| The sync system calls: a reported synced frontier, index files before their control region | `cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods --lib -- sync_trace --ignored`, needs `strace` |
 | Long crash sweeps | The `Crash Sweeps` workflow |

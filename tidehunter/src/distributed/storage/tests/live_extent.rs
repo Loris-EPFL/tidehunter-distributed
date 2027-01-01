@@ -10,6 +10,7 @@ mod leased_round_read_cases;
 mod leased_split_block_cases;
 mod leased_validation_and_cold_grant_cases;
 mod live_witness;
+mod sync_trace;
 
 fn fixture() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     fixture_in_partition(live_config().partition)
