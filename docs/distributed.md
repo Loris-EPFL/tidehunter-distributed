@@ -241,9 +241,9 @@ listen: 10.0.0.2:9000
 tls:
   transport:
     kind: tcp          # mutual TLS
-  ca: /etc/tidehunter/ca.pem
-  cert: /etc/tidehunter/node.pem
-  key: /etc/tidehunter/node.key
+  ca: /etc/tidehunter/ca.der
+  cert: /etc/tidehunter/node.der
+  key: /etc/tidehunter/node.key.der
 host:
   root: /var/lib/tidehunter
   live_target_pool:
@@ -259,6 +259,10 @@ host:
 cargo build --release -p tidehunter --features experimental-distributed
 sudo ./target/release/tidehunter-storage-node node.yaml
 ```
+
+The three files are DER, not PEM: one certificate each for `ca` and `cert`, and for `key` an
+unencrypted PKCS#8 key (`openssl x509 -outform der`, `openssl pkcs8 -topk8 -nocrypt -outform
+der`). The coordinator's `tls` files are read the same way.
 
 The node prints `listening on <address>` and stops on SIGTERM or SIGINT, after it has removed
 its targets. `root` and every directory above it must belong to root and be writable by root
