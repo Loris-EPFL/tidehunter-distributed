@@ -11,6 +11,18 @@ pub(super) fn checkpoint_put(key: u32, value: u8) -> Mutation {
     }
 }
 
+#[test]
+fn only_a_bound_nvme_tcp_worker_is_warned_about() {
+    let warning = bound_nvme_tcp_warning(Ok("N\n".into())).expect("off is warned about");
+    assert!(warning.contains("wq_unbound=1"), "{warning}");
+    assert_eq!(bound_nvme_tcp_warning(Ok("Y\n".into())), None, "on");
+    assert_eq!(
+        bound_nvme_tcp_warning(Err(std::io::ErrorKind::NotFound.into())),
+        None,
+        "a kernel without the parameter"
+    );
+}
+
 pub(super) fn recovery_metrics() -> Arc<Metrics> {
     Metrics::new_in_enabled(&prometheus::Registry::new(), false)
 }
@@ -83,4 +95,1041 @@ fn off_linux_open() -> (RemoteDatabaseConfig, KeyShape, String) {
         std::env::consts::OS
     );
     (config, shape, expected)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn remote_open_off_linux_fails_with_named_error() {
+    let temp = tempdir::TempDir::new("remote-open-off-linux").unwrap();
+    let path = temp.path().join("coordinator");
+    let (config, shape, expected) = off_linux_open();
+    let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
+        panic!("remote open succeeded off Linux");
+    };
+    assert!(error.to_string().contains(&expected), "{error}");
+    assert!(
+        !path.exists(),
+        "the refused open must not create its directory"
+    );
+}
+
+/// The adapter entry point refuses with the same named error and creates nothing.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn db_open_remote_off_linux_creates_nothing() {
+    let root = tempdir::TempDir::new("db-open-off-linux").unwrap();
+    let (config, shape, expected) = off_linux_open();
+    let path = root.path().join("coordinator");
+    let Err(error) = crate::distributed::db::Db::open_remote(&path, shape, config) else {
+        panic!("remote open succeeded off Linux");
+    };
+    let error = format!("{error:?}");
+    assert!(error.contains(&expected), "{error}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn read_grants_per_owner_defaults_and_validates_bounds() {
+    let fixture = Fixture::new();
+    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("read_grants_per_owner");
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(
+        config.read_grants_per_owner,
+        RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER
+    );
+    config.read_memory_allowance_bytes = usize::MAX;
+    for grants in [1, 256] {
+        config.read_grants_per_owner = grants;
+        config.validate().unwrap();
+    }
+    for grants in [0, 257] {
+        config.read_grants_per_owner = grants;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range grant table must refuse the open")
+            .to_string();
+        assert!(error.contains("read_grants_per_owner"), "{error}");
+    }
+}
+
+#[test]
+fn an_unknown_live_nvme_key_fails_at_parse_by_name() {
+    let fixture = Fixture::new();
+    let mut nested = serde_json::to_value(&fixture.config).unwrap();
+    nested["live_nvme"]["inline_reads"] = serde_json::json!(true);
+    let error = serde_json::from_value::<RemoteDatabaseConfig>(nested)
+        .expect_err("an unknown live NVMe-oF key must fail at parse")
+        .to_string();
+    assert!(error.contains("unknown field `inline_reads`"), "{error}");
+}
+
+#[test]
+fn owner_live_pin_capacity_leaves_non_lane_reserve_below_owner_cap() {
+    let fixture = Fixture::new();
+    let config = fixture.config.clone();
+    assert_eq!(
+        config.owner_live_pin_capacity(),
+        crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+            - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE,
+        "the shared owner pin set counts distinct files below the owner cap"
+    );
+    config.validate().unwrap();
+}
+
+#[test]
+fn page_write_window_parses_and_validates() {
+    let fixture = Fixture::new();
+    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
+    assert!(
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("page_write_window")
+            .is_none(),
+        "a default config must not serialize page_write_window"
+    );
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(config.page_write_window, None);
+    config.validate().unwrap();
+
+    // A configured window must fit the append window.
+    config.page_write_window = Some(1);
+    config.validate().unwrap();
+    let bound = config.leased_in_flight_bound();
+    for target in [0, bound + 1] {
+        config.page_write_window = Some(target);
+        let error = config
+            .validate()
+            .expect_err("an out-of-range target must refuse the open")
+            .to_string();
+        assert!(error.contains("page_write_window"), "{error}");
+    }
+
+    // Two largest page writes fit the two-window page write budget; three do
+    // not, even though three largest frames alone would fit.
+    config.storage.batch_limits.max_encoded_bytes = 8 * 1024;
+    config.storage.group_limits.max_encoded_bytes = 64 * 1024;
+    config.storage.fragment_bytes = 128 * 1024;
+    config.storage.wal_file_bytes = 256 * 1024;
+    config.live_nvme.max_inflight_bytes = 110 * 1024;
+    config.page_write_window = None;
+    config
+        .validate()
+        .expect("without a setting a queue that holds two page writes opens");
+    config.page_write_window = Some(2);
+    config.validate().unwrap();
+    config.page_write_window = Some(3);
+    let error = config
+        .validate()
+        .expect_err("three largest packed writes must not fit the retention budget")
+        .to_string();
+    assert!(error.contains("page write budget"), "{error}");
+}
+
+#[test]
+fn owner_connection_budget_covers_two_read_connections() {
+    assert_eq!(
+        RemoteDatabaseConfig::generated_owner_connection_limit().unwrap(),
+        2 * (RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
+            + RemoteDatabaseConfig::NON_READ_CONNECTIONS
+            + 1),
+        "each owner connection budget covers two session sets plus the pin-control session"
+    );
+}
+
+#[test]
+fn read_ring_memory_charge_refuses_an_oversized_ring_pool() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.read_cache_bytes = 0;
+    config.max_pending_reads = 256;
+    config.max_pending_read_bytes = 16 * 1024 * 1024;
+    config.read_grants_per_owner = RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER;
+    let owners = config.endpoints.len();
+    let ring_bytes = 32 * 1024 + 2 * crate::distributed::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+    let grants = config.read_grants_per_owner
+        * crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
+    let pins = config.owner_live_pin_capacity()
+        * crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
+    let need = config.max_pending_reads * ring_bytes
+        + owners * (grants + pins)
+        + config.max_pending_read_bytes;
+    config.read_memory_allowance_bytes = need;
+    assert!(
+        config.validate().is_ok(),
+        "the exact ring-pool and metadata charge fits the allowance"
+    );
+    config.read_memory_allowance_bytes = need - 1;
+    let error = config
+        .validate()
+        .expect_err("one byte less than the ring-pool charge must refuse the open")
+        .to_string();
+    assert!(
+        error.contains("read rings exceed the coordinator read memory allowance"),
+        "{error}"
+    );
+    assert!(error.contains("256 rings x"), "{error}");
+    assert!(error.contains("read_grants_per_owner"), "{error}");
+    let remedy = format!("raise read_memory_allowance_bytes to at least {need}");
+    assert!(error.contains(&remedy), "{error}");
+}
+
+/// Open keeps the caller's key shape: relocation filters and compactors are
+/// closures that the shape YAML cannot carry, and coordinator code that reads
+/// them (relocation, retirement guards) must see the caller's.
+#[test]
+fn open_keeps_the_callers_relocation_filters_and_compactors() {
+    use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut builder = KeyShapeBuilder::new();
+    let counted = Arc::clone(&calls);
+    builder.add_key_space_config(
+        "filtered",
+        4,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new()
+            .with_relocation_filter(move |_, _| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                crate::Decision::StopRelocation
+            })
+            .with_compactor(Box::new(|keys| {
+                keys.next_back().cloned().into_iter().collect()
+            })),
+    );
+    builder.add_key_space_config("plain", 4, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    let fixture = Fixture::new_with_shape(128, builder.build());
+    // First open, then a reopen of the existing authority.
+    for open in 1..=2 {
+        let db = fixture.open();
+        let keyspace = |name: &str| {
+            db.core
+                .shape
+                .iter_ks()
+                .find(|keyspace| keyspace.name() == name)
+                .unwrap()
+        };
+        let filter = keyspace("filtered").relocation_filter().unwrap();
+        // The caller's closure itself: its decision and its side effect.
+        assert!(matches!(filter(&[], &[]), crate::Decision::StopRelocation));
+        assert_eq!(calls.load(Ordering::Relaxed), open);
+        assert!(keyspace("filtered").compactor().is_some());
+        assert!(keyspace("plain").relocation_filter().is_none());
+        assert!(keyspace("plain").compactor().is_none());
+        drop(db);
+    }
+}
+
+#[test]
+fn recorded_live_identity_cannot_reopen_as_tcp() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    fail_stop_without_checkpoint(db);
+    let root = fixture.temp.path().join("authority");
+    let mut manifest: AuthorityManifest = read_metadata(&root.join(MANIFEST)).unwrap();
+    manifest.live_nvme_identity = Some((
+        "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
+        [1; 16],
+    ));
+    persist_manifest(&root, &manifest).unwrap();
+
+    let error = reopen_result(&fixture).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("authority configuration differs")
+    );
+    let after: AuthorityManifest = read_metadata(&root.join(MANIFEST)).unwrap();
+    assert_eq!(after.generations, manifest.generations);
+    assert_eq!(after.next_generation, manifest.next_generation);
+}
+
+#[test]
+fn empty_owner_identity_map_preserves_manifest_bytes() {
+    // Exact serialized form of the current manifest without either optional
+    // per-owner map: the flattened mode keys stay where the encoder puts them.
+    #[derive(Serialize, Deserialize)]
+    struct ManifestWithoutOwnerMap {
+        format: u32,
+        storage: LocalInventoryConfig,
+        #[serde(flatten)]
+        mode: AuthorityMode,
+        endpoints: Vec<RemoteEndpoint>,
+        shape_yaml: String,
+        live_nvme_identity: Option<(String, [u8; 16])>,
+        next_generation: u64,
+        generations: Vec<AuthorityGeneration>,
+        trim_pending: Option<u64>,
+        lifecycle: Option<AuthorityLifecycle>,
+        owner_control: Option<OwnerControlConfig>,
+    }
+    let f = Fixture::new();
+    let db = f.open();
+    let manifest = &manifest(&db);
+    let without_map = ManifestWithoutOwnerMap {
+        format: manifest.format,
+        storage: manifest.storage.clone(),
+        mode: manifest.mode.clone(),
+        endpoints: manifest.endpoints.clone(),
+        shape_yaml: manifest.shape_yaml.clone(),
+        live_nvme_identity: manifest.live_nvme_identity.clone(),
+        next_generation: manifest.next_generation,
+        generations: manifest.generations.clone(),
+        trim_pending: manifest.trim_pending,
+        lifecycle: manifest.lifecycle,
+        owner_control: manifest.owner_control.clone(),
+    };
+    assert_eq!(
+        encode_metadata(manifest).unwrap(),
+        encode_metadata(&without_map).unwrap()
+    );
+    let decoded: AuthorityManifest =
+        serde_yaml::from_str(&serde_yaml::to_string(&without_map).unwrap()).unwrap();
+    assert!(decoded.live_nvme_owner_identities.is_empty());
+    drop(db);
+}
+
+#[test]
+fn checkpoint_restores_overwrite_and_delete_tail() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let version = on_owner(0, || {
+        db.write_batch(vec![checkpoint_put(1, 1), checkpoint_put(2, 2)])
+    })
+    .unwrap();
+    let stored = db.core.flush_index().unwrap();
+    assert!(stored.stored, "the first flush stores a control region");
+    // A cadence pass heads the region at the lowest cell frontier: the batch
+    // this cell has not flushed stays outside the region and is replayed.
+    assert!(
+        stored.cut <= version,
+        "the stored region must not claim an unflushed batch: cut {:?}, version {:?}",
+        stored.cut,
+        version
+    );
+    let again = db.core.flush_index().unwrap();
+    assert!(!again.stored, "an unchanged flush stores nothing");
+    on_owner(1, || {
+        db.write_batch(vec![
+            checkpoint_put(1, 3),
+            Mutation::Delete {
+                keyspace: KeySpace(0),
+                key: 2u32.to_be_bytes().to_vec().into(),
+            },
+        ])
+    })
+    .unwrap();
+    fail_stop_without_checkpoint(db);
+
+    let mut db = fixture.open();
+    assert!(db.region_loaded());
+    assert_eq!(
+        db.recovery_stats().tail_batches,
+        2,
+        "the region names the cell frontier below the first batch, so recovery replays both"
+    );
+    assert_eq!(
+        db.get(KeySpace(0), &1u32.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[3; 32]
+    );
+    assert!(db.get(KeySpace(0), &2u32.to_be_bytes()).unwrap().is_none());
+    db.shutdown().unwrap();
+    drop(db);
+    let mut db = fixture.open();
+    assert!(db.region_loaded());
+    // Shutdown runs one ordinary cadence pass (`WriteCore::shutdown` calls
+    // `snapshot_table`, never the forced pass): it flushes only the cells that
+    // are stale by value-byte distance, so the stored region still names the
+    // cell frontier below the first batch and recovery replays the same tail
+    // (idempotently, by version; paper 3.3-3.4). The native `Db` drop runs no
+    // pass at all; whether the hybrid should match that is open with Main.
+    assert_eq!(
+        db.recovery_stats().tail_batches,
+        2,
+        "a clean shutdown stores no region above the unflushed cell frontier"
+    );
+    assert_eq!(
+        db.get(KeySpace(0), &1u32.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[3; 32]
+    );
+    assert!(db.get(KeySpace(0), &2u32.to_be_bytes()).unwrap().is_none());
+}
+
+#[test]
+fn checkpoint_is_not_adopted_until_every_required_shard_is_fenced() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    on_owner(4, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+    assert!(
+        RemoteDatabase::open_fail_after_fences(
+            &fixture.temp.path().join("authority"),
+            &fixture.shape,
+            fixture.config.clone(),
+            recovery_metrics(),
+            2,
+        )
+        .is_err()
+    );
+    let manifest: AuthorityManifest =
+        read_metadata(&fixture.temp.path().join("authority").join(MANIFEST)).unwrap();
+    assert_eq!(
+        manifest.generations.last().copied(),
+        Some(AuthorityGeneration {
+            generation: 2,
+            state: GenerationState::Reserved,
+        })
+    );
+    let mut db = fixture.open();
+    assert_eq!(db.epoch(), 3);
+    assert!(db.region_loaded());
+    assert_eq!(
+        db.get(KeySpace(0), &1u32.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[7; 32]
+    );
+}
+
+#[test]
+fn a_damaged_referenced_value_is_never_served_as_absence() {
+    use std::os::unix::fs::FileExt;
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).unwrap();
+    let cut = pipeline_tests::newest_cut();
+    let position = db
+        .core
+        .table
+        .get(KeySpace(0), &1u32.to_be_bytes(), cut)
+        .unwrap()
+        .expect("the written key is indexed");
+    // The member frame ends with the value, so its last byte is a value byte.
+    let address = position
+        .resolve_address(db.core.table.locations())
+        .expect("the position resolves");
+    db.shutdown().unwrap();
+    drop(db);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(
+            fixture.startups[0]
+                .0
+                .root
+                .join("epoch_0000000000000001")
+                .join(format!(
+                    "wal_{:016x}",
+                    address.offset / fixture.config.storage.wal_file_bytes
+                )),
+        )
+        .unwrap();
+    file.write_all_at(
+        &[99],
+        address.offset % fixture.config.storage.wal_file_bytes + u64::from(address.len) - 1,
+    )
+    .unwrap();
+    file.sync_all().unwrap();
+    // History is WAL replay only: reopen re-reads the retained frame window
+    // (retry identities) and rejects the damaged frame instead of serving.
+    // Either way the value never becomes absence.
+    let error = fixture
+        .try_open_with(fixture.config.clone())
+        .err()
+        .expect("a damaged retained frame must not reopen as absence");
+    assert!(
+        error.to_string().contains("frame"),
+        "unexpected reopen error: {error}"
+    );
+}
+
+#[test]
+fn unchanged_checkpoint_is_a_noop_and_shutdown_joins_the_workers() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(7, 42)])).unwrap();
+    let first = db.core.flush_index().unwrap();
+    assert!(first.stored, "the first flush stores a control region");
+    let region = db.core.table.region().lock().path().to_path_buf();
+    let stored_bytes = fs::read(&region).unwrap();
+    let owner_barriers = || {
+        fixture
+            .nodes
+            .iter()
+            .map(|node| node.log_for_test(db.epoch()).stats().persistence_barriers)
+            .sum::<u64>()
+    };
+    let barriers = owner_barriers();
+    let again = db.core.flush_index().unwrap();
+    assert!(!again.stored, "an unchanged flush stores no root");
+    assert_eq!(
+        fs::read(&region).unwrap(),
+        stored_bytes,
+        "an unchanged flush leaves the control region byte-identical"
+    );
+    assert_eq!(owner_barriers(), barriers);
+    db.shutdown().unwrap();
+    assert!(db.core.stopped.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        db.core
+            .clients
+            .iter()
+            .all(|worker| worker.thread.lock().is_none()),
+        "shutdown joins every owner worker"
+    );
+    assert_eq!(
+        fs::read(&region).unwrap(),
+        stored_bytes,
+        "shutdown of an unchanged database stores no root"
+    );
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn failed_parallel_connect_does_not_reserve_or_escape_an_authority() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.endpoints[2].server_name = "wrong-peer.invalid".to_owned();
+    let root = fixture.authority();
+    let mut manifest: AuthorityManifest = read_metadata(&root.join(MANIFEST)).unwrap();
+    // Match the recorded endpoint so open reaches the parallel mTLS handshakes
+    // rather than refusing changed geometry or a supplied ID for a new path.
+    manifest.endpoints[2].server_name = config.endpoints[2].server_name.clone();
+    persist_manifest(&root, &manifest).unwrap();
+    let before = fs::read(root.join(MANIFEST)).unwrap();
+    let error = fixture.try_open_with(config.clone()).err().unwrap();
+    assert!(error.to_string().contains("wrong-peer.invalid"), "{error}");
+    assert!(manifest.generations.is_empty());
+    assert_eq!(manifest.next_generation, 1);
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    // The failed attempt's scoped connection workers are all gone before lock
+    // acquisition can succeed. Keep the recorded immutable endpoint inventory.
+    let lock = DbLock::acquire(&root, Duration::ZERO).unwrap();
+    drop(lock);
+    let retry = fixture.try_open_with(config).err().unwrap();
+    assert!(retry.to_string().contains("wrong-peer.invalid"), "{retry}");
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+}
+
+#[test]
+fn failed_setup_joins_owned_workers_and_next_open_reserves_a_new_epoch() {
+    let fixture = Fixture::new();
+    let root = fixture.temp.path().join("authority");
+    assert!(
+        RemoteDatabase::open_inner_local_fixture(
+            &root,
+            &fixture.shape,
+            fixture.config.clone(),
+            Some(OpenInterruption::AfterReadSetup)
+        )
+        .is_err()
+    );
+    let manifest: AuthorityManifest = read_metadata(&root.join(MANIFEST)).unwrap();
+    assert_eq!(
+        manifest.generations,
+        vec![AuthorityGeneration {
+            generation: 1,
+            state: GenerationState::Reserved,
+        }]
+    );
+    let db = fixture.open();
+    assert_eq!(db.epoch(), 2);
+    on_owner(4, || db.write_batch(vec![checkpoint_put(8, 9)])).unwrap();
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn endpoint_fanout_is_bounded_ordered_and_joins_even_failed_waves() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let parallelism = crate::parallelism::available();
+    let barrier = Barrier::new(parallelism);
+    let completed = AtomicUsize::new(0);
+    let mut inputs = vec![0usize; parallelism * 2];
+    let result: Result<Vec<usize>, _> = endpoint_map(&mut inputs, |index, value| {
+        assert!(
+            index < parallelism,
+            "a failed wave must prevent later waves"
+        );
+        barrier.wait();
+        *value = index;
+        completed.fetch_add(1, Ordering::SeqCst);
+        if index == 0 {
+            Err(LocalDbError::new("injected endpoint failure"))
+        } else {
+            Ok(index)
+        }
+    });
+    assert!(result.is_err());
+    assert_eq!(completed.load(Ordering::SeqCst), parallelism);
+    assert_eq!(inputs[parallelism - 1], parallelism - 1);
+    assert_eq!(inputs[parallelism], 0);
+    let ordered = endpoint_map(&mut inputs, |index, _| Ok(index)).unwrap();
+    assert_eq!(ordered, (0..parallelism * 2).collect::<Vec<_>>());
+    let result: Result<Vec<usize>, _> = endpoint_map(&mut inputs[..parallelism], |index, _| {
+        barrier.wait();
+        if index == 0 {
+            panic!("injected endpoint panic");
+        }
+        completed.fetch_add(1, Ordering::SeqCst);
+        Ok(index)
+    });
+    assert!(result.is_err());
+    assert_eq!(completed.load(Ordering::SeqCst), parallelism * 2 - 1);
+}
+
+#[test]
+fn explicit_cache_host_slice_accepts_large_budgets_and_rejects_overflow() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.read_cache_bytes = 300 * 1024 * 1024;
+    // The lane charge of this fixture (five owners, two lanes, 4 MiB rings)
+    // also needs room; this test covers the cache slice only.
+    config.read_memory_allowance_bytes = 1024 * 1024 * 1024;
+    assert!(config.validate().is_ok());
+    assert!(config.read_cache_metadata_bytes() > 0);
+    assert!(config.read_cache_metadata_bytes() * 100 <= config.read_cache_bytes * 8);
+    config.read_memory_allowance_bytes = config.read_cache_bytes;
+    assert!(config.validate().is_err());
+    config.read_memory_allowance_bytes = usize::MAX;
+    config.read_cache_bytes = usize::MAX;
+    assert!(config.validate().is_err());
+    config.read_cache_bytes = 0;
+    config.read_memory_allowance_bytes = 0;
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn live_frame_can_fill_one_fragment() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.storage.fragment_bytes = 4096;
+    config.storage.wal_file_bytes = 8192;
+    config.storage.group_limits.max_encoded_bytes = 4088;
+    config.live_nvme = super::super::tcp::LiveClientConfig {
+        host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
+        host_id: [1; 16],
+        owner_identities: Default::default(),
+        leased_write_window: Some(4),
+        max_inflight_requests: 8,
+        max_inflight_bytes: 64 * 1024,
+        connect_timeout_ms: 1000,
+        io_timeout_ms: 1000,
+        queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
+        archive_read_io_cap: None,
+    };
+    assert!(config.validate().is_ok());
+    assert_eq!(
+        config.effective_owner_append_occupancy(),
+        config.owner_append_occupancy
+    );
+    config.owner_append_occupancy = 8;
+    let live = &mut config.live_nvme;
+    live.max_inflight_requests = 32;
+    live.leased_write_window = None;
+    assert!(config.validate().is_ok());
+    assert_eq!(config.effective_owner_append_occupancy(), 31);
+    config.live_nvme.leased_write_window = Some(9);
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("leased write window exceeds owner append occupancy")
+    );
+    config.live_nvme.leased_write_window = Some(8);
+    assert!(config.validate().is_ok());
+    assert_eq!(config.effective_owner_append_occupancy(), 8);
+}
+
+#[test]
+fn unusable_read_capacity_is_rejected_before_authority_mutation() {
+    let mut fixture = Fixture::new();
+    fixture.config.max_pending_reads = 1;
+    fixture.config.max_pending_read_bytes = super::pending_read::MIN_FLIGHT_BYTES + 4096;
+    fixture.config.read_cache_bytes = 0;
+    for existing in [false, true] {
+        if existing {
+            let db = fixture.open();
+            on_owner(0, || db.write_batch(vec![checkpoint_put(0, 7)])).unwrap();
+            db.shutdown().unwrap();
+        }
+        let root = if existing {
+            fixture.authority()
+        } else {
+            fixture.temp.path().join("unusable-before-provision")
+        };
+        let before = existing.then(|| fs::read(root.join(MANIFEST)).unwrap());
+        for (requests, bytes) in [
+            (0, fixture.config.max_pending_read_bytes),
+            (1, super::pending_read::MIN_FLIGHT_BYTES - 1),
+        ] {
+            let mut config = fixture.config.clone();
+            config.max_pending_reads = requests;
+            config.max_pending_read_bytes = bytes;
+            if !existing {
+                config.storage.database = [0; 16];
+            }
+            assert!(
+                RemoteDatabase::open(&root, &fixture.shape, config, recovery_metrics()).is_err(),
+                "accepted unusable read capacity: requests={requests}, bytes={bytes}"
+            );
+            assert_eq!(root.exists(), existing);
+            if let Some(before) = &before {
+                assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), *before);
+            }
+        }
+    }
+    let mut db = fixture.open();
+    assert_eq!(db.epoch(), 2);
+    assert_eq!(
+        db.get(KeySpace(0), &0u32.to_be_bytes()).unwrap(),
+        Some(vec![7; 32].into())
+    );
+    assert_eq!(db.core.reads.live_read_submissions_for_test(), 1);
+    db.shutdown().unwrap();
+}
+
+/// A read view pins the table of the open that took it. After a reopen its cut
+/// names old-epoch versions and its latch pins nothing, so `get_at` refuses it
+/// with a typed error (native `DbCheckpoint` cannot outlive its `Db`).
+#[test]
+fn a_read_checkpoint_from_an_earlier_open_is_refused() {
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    let old = db.checkpoint().unwrap();
+    // Counter-control: inside its own open the view answers.
+    assert_eq!(
+        db.get_at(KeySpace(0), &1u32.to_be_bytes(), &old)
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[7; 32]
+    );
+    db.shutdown().unwrap();
+    drop(db);
+    let mut reopened = fixture.open();
+    let error = reopened
+        .get_at(KeySpace(0), &1u32.to_be_bytes(), &old)
+        .unwrap_err();
+    assert!(
+        error.message().contains("earlier open"),
+        "unexpected refusal: {error}"
+    );
+    let fresh = reopened.checkpoint().unwrap();
+    assert!(
+        reopened
+            .get_at(KeySpace(0), &1u32.to_be_bytes(), &fresh)
+            .unwrap()
+            .is_some()
+    );
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn parallel_replay_refills_keep_one_bounded_ordered_merge() {
+    let fixture = Fixture::new_with_capacity(1024);
+    let mut db = fixture.open();
+    let first = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    let old_cut = db.checkpoint().unwrap();
+    db.flush_index().unwrap();
+    // A cadence pass heads the region at the cell frontier below the first
+    // batch, so recovery replays the whole stream; the tail below is large
+    // enough that the replay merge refills several pages per owner. No
+    // snapshot runs before the crash: the byte cadence is far away.
+    assert!(
+        db.core.table.stored_cut() <= first,
+        "the stored region must not claim an unflushed batch"
+    );
+    for round in 0..70u64 {
+        for node in 0..5 {
+            let mutation = checkpoint_put(1, (round * 5 + u64::from(node)) as u8);
+            on_owner(node, || db.write_batch(vec![mutation])).unwrap();
+        }
+    }
+    // The read view pinned before the tail still answers with the value of its
+    // cut while the later writes are in the index.
+    assert_eq!(
+        db.get_at(KeySpace(0), &1u32.to_be_bytes(), &old_cut)
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[7; 32]
+    );
+    assert_eq!(
+        db.stats().admitted_batches,
+        351,
+        "the first batch and every round were admitted once"
+    );
+    fail_stop_without_checkpoint(db);
+    let mut db = fixture.open();
+    assert_eq!(
+        db.recovery_stats().tail_batches,
+        351,
+        "the region names the epoch-start frontier, so the first batch and the tail are replayed"
+    );
+    assert_eq!(
+        db.get(KeySpace(0), &1u32.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[349u16 as u8; 32]
+    );
+    // A read view is a pin inside one open: it names a cut, not a durable
+    // image, so it does not survive the crash (it was checked before it).
+}
+
+#[test]
+fn legacy_manifest_modes_fail_open_before_any_mutation() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+    let root = fixture.temp.path().join("authority");
+    let current: serde_yaml::Value = read_metadata(&root.join(MANIFEST)).unwrap();
+    // (case, key, value; None removes the key, expected mode name).
+    let mut legacy: Vec<(String, &str, Option<serde_yaml::Value>, &str)> = Vec::new();
+    for key in [
+        "checkpoint_mode",
+        "cell_checkpoint",
+        "cell_checkpoint_obsolete",
+    ] {
+        // Explicit null is a present key and must fail like any other value.
+        for value in [serde_yaml::Value::Null, "per_cell".into(), 1u32.into()] {
+            legacy.push((format!("{key}={value:?}"), key, Some(value), "per_cell"));
+        }
+    }
+    legacy.push(("format 5".into(), "format", Some(5u32.into()), "per_cell"));
+    legacy.push((
+        "absent history".into(),
+        "history_persistence",
+        None,
+        "on_disk",
+    ));
+    legacy.push((
+        "memory_only".into(),
+        "history_persistence",
+        Some("memory_only".into()),
+        "memory_only",
+    ));
+    for (case, key, value, mode) in legacy {
+        let mut old = current.clone();
+        let fields = old.as_mapping_mut().unwrap();
+        match value {
+            Some(value) => {
+                fields.insert(key.into(), value);
+            }
+            None => {
+                fields.remove(serde_yaml::Value::from(key));
+            }
+        }
+        install_metadata(&root, MANIFEST, &encode_metadata(&old).unwrap()).unwrap();
+        let before = fs::read(root.join(MANIFEST)).unwrap();
+        let mut entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        let error = reopen_result(&fixture).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("unsupported legacy distributed mode {mode}: use archive/multi-design"),
+            "{case}"
+        );
+        assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before, "{case}");
+        let mut after: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        after.sort();
+        assert_eq!(after, entries, "{case}");
+    }
+    for (index, node) in fixture.nodes.iter().enumerate() {
+        // Fencing generation 1 only: no reopen reached an owner.
+        assert_eq!(
+            node.status().unwrap().highest_fenced_generation,
+            1,
+            "owner {index} was fenced by a legacy open"
+        );
+    }
+    install_metadata(&root, MANIFEST, &encode_metadata(&current).unwrap()).unwrap();
+    let mut db = fixture.open();
+    assert_eq!(db.epoch(), 2);
+    assert_eq!(
+        db.get(KeySpace(0), &1u32.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[7; 32]
+    );
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn ready_authority_with_a_removed_durability_tier_fails_open_before_fencing() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let fenced = fixture.nodes[0].status().unwrap().highest_fenced_generation;
+    db.shutdown().unwrap();
+    drop(db);
+    let root = fixture.temp.path().join("authority");
+    let mut manifest: serde_yaml::Value = read_metadata(&root.join(MANIFEST)).unwrap();
+    let targets = manifest
+        .get_mut("owner_control")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .and_then(|control| control.get_mut("live_targets"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .expect("owner control live targets");
+    let (_, target) = targets.iter_mut().next().expect("one live target");
+    target
+        .as_mapping_mut()
+        .expect("live target mapping")
+        .insert("durability_tier".into(), "synchronous".into());
+    install_metadata(&root, MANIFEST, &encode_metadata(&manifest).unwrap()).unwrap();
+    let before = fs::read(root.join(MANIFEST)).unwrap();
+    let error = reopen_result(&fixture).err().unwrap();
+    assert!(
+        error.to_string().contains("metadata format invalid"),
+        "{error}"
+    );
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    assert_eq!(
+        fixture.nodes[0].status().unwrap().highest_fenced_generation,
+        fenced,
+        "the refused open did not fence the owner"
+    );
+}
+
+#[test]
+fn pre_generation_authority_manifest_is_rejected_without_rewrite() {
+    let fixture = Fixture::new();
+    fail_stop_without_checkpoint(fixture.open());
+    let root = fixture.temp.path().join("authority");
+    let mut old: serde_yaml::Value = read_metadata(&root.join(MANIFEST)).unwrap();
+    let fields = old.as_mapping_mut().unwrap();
+    fields.insert("format".into(), 2u32.into());
+    install_metadata(&root, MANIFEST, &encode_metadata(&old).unwrap()).unwrap();
+    let before = fs::read(root.join(MANIFEST)).unwrap();
+    let error = reopen_result(&fixture).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "unsupported distributed authority manifest format 2 (expected {}): a build with \
+             another index layout wrote this database; load it again into a new directory",
+            fencing_generations::AUTHORITY_FORMAT
+        )
+    );
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+}
+
+#[test]
+fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
+    // Native owners acknowledge before sync. The store waits for every batch
+    // allocated before it, so no stored region covers a batch whose owner has
+    // not synced, and it stores once the owner synced.
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let version = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    // A leased owner learns frame positions at adoption, not at write; the
+    // acknowledged prefix ends at the acknowledged frame.
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .unwrap()
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(acknowledged_end > 0);
+    let (entered, release) = fixture.nodes[0].pause_next_persist(epoch).unwrap();
+    let observer_log = Arc::clone(&log);
+    let core = Arc::clone(&db.core);
+    let observer = std::thread::spawn(move || {
+        // The owner's sync for the checkpoint proof is now held.
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
+        // A cut is exclusive: a region whose cut is at or below the batch
+        // does not cover it, so no stored image names the unsynced batch.
+        let held = (
+            core.table.stored_cut() <= version,
+            observer_log.durable_progress().synced_end < acknowledged_end,
+        );
+        release.send(()).unwrap();
+        held
+    });
+    let stored = db.core.flush_index().unwrap();
+    let (no_image_while_stalled, still_unsynced) = observer.join().unwrap();
+    assert!(stored.stored, "the pass stores a control region");
+    assert!(
+        no_image_while_stalled,
+        "the stored region covered the batch before its owner synced"
+    );
+    assert!(still_unsynced, "the owner had already synced the batch");
+    assert!(
+        db.durable_cut_stats().persisted_next > version.sequence,
+        "the store waited until the batch was synced: {stored:?}"
+    );
+    // The durable cut can cover the batch only after the owner reports it
+    // synced.
+    assert!(
+        log.durable_progress().synced_end >= acknowledged_end,
+        "the owner's synced prefix must cover the synced batch"
+    );
+    db.shutdown().unwrap();
+}
+
+/// A failed open must release the live-connection registry lock before it
+/// returns its error: the next open of the same authority must not find it
+/// held. The failure is injected after the read service starts its reactor and
+/// lane threads, so their clients (and their pool clones) must be joined first.
+#[test]
+fn a_failed_read_setup_leaves_the_registry_lock_free() {
+    use std::os::unix::io::AsRawFd;
+    let fixture = Fixture::new();
+    let root = fixture.temp.path().join("authority");
+    let lock_path = root.join("live-nvme-connections").join("lock");
+    let failed = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::AfterReadSetup),
+    );
+    assert!(failed.is_err(), "the injected open must fail");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    // SAFETY: `file` is an open descriptor for the registry lock file and
+    // `flock` only takes the descriptor and its operation flags.
+    let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(
+        held,
+        0,
+        "registry lock held immediately after the failed open returned: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `file` is still open and `LOCK_UN` only releases this probe's lock.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    drop(file);
+    let db = fixture.open();
+    db.shutdown().expect("the next open reserves a new epoch");
 }

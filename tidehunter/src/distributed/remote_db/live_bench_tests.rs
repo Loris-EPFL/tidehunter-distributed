@@ -1,0 +1,1316 @@
+//! Opt-in workstation latency measurements; never hardware qualification.
+use super::pipeline_tests::{coordinator_config, trusted_owner_host_config};
+use super::*;
+use crate::distributed::codec::BatchLimits;
+
+use crate::distributed::group::GroupLimits;
+use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
+use crate::distributed::storage::PartitionStats;
+use crate::distributed::tcp::{LiveClientConfig, OwnerHost, ServeShutdown, StorageNode, Transport};
+use crate::key_shape::KeyType;
+use serde_json::{Value, json};
+use std::fs;
+use std::fs::File;
+use std::io::Write;
+use std::net::TcpListener;
+use std::process::Command as Process;
+use std::sync::{Barrier, OnceLock};
+
+const OUTPUT: &str = "/home/hybr1d/Desktop/PDM/TideHunter/checkpoint-work/p11-local-bench";
+const CACHE: &str = "/home/hybr1d/.cache/tidehunter";
+const MIB: usize = 1024 * 1024;
+
+fn metrics() -> Arc<Metrics> {
+    Metrics::new_in_enabled(&prometheus::Registry::new(), false)
+}
+fn live_config() -> LiveClientConfig {
+    LiveClientConfig {
+        host_nqn: "nqn.2026-01.test:p11-bench".into(),
+        host_id: [1; 16],
+        owner_identities: Default::default(),
+        leased_write_window: Some(4),
+        max_inflight_requests: 32,
+        max_inflight_bytes: 4 * MIB,
+        connect_timeout_ms: 10000,
+        io_timeout_ms: 30000,
+        queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
+        archive_read_io_cap: None,
+    }
+}
+fn key(sequence: usize) -> Vec<u8> {
+    let mut key = vec![0; 32];
+    key[..8].copy_from_slice(&(sequence as u64).to_be_bytes());
+    key
+}
+fn put(sequence: usize, value: &Bytes) -> Mutation {
+    Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key(sequence).into(),
+        value: value.clone(),
+    }
+}
+struct Fixture {
+    node: OnceLock<Arc<StorageNode>>,
+    host: Arc<OwnerHost>,
+    config: RemoteDatabaseConfig,
+    shape: KeyShape,
+    live: Arc<LiveNvmeMetrics>,
+    stop: Arc<ServeShutdown>,
+    server: Option<JoinHandle<()>>,
+    target_root: Option<tempdir::TempDir>,
+    // Drop the owner and its WAL mapper before removing the fixture directory.
+    root: tempdir::TempDir,
+}
+impl Fixture {
+    fn new(base: &Path, case: &str) -> Self {
+        Self::with_limits(base, case, 128 * MIB as u64, 256 * MIB as u64)
+    }
+
+    fn with_limits(base: &Path, case: &str, fragment_bytes: u64, wal_file_bytes: u64) -> Self {
+        let directory = tempdir::TempDir::new_in(base, case).unwrap();
+        let root = directory.path();
+        let shape = KeyShape::new_single(32, 1, KeyType::uniform(1));
+        let tls = TlsFiles {
+            transport: Transport::TcpTrusted,
+            ca: PathBuf::new(),
+            cert: PathBuf::new(),
+            key: PathBuf::new(),
+            server_name: "trusted-test-cluster".into(),
+        };
+        let mut config = coordinator_config(1, 8192, 32, tls);
+        config.storage.batch_limits = BatchLimits {
+            max_operations: 32,
+            max_encoded_bytes: 128 * 1024,
+        };
+        config.storage.group_limits = GroupLimits {
+            max_batches: 32,
+            max_encoded_bytes: 2 * MIB,
+        };
+        config.storage.fragment_bytes = fragment_bytes;
+        config.storage.wal_file_bytes = wal_file_bytes;
+        config.storage.max_reference_metadata_bytes = 64 * MIB;
+        config.timeout = Duration::from_secs(60);
+        config.max_pending_batches = 64;
+        config.max_pending_bytes = 32 * MIB;
+        config.owner_append_occupancy = 16;
+        config.read_cache_bytes = 0;
+        config.read_memory_allowance_bytes = 128 * MIB;
+        config.max_pending_reads = 64;
+        config.max_pending_read_bytes = 16 * MIB;
+        config.live_nvme = live_config();
+        let target_root = std::env::var_os("TH_TAIL_TARGET_DIR")
+            .map(|path| tempdir::TempDir::new_in(path, "tail-target").unwrap());
+        let target_path = target_root
+            .as_ref()
+            .map_or(root, |directory| directory.path());
+        let configfs = target_path.join("configfs");
+        for name in ["hosts", "ports", "subsystems"] {
+            fs::create_dir_all(configfs.join(name)).unwrap();
+        }
+        let host = OwnerHost::open_with_live_fixture(
+            trusted_owner_host_config(root.join("owner")),
+            metrics(),
+            configfs,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        config.endpoints.push(RemoteEndpoint {
+            partition: 0,
+            address: listener.local_addr().unwrap().to_string(),
+            server_name: config.tls.server_name.clone(),
+        });
+        let stop = Arc::new(ServeShutdown::new().unwrap());
+        let serving = Arc::clone(&host);
+        let stopping = stop.clone();
+        let server_tls = config.tls.clone();
+        let server = thread::spawn(move || {
+            serving
+                .serve(
+                    listener,
+                    server_tls,
+                    super::super::tcp::TcpLimits {
+                        io_timeout: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                    stopping,
+                )
+                .unwrap()
+        });
+        Self {
+            root: directory,
+            node: OnceLock::new(),
+            host,
+            config,
+            shape,
+            live: LiveNvmeMetrics::new(),
+            stop,
+            server: Some(server),
+            target_root,
+        }
+    }
+    /// `arm` `C-buf` selects the buffered regular-file namespace, `C` (and the
+    /// read arms) the O_DIRECT one.
+    fn open(&self, arm: &str) -> RemoteDatabase {
+        let db = RemoteDatabase::open_with_local_live_fixture(
+            &self.root.path().join("authority"),
+            &self.shape,
+            self.config.clone(),
+            arm == "C-buf",
+        )
+        .unwrap();
+        self.node
+            .get_or_init(|| self.host.database(&db.database_id()).unwrap());
+        for worker in &db.core.clients {
+            worker
+                .client
+                .lock()
+                .set_live_metrics(self.live.clone())
+                .unwrap();
+        }
+        db
+    }
+    fn node(&self) -> &StorageNode {
+        self.node.get().unwrap()
+    }
+    fn owner_stats(&self) -> PartitionStats {
+        self.node().log_for_test(1).stats()
+    }
+    fn owner_syncer_calls(&self) -> Option<u64> {
+        self.node()
+            .log_for_test(1)
+            .frontier()
+            .map(|frontier| frontier.stats().fsync_calls)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(server) = self.server.take() {
+            let result = server.join();
+            // Never panic from Drop: while a test unwinds, a second panic
+            // aborts the test binary and hides every remaining failure.
+            assert!(
+                std::thread::panicking() || result.is_ok(),
+                "owner service thread panicked"
+            );
+        }
+    }
+}
+
+#[test]
+fn owner_initiator_map_is_pinned_across_authority_reopen() {
+    use crate::distributed::tcp::LiveInitiatorIdentity;
+    let base = tempdir::TempDir::new("live-owner-identities").unwrap();
+    let mut f = Fixture::new(base.path(), "owner-map");
+    let identity = LiveInitiatorIdentity {
+        host_nqn: f.config.live_nvme.host_nqn.clone(),
+        host_id: [2; 16],
+    };
+    f.config
+        .live_nvme
+        .owner_identities
+        .insert(0, identity.clone());
+    let root = f.root.path().join("authority");
+    let open = |config| RemoteDatabase::open_local_live_fixture(&root, &f.shape, config);
+    let first = open(f.config.clone()).unwrap();
+    super::tests::fail_stop_without_checkpoint(first);
+    let same = open(f.config.clone()).unwrap();
+    super::tests::fail_stop_without_checkpoint(same);
+    for change in 0..4 {
+        let mut config = f.config.clone();
+        let live = &mut config.live_nvme;
+        match change {
+            0 => live.owner_identities.get_mut(&0).unwrap().host_id = [3; 16],
+            1 => live
+                .owner_identities
+                .get_mut(&0)
+                .unwrap()
+                .host_nqn
+                .push_str("-changed"),
+            2 => live.owner_identities.clear(),
+            _ => {
+                live.owner_identities.insert(1, identity.clone());
+            }
+        }
+        assert!(open(config).is_err(), "accepted changed map {change}");
+    }
+    let mut manifest: AuthorityManifest = read_metadata(&root.join(MANIFEST)).unwrap();
+    let configured = std::mem::take(&mut manifest.live_nvme_owner_identities);
+    persist_manifest(&root, &manifest).unwrap();
+    assert!(
+        open(f.config.clone())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("authority configuration differs from the recorded authority")
+    );
+    manifest.live_nvme_owner_identities = configured;
+    persist_manifest(&root, &manifest).unwrap();
+    let restored = open(f.config.clone()).unwrap();
+    super::tests::fail_stop_without_checkpoint(restored);
+}
+
+#[derive(Serialize)]
+struct Row {
+    case: String,
+    operation: String,
+    arm: String,
+    tier: String,
+    cache: String,
+    value_bytes: usize,
+    writers: usize,
+    repetition: usize,
+    n: usize,
+    offered: usize,
+    successful: usize,
+    rejected: usize,
+    failed: usize,
+    warmup: usize,
+    reduced_sync_counts: bool,
+    before_case: Value,
+    interference: bool,
+    mean_us: f64,
+    p50_us: f64,
+    p99_us: f64,
+    p999_us: f64,
+    calls_per_second: f64,
+    mean_inflight_calls: f64,
+    elapsed_seconds: f64,
+    counters: Value,
+    lifetime_counters: Value,
+}
+fn row(
+    case: String,
+    arm: &str,
+    (size, writers, repetition): (usize, usize, usize),
+    samples: &[u64],
+    elapsed: Duration,
+    counters: Value,
+) -> Row {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let nearest =
+        |p: usize, scale: usize| sorted[(p * sorted.len()).div_ceil(scale) - 1] as f64 / 1000.0;
+    let sum = samples.iter().map(|n| *n as f64).sum::<f64>();
+    Row {
+        case,
+        operation: "put".into(),
+        arm: arm.into(),
+        tier: "native".into(),
+        cache: cache_contract(arm).into(),
+        value_bytes: size,
+        writers,
+        repetition,
+        n: samples.len(),
+        offered: samples.len(),
+        successful: samples.len(),
+        rejected: 0,
+        failed: 0,
+        warmup: 512,
+        reduced_sync_counts: false,
+        before_case: Value::Null,
+        interference: false,
+        mean_us: sum / samples.len() as f64 / 1000.0,
+        p50_us: nearest(50, 100),
+        p99_us: nearest(99, 100),
+        p999_us: nearest(999, 1000),
+        calls_per_second: samples.len() as f64 / elapsed.as_secs_f64(),
+        mean_inflight_calls: sum / elapsed.as_nanos() as f64,
+        elapsed_seconds: elapsed.as_secs_f64(),
+        counters,
+        lifetime_counters: Value::Null,
+    }
+}
+fn cache_contract(arm: &str) -> &'static str {
+    match arm {
+        "C-buf" => "buffered regular-file namespace; owner page cache; no coordinator value cache",
+        _ => {
+            "O_DIRECT regular-file namespace; no coordinator value cache; device/cache hits unmeasured"
+        }
+    }
+}
+fn delta(after: LiveNvmeCounts, before: LiveNvmeCounts) -> Value {
+    /// Histogram fields are arrays of bucket counts, so their window delta is
+    /// taken bucket by bucket; every other field is one additive counter.
+    fn subtract(after: &Value, before: &Value) -> Value {
+        match after {
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), subtract(value, &before[name])))
+                    .collect(),
+            ),
+            value => json!(value.as_u64().unwrap() - before.as_u64().unwrap()),
+        }
+    }
+    subtract(
+        &serde_json::to_value(after).unwrap(),
+        &serde_json::to_value(before).unwrap(),
+    )
+}
+fn write_counters(
+    f: &Fixture,
+    before: LiveNvmeCounts,
+    owner: PartitionStats,
+    syncer_before: Option<u64>,
+) -> Value {
+    let now = f.owner_stats();
+    let mut counts = delta(f.live.counts(), before);
+    counts["frames"] = counts["leased_frames"].clone();
+    counts["owner_explicit_persistence_barriers"] =
+        json!(now.persistence_barriers - owner.persistence_barriers);
+    counts["owner_total_fdatasync"] = Value::Null;
+    counts["owner_frontier_syncer_fsync_calls"] = match (f.owner_syncer_calls(), syncer_before) {
+        (Some(after), Some(before)) => json!(after - before),
+        _ => Value::Null,
+    };
+    counts["owner_background_only_fsync_calls"] = Value::Null;
+    // Per-partition grant profiles of the live target: the leased route keeps
+    // no other row-level view of grant state.
+    counts["grant_profiles"] = f.node().bench_live_grant_profiles();
+    // The live target's configfs tree can sit on another filesystem
+    // (`TH_TAIL_TARGET_DIR`), so every row states where it was placed. The
+    // guard that owns it is released with the fixture, after the host's
+    // open target files close.
+    counts["tail_target_dir"] = json!(
+        f.target_root
+            .as_ref()
+            .map_or(f.root.path(), |dir| dir.path())
+    );
+    counts
+}
+
+fn write_phase(
+    db: &ConcurrentRemoteDatabase,
+    writers: usize,
+    start: usize,
+    count: usize,
+    value: &Bytes,
+) -> (Vec<u64>, Duration) {
+    let gate = Barrier::new(writers + 1);
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(writers);
+        for writer in 0..writers {
+            let gate = &gate;
+            handles.push(scope.spawn(move || {
+                let mut samples = Vec::with_capacity(count / writers);
+                gate.wait();
+                for item in (writer..count).step_by(writers) {
+                    let sequence = start + item;
+                    // Input construction is outside API latency; immutable value bytes are shared.
+                    let mutations = vec![put(sequence, value)];
+                    let began = Instant::now();
+                    db.write_batch(mutations).unwrap();
+                    samples.push(began.elapsed().as_nanos() as u64);
+                }
+                samples
+            }));
+        }
+        let began = Instant::now();
+        gate.wait();
+        let mut samples = Vec::with_capacity(count);
+        for handle in handles {
+            samples.extend(handle.join().unwrap());
+        }
+        (samples, began.elapsed())
+    })
+}
+fn run_write(
+    base: &Path,
+    output: &Path,
+    arm: &str,
+    size: usize,
+    writers: usize,
+    rep: usize,
+) -> Row {
+    let case = format!("{arm}-native-{size}-w{writers}-r{rep}");
+    println!("live_bench {case}");
+    let before_case = process_snapshot();
+    let fixture = Fixture::new(base, &case);
+    let db = ConcurrentRemoteDatabase::new(fixture.open(arm)).unwrap();
+    let value: Bytes = vec![0x5a; size].into();
+    let (_, _warm_elapsed) = write_phase(&db, writers, 0, 512, &value);
+    let before = fixture.live.counts();
+    let owner = fixture.owner_stats();
+    let syncer_before = fixture.owner_syncer_calls();
+    let full_count = if size == 1024 { 4096 } else { 1024 };
+    let count = full_count;
+    let (samples, elapsed) = write_phase(&db, writers, 512, count, &value);
+    let counters = write_counters(&fixture, before, owner, syncer_before);
+    let mut result = row(case, arm, (size, writers, rep), &samples, elapsed, counters);
+    result.reduced_sync_counts = false;
+    result.interference = before_case["interference"] == true;
+    result.before_case = before_case;
+    // Capture before teardown, which closes the extent and may write a skip marker.
+    result.lifetime_counters = write_counters(
+        &fixture,
+        LiveNvmeCounts::default(),
+        PartitionStats::default(),
+        Some(0),
+    );
+    if matches!(arm, "C" | "C-buf") {
+        let c = &result.lifetime_counters;
+        assert_eq!(c["lease_exchanges"], c["extents_leased"]);
+        assert_eq!(c["leased_skip_markers"], 0);
+    }
+    save_raw(output, &result.case, &samples);
+    db.shutdown().unwrap();
+    result
+}
+fn save_raw(output: &Path, case: &str, samples: &[u64]) {
+    let mut file = File::create(output.join("raw").join(format!("{case}.csv"))).unwrap();
+    writeln!(file, "sample,api_latency_ns").unwrap();
+    for (index, ns) in samples.iter().enumerate() {
+        writeln!(file, "{index},{ns}").unwrap();
+    }
+}
+fn command(program: &str, args: &[&str]) -> String {
+    let output = Process::new(program).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{program}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+fn process_snapshot() -> Value {
+    let text = command("ps", &["-eo", "pid,ppid,pcpu,comm,args", "--sort=-pcpu"]);
+    let processes: Vec<_> = text.lines().skip(1).collect();
+    let top: Vec<_> = processes.iter().take(5).copied().collect();
+    let fields: Vec<Vec<_>> = processes
+        .iter()
+        .map(|line| line.split_whitespace().take(4).collect())
+        .collect();
+    let mut ancestors = vec![std::process::id()];
+    for _ in 0..64 {
+        let Some(parent) = fields
+            .iter()
+            .find(|p| p[0].parse::<u32>().unwrap() == *ancestors.last().unwrap())
+            .map(|p| p[1].parse::<u32>().unwrap())
+        else {
+            break;
+        };
+        if parent == 0 || ancestors.contains(&parent) {
+            break;
+        }
+        ancestors.push(parent);
+    }
+    let foreign = |p: &Vec<&str>| !ancestors.contains(&p[0].parse::<u32>().unwrap());
+    let cpu_interference = fields
+        .iter()
+        .any(|p| foreign(p) && p[2].parse::<f64>().unwrap() > 30.0);
+    let build_or_test = |name: &str| {
+        matches!(
+            name,
+            "cargo"
+                | "rustc"
+                | "ld"
+                | "mold"
+                | "rust-lld"
+                | "lld"
+                | "cc"
+                | "cc1"
+                | "collect2"
+                | "clang"
+        ) || name.starts_with("cargo-")
+            || name.starts_with("tidehunter-")
+    };
+    let foreign_builds: Vec<_> = processes
+        .iter()
+        .zip(&fields)
+        .filter(|(_, p)| foreign(p) && build_or_test(p[3]))
+        .map(|(line, _)| *line)
+        .collect();
+    let loadavg = fs::read_to_string("/proc/loadavg").unwrap();
+    let load_one: f64 = loadavg.split_whitespace().next().unwrap().parse().unwrap();
+    json!({ "loadavg": loadavg.trim(), "loadavg_one_minute": load_one,
+        "top_5_cpu_processes": top, "foreign_build_or_test_processes": foreign_builds,
+        "interference": cpu_interference || !foreign_builds.is_empty() || load_one > 2.0 })
+}
+fn environment(base: &Path) -> Value {
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap();
+    let model = cpuinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("model name\t: "))
+        .unwrap();
+    let source = command(
+        "findmnt",
+        &["-n", "-o", "SOURCE", "-T", base.to_str().unwrap()],
+    );
+    let fstype = command(
+        "findmnt",
+        &["-n", "-o", "FSTYPE", "-T", base.to_str().unwrap()],
+    );
+    assert_ne!(fstype, "tmpfs", "owner WAL must be on the workstation SSD");
+    let parent = command("lsblk", &["-n", "-o", "PKNAME", &source]);
+    let dev = if parent.is_empty() {
+        Path::new(&source).file_name().unwrap().to_str().unwrap()
+    } else {
+        &parent
+    };
+    let write_cache = fs::read_to_string(format!("/sys/block/{dev}/queue/write_cache"))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_else(|error| format!("n/a: {error}"));
+    json!({ "cpu_model": model, "logical_cores": cpuinfo.lines().filter(|l| l.starts_with("processor\t:")).count(),
+        "kernel": command("uname", &["-r"]), "filesystem": fstype, "device": source,
+        "parent_device": dev, "volatile_write_cache_report": write_cache,
+        "profile": "release", "debug_assertions": cfg!(debug_assertions),
+        "git_head": command("git", &["rev-parse", "HEAD"]),
+        "git_dirty": !command("git", &["status", "--porcelain"]).is_empty(),
+        "binary_sha256": command("sha256sum", &[std::env::current_exe().unwrap().to_str().unwrap()]),
+        "cpu_topology": command("lscpu", &["-J"]),
+        "wal_directory": base, "before": process_snapshot() })
+}
+fn markdown(rows: &[Row], environment: &Value) -> String {
+    let mut text = String::from(
+        "# P11 workstation regular-file fixture latency\n\nReal coordinator/authority actor, publication and index (`ConcurrentRemoteDatabase::write_batch`), real owner control service over trusted loopback TCP; reads use public `RemoteDatabase::get/get_many`. This measures software, control exchanges, copies, thread hops and local file synchronization. No fabric, nvmet or hardware FUA mapping is exercised. Differences are NOT hardware results. No coordinator value cache. C uses an O_DIRECT regular-file namespace; C-buf uses a buffered regular-file namespace. Read fixtures use O_DIRECT, even after a warming pass; media/cache-hit fractions are unmeasured. O_DIRECT rows must not be described as owner-page-cache-served I/O.\n\nNative buffered writes acknowledge host-page-cache bytes without a power-loss guarantee; native O_DIRECT completion is only the regular-file fixture's completion contract, not the nvmet buffered target contract. Synchronous C/C-buf waits for RWF_DSYNC completion, not a current owner frontier root. FUA counters count Data/RWF_DSYNC requests, NOT observed hardware FUA. Async adoption is submitted after append replies, but synchronous adoption exchanges are reported rather than assumed absent. Quantiles are exact nearest rank per row, without pooling or outlier removal.\n\n",
+    );
+    text.push_str(&format!("Environment: `{environment}`\n\n"));
+    for (title, writes) in [("Write API latency", true), ("Read API latency", false)] {
+        let rate = if writes { "Puts/s" } else { "Calls/s" };
+        text.push_str(&format!("## {title}\n\nLatency: microseconds. Case IDs include durability tier and repetition.\n\n| Case | Cache contract | n | Mean | p50 | p99 | p99.9 | {rate} | Mean in-flight | Before load 1m | Interference |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n"));
+        for r in rows.iter().filter(|r| (r.operation == "put") == writes) {
+            text.push_str(&format!(
+                "| {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.1} | {:.2} | {} | {} |\n",
+                r.case,
+                r.cache,
+                r.n,
+                r.mean_us,
+                r.p50_us,
+                r.p99_us,
+                r.p999_us,
+                r.calls_per_second,
+                r.mean_inflight_calls,
+                r.before_case["loadavg_one_minute"],
+                if r.interference { "yes" } else { "no" }
+            ));
+        }
+    }
+    text.push_str("\n## Route counters (measured phase)\n\nLive writes are namespace io_uring SQEs, not all owner WAL writes. `n/a` means no counter or not applicable. Syncer fsync calls include background AND demanded calls and can overlap explicit barriers; DO NOT add them. No background-only or total fdatasync counter exists. F/P is frames/put, SQE/C is read SQEs/API call.\n\n| Case | Cache contract | Lease | Adopt async | Adopt sync | Live block writes | Data/FUA requests | Skip | Extents | Frames | F/P or SQE/C | Owner explicit barriers | Syncer fsync calls | Background-only calls | Inline | Fallbacks |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|\n");
+    for r in rows {
+        let c = &r.counters;
+        let mut cells = vec![r.case.clone(), r.cache.clone()];
+        for name in [
+            "lease_exchanges",
+            "adoption_async_exchanges",
+            "adoption_sync_exchanges",
+            "completed_write_ops",
+            "leased_skip_markers",
+            "extents_leased",
+            "frames",
+        ] {
+            cells.push(counter(c, name));
+        }
+        let numerator = c[if r.operation == "put" {
+            "frames"
+        } else {
+            "completed_read_ops"
+        }]
+        .as_u64();
+        cells.push(
+            numerator
+                .map(|n| format!("{:.4}", n as f64 / r.n as f64))
+                .unwrap_or_else(|| "n/a".into()),
+        );
+        for name in [
+            "owner_explicit_persistence_barriers",
+            "owner_frontier_syncer_fsync_calls",
+            "owner_background_only_fsync_calls",
+        ] {
+            cells.push(counter(c, name));
+        }
+        let d = &c["read_diagnostics"];
+        cells.push(counter(d, "read_profile_live_inline"));
+        cells.push(
+            d.as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter(|(k, _)| k.starts_with("read_profile_live_inline_fallback_"))
+                        .map(|(k, v)| {
+                            format!(
+                                "{}={v}",
+                                k.trim_start_matches("read_profile_live_inline_fallback_")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| "n/a".into()),
+        );
+        text.push_str(&format!("| {} |\n", cells.join(" | ")));
+    }
+    text.push_str("\n## C versus C-buf adoptions\n\nMicroseconds.\n\n| Case | Cache contract | p99 | p99.9 | Async adopt | Sync adopt | History-full settles |\n|---|---|---:|---:|---:|---:|---:|\n");
+    for r in rows
+        .iter()
+        .filter(|r| matches!(r.arm.as_str(), "C" | "C-buf"))
+    {
+        text.push_str(&format!(
+            "| {} | {} | {:.3} | {:.3} | {} | {} | {} |\n",
+            r.case,
+            r.cache,
+            r.p99_us,
+            r.p999_us,
+            counter(&r.counters, "adoption_async_exchanges"),
+            counter(&r.counters, "adoption_sync_exchanges"),
+            counter(&r.counters, "adoption_history_full_settles"),
+        ));
+    }
+    text.push_str("\n## Whole-case leased counters (warm-up + measurement, before close)\n\n| Case | Cache contract | Lease | Extents | Frames | Data/FUA requests | Async adopt | Sync adopt | Skip |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    for r in rows
+        .iter()
+        .filter(|r| matches!(r.arm.as_str(), "C" | "C-buf"))
+    {
+        let mut cells = vec![r.case.clone(), r.cache.clone()];
+        for name in [
+            "lease_exchanges",
+            "extents_leased",
+            "leased_frames",
+            "adoption_async_exchanges",
+            "adoption_sync_exchanges",
+            "leased_skip_markers",
+        ] {
+            cells.push(counter(&r.lifetime_counters, name));
+        }
+        text.push_str(&format!("| {} |\n", cells.join(" | ")));
+    }
+    let reduced: Vec<_> = rows
+        .iter()
+        .filter(|r| r.reduced_sync_counts)
+        .map(|r| &r.case)
+        .collect();
+    text.push_str(&format!("\nSynchronous 4x reductions (warm-up projected >60 s): {reduced:?}. Intentional R2 disable does not increment a fallback counter. Interference is yes for load1m >2, any foreign build/test process, or foreign process >30% of one core. Own process and ancestors (including its cargo runner) are excluded. ps %CPU is lifetime-average, not an instantaneous trace; every case records its pre-arm snapshot.\n\n"));
+    text.push_str("## Selection controls\n\nComma-separated env lists; omitted variables select the full matrix: `P11_BENCH_ARMS=C,C-buf,R1,R2,R3`, `P11_BENCH_TIERS=native,synchronous`, `P11_BENCH_VALUE_BYTES=1024,65536`, `P11_BENCH_WRITERS=1,16`, `P11_BENCH_REPETITIONS=1,2`. Read rows are native 1KiB/one-reader and selected only when native, 1024 and one writer are included. Odd repetitions use C/C-buf order; even ones reverse it; scalar read pairs also reverse.\n\nFull: `RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n\nShort subset: `P11_BENCH_ARMS=C,C-buf P11_BENCH_TIERS=native P11_BENCH_VALUE_BYTES=1024 P11_BENCH_WRITERS=1 P11_BENCH_REPETITIONS=1 RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n");
+    text
+}
+fn counter(c: &Value, name: &str) -> String {
+    c[name]
+        .as_u64()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "n/a".into())
+}
+fn selection(name: &str, default: &str, allowed: &[&str]) -> Vec<String> {
+    let selected: Vec<_> = std::env::var(name)
+        .unwrap_or_else(|_| default.into())
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .collect();
+    assert!(
+        !selected.is_empty() && selected.iter().all(|s| allowed.contains(&s.as_str())),
+        "invalid {name}"
+    );
+    selected
+}
+
+#[test]
+#[ignore = "explicit release-only workstation closed-loop measurement"]
+fn live_bench_closed_loop() {
+    assert!(
+        !cfg!(debug_assertions),
+        "run this ignored measurement with --release"
+    );
+    let arms = selection("P11_BENCH_ARMS", "C,C-buf", &["C", "C-buf"]);
+    let sizes = selection("P11_BENCH_VALUE_BYTES", "1024,65536", &["1024", "65536"]);
+    let writers = selection("P11_BENCH_WRITERS", "1,16", &["1", "16"]);
+    let repetitions: Vec<usize> = std::env::var("P11_BENCH_REPETITIONS")
+        .unwrap_or_else(|_| "1,2".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    assert!(
+        !repetitions.is_empty() && repetitions.iter().all(|r| (1..=100).contains(r)),
+        "invalid repetitions"
+    );
+    let pid = std::process::id();
+    let base = PathBuf::from(CACHE).join(format!("p11-bench-{pid}"));
+    fs::create_dir_all(&base).unwrap();
+    let output = PathBuf::from(OUTPUT).join(format!("run-{pid}"));
+    fs::create_dir_all(output.join("raw")).unwrap();
+    println!("live_bench output: {}", output.display());
+    let mut env = environment(&base);
+    env["selection"] = json!({ "arms": arms, "value_bytes": sizes, "writers": writers, "repetitions": repetitions });
+    let mut rows = Vec::with_capacity(70);
+    {
+        for size in [1024, 65536]
+            .into_iter()
+            .filter(|size| sizes.contains(&size.to_string()))
+        {
+            for writers in [1, 16]
+                .into_iter()
+                .filter(|n| writers.contains(&n.to_string()))
+            {
+                for &rep in &repetitions {
+                    for arm in if rep % 2 == 1 {
+                        ["C", "C-buf"]
+                    } else {
+                        ["C-buf", "C"]
+                    } {
+                        if !arms.iter().any(|selected| selected == arm) {
+                            continue;
+                        }
+                        rows.push(run_write(&base, &output, arm, size, writers, rep));
+                        fs::write(
+                            output.join("results.json"),
+                            serde_json::to_vec_pretty(&json!({"environment": env, "rows": rows}))
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    env["after"] = process_snapshot();
+    env["interference"] = json!(
+        env["before"]["interference"] == true
+            || env["after"]["interference"] == true
+            || rows.iter().any(|row| row.interference)
+    );
+    fs::write(
+        output.join("results.json"),
+        serde_json::to_vec_pretty(&json!({"environment": env, "rows": rows})).unwrap(),
+    )
+    .unwrap();
+    fs::write(output.join("results.md"), markdown(&rows, &env)).unwrap();
+    fs::remove_dir(&base).unwrap();
+    println!("live_bench completed: {}", output.display());
+}
+
+#[test]
+#[ignore = "explicit four-owner small-put contention diagnosis; not hardware evidence"]
+fn small_put_multiowner_workstation() {
+    let calls = std::env::var("TH_SMALL_PUT_CALLS")
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(8192);
+    assert!((256..=262_144).contains(&calls));
+    let output = PathBuf::from(std::env::var_os("TH_SMALL_PUT_OUTPUT").unwrap());
+    fs::create_dir_all(&output).unwrap();
+    let value: Bytes = vec![0x5a; 1024].into();
+    for writers in [16, 256] {
+        let fixture = super::pipeline_tests::Fixture::new_with_root(
+            tempdir::TempDir::new("small-put-multiowner").unwrap(),
+            4,
+            calls + 4096,
+            KeyShape::new_single(32, 1, KeyType::uniform(1)),
+            16,
+            |config| {
+                config.max_pending_batches = 128;
+                config.max_pending_bytes = 64 * MIB;
+                config.read_cache_bytes = 0;
+                config.storage.batch_limits.max_encoded_bytes = 128 * 1024;
+                config.storage.group_limits.max_encoded_bytes = 2 * MIB;
+                config.storage.fragment_bytes = 128 * MIB as u64;
+                config.storage.wal_file_bytes = 256 * MIB as u64;
+                config.storage.max_reference_metadata_bytes = 64 * MIB;
+                let mut live = live_config();
+                live.leased_write_window = None;
+                config.live_nvme = live;
+            },
+            |_| {},
+        );
+        let original = fixture.open();
+        let live = LiveNvmeMetrics::new();
+        for worker in &original.core.clients {
+            let mut client = worker.client.lock();
+            client.bench_local_live_fixture(true);
+            client.set_live_metrics(live.clone()).unwrap();
+        }
+        let db = ConcurrentRemoteDatabase::new(original).unwrap();
+        let gate = Barrier::new(writers + 1);
+        // Owner workers now frame, submit and publish; callers allocate and
+        // encode on the writer threads, whose time is not counted here.
+        let owner_worker_ticks = || -> u64 {
+            fs::read_dir("/proc/self/task")
+                .unwrap()
+                .take(1024)
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    if fs::read_to_string(path.join("comm")).ok()?.trim() != "value-wal-tcp" {
+                        return None;
+                    }
+                    let stat = fs::read_to_string(path.join("stat")).ok()?;
+                    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
+                    Some(fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap())
+                })
+                .sum()
+        };
+        let cpu_ticks_before = owner_worker_ticks();
+        let (samples, elapsed) = thread::scope(|scope| {
+            let handles: Vec<_> = (0..writers)
+                .map(|writer| {
+                    let db = &db;
+                    let value = &value;
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        let mut samples = Vec::with_capacity(calls.div_ceil(writers));
+                        gate.wait();
+                        for sequence in (writer..calls).step_by(writers) {
+                            let began = Instant::now();
+                            db.write_batch(vec![put(sequence, value)]).unwrap();
+                            samples.push(began.elapsed().as_nanos() as u64);
+                        }
+                        samples
+                    })
+                })
+                .collect();
+            let began = Instant::now();
+            gate.wait();
+            let samples: Vec<u64> = handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap())
+                .collect();
+            (samples, began.elapsed())
+        });
+        let cpu_ticks_after = owner_worker_ticks();
+        let mut sorted = samples.clone();
+        sorted.sort_unstable();
+        let quantile = |p: usize, scale: usize| sorted[(p * sorted.len()).div_ceil(scale) - 1];
+        let counters = json!({ "admitted_batches": db.stats().admitted_batches });
+        let row = json!({
+            "owners": 4, "writers": writers, "calls": calls, "value_bytes": 1024,
+            "owner_worker_cpu_ticks": cpu_ticks_after - cpu_ticks_before,
+            "clock_ticks_per_second": command("getconf", &["CLK_TCK"]).trim(),
+            "elapsed_ns": elapsed.as_nanos(), "ops_per_second": calls as f64 / elapsed.as_secs_f64(),
+            "mean_api_inflight": samples.iter().map(|n| *n as u128).sum::<u128>() as f64 / elapsed.as_nanos() as f64,
+            "p50_ns": quantile(50, 100), "p99_ns": quantile(99, 100),
+            "p999_ns": quantile(999, 1000), "api_ns": samples,
+            "live": live.counts(), "counters": counters,
+            "scope": "one workstation; four owners; mTLS control; local-file io_uring; FUA; not remote hardware decision data"
+        });
+        fs::write(
+            output.join(format!("c{writers}.json")),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+        println!(
+            "small_put_multiowner {}",
+            json!({
+                "writers": writers, "calls": calls, "ops_per_second": row["ops_per_second"],
+                "p50_ns": row["p50_ns"], "p99_ns": row["p99_ns"], "mean_api_inflight": row["mean_api_inflight"],
+            })
+        );
+        db.flush_durable().unwrap();
+        for sequence in 0..calls {
+            assert_eq!(
+                db.get(KeySpace(0), &key(sequence)).unwrap().as_ref(),
+                Some(&value),
+                "the coordinator index serves the owner's final bytes for key {sequence}"
+            );
+        }
+        db.shutdown().unwrap();
+    }
+}
+
+/// Block-device and process write counters of the scratch filesystem. These
+/// include other processes on the same filesystem: rows record an idle window
+/// and report background-corrected device bytes next to the raw ones.
+struct DiskProbe {
+    partition: String,
+    device: String,
+    journal: Option<PathBuf>,
+}
+impl DiskProbe {
+    fn new(base: &Path) -> Self {
+        let source = command(
+            "findmnt",
+            &["-n", "-o", "SOURCE", "-T", base.to_str().unwrap()],
+        );
+        let partition = Path::new(&source)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let parent = command("lsblk", &["-n", "-o", "PKNAME", &source]);
+        let device = if parent.is_empty() {
+            partition.clone()
+        } else {
+            parent
+        };
+        let journal = fs::read_dir("/proc/fs/jbd2").ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(&format!("{partition}-")))
+                })
+                .map(|entry| entry.path().join("info"))
+        });
+        Self {
+            partition,
+            device,
+            journal,
+        }
+    }
+    /// Write requests, written bytes and flushes of the partition/device, jbd2
+    /// transactions, and this process's storage write bytes.
+    fn sample(&self) -> [u64; 6] {
+        let stats = fs::read_to_string("/proc/diskstats").unwrap();
+        let fields = |name: &str| -> Vec<u64> {
+            stats
+                .lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                .find(|fields| fields.get(2) == Some(&name))
+                .unwrap()[3..]
+                .iter()
+                .map(|value| value.parse().unwrap())
+                .collect()
+        };
+        let partition = fields(&self.partition);
+        let device = fields(&self.device);
+        let transactions = self.journal.as_ref().map_or(0, |path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        });
+        let io = fs::read_to_string("/proc/self/io").unwrap();
+        let process = |name: &str| -> u64 {
+            io.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        [
+            partition[4],
+            partition[6] * 512,
+            device.get(15).copied().unwrap_or(0),
+            transactions,
+            process("write_bytes:"),
+            process("cancelled_write_bytes:"),
+        ]
+    }
+}
+fn disk_delta(after: [u64; 6], before: [u64; 6]) -> Value {
+    json!({
+        "device_write_requests": after[0] - before[0],
+        "device_write_bytes": after[1] - before[1],
+        "device_flushes": after[2] - before[2],
+        "journal_transactions": after[3] - before[3],
+        "process_write_bytes": after[4] - before[4],
+        "process_cancelled_write_bytes": after[5] - before[5],
+    })
+}
+/// Storage write bytes of live threads, keyed by thread name and id. A thread
+/// that exits between samples moves its bytes into the process-only remainder.
+fn thread_writes() -> std::collections::BTreeMap<(String, u64), u64> {
+    fs::read_dir("/proc/self/task")
+        .unwrap()
+        .take(4096)
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let tid = path.file_name()?.to_str()?.parse().ok()?;
+            let name = fs::read_to_string(path.join("comm"))
+                .ok()?
+                .trim()
+                .to_owned();
+            let io = fs::read_to_string(path.join("io")).ok()?;
+            let bytes = io
+                .lines()
+                .find_map(|line| line.strip_prefix("write_bytes:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            Some(((name, tid), bytes))
+        })
+        .collect()
+}
+fn thread_delta(
+    after: &std::collections::BTreeMap<(String, u64), u64>,
+    before: &std::collections::BTreeMap<(String, u64), u64>,
+) -> Value {
+    let mut by_name = std::collections::BTreeMap::<String, u64>::new();
+    for ((name, tid), bytes) in after {
+        let delta = bytes - before.get(&(name.clone(), *tid)).copied().unwrap_or(0);
+        if delta != 0 {
+            *by_name.entry(name.clone()).or_default() += delta;
+        }
+    }
+    json!(by_name)
+}
+fn owner_delta(
+    after: &[(PartitionStats, u64, u64)],
+    before: &[(PartitionStats, u64, u64)],
+) -> Value {
+    let sum = |field: fn(&(PartitionStats, u64, u64)) -> u64| -> u64 {
+        after
+            .iter()
+            .zip(before)
+            .map(|(a, b)| field(a) - field(b))
+            .sum()
+    };
+    json!({
+        "persistence_barriers": sum(|s| s.0.persistence_barriers),
+        "wal_file_syncs": sum(|s| s.0.wal_file_syncs),
+        "namespace_syncs": sum(|s| s.0.namespace_syncs),
+        "frontier_syncer_runs": sum(|s| s.1),
+        "frontier_sync_requests": sum(|s| s.2),
+    })
+}
+fn owner_sample(nodes: &[Arc<StorageNode>]) -> Vec<(PartitionStats, u64, u64)> {
+    nodes
+        .iter()
+        .map(|node| {
+            let log = node.log_for_test(1);
+            let frontier = log.frontier().map(|frontier| frontier.stats());
+            (
+                log.stats(),
+                frontier.map_or(0, |stats| stats.fsync_calls),
+                frontier.map_or(0, |stats| stats.flush_requests),
+            )
+        })
+        .collect()
+}
+/// One attribution case: two owners, leased writes to buffered local WAL files
+/// (`C-buf`).
+#[allow(clippy::too_many_lines)]
+fn overhead_case(
+    probe: &DiskProbe,
+    arm: &str,
+    writers: usize,
+    calls: usize,
+    repetition: usize,
+    idle: Duration,
+) -> Value {
+    // `C-buf-pre` sets `wal_prewrite`, which only changes when a fresh owner
+    // stream fallocates its files; the tier decides fragment fill.
+    let prewrite = arm == "C-buf-pre";
+    let fixture = super::pipeline_tests::Fixture::new_with_root(
+        tempdir::TempDir::new_in(CACHE, "write-overhead").unwrap(),
+        2,
+        calls + 8192,
+        KeyShape::new_single(32, 1, KeyType::uniform(1)),
+        32,
+        |config| {
+            config.max_pending_batches = 128;
+            config.max_pending_bytes = 64 * MIB;
+            config.owner_append_occupancy = 8;
+            config.read_cache_bytes = 0;
+            config.storage.batch_limits.max_operations = 32;
+            config.storage.batch_limits.max_encoded_bytes = 3 * MIB;
+            config.storage.group_limits.max_encoded_bytes = 4 * MIB - 8;
+            config.storage.fragment_bytes = 128 * MIB as u64;
+            config.storage.wal_file_bytes = 256 * MIB as u64;
+            config.storage.max_reference_metadata_bytes = 64 * MIB;
+            let mut live = live_config();
+            live.leased_write_window = None;
+            live.max_inflight_bytes = 16 * MIB;
+            config.live_nvme = live;
+        },
+        |config| config.wal_prewrite = prewrite,
+    );
+    let original = fixture.open();
+    let live = LiveNvmeMetrics::new();
+    for worker in &original.core.clients {
+        let mut client = worker.client.lock();
+        client.bench_local_live_fixture(true);
+        client.set_live_metrics(live.clone()).unwrap();
+    }
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    let value: Bytes = vec![0x5a; 512].into();
+    let warmup = 4096;
+    write_phase(&db, writers, 0, warmup, &value);
+    // Background writes of other processes on the shared filesystem.
+    let idle_before = probe.sample();
+    thread::sleep(idle);
+    let idle_after = probe.sample();
+    let live_before = live.counts();
+    let owners_before = owner_sample(&fixture.nodes);
+    let threads_before = thread_writes();
+    let prewrite_bytes = || -> u64 {
+        fixture
+            .nodes
+            .iter()
+            .map(|node| {
+                node.log_for_test(1)
+                    .live_file_preparation_stats()
+                    .live_file_prewrite_bytes
+            })
+            .sum()
+    };
+    let prewrite_before = prewrite_bytes();
+    let disk_before = probe.sample();
+    let (samples, elapsed) = write_phase(&db, writers, warmup, calls, &value);
+    let disk_end = probe.sample();
+    let live_end = live.counts();
+    let owners_end = owner_sample(&fixture.nodes);
+    // Deferred background persistence and journal work after the API window.
+    thread::sleep(idle);
+    let disk_tail = probe.sample();
+    let threads_tail = thread_writes();
+    let owners_tail = owner_sample(&fixture.nodes);
+    let prewrite_in_window = prewrite_bytes() - prewrite_before;
+    // Second background sample after the case settled: the correction uses the
+    // lower of the two idle rates so a burst from another process cannot
+    // erase this case's own device bytes.
+    let settle_before = probe.sample();
+    thread::sleep(idle);
+    let settle_after = probe.sample();
+    let mut sorted = samples.clone();
+    sorted.sort_unstable();
+    let quantile =
+        |p: usize, scale: usize| sorted[(p * sorted.len()).div_ceil(scale) - 1] as f64 / 1000.0;
+    let payload = (calls * 512) as f64;
+    let idle_rate = ((idle_after[1] - idle_before[1]) as f64)
+        .min((settle_after[1] - settle_before[1]) as f64)
+        / idle.as_secs_f64();
+    let window = disk_delta(disk_end, disk_before);
+    let total = disk_delta(disk_tail, disk_before);
+    let live_delta = delta(live_end, live_before);
+    let wal = live_delta["completed_write_bytes"].as_u64().unwrap() as f64;
+    let corrected = |raw: &Value, seconds: f64| {
+        raw["device_write_bytes"].as_u64().unwrap() as f64 - idle_rate * seconds
+    };
+    let window_seconds = elapsed.as_secs_f64();
+    let total_seconds = window_seconds + idle.as_secs_f64();
+    let device_window = corrected(&window, window_seconds);
+    let device_total = corrected(&total, total_seconds);
+    let row = json!({
+        "arm": arm, "tier": "native", "writers": writers, "repetition": repetition,
+        "loadavg": fs::read_to_string("/proc/loadavg").unwrap().trim(),
+        "scope": "loaded laptop: rates and latencies indicative only",
+        "calls": calls, "value_bytes": 512, "owners": 2,
+        "elapsed_seconds": window_seconds, "puts_per_second": calls as f64 / window_seconds,
+        "p50_us": quantile(50, 100), "p99_us": quantile(99, 100), "p999_us": quantile(999, 1000),
+        "mean_api_inflight": samples.iter().map(|n| *n as f64).sum::<f64>() / elapsed.as_nanos() as f64,
+        "payload_bytes": calls * 512,
+        "wal_per_payload": wal / payload,
+        "device_per_payload_window": device_window / payload,
+        "device_per_payload_with_tail": device_total / payload,
+        // Physically the device cannot write less than the WAL bytes of the
+        // case: a lower corrected value means background noise was removed
+        // from it, so the device columns of this row are invalid.
+        "device_valid": device_total >= wal,
+        "residual_per_payload_with_tail": (device_total - wal) / payload,
+        "process_write_per_payload": window["process_write_bytes"].as_u64().unwrap() as f64 / payload,
+        "idle_device_bytes_per_second": idle_rate,
+        "disk_window": window, "disk_with_tail": total,
+        "owner_window": owner_delta(&owners_end, &owners_before),
+        "owner_with_tail": owner_delta(&owners_tail, &owners_before),
+        "live": live_delta,
+        "prewrite_bytes_with_tail": prewrite_in_window,
+        "thread_write_bytes_with_tail": thread_delta(&threads_tail, &threads_before),
+    });
+    println!(
+        "write_overhead {}",
+        json!({
+            "arm": arm, "tier": row["tier"], "writers": writers, "rep": repetition,
+            "puts_per_second": row["puts_per_second"], "p50_us": row["p50_us"], "p99_us": row["p99_us"],
+            "wal": row["wal_per_payload"], "device": row["device_per_payload_with_tail"],
+        })
+    );
+    db.shutdown().unwrap();
+    row
+}
+
+#[test]
+#[ignore = "explicit release-only workstation write-overhead attribution; shared filesystem"]
+fn write_overhead_attribution() {
+    assert!(
+        !cfg!(debug_assertions),
+        "run this ignored measurement with --release"
+    );
+    let writers = selection("TH_OVERHEAD_WRITERS", "16,64,256", &["16", "64", "256"]);
+    let arms = selection(
+        "TH_OVERHEAD_ARMS",
+        "C-buf-base,C-buf,C-buf-pre-base,C-buf-pre",
+        &["C-buf", "C-buf-pre"],
+    );
+    let setting = |name: &str, default: usize| {
+        std::env::var(name)
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
+    let native_calls = setting("TH_OVERHEAD_NATIVE_CALLS", 65536);
+    let repetitions = setting("TH_OVERHEAD_REPETITIONS", 3);
+    let idle = Duration::from_millis(setting("TH_OVERHEAD_IDLE_MS", 2000) as u64);
+    assert!((1024..=1 << 20).contains(&native_calls) && (1..=20).contains(&repetitions));
+    let label = std::env::var("TH_OVERHEAD_LABEL").unwrap_or_else(|_| "run".into());
+    let output = PathBuf::from(OUTPUT).join(format!("overhead-{label}-{}", std::process::id()));
+    fs::create_dir_all(&output).unwrap();
+    fs::create_dir_all(CACHE).unwrap();
+    let probe = DiskProbe::new(Path::new(CACHE));
+    let environment = environment(Path::new(CACHE));
+    let mut rows = Vec::new();
+    for repetition in 1..=repetitions {
+        let mut order: Vec<_> = writers
+            .iter()
+            .map(|n| n.parse::<usize>().unwrap())
+            .collect();
+        if repetition % 2 == 0 {
+            order.reverse();
+        }
+        for &writer_count in &order {
+            for arm in &arms {
+                rows.push(overhead_case(
+                    &probe,
+                    arm,
+                    writer_count,
+                    native_calls,
+                    repetition,
+                    idle,
+                ));
+                fs::write(
+                    output.join("results.json"),
+                    serde_json::to_vec_pretty(&json!({"environment": environment, "rows": rows}))
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
+    println!("write_overhead output: {}", output.display());
+}
+
+/// Owner rule for packing: a lone READY batch with an empty owner queue is
+/// submitted at once, alone in its padded frame. The write completes with no
+/// other caller, and exactly one frame carrying one batch was released.
+#[test]
+fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
+    let fixture = super::pipeline_tests::Fixture::new_with_root(
+        tempdir::TempDir::new("lone-batch").unwrap(),
+        1,
+        64,
+        KeyShape::new_single(32, 1, KeyType::uniform(1)),
+        32,
+        |config| {
+            config.storage.batch_limits.max_encoded_bytes = 128 * 1024;
+            config.storage.group_limits.max_encoded_bytes = 2 * MIB;
+            config.storage.fragment_bytes = 8 * MIB as u64;
+            config.storage.wal_file_bytes = 16 * MIB as u64;
+            let mut live = live_config();
+            live.leased_write_window = None;
+            live.max_inflight_bytes = 16 * MIB;
+            config.live_nvme = live;
+            config.max_pending_bytes = 64 * MIB;
+            // Reads must reach the owner path, not a coordinator cache.
+            config.read_cache_bytes = 0;
+        },
+        |_| {},
+    );
+
+    let original = fixture.open();
+    let live = LiveNvmeMetrics::new();
+    for worker in &original.core.clients {
+        let mut client = worker.client.lock();
+        client.bench_local_live_fixture(true);
+        client.set_live_metrics(live.clone()).unwrap();
+    }
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    let value: Bytes = vec![0x5a; 512].into();
+    db.write_batch(vec![put(0, &value)]).unwrap();
+    let counts = live.counts();
+    assert_eq!(counts.leased_frames, 1);
+    // Immediate read of the newest batch. With no per-adoption sync, a
+    // synchronous owner read of it persists on demand before serving.
+    assert_eq!(db.get(KeySpace(0), &key(0)).unwrap(), Some(value.clone()));
+    db.shutdown().unwrap();
+}

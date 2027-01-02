@@ -416,6 +416,11 @@ impl Drop for ConcurrentRemoteDatabase {
 
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod get_many_geometry_tests;
 
 /// Where one relocation copy landed: the member frame address and the CRC-32 of
 /// its payload, which the pass compares with the indexed CRC of the source.

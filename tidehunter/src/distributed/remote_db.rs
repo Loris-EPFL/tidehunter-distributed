@@ -271,6 +271,10 @@ fn endpoint_map<T: Send, R: Send>(
 }
 
 #[cfg(test)]
+mod db_adapter_tests;
+#[cfg(test)]
+mod db_write_gate_tests;
+#[cfg(test)]
 mod test_access;
 #[cfg(test)]
 use test_access::prelude::*;
@@ -283,6 +287,8 @@ mod dead_wal_files_tests;
 mod large_value_tests;
 #[cfg(test)]
 mod leased_tests;
+#[cfg(test)]
+mod live_bench_tests;
 
 #[cfg(test)]
 mod copy_durable_pass_tests;
@@ -296,6 +302,8 @@ mod relocation_copy_cas_tests;
 mod relocation_tests;
 
 #[cfg(test)]
+mod db_timing_metrics_tests;
+#[cfg(test)]
 mod pipeline_tests;
 
 #[cfg(test)]
@@ -303,7 +311,14 @@ mod drop_cells_tests;
 #[cfg(test)]
 mod durable_cut_tests;
 #[cfg(test)]
+mod format_gate_tests;
+#[cfg(test)]
 mod packing_bytes_tests;
+
+#[cfg(test)]
+mod admission_timeout_tests;
+#[cfg(test)]
+mod config_document_tests;
 
 #[cfg(test)]
 mod retained_generation_counter_tests;
@@ -314,7 +329,15 @@ mod retained_generation_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod model_check_tests;
+#[cfg(test)]
 mod wal_replay_tests;
+
+#[cfg(test)]
+mod open_tests;
+
+#[cfg(test)]
+mod metrics_tests;
 
 #[cfg(test)]
 mod stream_bound_tests;
@@ -330,6 +353,9 @@ mod save_drain_tests;
 
 #[cfg(test)]
 mod stream_room_tests;
+
+#[cfg(test)]
+mod reduced_key_batch_tests;
 
 #[cfg(test)]
 mod sealed_read_pin_tests;
