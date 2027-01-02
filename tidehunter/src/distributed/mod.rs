@@ -43,10 +43,13 @@ pub(crate) mod frame;
 pub mod group;
 pub mod nvmeof;
 pub mod pm_qos;
+pub mod remote_db;
 pub(crate) mod shape_compat;
 pub(crate) mod shard_lock;
 pub(crate) mod sharded_counter;
+pub mod storage;
 pub(crate) mod sys;
+pub mod tcp;
 pub mod types;
 
 #[cfg(test)]

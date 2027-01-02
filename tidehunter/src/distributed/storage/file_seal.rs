@@ -1,0 +1,241 @@
+//! Lease-logical seal of one passed live WAL file inside the serving stream.
+//!
+//! A seal proves that the allocator permanently passed the file, that no open,
+//! preleased or reserved extent owns it, and that every byte is a complete
+//! validated group or a validated skip marker plus zeros. Adoption checked
+//! each frame (its CRCs, stream and sequence order) and the extent close each
+//! tail, so the seal reads nothing. The writable
+//! target namespace stays installed so live values in the file stay readable;
+//! the owner refuses any new grant inside a sealed file. A seal never proves
+//! that the file is unreachable.
+//!
+//! The seal also proves durability, because the owner root needs it: the
+//! file's bytes and name are synced (`fdatasync` of the file's inode plus a
+//! directory sync, with no lock held) BEFORE the one root install that records
+//! the seal and `synced_end >= seal.end`. A root that names a seal over bytes
+//! that are still only in the page cache is the state `validate_root_sets`
+//! refuses after a crash (`seal.end > synced_end`). The sync runs once per
+//! sealed file on the background seal kick; no write and no checkpoint waits
+//! for it.
+//!
+//! Failure rule: only a failed `fdatasync` or directory sync poisons the
+//! stream, as `StorageError::Unknown(WalError::Io(cause))` (the convention of
+//! every other fatal owner sync failure, so the control layer also poisons its
+//! readers). After a failed `fsync` the kernel may mark the dirty pages clean,
+//! so a retried sync could succeed over bytes that never reached the disk and
+//! the root would certify them. No seal is committed and the root is
+//! unchanged. The poisoned generation is never re-sealed: the next open of the
+//! owner root starts a new serving generation, and the old one is recovered as
+//! an immutable sealed stream, whose files (sealed or not) retire through the
+//! sealed-stream path (`reserve_sealed_retirement`) under the coordinator's
+//! watermark. A file that is not yet sealable (busy, still open, not yet
+//! passed) is not an error and retries on the next kick.
+//!
+//! Steps: capture under `state` (no I/O) -> file and directory sync with no
+//! lock -> `persistence` -> recheck under
+//! `state` -> one root install (seal + `synced_end`) with `state` released ->
+//! publish. Seals are installed in ascending file order.
+use super::file_retirement::CommitStep;
+use super::*;
+
+/// Files sealed per maintenance kick; bounds one kick's scan and root work.
+const SEALS_PER_KICK: usize = 4;
+
+struct SealCandidate {
+    start: u64,
+    end: u64,
+    identity: WalInode,
+    file: File,
+}
+
+impl PartitionLog {
+    /// Seal up to `SEALS_PER_KICK` passed files in ascending order. Returns
+    /// how many were sealed; zero when the next file is not ready. Never waits
+    /// for a grant or adoption; the only sync it performs is
+    /// the one `fdatasync` plus directory sync of each file it seals.
+    pub(crate) fn seal_ready_files(&self) -> Result<usize, StorageError> {
+        let mut sealed = 0;
+        while sealed < SEALS_PER_KICK {
+            let Some(candidate) = self.capture_sealable_file()? else {
+                break;
+            };
+            self.sync_sealed_file(&candidate)?;
+            if !self.install_file_seal(&candidate)? {
+                break;
+            }
+            sealed += 1;
+        }
+        Ok(sealed)
+    }
+
+    /// Next file to seal, if the stream state already allows it. No I/O
+    /// under `state`; the file is opened after the lock is released.
+    fn capture_sealable_file(&self) -> Result<Option<SealCandidate>, StorageError> {
+        let size = self.config().wal_file_bytes;
+        let (start, end) = {
+            let state = self.state.lock();
+            let Some(root) = state.wal_root.clone() else {
+                return Ok(None);
+            };
+            let start = root.seal_cursor();
+            let end = start.checked_add(size).ok_or(StorageError::Capacity)?;
+            if !Self::seal_allowed(&state, &root, start, size) {
+                return Ok(None);
+            }
+            (start, end)
+        };
+        let file = self.open_replay_file(start)?;
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() || metadata.len() != size {
+            return Err(StorageError::Invalid(
+                "passed live WAL file has wrong geometry",
+            ));
+        }
+        Ok(Some(SealCandidate {
+            start,
+            end,
+            identity: WalInode {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            file,
+        }))
+    }
+
+    /// The stream serves, is healthy, the allocator passed the file and no
+    /// extent or reservation owns it. Coverage by the durable index is the
+    /// coordinator's control-region frontier (the retirement witness), the
+    /// same term native `Wal::gc` uses. The seal itself needs no owner position
+    /// proof beforehand: `seal_ready_files` syncs the immutable file and
+    /// installs the seal together with `synced_end >= end`.
+    ///
+    /// Poison rule: every not-yet-sealable state returns `false` here and is
+    /// retried on a later kick. Only a failed file or directory sync
+    /// (`sync_sealed_file`) poisons the stream, and a poisoned stream is
+    /// refused by this function (`state.poison.is_none()`), so after a sync
+    /// failure no seal is attempted on this generation: the next owner open is
+    /// a new generation and the old files retire as a sealed stream.
+    fn seal_allowed(state: &State, root: &WalRoot, start: u64, size: u64) -> bool {
+        state.live
+            && !state.sealed
+            && !state.is_sealing()
+            && state.poison.is_none()
+            && root.sealed_files.len() < retired_files::MAX_ROOT_ENTRIES
+            && Self::passed_and_unowned(state, start / size, size)
+    }
+
+    /// The allocator passed file `index` and neither the open nor the preleased
+    /// extent lies in it: every write into it has completed.
+    fn passed_and_unowned(state: &State, index: u64, size: u64) -> bool {
+        let owned = |segment: &crate::distributed::nvmeof::live_storage::LiveWalSegment| {
+            segment.file_index == index
+        };
+        state
+            .writer
+            .as_ref()
+            .is_some_and(|writer| index < writer.position() / size)
+            && !state
+                .open_live_extent
+                .as_ref()
+                .is_some_and(|open| owned(&open.extent.segment))
+            && !state
+                .next_live_extent
+                .as_ref()
+                .is_some_and(|open| owned(&open.extent.segment))
+    }
+
+    /// Whether no write can still be under way for `file`, whether or not its
+    /// seal ran yet. A resume rewrites no frame. A command the kernel fails over
+    /// to another path of a multipath device is still a risk: an older packed
+    /// page image held by a dead controller can land after a newer one, during
+    /// normal running as here.
+    pub(crate) fn live_file_passed(&self, file: u64) -> bool {
+        let size = self.config().wal_file_bytes;
+        Self::passed_and_unowned(&self.state.lock(), file, size)
+    }
+
+    /// Recheck and persist one seal. Returns false when the stream moved on
+    /// (another seal, a fence or a seal of the stream) and nothing changed.
+    fn install_file_seal(&self, candidate: &SealCandidate) -> Result<bool, StorageError> {
+        let size = self.config().wal_file_bytes;
+        // The path must still name the scanned inode (owner-only directory).
+        if self.observe_wal_inode(candidate.start)? != Some(candidate.identity) {
+            return Err(StorageError::Invalid(
+                "WAL path changed before the file seal",
+            ));
+        }
+        let _persistence = self.persistence.lock();
+        // A passed file takes no more frames, so its last sequence is final.
+        let (current, last_batch_sequence) = {
+            let state = self.state.lock();
+            let Some(current) = state.wal_root.clone() else {
+                return Ok(false);
+            };
+            if current.seal_cursor() != candidate.start
+                || !Self::seal_allowed(&state, &current, candidate.start, size)
+            {
+                return Ok(false);
+            }
+            let last = state.file_last_sequences.get(&candidate.start).copied();
+            (current, last)
+        };
+        let mut root = WalRoot::clone(&current);
+        root.generation = root
+            .generation
+            .checked_add(1)
+            .ok_or(StorageError::Capacity)?;
+        // The file was synced above and every earlier file is sealed (synced by
+        // its own seal) or retired, so everything below `end` is durable: the
+        // root records that with the seal, in one install.
+        root.synced_end = root.synced_end.max(candidate.end);
+        root.sealed_files.push(FileSeal {
+            start: candidate.start,
+            end: candidate.end,
+            device: candidate.identity.device,
+            inode: candidate.identity.inode,
+            root_generation: root.generation,
+            last_batch_sequence,
+        });
+        self.commit_root(root, CommitStep::Seal)?;
+        self.state
+            .lock()
+            .file_last_sequences
+            .remove(&candidate.start);
+        Ok(true)
+    }
+
+    /// Makes the file's bytes and name durable before any root may name
+    /// its seal. No lock is held, so no put, lease or grant waits on it.
+    ///
+    /// A failed sync poisons the stream and returns the cause as
+    /// `StorageError::Unknown(WalError::Io(..))` (module doc, failure rule);
+    /// the seal is not installed and the root is unchanged.
+    fn sync_sealed_file(&self, candidate: &SealCandidate) -> Result<(), StorageError> {
+        self.hooks.before_seal_sync()?;
+        let synced = match self.hooks.seal_sync_fault() {
+            Some(error) => Err(error),
+            None => candidate
+                .file
+                .sync_data()
+                .and_then(|()| self.wal.persist_namespace()),
+        };
+        if let Err(error) = synced {
+            // No retry may certify these bytes (module doc, failure rule).
+            self.state.lock().poison = Some(WriterPoison::Fatal);
+            return Err(StorageError::Unknown(WalError::Io(error)));
+        }
+        self.hooks.after_seal_sync()?;
+        Ok(())
+    }
+
+    /// File that the next live grant allocates in (allocator position file).
+    pub(crate) fn live_allocator_file(&self) -> Result<u64, StorageError> {
+        let state = self.state.lock();
+        Ok(state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .position()
+            / self.config().wal_file_bytes)
+    }
+}

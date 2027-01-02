@@ -1,0 +1,294 @@
+//! Metadata for direct writes to owner-allocated native WAL frames.
+//!
+//! These messages are not authorization or durability proofs. The owner must
+//! validate them under the partition lock before allocating any bytes.
+//!
+//! Leased writes acknowledge page-cache completion; an owner kernel or power
+//! failure can lose its unsynced suffix. A completion does not imply that the
+//! owner has synced it. Adoption publishes only APPENDED authority and requests
+//! no per-frame sync. Extent close requests the fragment-boundary sync; flush,
+//! seal, fence, retirement and shutdown sync explicitly. Recovery scans the
+//! complete valid prefix: beyond the stored synced end it cannot distinguish
+//! corruption of acknowledged data from a torn tail. A live coordinator must
+//! fail stop on a receipt mismatch or adopted-prefix shortfall.
+//! Alignment is not a power-fail atomicity guarantee.
+
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// WAL files per permanent export subsystem: one subsystem per owner covers
+/// 1024 files of an epoch, one namespace each.
+pub const FILES_PER_SUBSYSTEM: u64 = 1024;
+
+/// Hard owner-side cap on live epoch pins (`NodeInventory::live_pins`). A read
+/// pins each WAL file it has attached, so this bounds the files per owner that
+/// stay attached without eviction; a pin costs a few hundred bytes.
+pub(crate) const LIVE_PIN_CAPACITY: usize = 16 * 1024;
+
+/// Pins kept below [`LIVE_PIN_CAPACITY`] for non-lane publication: recovery
+/// replay pages (`ReplayLiveWal`) and other transient coordinator sessions or
+/// their not-yet-released pins. Read lanes may claim only the remaining budget.
+pub(crate) const NON_LANE_LIVE_PIN_RESERVE: usize = 64;
+
+/// Deterministic active-epoch subsystem and namespace identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalExportName {
+    pub subsystem: u64,
+    pub subsystem_id: [u8; 16],
+    pub nqn: String,
+    pub nsid: u32,
+    pub uuid: [u8; 16],
+}
+
+fn digest16(parts: &[&[u8]]) -> [u8; 16] {
+    let mut hash = blake2b_simd::Params::new().hash_length(16).to_state();
+    for part in parts {
+        hash.update(part);
+    }
+    let mut id = [0; 16];
+    id.copy_from_slice(hash.finalize().as_bytes());
+    id
+}
+
+/// The 8-4-4-4-12 text of a namespace or subsystem identity.
+pub(super) fn uuid_text(id: [u8; 16]) -> String {
+    let mut text = String::with_capacity(36);
+    for (at, byte) in id.iter().enumerate() {
+        if matches!(at, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Deterministic archive subsystem identity. The archive read-only snapshot
+/// is built once at open and never gains namespaces during an incarnation.
+pub fn archive_shard_nqn(
+    database: [u8; 16],
+    partition: u32,
+    archive_epoch: u64,
+    shard: u32,
+) -> String {
+    format!(
+        "nqn.2026-01.local.tidehunter:{}sub-arch-{archive_epoch:016x}-s{shard:04x}",
+        crate::distributed::tcp::host_identity::subsystem_scope(&database, partition)
+    )
+}
+
+/// Deterministic archive namespace identity for a retained `(generation,
+/// file_index)` at `slot` in its archive shard. UUID is stable per file
+/// identity; NSID is the slot (`1..=1024`).
+pub fn archive_export_name(
+    database: [u8; 16],
+    partition: u32,
+    archive_epoch: u64,
+    shard: u32,
+    slot: u64,
+    generation: u64,
+    file_index: u64,
+) -> WalExportName {
+    let subsystem_id = digest16(&[
+        b"tidehunter-live-archive-sub-v1",
+        &database,
+        &partition.to_be_bytes(),
+        &archive_epoch.to_be_bytes(),
+        &shard.to_be_bytes(),
+    ]);
+    let uuid = digest16(&[
+        b"tidehunter-live-archive-v1",
+        &database,
+        &partition.to_be_bytes(),
+        &generation.to_be_bytes(),
+        &file_index.to_be_bytes(),
+    ]);
+    debug_assert!(slot < FILES_PER_SUBSYSTEM);
+    WalExportName {
+        subsystem: u64::from(shard),
+        subsystem_id,
+        nqn: archive_shard_nqn(database, partition, archive_epoch, shard),
+        nsid: u32::try_from(slot + 1).unwrap_or(u32::MAX),
+        uuid,
+    }
+}
+
+pub fn wal_export_name(
+    files_per_subsystem: u64,
+    database: [u8; 16],
+    partition: u32,
+    epoch: u64,
+    file_index: u64,
+) -> WalExportName {
+    let subsystem = file_index / files_per_subsystem;
+    let digest = |domain: &[u8], index: u64| {
+        digest16(&[
+            domain,
+            &database,
+            &partition.to_be_bytes(),
+            &epoch.to_be_bytes(),
+            &index.to_be_bytes(),
+        ])
+    };
+    let subsystem_id = digest(b"tidehunter-live-sub-v1", subsystem);
+    let text = uuid_text(subsystem_id);
+    WalExportName {
+        subsystem,
+        subsystem_id,
+        // DB/partition scope first: databases sharing a host target never
+        // share a subsystem name, and both sides derive the same name.
+        nqn: format!(
+            "nqn.2026-01.local.tidehunter:{}sub-{text}",
+            crate::distributed::tcp::host_identity::subsystem_scope(&database, partition)
+        ),
+        nsid: (file_index % files_per_subsystem) as u32 + 1,
+        uuid: digest(b"tidehunter-live-wal-v1", file_index),
+    }
+}
+
+/// Exact owner-derived WAL file identity. The file must remain pinned while
+/// any target namespace or in-flight I/O can refer to it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveWalSegment {
+    pub database: [u8; 16],
+    pub partition: u32,
+    pub epoch: u64,
+    pub generation: u64,
+    pub file_index: u64,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub device: u64,
+    pub inode: u64,
+    pub block_size: u32,
+}
+
+/// One live namespace exposing one owner WAL file. Returned by the owner for
+/// leases, record resolution and replay; also persisted in the live target
+/// registry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveTargetBinding {
+    pub nqn: String,
+    pub uuid: [u8; 16],
+    pub nsid: u32,
+    pub bytes: u64,
+    pub block_size: u32,
+    pub address: String,
+    pub service: u16,
+    pub transport: super::NvmeofTransport,
+    pub readonly: bool,
+    #[serde(default)]
+    pub permanent: bool,
+}
+
+/// Owner-local authority and inode pin. Keep it until namespace and read
+/// completions retire; it is not a transport message.
+pub struct LiveRecordLease {
+    pub segment: LiveWalSegment,
+    pub offset: u64,
+    pub len: u32,
+    pub(crate) _plan: crate::distributed::storage::RecordReadPlan,
+    pub(crate) _file_pin: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set by [`Self::into_read_pin`]: the returned pin owns both counters, so
+    /// this lease must not release them again.
+    pub(crate) moved: bool,
+}
+
+impl Drop for LiveRecordLease {
+    fn drop(&mut self) {
+        if self.moved {
+            return;
+        }
+        // Release publishes the end of this lease to the retirement check.
+        self._file_pin
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self._plan._log.release_live_read_pin();
+    }
+}
+
+impl LiveRecordLease {
+    /// Split this lease into its metadata and a pin that holds both read-pin
+    /// counters only.
+    ///
+    /// The owner keeps this pin in `NodeInventory::live_pins`. It deliberately
+    /// does not retain the log or the record plan, so a fence can seal and
+    /// reopen the log while the pin still defers a retirement of its file.
+    pub(crate) fn into_read_pin(mut self) -> LiveReadPin {
+        self.moved = true;
+        LiveReadPin {
+            // The pin owns the segment identity; the lease still drops it.
+            segment: self.segment.clone(),
+            file_pin: Arc::clone(&self._file_pin),
+            log_pins: self._plan._log.live_read_pins_handle(),
+        }
+    }
+}
+
+/// One pinned owner WAL file: the file's read-pin counter and the log's total
+/// counter. It holds no log handle, so the owner can drop the log at a fence
+/// while `victims_pinned` still defers that file's retirement.
+pub(crate) struct LiveReadPin {
+    pub(crate) segment: LiveWalSegment,
+    file_pin: Arc<std::sync::atomic::AtomicUsize>,
+    log_pins: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for LiveReadPin {
+    fn drop(&mut self) {
+        // Release publishes the end of this pin to both retirement checks.
+        self.file_pin
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.log_pins
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// One owner pin token: the authority epoch it was granted under, the control
+/// session that asked for it, and the pinned files. It holds no log handle, so
+/// it survives a fence that seals and reopens the log. The owner releases it
+/// on the coordinator's `ReleaseLiveEpochPin`, or when the owning session
+/// disconnects, so a zombie coordinator cannot defer retirement forever.
+pub(crate) struct LiveEpochPin {
+    pub(crate) epoch: u64,
+    pub(crate) session: u64,
+    pub(crate) files: Vec<LiveReadPin>,
+}
+
+/// One fragment remainder granted to a single writer. Offsets are global WAL
+/// offsets; the final inode remains pinned until close or fenced recovery.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveWriteExtent {
+    pub token: [u8; 16],
+    pub segment: LiveWalSegment,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Cumulative adoption proof for one extent, not a persisted-root proof.
+/// Summaries include opportunistically adopted frames. Compare the cumulative
+/// count and digest at `adopted_end`, not merely at the requested lower bound.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveAdoption {
+    pub token: [u8; 16],
+    pub adopted_end: u64,
+    pub receipt_count: u64,
+    pub receipt_digest: u32,
+    pub closed: bool,
+}
+
+/// Extend the adoption proof in physical frame order: a running CRC-32 over
+/// each frame's CRC, little-endian. That CRC covers the frame's identity,
+/// offset, headers and record CRCs, so it names every batch and no value byte
+/// is hashed here.
+pub fn extend_live_receipt_digest(previous: u32, frame_crc: u32) -> u32 {
+    let mut chain = crc32fast::Hasher::new_with_initial(previous);
+    chain.update(&frame_crc.to_le_bytes());
+    chain.finalize()
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub use tests::parse_archive_shard_epoch;
