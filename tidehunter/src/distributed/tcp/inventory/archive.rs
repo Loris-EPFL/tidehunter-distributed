@@ -114,7 +114,10 @@ impl NodeInventory {
                     // preallocated fragment and has no live data. A marked
                     // file in that state is a damaged retained file and is
                     // refused before it can disappear silently.
-                    return Err(TcpError::new("marked sealed WAL file has invalid geometry"));
+                    return Err(TcpError::new(format!(
+                        "marked sealed WAL file has invalid geometry: {}",
+                        path.display()
+                    )));
                 }
             }
         }
