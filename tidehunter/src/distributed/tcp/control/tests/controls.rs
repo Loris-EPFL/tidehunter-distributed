@@ -44,6 +44,35 @@ fn a_failed_syncer_spawn_poisons_the_log() {
     assert!(node.control_context.poison_pending.load(Ordering::Acquire));
 }
 
+/// A log whose seal thread cannot start grants nothing, since its files could
+/// never retire. The node goes on serving, and the next lease starts it.
+#[test]
+fn a_failed_seal_thread_start_refuses_the_lease_until_it_starts() {
+    let temp = tempdir::TempDir::new("control-sealer-spawn").unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
+    node.control
+        .shared
+        .hooks
+        .fail_sealer_spawn
+        .store(true, Ordering::Release);
+    let (completed, completions) = mpsc::sync_channel(1);
+    let lease = |id| {
+        let request = Request::LeaseLiveExtent {
+            epoch: 1,
+            request: rand::random(),
+        };
+        assert!(command(&node, id, request, 1, &completed).is_ok());
+        receive(&completions, id).response
+    };
+    assert!(lease(1).is_err());
+    assert!(!node.control_context.poison_pending.load(Ordering::Acquire));
+    assert!(node.control.shared.preparers.lock().is_empty());
+    assert!(matches!(lease(2).unwrap(), Response::LiveLeased(_)));
+    assert_eq!(node.control.shared.preparers.lock().len(), 1);
+}
+
 #[test]
 fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
     let temp = tempdir::TempDir::new("control-retirement-authority").unwrap();

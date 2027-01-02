@@ -113,6 +113,14 @@ fn live_extent(
     // coordinator.
     let frontier = shared.frontier_for(&log)?;
     probe.frontier_ready();
+    // So do the log's file threads: without them no file is sealed, and so none
+    // retires.
+    if matches!(
+        &request,
+        Request::LeaseLiveExtent { .. } | Request::PreleaseLiveExtent { .. }
+    ) {
+        shared.with_file_threads(&log, |_| {})?;
+    }
     let closes_extent = matches!(&request, Request::AdoptLiveExtent { close: true, .. });
     let reply = shared.context.handle_live_extent(request)?;
     shared.hooks.granted(probe, id, &reply, &log);
