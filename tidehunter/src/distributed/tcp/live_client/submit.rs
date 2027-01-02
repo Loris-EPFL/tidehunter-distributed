@@ -127,7 +127,12 @@ impl super::Client {
         epoch: u64,
         frame_len: usize,
     ) -> Result<ExtentStep, super::TcpError> {
-        if self.leased_history_full() {
+        // The last writes of a fail-stop ask for no adoption: a dead owner
+        // cannot answer, and the owner scans its log when it seals. Their
+        // history grows past its bound, so that the reply of an adoption
+        // already requested still finds its boundary. Nothing settles or
+        // throttles on a history past the bound: no write may follow these.
+        if self.leased_history_full() && self.live_leased.stop_by.is_none() {
             let settled = self.settle_leased_extent(&mut Vec::new());
             if let Err(error) = settled {
                 return Ok(ExtentStep::Refused(error));

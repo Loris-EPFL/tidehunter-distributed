@@ -117,6 +117,14 @@ impl Client {
             .is_some_and(|writer| writer.io.completion_ready())
     }
 
+    /// The frames of the current extent whose adoption is not proven yet.
+    pub(crate) fn leased_test_history(&self) -> usize {
+        self.live_leased
+            .current
+            .as_ref()
+            .map_or(0, |current| current.prefixes.len())
+    }
+
     /// A fail-stop from now on stands for a crash of the coordinator.
     pub(crate) fn leased_test_crash(&mut self) {
         self.live_leased.hooks.crashed = true;
