@@ -311,6 +311,13 @@ version and use the same transport.
 | Engine, with owners in the test process on ordinary files | `cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods` |
 | Interleavings of the lock-free cores | `cargo test -p tidehunter-sync-core --features shuttle` (and `loom`) |
 | Storage node process | `cargo test -p tidehunter --features experimental-distributed --test storage_node` |
-| Kernel NVMe/TCP | The same with `--test kernel_nvme_tcp -- --ignored --test-threads=1`, as root (see the README) |
+| Kernel NVMe/TCP | The same with `--test kernel_nvme_tcp -- --ignored --test-threads=1`, against the kernel target of this host |
 | The sync system calls: a reported synced frontier, index files before their control region | `cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods --lib -- sync_trace --ignored`, needs `strace` |
 | Long crash sweeps | The `Crash Sweeps` workflow |
+
+The kernel tests need root for the test programs only, not for the build:
+
+```bash
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" \
+  cargo test -p tidehunter --features experimental-distributed --test kernel_nvme_tcp -- --ignored --test-threads=1
+```

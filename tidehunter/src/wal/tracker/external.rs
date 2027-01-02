@@ -13,6 +13,36 @@ impl ExternalWalGuard {
     }
 }
 
+impl WalTrackerThread {
+    /// Applies an allocation another process wrote, once `release` receives
+    /// its adoption. `false` stops the tracker thread.
+    pub(super) fn external_allocation(
+        &mut self,
+        release: mpsc::Receiver<()>,
+        result: AllocationResult,
+    ) -> bool {
+        // Disconnect means the external write is unknown. Never advance or
+        // finalize a fragment across that allocation.
+        if release.recv().is_err() {
+            return false;
+        }
+        let advanced = self.state.add_processed(result, |processed| {
+            if let Some(frag) = self.layout.is_first_in_frag(processed.allocated_position())
+                && let Some(prev_frag) = frag.prev_map()
+            {
+                self.mapper.map_finalized(prev_frag);
+            }
+        });
+        if advanced.is_some() {
+            if !self.pending_requests.is_empty() {
+                self.fulfill_pending_requests();
+            }
+            self.publish();
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 impl SharedLastProcessed {
     pub(crate) fn with_value(value: LastProcessed) -> Self {

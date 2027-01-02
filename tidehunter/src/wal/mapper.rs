@@ -5,7 +5,7 @@ use super::position::{MapId, WalFileId};
 use super::tracking_mmap::TrackingMMapMut;
 use super::{Map, Wal, WalFiles};
 #[cfg(feature = "experimental-distributed")]
-use crate::background_health::{BackgroundHealth, BackgroundThread};
+use crate::background_health::{BackgroundHealth, BackgroundThread, Supervised};
 use crate::metrics::{MetricIntCounter, MetricIntGauge, Metrics, TimerExt};
 use crate::wal::syncer::WalSyncer;
 use arc_swap::ArcSwap;
@@ -23,24 +23,8 @@ mod external_files;
 pub(super) use external_files::MapperOwner;
 #[cfg(feature = "experimental-distributed")]
 pub(crate) use external_files::{DetachReply, ExternalFilePreparer};
-
-/// How the fragments of one WAL are mapped.
-#[derive(Clone, Copy)]
-pub(crate) struct MapPolicy {
-    /// Pre-fault the pages with `MAP_POPULATE`.
-    pub(crate) populate: bool,
-    /// Advise `MADV_RANDOM`, so that a page fault reads the faulted page and no
-    /// more. Whole frames are then copied with `pread`.
-    pub(crate) random: bool,
-}
-
-impl MapPolicy {
-    /// The policy of a single-node database.
-    pub(crate) const NATIVE: Self = Self {
-        populate: true,
-        random: false,
-    };
-}
+mod policy;
+pub(crate) use policy::MapPolicy;
 
 pub(crate) enum WalMapperMessage {
     MapFinalized(MapId),
@@ -274,15 +258,15 @@ impl WalMapper {
             #[cfg(all(test, feature = "experimental-distributed"))]
             map_pause: None,
         };
-        let run = move || this.run();
         #[cfg(feature = "experimental-distributed")]
-        let run = {
-            let health = owner.health.clone();
-            move || health.run(BackgroundThread::WalMapper, run)
-        };
+        let this = Supervised::new(
+            owner.health.clone(),
+            BackgroundThread::WalMapper,
+            move || this.run(),
+        );
         let jh = thread::Builder::new()
             .name(mapper_thread_name)
-            .spawn(run)
+            .spawn(move || this.run())
             .expect("failed to start wal-mapper thread");
         let sender = Some(sender);
         let jh = Some(jh);

@@ -1,8 +1,13 @@
+#[cfg(feature = "experimental-distributed")]
+mod external;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use external::ExternalWalGuard;
+
 use super::WalPosition;
 use super::position::LastProcessed;
 use crate::WalLayout;
 #[cfg(feature = "experimental-distributed")]
-use crate::background_health::BackgroundThread;
+use crate::background_health::{BackgroundThread, Supervised};
 use crate::latch::LatchGuard;
 use crate::metrics::{MetricIntGauge, Metrics, TimerExt};
 use crate::wal::allocator::AllocationResult;
@@ -13,12 +18,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-
-#[cfg(feature = "experimental-distributed")]
-mod external;
-
-#[cfg(feature = "experimental-distributed")]
-pub(crate) use external::ExternalWalGuard;
 
 /// The externally observed `last_processed` position. The tracker is its
 /// only writer; it is read through [`WalTracker::last_processed`] or by
@@ -237,12 +236,11 @@ impl WalTracker {
             metric_internal,
             metric_active_latches,
         };
-        let run = move || thread.run();
         #[cfg(feature = "experimental-distributed")]
-        let run = move || health.run(BackgroundThread::WalTracker, run);
+        let thread = Supervised::new(health, BackgroundThread::WalTracker, move || thread.run());
         let jh = thread::Builder::new()
             .name(format!("{label}-tracker"))
-            .spawn(run)
+            .spawn(move || thread.run())
             .expect("failed to start wal-tracker thread");
         Self {
             jh: Some(jh),
@@ -489,24 +487,8 @@ impl WalTrackerThread {
                 }
                 #[cfg(feature = "experimental-distributed")]
                 WalTrackerMessage::ExternalAllocation { release, result } => {
-                    // Disconnect means the external write is unknown. Never
-                    // advance or finalize a fragment across that allocation.
-                    if release.recv().is_err() {
+                    if !self.external_allocation(release, result) {
                         return;
-                    }
-                    let advanced = self.state.add_processed(result, |processed| {
-                        if let Some(frag) =
-                            self.layout.is_first_in_frag(processed.allocated_position())
-                            && let Some(prev_frag) = frag.prev_map()
-                        {
-                            self.mapper.map_finalized(prev_frag);
-                        }
-                    });
-                    if advanced.is_some() {
-                        if !self.pending_requests.is_empty() {
-                            self.fulfill_pending_requests();
-                        }
-                        self.publish();
                     }
                 }
                 WalTrackerMessage::LatchRequest(response) => {

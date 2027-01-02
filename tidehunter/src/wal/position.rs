@@ -247,12 +247,11 @@ impl MapId {
 }
 
 impl LastProcessed {
-    pub(crate) const fn new(value: u64) -> Self {
+    pub(crate) fn new(value: u64) -> Self {
         Self(value)
     }
 
-    #[cfg(test)]
-    pub(crate) fn none() -> Self {
+    pub(crate) const fn none() -> Self {
         Self(0)
     }
 
