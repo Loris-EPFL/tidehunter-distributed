@@ -121,7 +121,9 @@ impl Shared {
                         let (seal, sealable) = mpsc::sync_channel::<()>(1);
                         let (context_ref, owner_ref, stopping) =
                             (&context, &owner, &worker_stopping);
-                        let sealer = thread::Builder::new()
+                        // Maintenance is optional: without this thread nothing
+                        // is sealed and preparation goes on.
+                        let _ = thread::Builder::new()
                             .name("value-wal-seal".into())
                             .spawn_scoped(scope, move || {
                                 while sealable.recv().is_ok() {
@@ -132,10 +134,6 @@ impl Shared {
                                     context_ref.seal_ready_files(owner_ref);
                                 }
                             });
-                        // Maintenance is optional, as preparation is.
-                        if sealer.is_err() {
-                            return;
-                        }
                         // Intended receive loop: sender closure terminates it.
                         while receiver.recv().is_ok() {
                             // Acquire observes shutdown before any new preparation.
