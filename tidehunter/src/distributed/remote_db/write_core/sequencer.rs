@@ -437,3 +437,5 @@ fn resolved(state: u64) -> bool {
 
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+mod tests;

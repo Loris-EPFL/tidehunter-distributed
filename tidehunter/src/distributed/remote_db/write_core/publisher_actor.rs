@@ -328,4 +328,6 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
 }
 
 #[cfg(test)]
+mod parallel_tests;
+#[cfg(test)]
 mod test_access;
