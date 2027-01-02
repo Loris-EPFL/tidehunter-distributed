@@ -133,6 +133,12 @@ jobs:
           sudo modprobe -a nvmet nvmet-tcp nvme-tcp
           mountpoint -q /sys/kernel/config || sudo mount -t configfs none /sys/kernel/config
 
+      # udisks2 reads new disks without taking their lock, so it can read a
+      # namespace as its last path goes. The kernel logs that as failed I/O,
+      # which the commissioning proof refuses.
+      - name: Stop udisks2
+        run: sudo systemctl mask --now udisks2.service
+
       - name: Run the kernel tests
         env:
           # Only the test programs run as root, not the build.
