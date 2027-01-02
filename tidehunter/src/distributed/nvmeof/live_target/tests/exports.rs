@@ -1,5 +1,31 @@
 use super::*;
 
+/// A lookup that fails for another reason than "not found" says nothing about
+/// the namespace: the revoke must not forget an export that may still be there.
+#[test]
+fn a_namespace_that_cannot_be_looked_up_is_not_taken_as_gone() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let name = f.name(0);
+    let first = manager
+        .export_permanent(&name, f.file.clone(), false)
+        .unwrap();
+    // A second export keeps the subsystem.
+    manager
+        .export_permanent(&f.name(1), f.extra_wal("wal-1"), false)
+        .unwrap();
+    let namespaces = f
+        .configfs
+        .join("subsystems")
+        .join(&name.nqn)
+        .join("namespaces");
+    // ENOTDIR: a file where the directory of the namespaces was.
+    fs::remove_dir_all(&namespaces).unwrap();
+    fs::write(&namespaces, b"").unwrap();
+    let error = manager.revoke_all(&[&first]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotADirectory, "{error}");
+}
+
 #[test]
 fn permanent_namespaces_share_subsystem_and_revoke_independently() {
     let f = Fixture::new();

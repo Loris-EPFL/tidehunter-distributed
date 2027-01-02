@@ -2,6 +2,16 @@
 use super::export::exports_file;
 use super::*;
 
+/// Whether the namespace directory at `path` is there. Only "not found" says
+/// that it is not.
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl LiveTargetManager {
     /// The export of each binding, as positions in `exports`. One index serves
     /// the whole batch: a search per binding grows with their product.
@@ -190,7 +200,7 @@ impl LiveTargetManager {
             return Ok(false);
         }
         self.remove_allowed_hosts(&sub)?;
-        if fs::symlink_metadata(self.full(&sub)?).is_ok() {
+        if present(&self.full(&sub)?)? {
             self.remove_dir(&sub)?;
         }
         Ok(true)
@@ -255,7 +265,7 @@ impl LiveTargetManager {
             .collect();
         for (nqn, nsid) in waiting {
             let ns = subsystem_path(&nqn).join(format!("namespaces/{nsid}"));
-            if fs::symlink_metadata(self.full(&ns)?).is_ok() {
+            if present(&self.full(&ns)?)? {
                 if self
                     .seal_enabled_namespace(&nqn, &ns, Some(nsid))?
                     .is_some()
@@ -336,7 +346,7 @@ impl LiveTargetManager {
             } = &self.exports[at];
             let ns = subsystem_path(&binding.nqn).join(format!("namespaces/{}", binding.nsid));
             let ns_full = self.full(&ns)?;
-            if fs::symlink_metadata(&ns_full).is_ok() {
+            if present(&ns_full)? {
                 let enabled = optional_attribute(&ns_full.join("enable"))?.as_deref() == Some("1");
                 if enabled {
                     if !exports_file(&ns_full, binding.uuid, &file.path)? {
