@@ -1,5 +1,29 @@
 use super::*;
 
+/// The kernel removes a controller by itself after a link loss: the check
+/// before the delete finds it gone, which is what the caller asked for.
+#[test]
+fn a_controller_that_vanishes_before_the_check_is_retired() {
+    let temp = tempdir::TempDir::new("controller-retire-lost").unwrap();
+    let path = temp.path().join("controller");
+    let metadata = File::create(&path).unwrap().metadata().unwrap();
+    let mut state = DeletionState::NotStarted;
+    retire_controller(
+        &mut state,
+        &path,
+        metadata.dev(),
+        metadata.ino(),
+        Instant::now() + PROGRESS_CAP,
+        || {
+            std::fs::remove_file(&path).unwrap();
+            Err(crate::distributed::nvmeof::live_namespace::controller_lost_error())
+        },
+        || panic!("a vanished controller must not be deleted"),
+    )
+    .unwrap();
+    assert_eq!(state, DeletionState::Gone);
+}
+
 #[test]
 fn retirement_does_not_touch_missing_or_replaced_original() {
     let temp = tempdir::TempDir::new("controller-retire").unwrap();
