@@ -73,6 +73,9 @@ impl HolderCell {
     }
 }
 
+#[cfg(test)]
+mod tests;
+
 /// The coordinator's client methods. They live beside the cell that answers
 /// them, so the wire pair reads as one contract.
 impl super::Client {

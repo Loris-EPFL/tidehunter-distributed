@@ -95,3 +95,6 @@ impl ReplayStages {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

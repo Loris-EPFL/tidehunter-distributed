@@ -1,0 +1,684 @@
+//! Real rustls framing with a deterministic partial transport writer.
+use super::super::replay_page::ReplayStages;
+use super::super::session::OUTPUT_FRAME_BUDGET;
+use super::super::*;
+use crate::distributed::tcp::tests::certificates;
+use std::io::Cursor;
+use std::net::TcpStream;
+
+struct Pair {
+    session: Session,
+    peer: rustls::Connection,
+    client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    _control_peer: TcpStream,
+    _temp: tempdir::TempDir,
+}
+
+fn pair() -> Pair {
+    let temp = tempdir::TempDir::new("frame-fences").unwrap();
+    let tls = certificates(temp.path());
+    let mut client = rustls::Connection::Client(
+        ClientConnection::new(
+            tls.client_config().unwrap(),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap(),
+    );
+    let config = tls.server_config().unwrap();
+    let mut server =
+        rustls::Connection::Server(ServerConnection::new(config.config.unwrap()).unwrap());
+    for _ in 0..64 {
+        fn transfer(sender: &mut rustls::Connection, receiver: &mut rustls::Connection) {
+            let mut bytes = Vec::new();
+            sender.write_tls(&mut bytes).unwrap();
+            let mut bytes = Cursor::new(bytes);
+            while bytes.position() < bytes.get_ref().len() as u64 {
+                assert!(receiver.read_tls(&mut bytes).unwrap() != 0);
+                receiver.process_new_packets().unwrap();
+            }
+        }
+        transfer(&mut client, &mut server);
+        transfer(&mut server, &mut client);
+        if !client.is_handshaking()
+            && !server.is_handshaking()
+            && !client.wants_write()
+            && !server.wants_write()
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (control_peer, _) = listener.accept().unwrap();
+            client.set_buffer_limit(Some(1024));
+            return Pair {
+                session: Session::new(
+                    client,
+                    DeadlineIo::new(socket, Duration::from_secs(2)).unwrap(),
+                )
+                .unwrap(),
+                peer: server,
+                client_verifier: config.verifier.unwrap(),
+                _control_peer: control_peer,
+                _temp: temp,
+            };
+        }
+    }
+    panic!("TLS handshake did not finish");
+}
+
+fn send_tls_plaintext(pair: &mut Pair, bytes: &[u8]) {
+    pair.peer.writer().write_all(bytes).unwrap();
+    deliver_peer_tls(pair);
+}
+/// The peer writes `bytes`, then ends its TLS stream with close_notify.
+fn close_after_tls_plaintext(pair: &mut Pair, bytes: &[u8]) {
+    pair.peer.writer().write_all(bytes).unwrap();
+    pair.peer.send_close_notify();
+    deliver_peer_tls(pair);
+}
+fn deliver_peer_tls(pair: &mut Pair) {
+    let mut encrypted = Vec::new();
+    while pair.peer.wants_write() {
+        pair.peer.write_tls(&mut encrypted).unwrap();
+    }
+    let mut encrypted = Cursor::new(encrypted);
+    while encrypted.position() < encrypted.get_ref().len() as u64 {
+        let conn = pair.session.conn.as_mut().unwrap();
+        assert_ne!(conn.read_tls(&mut encrypted).unwrap(), 0);
+        let state = conn.process_new_packets().unwrap();
+        pair.session.plaintext_pending = state.plaintext_bytes_to_read();
+        pair.session.peer_closed = state.peer_has_closed();
+    }
+}
+/// Decrypts everything the session wrote to its socket until the socket closed.
+/// Returns the plaintext and whether the stream ended with close_notify.
+fn ciphertext_seen_by_peer(
+    control_peer: &mut TcpStream,
+    peer: &mut rustls::Connection,
+) -> (Vec<u8>, bool) {
+    let mut ciphertext = Vec::new();
+    control_peer.read_to_end(&mut ciphertext).unwrap();
+    let mut ciphertext = Cursor::new(ciphertext);
+    let mut closed = false;
+    while ciphertext.position() < ciphertext.get_ref().len() as u64 {
+        assert_ne!(peer.read_tls(&mut ciphertext).unwrap(), 0);
+        closed |= peer.process_new_packets().unwrap().peer_has_closed();
+    }
+    let mut plaintext = Vec::new();
+    match peer.reader().read_to_end(&mut plaintext) {
+        // Ok(0) after close_notify; WouldBlock if the stream did not close.
+        Ok(_) => {}
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+    }
+    (plaintext, closed)
+}
+
+#[test]
+fn close_notice_reaches_the_peer_before_tls_close_notify() {
+    let mut pair = pair();
+    let reason = "owner request deadline expired: request 7 (kind 29) was still executing";
+    pair.session.send_close_notice(reason, 8192);
+    pair.session.abort();
+    let (plaintext, closed) = ciphertext_seen_by_peer(&mut pair._control_peer, &mut pair.peer);
+    assert!(closed, "abort must end the TLS stream with close_notify");
+    let len = u32::from_be_bytes(plaintext[..4].try_into().unwrap()) as usize;
+    assert_eq!(
+        plaintext.len(),
+        4 + len,
+        "exactly one notice frame precedes the close"
+    );
+    let notice: Envelope<Response> = pair.session.decode(&plaintext[4..], 8192).unwrap();
+    assert_eq!(notice.id, 0, "the notice uses the ID no request can have");
+    assert!(matches!(notice.body, Response::Error(message) if message.message == reason));
+}
+
+#[test]
+fn dropped_tls_session_ends_with_close_notify() {
+    let Pair {
+        session,
+        mut peer,
+        _control_peer: mut control_peer,
+        ..
+    } = pair();
+    drop(session);
+    let (plaintext, closed) = ciphertext_seen_by_peer(&mut control_peer, &mut peer);
+    assert!(plaintext.is_empty());
+    assert!(
+        closed,
+        "a client going away must not look like a truncated session"
+    );
+}
+
+#[test]
+fn peer_close_is_clean_only_at_a_frame_boundary() {
+    let frame = encode_frame(
+        &Envelope {
+            protocol: PROTOCOL,
+            id: 1,
+            body: Response::Error("last reply".into()),
+        },
+        8192,
+    )
+    .unwrap();
+
+    let mut whole = pair();
+    close_after_tls_plaintext(&mut whole, &frame);
+    let (bytes, len) = whole.session.receive(8192).unwrap().unwrap();
+    assert_eq!(&bytes[..len], &frame[4..]);
+    assert!(whole.session.peer_finished());
+    assert_eq!(
+        whole.session.receive(8192).unwrap_err().to_string(),
+        "peer closed the session (TLS close_notify)"
+    );
+
+    let mut cut = pair();
+    close_after_tls_plaintext(&mut cut, &frame[..frame.len() - 1]);
+    let error = loop {
+        match cut.session.receive(8192) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("a frame cut by the close was delivered"),
+            Err(error) => break error,
+        }
+    };
+    assert!(!cut.session.peer_finished());
+    assert_eq!(
+        error.to_string(),
+        "truncated transport frame: peer closed the session inside a frame"
+    );
+}
+#[test]
+fn output_only_turn_preserves_buffered_unread_tls_plaintext() {
+    let mut pair = pair();
+    let frame = encode_frame(
+        &Envelope {
+            protocol: PROTOCOL,
+            id: 1,
+            body: Response::Error("buffered".into()),
+        },
+        8192,
+    )
+    .unwrap();
+    send_tls_plaintext(&mut pair, &frame);
+    let pending = pair.session.plaintext_pending;
+    assert!(pending > 0);
+    pair.session.queue(2, &0_u8, 1024).unwrap();
+    pair.session.progress_output().unwrap();
+    assert_eq!(pair.session.plaintext_pending, pending);
+    let (bytes, len) = pair.session.receive(8192).unwrap().unwrap();
+    let decoded: Envelope<Response> = pair.session.decode(&bytes[..len], 8192).unwrap();
+    assert_eq!(decoded.id, 1);
+    assert_eq!(pair.session.plaintext_pending, 0);
+}
+#[test]
+fn output_budget_is_shared_across_the_two_turns_of_one_sweep() {
+    let mut pair = pair();
+    for id in 1..=8 {
+        pair.session.queue(id, &id, 1024).unwrap();
+    }
+    let queued_before = pair.session.output.len();
+    pair.session.progress().unwrap();
+    let queued_after = pair.session.output.len();
+    assert_eq!(queued_before - queued_after, OUTPUT_FRAME_BUDGET);
+    pair.session.progress_output().unwrap();
+    assert_eq!(pair.session.output.len(), queued_after);
+}
+
+#[test]
+fn recycled_plaintext_buffer_decodes_frames_without_stale_trailing_bytes() {
+    fn error_frame(id: u64, message: &str) -> Vec<u8> {
+        encode_frame(
+            &Envelope {
+                protocol: PROTOCOL,
+                id,
+                body: Response::Error(message.into()),
+            },
+            8192,
+        )
+        .unwrap()
+    }
+    let mut pair = pair();
+    let large_message = "L".repeat(4096);
+    let large = error_frame(1, &large_message);
+    send_tls_plaintext(&mut pair, &large);
+    let (received, frame_len) = pair.session.receive(8192).unwrap().unwrap();
+    let envelope: Envelope<Response> = pair.session.decode(&received[..frame_len], 8192).unwrap();
+    assert_eq!(envelope.protocol, PROTOCOL);
+    assert_eq!(envelope.id, 1);
+    assert!(matches!(envelope.body, Response::Error(message) if message.message == large_message));
+    pair.session.recycle_input(received);
+
+    let small_message = "S".repeat(8);
+    let small = error_frame(2, &small_message);
+    let medium_message = "M".repeat(2048);
+    let medium = error_frame(3, &medium_message);
+    let mut remainder_and_next = small[9..].to_vec();
+    remainder_and_next.extend_from_slice(&medium);
+    send_tls_plaintext(&mut pair, &small[..9]);
+    assert!(pair.session.receive(8192).unwrap().is_none());
+    send_tls_plaintext(&mut pair, &remainder_and_next);
+    let (received, frame_len) = pair.session.receive(8192).unwrap().unwrap();
+    let envelope: Envelope<Response> = pair.session.decode(&received[..frame_len], 8192).unwrap();
+    assert_eq!(envelope.protocol, PROTOCOL);
+    assert_eq!(envelope.id, 2);
+    assert!(matches!(envelope.body, Response::Error(message) if message.message == small_message));
+    pair.session.recycle_input(received);
+
+    let (received, frame_len) = pair.session.receive(8192).unwrap().unwrap();
+    let envelope: Envelope<Response> = pair.session.decode(&received[..frame_len], 8192).unwrap();
+    assert_eq!(envelope.protocol, PROTOCOL);
+    assert_eq!(envelope.id, 3);
+    assert!(matches!(envelope.body, Response::Error(message) if message.message == medium_message));
+}
+
+#[test]
+fn reused_server_authentication_rejects_expired_client_credentials() {
+    let pair = pair();
+    revalidate_client_peer(
+        Some(&pair.peer),
+        Some(pair.client_verifier.as_ref()),
+        rustls::pki_types::UnixTime::now(),
+    )
+    .unwrap();
+    let expired = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(4_102_444_800));
+    assert!(
+        revalidate_client_peer(
+            Some(&pair.peer),
+            Some(pair.client_verifier.as_ref()),
+            expired
+        )
+        .is_err()
+    );
+}
+
+#[derive(Default)]
+struct Wire {
+    bytes: Vec<u8>,
+    allowance: usize,
+}
+impl Write for Wire {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.allowance == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let n = bytes.len().min(self.allowance);
+        self.bytes.extend_from_slice(&bytes[..n]);
+        self.allowance -= n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+/// One write turn into `wire`: at most the front frame.
+fn step(session: &mut Session, wire: &mut Wire) {
+    session.write_plaintext(PROGRESS_BYTES).unwrap();
+    if session.wants_tls_write() {
+        match session.conn.as_mut().unwrap().write_tls(wire) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("unexpected TLS write error: {error}"),
+        }
+    }
+    session.finish_output();
+}
+fn drain_frames(session: &mut Session, wire: &mut Wire) {
+    for _ in 0..4096 {
+        step(session, wire);
+        if session.output.is_empty() {
+            return;
+        }
+    }
+    panic!("frames failed to reach transport acceptance");
+}
+
+#[test]
+fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
+    let mut pair = pair();
+    pair.session.queue(1, &vec![11u8; 8192], 16 * 1024).unwrap();
+    pair.session.queue(2, &vec![22u8; 2048], 16 * 1024).unwrap();
+    let expected: Vec<_> = pair
+        .session
+        .output
+        .iter()
+        .flat_map(|frame| frame.bytes.iter().copied())
+        .collect();
+    let retained = pair.session.output_bytes;
+    let mut wire = Wire {
+        allowance: 17,
+        ..Wire::default()
+    };
+    step(&mut pair.session, &mut wire);
+    assert!(pair.session.wants_tls_write());
+    assert!(pair.session.output_pending(1));
+    assert_eq!(pair.session.output[1].offset, 0);
+    assert_eq!(pair.session.output_bytes, retained);
+    // The next sweep cannot advance the second frame while ciphertext is blocked.
+    step(&mut pair.session, &mut wire);
+    assert_eq!(pair.session.output[1].offset, 0);
+    wire.allowance = usize::MAX;
+    drain_frames(&mut pair.session, &mut wire);
+    assert_eq!(pair.session.output_bytes, 0);
+
+    let mut ciphertext = Cursor::new(wire.bytes);
+    let mut plaintext = Vec::new();
+    while ciphertext.position() < ciphertext.get_ref().len() as u64 {
+        pair.peer.read_tls(&mut ciphertext).unwrap();
+        let ready = pair
+            .peer
+            .process_new_packets()
+            .unwrap()
+            .plaintext_bytes_to_read();
+        let start = plaintext.len();
+        plaintext.resize(start + ready, 0);
+        pair.peer
+            .reader()
+            .read_exact(&mut plaintext[start..])
+            .unwrap();
+    }
+    assert_eq!(plaintext, expected);
+}
+
+/// One pending owner reply with the fields the output path reads. The session's
+/// `charge` accounting is the reply credit.
+fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> ServerPending {
+    ServerPending {
+        deadline,
+        kind: "status",
+        timeout: Duration::from_secs(2),
+        charge,
+        response_queued,
+        ready_response: None,
+        is_append: false,
+    }
+}
+
+#[test]
+fn unsent_replies_bound_output_and_keep_their_reply_leases() {
+    let mut pair = pair();
+    let mut pending = HashMap::new();
+    let mut retained = 0;
+    for id in 1..=SESSION_REQUESTS as u64 {
+        let charge = 4096;
+        pair.session.queue(id, &vec![id as u8; 32], 1024).unwrap();
+        pending.insert(
+            id,
+            pending_reply(charge, true, Instant::now() + Duration::from_secs(2)),
+        );
+        retained += charge;
+    }
+    let owned = pair.session.output_bytes;
+    let mut wire = Wire::default();
+    for _ in 0..64 {
+        step(&mut pair.session, &mut wire);
+        retire_responses(
+            &mut pair.session,
+            &mut pending,
+            &mut retained,
+            &mut ReplayStages::new(),
+        );
+    }
+    assert_eq!(pending.len(), SESSION_REQUESTS);
+    assert_eq!(retained, SESSION_REQUESTS * 4096);
+    assert_eq!(pair.session.output_bytes, owned);
+    assert!(owned <= SESSION_BYTES);
+    assert!(pair.session.queue(33, &0u8, 1024).is_err());
+    assert_eq!(pair.session.output.len(), SESSION_REQUESTS);
+    wire.allowance = usize::MAX;
+    step(&mut pair.session, &mut wire);
+    retire_responses(
+        &mut pair.session,
+        &mut pending,
+        &mut retained,
+        &mut ReplayStages::new(),
+    );
+    assert_eq!(pending.len(), SESSION_REQUESTS - 1);
+    assert_eq!(retained, (SESSION_REQUESTS - 1) * 4096);
+    drain_frames(&mut pair.session, &mut wire);
+    retire_responses(
+        &mut pair.session,
+        &mut pending,
+        &mut retained,
+        &mut ReplayStages::new(),
+    );
+    assert!(pending.is_empty());
+    assert_eq!(retained, 0);
+}
+
+#[test]
+fn abort_discards_unsent_output() {
+    let mut pair = pair();
+    pair.session.queue(1, &vec![42u8; 4096], 8192).unwrap();
+    pair.session.abort();
+    assert!(pair.session.output.is_empty());
+    assert!(pair.session.progress().is_err());
+    assert!(pair.session.queue(2, &0u8, 1024).is_err());
+}
+
+#[test]
+fn previous_wire_protocol_is_rejected_before_request_dispatch() {
+    let temp = tempdir::TempDir::new("stale-transport-alpn").unwrap();
+    let tls = certificates(temp.path());
+    let mut config = (*tls.client_config().unwrap()).clone();
+    config.alpn_protocols = vec![format!("tidehunter-tcp-v{}", PROTOCOL - 1).into_bytes()];
+    let mut client =
+        ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+            .unwrap();
+    let mut server = ServerConnection::new(tls.server_config().unwrap().config.unwrap()).unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    server.read_tls(&mut Cursor::new(hello)).unwrap();
+    assert!(server.process_new_packets().is_err());
+}
+
+#[test]
+fn idle_wait_has_no_shutdown_poll_cap_for_established_tcp() {
+    let mut pair = pair();
+    let limits = TcpLimits::default();
+    let idle_since = Instant::now();
+    let deadline = idle_since + limits.io_timeout;
+    assert_eq!(
+        pair.session
+            .idle_wait(limits, false, false, false, idle_since),
+        IdleWait::Until(deadline),
+    );
+    for (progressed, pending) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(
+            pair.session
+                .idle_wait(limits, progressed, pending, false, idle_since),
+            IdleWait::Skip,
+            "workers, io_uring and deferred requests must keep making progress",
+        );
+    }
+    assert_eq!(
+        pair.session
+            .idle_wait(limits, false, false, true, idle_since),
+        IdleWait::Forever,
+        "an established idle TCP session waits on its socket and wakes, not on a poll timer",
+    );
+
+    let partial_started = idle_since - Duration::from_secs(1);
+    pair.session.input_started = Some(partial_started);
+    assert_eq!(
+        pair.session
+            .idle_wait(limits, false, false, false, idle_since),
+        IdleWait::Until(partial_started + limits.io_timeout),
+        "partial-frame deadline must not be renewed by the idle policy",
+    );
+    assert!(
+        pair.session
+            .partial_expired(partial_started + limits.io_timeout, limits.io_timeout)
+    );
+    pair.session.input_started = None;
+    pair.session
+        .conn
+        .as_mut()
+        .unwrap()
+        .writer()
+        .write_all(b"TLS output")
+        .unwrap();
+    assert!(pair.session.wants_tls_write());
+    assert_eq!(
+        pair.session
+            .idle_wait(limits, false, false, false, idle_since),
+        IdleWait::Skip,
+    );
+}
+
+#[test]
+fn queued_response_never_parks_on_socket_readability() {
+    let mut pair = pair();
+    pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
+    assert_eq!(
+        pair.session
+            .idle_wait(TcpLimits::default(), false, false, false, Instant::now()),
+        IdleWait::Skip,
+    );
+}
+
+#[test]
+fn idle_socket_wait_wakes_on_data_without_consuming_it() {
+    let mut pair = pair();
+    let shutdown = ServeShutdown::new().unwrap();
+    let close = WakeFd::for_progress("idle wake close").unwrap();
+    let (start, started) = mpsc::sync_channel(1);
+    let mut peer = pair._control_peer.try_clone().unwrap();
+    let sender = thread::spawn(move || {
+        started
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+            .unwrap();
+        peer.write_all(b"wake").unwrap();
+    });
+    start.send(()).unwrap();
+    assert!(pair.session.wait_idle(None, &shutdown, &close).unwrap());
+    sender.join().unwrap();
+    let mut bytes = [0; 4];
+    let available = pair.session.sock.socket.peek(&mut bytes).unwrap();
+    assert_ne!(available, 0);
+    assert_eq!(&bytes[..available], &b"wake"[..available]);
+    // Readiness is level-triggered, not an edge that can be lost before parking.
+    let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
+    assert!(
+        pair.session
+            .wait_idle(Some(deadline), &shutdown, &close)
+            .unwrap()
+    );
+    assert!(
+        Instant::now() < deadline,
+        "the idle wait returned at its deadline instead of on readiness"
+    );
+}
+
+#[test]
+fn idle_socket_wait_observes_peer_close() {
+    let mut pair = pair();
+    let shutdown = ServeShutdown::new().unwrap();
+    let close = WakeFd::for_progress("idle close wake").unwrap();
+    pair._control_peer.shutdown(Shutdown::Both).unwrap();
+    assert!(pair.session.wait_idle(None, &shutdown, &close).unwrap());
+    assert_eq!(pair.session.sock.socket.peek(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
+    let mut pair = pair();
+    let shutdown = Arc::new(ServeShutdown::new().unwrap());
+    let close = WakeFd::for_progress("idle shutdown close").unwrap();
+    let stop = Arc::clone(&shutdown);
+    let (done, result) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let waited = pair.session.wait_idle(None, &stop, &close);
+        let _ = done.send(waited);
+    });
+    shutdown.stop();
+    assert!(
+        result
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+            .is_ok(),
+        "owner shutdown must wake an idle socket wait without a timer"
+    );
+}
+
+#[test]
+fn ready_output_turn_does_not_poll_receive() {
+    let mut pair = pair();
+    pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
+    // Unread peer bytes stay in the socket: an output turn must not read them.
+    pair.peer.writer().write_all(b"unread").unwrap();
+    pair.peer.write_tls(&mut pair._control_peer).unwrap();
+    assert!(pair.session.progress_output().unwrap());
+    assert!(pair.session.output.is_empty());
+    assert!(pair.session.sock.socket.peek(&mut [0_u8; 1]).unwrap() != 0);
+    pair.session.abort();
+    assert!(pair.session.progress_output().is_err());
+}
+
+/// A ready reply past its owner deadline closes the session without queueing,
+/// and a queued reply keeps its charge until the socket accepted it.
+#[test]
+fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
+    for expired in [false, true] {
+        let mut pair = pair();
+        let charge = 4096;
+        let deadline = if expired {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_secs(2)
+        };
+        let mut request = pending_reply(charge, false, deadline);
+        request.ready_response = Some(Response::Error("ready reply".into()));
+        let mut pending = HashMap::from([(1, request)]);
+        let queued = flush_responses(
+            &mut pair.session,
+            &mut pending,
+            TcpLimits::default(),
+            &replay_page::ReplayStages::new(),
+        );
+        if expired {
+            assert!(queued.is_err());
+            assert!(pair.session.output.is_empty());
+            continue;
+        }
+        assert!(queued.unwrap());
+        let frame = pair.session.output.front().unwrap().flatten()[4..].to_vec();
+        let reply: Envelope<Response> = pair.session.decode(&frame, 4096).unwrap();
+        assert!(matches!(reply.body, Response::Error(message) if message.message == "ready reply"));
+        let mut retained = charge;
+        retire_responses(
+            &mut pair.session,
+            &mut pending,
+            &mut retained,
+            &mut ReplayStages::new(),
+        );
+        assert_eq!(pending.len(), 1, "a queued reply keeps its charge");
+        let mut wire = Wire {
+            allowance: usize::MAX,
+            ..Wire::default()
+        };
+        drain_frames(&mut pair.session, &mut wire);
+        retire_responses(
+            &mut pair.session,
+            &mut pending,
+            &mut retained,
+            &mut ReplayStages::new(),
+        );
+        assert!(pending.is_empty());
+        assert_eq!(retained, 0);
+    }
+}
+
+/// A lease or an adoption must not reserve a whole frame of session credit, or
+/// a few of them fill the session.
+#[test]
+fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
+    let max = crate::distributed::tcp::HARD_FRAME_LIMIT;
+    let lease = Request::lease(1);
+    assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
+    // A reply that can fill a frame reserves one.
+    assert_eq!(
+        request_charge(&Request::LiveTargetStats, 64, max),
+        max + 512
+    );
+    // A request larger than its reply is charged its own frame.
+    let large = 2 * SPARE_OUTPUT_BYTES;
+    assert_eq!(request_charge(&lease, large, max), large + 512);
+    // A small frame limit bounds the reply too.
+    assert_eq!(request_charge(&lease, 64, 4096), 4096 + 512);
+}

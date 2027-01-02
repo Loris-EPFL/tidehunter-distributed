@@ -94,6 +94,167 @@ impl Drop for Running {
         }
     }
 }
+#[test]
+fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
+    let server = Running::new(Transport::TcpTrusted);
+    let mut client = server.client();
+    client.timeout = Duration::from_secs(5);
+    let request = Request::Fence {
+        epoch: 1,
+        holder: Default::default(),
+        starts: Vec::new(),
+        unsynced_bytes: 0,
+    };
+    assert_eq!(request.timeout(client.timeout), LIFECYCLE_TIMEOUT);
+    assert_eq!(
+        request.timeout(Duration::from_secs(60)),
+        Duration::from_secs(60),
+        "an explicitly larger lifecycle budget must not shrink",
+    );
+    // The deadline grows with the bytes the owner may have to write back:
+    // 10 GiB at the budgeted 100 MiB/s.
+    let busy = Request::Fence {
+        epoch: 1,
+        holder: Default::default(),
+        starts: Vec::new(),
+        unsynced_bytes: 10 << 30,
+    };
+    assert_eq!(
+        busy.timeout(client.timeout),
+        LIFECYCLE_TIMEOUT + Duration::from_secs(103)
+    );
+    let inventory = server.node.inventory.lock();
+    let started = Instant::now();
+    let deadline = started + request.timeout(client.timeout);
+    assert!(client.submit_control(&request, deadline).unwrap());
+    client
+        .progress_correlated_at(started + Duration::from_secs(5))
+        .unwrap();
+    client
+        .progress_correlated_at(deadline - Duration::from_nanos(1))
+        .unwrap();
+    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
+    drop(inventory);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("remote operation deadline expired")
+    );
+}
+
+#[test]
+fn owner_session_deadlines_extend_fence() {
+    let io_timeout = Duration::from_millis(300);
+    let server = Running::with_limits(
+        Transport::TcpTrusted,
+        TcpLimits {
+            io_timeout,
+            ..TcpLimits::default()
+        },
+    );
+    let mut client = server.client();
+    client.timeout = Duration::from_secs(5);
+    // These waits follow owner queue progress.
+    let admission_deadline = Instant::now() + PROGRESS_CAP;
+    while server.node.control.pending_requests_for_test() != 0 {
+        assert!(Instant::now() < admission_deadline);
+        thread::yield_now();
+    }
+
+    let inventory = server.node.inventory.lock();
+    let request = Request::Fence {
+        epoch: 1,
+        holder: Default::default(),
+        starts: Vec::new(),
+        unsynced_bytes: 0,
+    };
+    assert!(
+        client
+            .submit_control(&request, Instant::now() + request.timeout(client.timeout))
+            .unwrap()
+    );
+    // Start the hold only after this Fence has entered the owner's queue.
+    while server.node.control.pending_requests_for_test() == 0 {
+        client.progress_session().unwrap();
+        assert!(
+            Instant::now() < admission_deadline,
+            "Fence was not admitted"
+        );
+        thread::yield_now();
+    }
+    // The hold must outlast the session I/O timeout. This sleep is a floor,
+    // not the measurement: machine load only lengthens the hold, so the
+    // deadline-extension evidence cannot get weaker under contention.
+    thread::sleep(io_timeout + Duration::from_millis(100));
+    drop(inventory);
+    let completion_deadline = Instant::now() + PROGRESS_CAP;
+    let response = loop {
+        client.progress_session().unwrap();
+        if let Some(response) = client.take_control() {
+            break response.unwrap();
+        }
+        assert!(Instant::now() < completion_deadline, "Fence did not finish");
+        thread::yield_now();
+    };
+    assert!(
+        matches!(response, Response::Status(StatusReply::Database(status)) if status.active_epoch == Some(1))
+    );
+}
+
+#[test]
+fn status_shape_mismatch_names_request_and_both_sha256_values() {
+    let server = Running::new(Transport::TcpTrusted);
+    let different = KeyShape::new_single(4, 1024, KeyType::uniform(1));
+    let error = match Client::connect(
+        &server.endpoint,
+        &server.tls,
+        Duration::from_secs(2),
+        server.config.partition.clone(),
+        &different,
+    ) {
+        Ok(_) => panic!("owner with a different key shape was accepted"),
+        Err(error) => error,
+    };
+    let owner = Client::shape_sha256(&shape().to_yaml().unwrap());
+    let client = Client::shape_sha256(&different.to_yaml().unwrap());
+    assert_ne!(owner, client);
+    assert_eq!(
+        error.to_string(),
+        format!("Status reply failed check: shape_yaml SHA-256 owner={owner} client={client}")
+    );
+    assert_eq!(
+        Client::shape_sha256(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn invalid_status_bounds_and_wrong_variants_name_the_failure() {
+    let server = Running::new(Transport::TcpTrusted);
+    let mut client = server.client();
+    let mut status = client.status().unwrap();
+    status.max_reads = 0;
+    assert_eq!(
+        client
+            .check_status("Fence", status)
+            .unwrap_err()
+            .to_string(),
+        "Fence reply failed check: max_reads=0; expected 1..=256"
+    );
+    assert!(client.broken);
+    let error = client
+        .wrong_variant::<()>(
+            "Seal",
+            &Response::Retired(crate::distributed::storage::RetirementOutcome::Completed),
+            "Sealed",
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Seal reply failed check: expected Sealed, received Retired"
+    );
+}
 
 /// An idle owner parks on readiness: it does not sweep again and again.
 fn observe_idle_readiness_wait(server: &Running, client: &mut Client) {
@@ -104,6 +265,33 @@ fn observe_idle_readiness_wait(server: &Running, client: &mut Client) {
     client.status().unwrap();
     let paused = server.node.paused_sweeps.load(Ordering::Relaxed) - before;
     assert!(paused < 100, "idle owner did not park: {paused} pauses");
+}
+
+#[test]
+fn owner_sleeps_while_its_worker_runs_a_request() {
+    let server = Running::new(Transport::TcpTrusted);
+    let mut client = server.client();
+    client.fence_to(1, Default::default(), Vec::new()).unwrap();
+    let before = server.node.paused_sweeps.load(Ordering::Relaxed);
+    let (entered, release) = server.node.control.pause_next_stream_request();
+    let request = thread::spawn(move || {
+        // The stream is not live: the worker answers with an error.
+        assert!(client.lease_live_extent(1).is_err());
+        client
+    });
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
+    // The request stays on its worker. A session that polls for the reply
+    // yields thousands of times in this window.
+    thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let mut client = request.join().unwrap();
+    // One more exchange, so that the session has counted the request's sweeps.
+    client.status().unwrap();
+    let paused = server.node.paused_sweeps.load(Ordering::Relaxed) - before;
+    assert!(
+        paused < 100,
+        "the owner session polled for its worker: {paused} pauses"
+    );
 }
 
 fn adaptive_idle_controls_and_shutdown(transport: Transport) {
@@ -117,6 +305,11 @@ fn adaptive_idle_controls_and_shutdown(transport: Transport) {
     observe_idle_readiness_wait(&server, &mut client);
     drop(server);
     assert!(client.status().is_err());
+}
+
+#[test]
+fn adaptive_idle_tcp_wakes_for_control_request_and_shutdown() {
+    adaptive_idle_controls_and_shutdown(Transport::Tcp);
 }
 
 fn established_connection_survives_idle_timeout(transport: Transport) {
@@ -148,6 +341,11 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
         Some(1),
         "an authenticated established connection remains usable after an idle interval",
     );
+}
+
+#[test]
+fn established_tcp_connection_survives_idle_timeout() {
+    established_connection_survives_idle_timeout(Transport::Tcp);
 }
 
 #[derive(Clone, Copy)]
@@ -281,4 +479,97 @@ fn faulty_peer(fault: Fault) {
         finished.send(()).unwrap();
     }
     worker.join().unwrap();
+}
+#[test]
+fn unknown_reply_id_fails_connection() {
+    faulty_peer(Fault::BadId);
+}
+#[test]
+fn stale_v2_reply_fails_connection() {
+    faulty_peer(Fault::StaleProtocol);
+}
+#[test]
+fn truncated_reply_fails_connection() {
+    faulty_peer(Fault::Truncated);
+}
+#[test]
+fn expired_inflight_deadline_fails_connection() {
+    faulty_peer(Fault::Deadline);
+}
+#[test]
+fn tls_records_and_frame_header_can_arrive_one_byte_at_a_time() {
+    faulty_peer(Fault::PartialValid);
+}
+
+/// A holder check never waits behind an exclusive control. The fence holds the
+/// owner's single exclusive slot through the existing `before_fence` pause; the
+/// check of the still-held generation is answered while the fence is held.
+/// Every wait follows an observed signal.
+#[test]
+fn a_holder_check_is_answered_while_an_exclusive_control_holds_the_slot() {
+    use std::sync::mpsc::sync_channel;
+    let server = Running::new(Transport::TcpTrusted);
+    // Both sessions connect before the fence holds the owner: a Status
+    // handshake is a queued control too.
+    let mut fencer = server.client();
+    let mut checker = server.client();
+    fencer
+        .fence_to(1, [9; 16], Vec::new())
+        .expect("the first fence activates epoch 1");
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (resume_tx, resume_rx) = sync_channel(1);
+    *server.node.control_context.hooks.before_fence.lock() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = resume_rx.recv();
+    }));
+    let fence = std::thread::spawn(move || fencer.fence_to(2, Default::default(), Vec::new()));
+    assert!(
+        entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
+        "the held fence never started, so no exclusive control owns the slot"
+    );
+    let held = checker
+        .check_holder(1, [9; 16], PROGRESS_CAP)
+        .expect("a check is answered while the exclusive slot is held");
+    assert_eq!(
+        held,
+        HolderState::Held,
+        "the fence in progress has not taken over yet"
+    );
+    resume_tx.send(()).expect("the fence holder is live");
+    fence
+        .join()
+        .expect("the fence thread panicked")
+        .expect("the fence completes after release");
+    assert_eq!(
+        checker
+            .check_holder(1, [9; 16], PROGRESS_CAP)
+            .expect("a check after the fence"),
+        HolderState::TakenOver,
+        "the completed fence took the database over"
+    );
+}
+
+/// A spent control deadline names the request that spent it: the fence
+/// exchange expires with its kind in the error text.
+#[test]
+fn correlated_deadline_error_names_the_fence_request() {
+    let server = Running::new(Transport::TcpTrusted);
+    let mut client = server.client();
+    client.timeout = Duration::from_secs(5);
+    let request = Request::Fence {
+        epoch: 1,
+        holder: Default::default(),
+        starts: Vec::new(),
+        unsynced_bytes: 0,
+    };
+    let deadline = Instant::now() + request.timeout(client.timeout);
+    assert!(client.submit_control(&request, deadline).unwrap());
+    let inventory = server.node.inventory.lock();
+    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
+    drop(inventory);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("remote operation deadline expired (fence)"),
+        "the deadline error names the request: {error}"
+    );
 }

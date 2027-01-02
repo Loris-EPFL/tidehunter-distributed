@@ -549,3 +549,6 @@ impl HostClient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

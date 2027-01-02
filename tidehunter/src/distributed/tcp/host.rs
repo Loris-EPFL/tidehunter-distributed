@@ -26,6 +26,8 @@ mod hooks;
 pub mod identity;
 pub(crate) mod tombstone;
 
+#[cfg(test)]
+mod tests;
 pub use catalog::{DatabaseLiveTarget, DatabaseProvisionSpec, LiveTargetPool};
 
 use super::{NodeConfig, StorageNode, TcpError, TcpLimits, TlsFiles};

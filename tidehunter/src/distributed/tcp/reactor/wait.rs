@@ -9,6 +9,9 @@
 use super::super::progress_wait::{CompletionNotify, CompletionWake, WaitSet, WakeFd, Woke};
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 /// The idle wait chosen for one drained session sweep.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum IdleWait {
