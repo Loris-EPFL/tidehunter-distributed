@@ -351,3 +351,6 @@ impl HybridIndexConfig {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

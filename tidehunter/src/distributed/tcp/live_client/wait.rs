@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 /// Spin budget before the leased write worker blocks in the ring enter.
 ///
@@ -128,9 +130,13 @@ impl super::Client {
                     let _ = writer.io.submit_pending_write();
                 }
                 if self.spin_leased_completion(remaining.min(LEASED_WAIT_SPIN_BUDGET)) {
+                    #[cfg(test)]
+                    observe(&self.live_counters, |c| &c.leased_worker_spin_hits, 1);
                     return Ok(());
                 }
             } else {
+                #[cfg(test)]
+                observe(&self.live_counters, |c| &c.leased_worker_spin_skips, 1);
             }
         }
         // A flight leaves a CQE due, so the ring is ground truth and the enter
@@ -155,7 +161,12 @@ impl super::Client {
                 return Err(resume::classify_io_error(error, errno, lost));
             }
         };
-
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.leased_worker_waits, 1);
+        #[cfg(test)]
+        if !_completed {
+            observe(&self.live_counters, |c| &c.leased_worker_wait_timeouts, 1);
+        }
         Ok(())
     }
 

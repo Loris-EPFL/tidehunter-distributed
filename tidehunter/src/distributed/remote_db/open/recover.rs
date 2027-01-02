@@ -136,7 +136,10 @@ pub(super) fn recover(
     table.cuts().add_bytes(report.tail_value_bytes);
     stats.tail_batches = report.tail_batches;
     stats.tail_bytes = report.tail_bytes;
-
+    #[cfg(test)]
+    {
+        stats.below_cut_skipped = report.below_cut_skipped;
+    }
     hooks.during_replay()?;
     stats.cut_discarded_batches = cut_plan.discarded;
     let recovery = cut_plan.finish(epoch, &fenced.served_retained);
@@ -154,7 +157,10 @@ pub(super) fn recover(
             recovered_state_cut.sequence
         )));
     }
-
+    #[cfg(test)]
+    {
+        stats.recovered_epochs = recovery.recovered;
+    }
     Ok(Recovered {
         table,
         cut_record: Some(recovery.record),

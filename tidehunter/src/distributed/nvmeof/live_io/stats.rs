@@ -25,6 +25,31 @@ pub struct LiveIoStats {
     /// Write operations that still returned `EIO`, or failed a page rewrite,
     /// after every retry.
     pub write_eio_exhausted: u64,
+    #[cfg(test)]
+    pub write_requests: u64,
+    #[cfg(test)]
+    pub read_operations: u64,
+    #[cfg(test)]
+    pub submissions: u64,
+    #[cfg(test)]
+    pub completions: u64,
+    #[cfg(test)]
+    pub errors: u64,
+    #[cfg(test)]
+    pub cancellations: u64,
+    /// Member bytes delivered as slices of the I/O block instead of a copy.
+    #[cfg(test)]
+    pub copy_bytes_avoided: u64,
+    /// Read members served in addition to the first member of each SQE.
+    #[cfg(test)]
+    pub merged_members: u64,
+    /// io_uring enter calls that consumed at least one SQE.
+    #[cfg(test)]
+    pub submit_calls: u64,
+    /// Every io_uring enter this queue issued: a submit or a wait. The inline
+    /// read path merges its submit and its wait into one enter.
+    #[cfg(test)]
+    pub enters: u64,
 }
 
 /// The counters of [`LiveIoStats`] the write path compares across a submission
@@ -71,18 +96,53 @@ pub(crate) struct ReadIoDelta {
 #[cfg_attr(not(test), allow(unused_variables))]
 impl LiveIoStats {
     /// One enter that consumed `requests` request SQEs.
-    pub(super) fn note_enter(&mut self, requests: u64) {}
+    pub(super) fn note_enter(&mut self, requests: u64) {
+        #[cfg(test)]
+        {
+            self.enters += 1;
+            self.submissions += requests;
+            self.submit_calls += u64::from(requests != 0);
+        }
+    }
 
-    pub(super) fn note_completion(&mut self) {}
+    pub(super) fn note_completion(&mut self) {
+        #[cfg(test)]
+        {
+            self.completions += 1;
+        }
+    }
 
-    pub(super) fn note_error(&mut self) {}
+    pub(super) fn note_error(&mut self) {
+        #[cfg(test)]
+        {
+            self.errors += 1;
+        }
+    }
 
-    pub(super) fn note_cancellation(&mut self) {}
+    pub(super) fn note_cancellation(&mut self) {
+        #[cfg(test)]
+        {
+            self.cancellations += 1;
+        }
+    }
 
-    pub(super) fn note_lent(&mut self, bytes: u64) {}
+    pub(super) fn note_lent(&mut self, bytes: u64) {
+        #[cfg(test)]
+        {
+            self.copy_bytes_avoided += bytes;
+        }
+    }
 
     /// One admitted request of `operations` SQEs that serve `members` members.
-    pub(super) fn note_request(&mut self, write: bool, operations: u64, members: u64) {}
+    pub(super) fn note_request(&mut self, write: bool, operations: u64, members: u64) {
+        #[cfg(test)]
+        if write {
+            self.write_requests += 1;
+        } else {
+            self.read_operations += operations;
+            self.merged_members += members - operations;
+        }
+    }
 }
 
 impl LiveIoStats {

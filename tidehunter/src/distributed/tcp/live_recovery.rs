@@ -3,7 +3,8 @@
 use super::live_control::ReplayAssembly;
 use super::live_wire::ReplayCursor;
 use super::{Client, RecoveryPage, TcpError};
-
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -163,7 +164,8 @@ impl Client {
             {
                 break Err(error);
             }
-
+            #[cfg(test)]
+            observe(&self.live_counters, |c| &c.metadata_requests, 1);
             let next = self
                 .request(super::Request::ReplayLiveWal {
                     authority_epoch,

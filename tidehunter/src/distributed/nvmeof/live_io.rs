@@ -15,16 +15,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "live_io/tests/access.rs"]
+mod access;
 mod buffers;
 mod complete;
 mod enter;
+#[cfg_attr(test, path = "live_io/tests/hooks.rs")]
 mod hooks;
 mod plan;
 mod reap;
 mod setup;
 mod stats;
 mod submit;
-
 mod wake;
 
 pub use buffers::LiveWriteBuffer;

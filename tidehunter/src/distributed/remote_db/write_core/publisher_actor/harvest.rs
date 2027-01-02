@@ -13,7 +13,8 @@ use super::guards::{ApplyGuard, ChargeToken, HarvesterGuard};
 use super::{PARK_STATE_INDEFINITELY, PARK_STATE_LINGERING, PublisherHandle};
 use crate::distributed::codec::CodecError;
 use crate::distributed::native_publication;
-
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -78,7 +79,13 @@ impl PublisherHandle {
         let mut returns = ChargeToken::new(core);
         for (sequence, durable) in receipts {
             match self.publish_receipt(core, owner, sequence, durable, &mut returns) {
-                Ok(_applied) => {}
+                Ok(_applied) =>
+                {
+                    #[cfg(test)]
+                    if _applied {
+                        observe(&self.shared.counters, |c| &c.inline_installs, 1);
+                    }
+                }
                 Err(error) => {
                     core.begin_failure(&error);
                     core.finish_failure();

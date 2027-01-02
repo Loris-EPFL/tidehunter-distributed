@@ -27,7 +27,22 @@ pub struct Client {
     /// The coordinator's archive open plan for this epoch, set from the fence
     /// prepare reports before the read lanes start.
     pub(super) archive_plan: Option<live_archive::ArchiveOpenPlan>,
-
+    /// Test-only: unit fixtures that fake the owner's permanent export have no
+    /// live target to grant a real pin, so the permanent read path uses a
+    /// synthetic token. Never set in production.
+    #[cfg(test)]
+    pub(super) synthetic_permanent_pin: bool,
+    /// Test-only injected control replies, consumed in order before the real
+    /// exchange. Used to exercise coordinator protocol fallbacks without an
+    /// owner.
+    #[cfg(test)]
+    pub(super) test_replies: std::collections::VecDeque<Result<Response, TcpError>>,
+    /// Test-only requests answered by `test_replies`, in order.
+    #[cfg(test)]
+    pub(super) test_requests: Vec<Request>,
+    /// Test-only: the exchange of this session that fails.
+    #[cfg(test)]
+    pub(crate) fault: Option<Arc<OwnerFault>>,
     /// Counts the control sessions of this client. A replaced session starts a
     /// new value, so a live read grant opened under the old session is never
     /// reused: the owner released that session's pins when it closed.
@@ -42,7 +57,8 @@ pub struct Client {
     /// open page overlaps a write of a fresh page above it; one reproduces the
     /// single-page-write sequence exactly.
     pub(super) packed_page_inflight: usize,
-
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) live_write_local_fixture: bool,
     pub(super) live_counters:
         Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>>,
     pub(super) live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
@@ -61,6 +77,10 @@ pub struct Client {
     /// Capacity: one queue per owner worker; a full reaper fails the resume.
     pub(super) resume_reaper:
         Option<std::sync::mpsc::SyncSender<Option<live_client::LiveWriteQueue>>>,
+    /// Test only: stand-in for the namespace-resolution wait on the write path.
+    #[cfg(test)]
+    pub(super) late_namespace_wait:
+        Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 
 impl Client {
@@ -177,6 +197,11 @@ impl Client {
     }
 
     pub(super) fn request(&mut self, request: Request) -> Result<Response, TcpError> {
+        #[cfg(test)]
+        if let Some(reply) = self.test_replies.pop_front() {
+            self.test_requests.push(request);
+            return reply;
+        }
         self.exchange_correlated(&request)
     }
 

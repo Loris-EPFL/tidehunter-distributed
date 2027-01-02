@@ -24,7 +24,8 @@ use super::super::tcp::{Client, HolderState, TcpError, WakeFd};
 use super::write_core::core::WriteCore;
 
 mod hooks;
-
+#[cfg(test)]
+pub(super) use hooks::CheckHook;
 use hooks::CheckHooks;
 
 /// The pause between two checks of one owner.
@@ -128,6 +129,7 @@ impl HolderWatch {
         epoch: u64,
         holder: [u8; 16],
         core: Arc<WriteCore>,
+        #[cfg(test)] check_hook: Option<CheckHook>,
     ) -> Result<Self, LocalDbError> {
         let mut targets = targets;
         let open_within = core.config.timeout;
@@ -159,7 +161,10 @@ impl HolderWatch {
             }
             Ok((wake, client))
         })?;
-        let check_hooks = CheckHooks::new();
+        let check_hooks = CheckHooks::new(
+            #[cfg(test)]
+            check_hook,
+        );
         // Built before the threads, so that a failed spawn drops it, which
         // stops and joins those that already run.
         let mut watch = Self {

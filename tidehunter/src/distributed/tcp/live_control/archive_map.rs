@@ -25,6 +25,8 @@ pub(crate) struct ClientLiveArchive {
     pub(super) map_revision: u64,
     pub(super) shards: BTreeMap<u32, LiveArchiveShard>,
     pub(super) entries: BTreeMap<(u64, u64), LiveArchiveEntry>,
+    #[cfg(test)]
+    pub(super) pages: usize,
 }
 
 impl ClientLiveArchive {
@@ -424,6 +426,8 @@ impl Client {
             map_revision: ready.map_revision,
             shards,
             entries,
+            #[cfg(test)]
+            pages,
         })
     }
 }

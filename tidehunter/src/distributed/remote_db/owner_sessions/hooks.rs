@@ -1,6 +1,7 @@
 //! Owner exchange faults a test injects into maintenance sessions. Empty
 //! outside tests.
 
+#[cfg(not(test))]
 mod disabled {
     use crate::distributed::remote_db::write_core::core::WriteCore;
     use crate::distributed::tcp::{Client, TcpError};
@@ -12,3 +13,7 @@ mod disabled {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/hooks.rs"]
+mod enabled;

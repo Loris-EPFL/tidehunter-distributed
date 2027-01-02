@@ -145,20 +145,30 @@ fn connect_session(
         live_archive: None,
         archive_plan: None,
         read_session: 1,
-
+        #[cfg(test)]
+        synthetic_permanent_pin: false,
+        #[cfg(test)]
+        test_replies: std::collections::VecDeque::new(),
+        #[cfg(test)]
+        test_requests: Vec::new(),
+        #[cfg(test)]
+        fault: None,
         live_pool: None,
         live_writer: None,
         live_writer_closing: false,
         live_leased: live_client::LeasedWriter::default(),
         live_write_failed: false,
         packed_page_inflight: crate::distributed::remote_db::PACKED_PAGE_INFLIGHT_DEFAULT,
-
+        #[cfg(any(test, feature = "test-utils"))]
+        live_write_local_fixture: false,
         live_counters: None,
         live_metrics: None,
         progress_wait: progress.map(progress_wait::ClientProgressWait::new),
         superseded: None,
         resume_writes: false,
         resume_reaper: None,
+        #[cfg(test)]
+        late_namespace_wait: None,
     };
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {

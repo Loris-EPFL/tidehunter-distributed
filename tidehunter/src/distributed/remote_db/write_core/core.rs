@@ -223,7 +223,8 @@ impl WriteCore {
             Arc::clone(&range),
             publisher_state,
         );
-
+        #[cfg(test)]
+        let publisher = publisher.with_test_counters(open.live_metrics.as_ref());
         // Fixed once: every caller deadline below reads this field.
         let outcome_timeout = open.config.effective_outcome_timeout();
         let core = Arc::new(Self {
@@ -623,3 +624,6 @@ impl WriteCore {
         }
     }
 }
+
+#[cfg(test)]
+mod test_access;

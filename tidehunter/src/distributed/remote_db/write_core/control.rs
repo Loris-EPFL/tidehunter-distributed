@@ -514,3 +514,6 @@ fn combine_error(result: &mut Result<(), LocalDbError>, error: LocalDbError) {
         Err(primary) => LocalDbError::new(format!("{primary}; shutdown also failed: {error}")),
     });
 }
+
+#[cfg(test)]
+mod test_access;

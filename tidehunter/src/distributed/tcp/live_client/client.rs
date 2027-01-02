@@ -132,6 +132,14 @@ impl super::Client {
         self.live_config.is_some()
     }
 
+    /// This client's live counters.
+    #[cfg(test)]
+    pub(crate) fn live_counters(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>> {
+        self.live_counters.as_ref()
+    }
+
     pub(crate) fn record_live_write_error(&mut self) {
         self.live_write_failed = true;
         if let Some(counters) = &self.live_counters {

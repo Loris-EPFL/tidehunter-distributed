@@ -1,9 +1,11 @@
 //! Points at which a test crashes or stalls the trim transaction, the archive
 //! retirement included. Empty outside tests.
 
+#[cfg(not(test))]
 #[derive(Clone, Copy)]
 pub(in crate::distributed::remote_db) struct TrimHooks;
 
+#[cfg(not(test))]
 mod disabled {
     use super::TrimHooks;
     use crate::distributed::remote_db::write_core::core::WriteCore;
@@ -78,3 +80,9 @@ mod disabled {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/hooks.rs"]
+mod enabled;
+#[cfg(test)]
+pub(in crate::distributed::remote_db) use enabled::{ACK_STALL, TrimCrash, TrimHooks};

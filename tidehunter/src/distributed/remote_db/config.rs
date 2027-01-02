@@ -59,7 +59,11 @@ pub struct RemoteDatabaseConfig {
     /// at least one write window, so with many owners the total can be above
     /// it; with few owners they split it.
     pub max_pending_batches: usize,
-
+    /// Every write bound equals `max_pending_batches`, so a test fills the
+    /// window with a few batches.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) fixed_window: bool,
     /// Bytes of the writes that wait for their outcome; at most
     /// [`Self::MAX_PENDING_BYTES`]. The coordinator holds about this much
     /// memory for them.

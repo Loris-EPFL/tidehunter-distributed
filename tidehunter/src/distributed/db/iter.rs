@@ -35,7 +35,8 @@
 //! wrong.
 
 mod hooks;
-
+#[cfg(test)]
+pub(crate) use hooks::ScalarTestFault;
 use hooks::ScanHooks;
 
 use super::remote_error;

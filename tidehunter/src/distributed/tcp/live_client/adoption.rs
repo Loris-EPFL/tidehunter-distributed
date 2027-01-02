@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 
 /// Frames one asynchronous adoption request coalesces before submission. One
 /// owner round validates and publishes this many, so the request and the round
@@ -150,7 +152,8 @@ impl super::Client {
                         "preleased extent identity or continuity differs",
                     ));
                 }
-
+                #[cfg(test)]
+                observe(&self.live_counters, |c| &c.extent_preleases, 1);
                 let Some(leased) = self.live_leased.hooks.keep_prelease(leased) else {
                     return Ok(());
                 };
@@ -171,7 +174,10 @@ impl super::Client {
         }
         if result.is_ok() {
             WriterHooks::adoption(pending.target != PendingTarget::Prelease, false);
-
+            #[cfg(test)]
+            if pending.target != PendingTarget::Prelease {
+                observe(&self.live_counters, |c| &c.adoption_async_samples, 1);
+            }
             if pending.target == PendingTarget::Closing && pending.close {
                 self.recycle_closing()?;
             } else if pending.target != PendingTarget::Prelease {
@@ -214,7 +220,12 @@ impl super::Client {
         // proven: `written_end` is that contiguous proven prefix.
         let through = extent.written_end;
         let (epoch, token) = (extent.lease.extent.segment.epoch, extent.lease.extent.token);
-
+        #[cfg(test)]
+        let frames = if target == PendingTarget::Current {
+            extent.adoption_backlog().0
+        } else {
+            0
+        };
         let result = if target == PendingTarget::Prelease {
             self.submit_prelease_live_extent(epoch, token)
         } else {
@@ -237,7 +248,21 @@ impl super::Client {
                     .ok_or_else(|| super::TcpError::new("submitted extent missing"))?;
                     extent.declared_through = through;
                 }
-
+                #[cfg(test)]
+                observe(&self.live_counters, |c| &c.metadata_requests, 1);
+                #[cfg(test)]
+                if target != PendingTarget::Prelease {
+                    observe(&self.live_counters, |c| &c.adoption_async_exchanges, 1);
+                }
+                #[cfg(test)]
+                if frames != 0 {
+                    observe(
+                        &self.live_counters,
+                        |c| &c.adoption_frontier_frames,
+                        frames as u64,
+                    );
+                    observe(&self.live_counters, |c| &c.adoption_frontier_samples, 1);
+                }
                 Ok(())
             }
             // The exclusive control slot is busy; a later pass submits.
@@ -360,7 +385,10 @@ impl super::Client {
                 through,
             });
         }
-
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.metadata_requests, 1);
+        #[cfg(test)]
+        observe(&self.live_counters, |c| &c.adoption_sync_exchanges, 1);
         let reply = self.adopt_live_extent(epoch, token, through, close)?;
         self.check_leased_adoption(pending, &reply)?;
         WriterHooks::boundary("leased_adoption_completed");

@@ -10,12 +10,33 @@ use std::time::Duration;
 
 /// What steers one open.
 #[derive(Default)]
-pub(in crate::distributed::remote_db) struct OpenHooks {}
+pub(in crate::distributed::remote_db) struct OpenHooks {
+    #[cfg(feature = "test-utils")]
+    fixture: LiveFixture,
+}
+
+#[cfg(feature = "test-utils")]
+impl OpenHooks {
+    pub(in crate::distributed::remote_db) fn local_fixture(buffered: bool) -> Self {
+        Self {
+            fixture: LiveFixture {
+                buffered: Some(buffered),
+            },
+        }
+    }
+}
 
 impl OpenHooks {
     #[inline]
     pub(in crate::distributed::remote_db) fn fixture(&self) -> LiveFixture {
-        { LiveFixture::default() }
+        #[cfg(feature = "test-utils")]
+        {
+            self.fixture
+        }
+        #[cfg(not(feature = "test-utils"))]
+        {
+            LiveFixture::default()
+        }
     }
 
     #[inline]

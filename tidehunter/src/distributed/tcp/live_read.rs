@@ -12,7 +12,8 @@ use super::{Client, TcpError, controller_teardown_deadline, namespace_open_error
 use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
 use crate::distributed::nvmeof::live_io::ReadIoDelta;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
-
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::observe;
 use crate::distributed::nvmeof::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::nvmeof::live_pool::LiveControllerLease;
 use crate::distributed::nvmeof::live_storage::{
@@ -332,7 +333,8 @@ impl LiveReadCache {
 
 mod connect;
 mod grant;
-#[path = "live_read/hooks.rs"]
+#[cfg_attr(not(test), path = "live_read/hooks.rs")]
+#[cfg_attr(test, path = "live_read/tests/hooks.rs")]
 mod hooks;
 mod open;
 mod pins;
@@ -343,3 +345,6 @@ use grant::*;
 pub(crate) use grant::{FileSlot, WalFileOffsets};
 pub(crate) use pins::{OWNER_PIN_CAPACITY, OwnerPins};
 use pins::{PinAcquire, PinKey, PinLease, PinLocation};
+
+#[cfg(test)]
+pub(crate) mod tests;

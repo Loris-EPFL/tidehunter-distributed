@@ -208,3 +208,6 @@ impl ExtentQueue {
         self.span
     }
 }
+
+#[cfg(test)]
+mod test_access;

@@ -180,3 +180,6 @@ impl StreamRoom {
         }
     }
 }
+
+#[cfg(test)]
+mod test_access;

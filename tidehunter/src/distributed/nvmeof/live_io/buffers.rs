@@ -23,6 +23,8 @@ impl Buffer {
 }
 
 pub(super) enum WriteData<'a> {
+    #[cfg(test)]
+    Borrowed(&'a [u8]),
     Owned(&'a mut Option<Buffer>),
 }
 
@@ -152,6 +154,16 @@ impl WritePool {
             return;
         }
         state.free.push(buffer);
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_buffers(&self) -> usize {
+        self.state.lock().free.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn created_buffers(&self) -> usize {
+        self.state.lock().created
     }
 }
 

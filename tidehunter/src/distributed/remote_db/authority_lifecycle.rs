@@ -561,3 +561,21 @@ pub(super) mod storage_geometry {
         })
     }
 }
+
+/// Test fixtures: provision `path` on every owner through the real open path
+/// (namespace locks, `DbLock`, `Provisioning`, `ProvisionDatabase` to every
+/// owner, `Ready`) without fencing or recovery. `config` then carries the
+/// provisioned identity, so fixtures can address owner databases before the
+/// first serving open.
+#[cfg(test)]
+pub(crate) fn provision_for_test(
+    path: &Path,
+    shape: &crate::key_shape::KeyShape,
+    config: &mut RemoteDatabaseConfig,
+) -> Result<(), LocalDbError> {
+    config.validate()?;
+    open_authority(path, config, shape, |config, shape_yaml| {
+        super::new_authority_manifest(config, shape_yaml)
+    })
+    .map(drop)
+}

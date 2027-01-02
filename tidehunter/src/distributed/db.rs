@@ -34,10 +34,12 @@ mod metrics;
 mod open;
 mod read;
 mod write;
-
+#[cfg(test)]
+pub(crate) use iter::ScalarTestFault;
 use metrics::{BatchTally, EngineOpMetrics, record_frame_bytes};
 pub use write::WriteBatch;
-
+#[cfg(any(test, feature = "test-utils"))]
+mod fixtures;
 mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
@@ -74,6 +76,9 @@ fn remote_error(e: super::storage::LocalDbError) -> DbError {
 fn remote_error_copy(e: &super::storage::LocalDbError) -> DbError {
     DbError::Io(std::io::Error::new(remote_error_kind(e), e.to_string()))
 }
+
+#[cfg(test)]
+mod test_access;
 
 /// One database of either backend behind native's calls: a native
 /// [`NativeDb`], or a remote database that this process coordinates.

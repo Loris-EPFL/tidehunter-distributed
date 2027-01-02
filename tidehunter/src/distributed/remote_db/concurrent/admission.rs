@@ -8,6 +8,13 @@ pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
 };
 use tidehunter_sync_core::ledger::{Ledger, Limits, MAX_PACKED_HIGH};
 
+#[cfg(test)]
+mod test_access;
+#[cfg(test)]
+pub(in crate::distributed::remote_db) use test_access::AdmissionCharges;
+#[cfg(test)]
+pub(in crate::distributed::remote_db) use test_access::one_request;
+
 /// The write bounds, fixed at open.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::distributed::remote_db) struct WriteBounds {
@@ -30,7 +37,16 @@ impl WriteBounds {
         owners: usize,
     ) -> Self {
         let bytes = config.max_pending_bytes;
-
+        #[cfg(test)]
+        if config.fixed_window {
+            let window = config.max_pending_batches;
+            return Self {
+                share: window,
+                unfinished: window,
+                ring: window,
+                owner_bytes: bytes,
+            };
+        }
         // At least one write window per owner; few owners split all of
         // `max_pending_batches`.
         let share = config

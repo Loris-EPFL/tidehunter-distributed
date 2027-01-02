@@ -417,3 +417,6 @@ impl Loader<VersionPosition> for HybridLoader {
         <BatchVersion as IndexCut>::NONE
     }
 }
+
+#[cfg(test)]
+mod tests;

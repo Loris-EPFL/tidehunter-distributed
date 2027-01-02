@@ -114,7 +114,8 @@ impl LiveReadCache {
             // and the new grant below takes the pin again.
         }
         self.make_grant_room(client)?;
-
+        #[cfg(test)]
+        observe(&client.live_counters, |c| &c.metadata_requests, 1);
         let Some((location, lease)) =
             self.pin_file(client, authority, partition, address, file, deadline)?
         else {

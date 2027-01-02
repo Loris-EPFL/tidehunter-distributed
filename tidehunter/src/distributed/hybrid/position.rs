@@ -828,3 +828,6 @@ impl IndexCut for BatchVersion {
         0
     }
 }
+
+#[cfg(test)]
+mod tests;

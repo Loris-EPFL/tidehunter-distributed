@@ -54,7 +54,8 @@ use super::core::PublisherState;
 use super::floor::PublishedFloor;
 use super::hooks::TestRequest;
 use super::range::RangeGate;
-
+#[cfg(test)]
+use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveNvmeMetrics};
 use crate::distributed::sharded_counter::ShardedCounter;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -164,7 +165,8 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
     epochs: ArcSwap<FencingSnapshot>,
-
+    #[cfg(test)]
+    counters: Option<Arc<LiveNvmeCounters>>,
     /// Set by the owner before it sends `Stop`: the actor exits at its next
     /// loop turn even if the stop message is lost to a full inbox, so the join
     /// in `stop_and_join` always terminates.
@@ -324,3 +326,6 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
     /// The actor's channels until [`Self::spawn`] hands them to the thread.
     pending_actor: Mutex<Option<PendingActor>>,
 }
+
+#[cfg(test)]
+mod test_access;
