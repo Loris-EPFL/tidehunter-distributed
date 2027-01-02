@@ -65,6 +65,7 @@ impl StorageNode {
             deferred_archive_revoke: Mutex::new(Vec::new()),
             archive_stager: Mutex::new(Vec::new()),
             space_sweep: Mutex::new(None),
+            space_sweep_request: Arc::default(),
             space_sweep_stop: Arc::new(AtomicBool::new(false)),
             failed_archive_stage: Mutex::new(None),
             holder: Arc::new(holder::HolderCell::default()),
