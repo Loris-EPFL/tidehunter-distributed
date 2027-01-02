@@ -1,0 +1,654 @@
+use super::super::{CompleteBatch, LocalDbError, Mutation};
+use super::core::WriteCore;
+use super::owner_queue::OwnerQueue;
+use super::publisher_actor::ColdWaiterGuard;
+use super::range::DropScope;
+use super::sequencer::Resolution;
+use super::stream_room::Full;
+use crate::distributed::codec::ValidatedMutations;
+use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::index::position::IndexCut;
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+struct Allocation {
+    sequence: u64,
+    owner_sequence: u64,
+}
+
+struct Planned<'a> {
+    validated: ValidatedMutations<'a>,
+    owner: usize,
+    bytes: usize,
+}
+
+impl Planned<'_> {
+    /// What this plan holds of its owner's share.
+    fn owner_charge(&self) -> OwnerCharge {
+        OwnerCharge {
+            owner: self.owner,
+            batches: 1,
+            records: self.validated.mutations().len(),
+            bytes: self.bytes,
+        }
+    }
+
+    /// The admission charge of this plan's version.
+    fn charge(&self) -> WriteGrant {
+        WriteGrant {
+            requests: 1,
+            bytes: self.bytes,
+            slots: 1,
+            owner: Some(self.owner_charge()),
+        }
+    }
+}
+
+/// Caller ownership, not a reply channel. Drop releases only the generation
+/// this invocation allocated.
+pub(in crate::distributed::remote_db) struct QueuedWindow<'a> {
+    core: &'a WriteCore,
+    owned: Option<u64>,
+    /// The batch of a relocation copy, whose one caller reads the member
+    /// positions from it.
+    relocated: Option<Arc<CompleteBatch>>,
+    /// When the batch was queued for its owner; the caller's outcome deadline
+    /// runs from here.
+    submitted: Instant,
+    /// Whether drop must give up the caller's claim on the slot: only a caller
+    /// that applies its own batch has one, until it received the outcome.
+    abandon: bool,
+    _credit: WriteCredit<'a>,
+}
+
+impl QueuedWindow<'_> {
+    /// The version this window allocated.
+    fn version(&self) -> Result<BatchVersion, LocalDbError> {
+        let sequence = self
+            .owned
+            .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
+        Ok(BatchVersion {
+            epoch: self.core.epoch,
+            sequence,
+        })
+    }
+}
+
+impl Drop for QueuedWindow<'_> {
+    fn drop(&mut self) {
+        if let Some(sequence) = self.owned {
+            if self.abandon {
+                self.core
+                    .publisher
+                    .abandon_window_sequence(self.core, sequence);
+            }
+            // release_sequence fail-stops the core on an accounting violation.
+            let _ = self.core.release_sequence(sequence);
+        }
+    }
+}
+
+enum AllocationResult {
+    Allocated,
+    /// Another fresh `DropCells` slot still holds the publication barrier.
+    RangeBusy,
+    Closed(LocalDbError),
+}
+
+/// The next owner draw of this thread: a mix (splitmix64) of a count the thread
+/// keeps for itself, from its own start, so a write picks its owners without
+/// writing a line that another writer touches.
+pub(super) fn next_owner_draw() -> u64 {
+    static THREADS: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        // Relaxed: the starts only need to differ.
+        static COUNT: Cell<u64> = Cell::new(THREADS.fetch_add(1, Ordering::Relaxed) << 40);
+    }
+    let count = COUNT.get();
+    COUNT.set(count.wrapping_add(1));
+    let mut mixed = count.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
+}
+
+/// The two candidate owners of `draw`, different when there are two owners: the
+/// first from its high half, the step to the second from its low half.
+pub(super) fn candidate_owners(draw: u64, owners: usize) -> (usize, usize) {
+    if owners < 2 {
+        return (0, 0);
+    }
+    let first = (draw >> 32) as usize % owners;
+    let step = draw as u32 as usize % (owners - 1);
+    (first, (first + 1 + step) % owners)
+}
+
+/// What one admitted window carries. A `DropCells` member needs the publication
+/// barrier and a relocated-copy batch needs the format-5 header; both are
+/// admitted alone by their dedicated entry points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WindowKind {
+    Point,
+    DropCells,
+    Relocated,
+}
+
+impl WriteCore {
+    pub(in crate::distributed::remote_db) fn write(
+        self: &Arc<Self>,
+        mutations: impl AsRef<[Mutation]>,
+    ) -> Result<BatchVersion, LocalDbError> {
+        if mutations.as_ref().is_empty() {
+            self.ensure_writable()?;
+            return Ok(BatchVersion::NONE);
+        }
+        let mut queued = self.enqueue_window(mutations.as_ref(), true, true, WindowKind::Point)?;
+        // The outcome deadline starts when the frame is submitted (the READY
+        // handoff inside enqueue_window), not at call start: admission time
+        // cannot eat the outcome budget. It is the effective outcome timeout,
+        // which covers one live frame timeout: until that deadline the
+        // transport still owns the I/O, so the caller must not call the outcome
+        // unknown.
+        let deadline = queued.submitted + self.outcome_timeout;
+        let deadline = self
+            .test_hooks
+            .expire_write_deadline(deadline, queued.submitted);
+        let version = queued.version()?;
+        self.test_hooks.before_wait();
+        let result = self
+            .publisher
+            .wait_owning_caller(self, version, mutations.as_ref(), deadline);
+        // An error may leave the claim behind, so drop still looks.
+        queued.abandon &= result.is_err();
+        self.test_hooks.before_release();
+        // The slot and credit are released. A native acknowledgement means the
+        // batch's own outcome is installed after its index insert.
+        drop(queued);
+        // Publication keeps no large caller buffer: the index and the value
+        // cache keep a key or value `Bytes` of the caller only when its buffer
+        // is at most 128 bytes larger (`into_owned`). Release the inputs.
+        drop(mutations);
+        // The installed slot outcome wins: a fail-stop after Published must
+        // not turn this caller's own Ok version into a second error.
+        result
+    }
+
+    /// Submit one singleton `DropCells` batch and wait for its publication.
+    /// The slot holds the global publication barrier from allocation until it
+    /// is published; WAL admission and the shared write gate stay open. Point
+    /// windows can never carry this member.
+    pub(in crate::distributed::remote_db) fn write_drop_cells(
+        self: &Arc<Self>,
+        mutation: Mutation,
+    ) -> Result<BatchVersion, LocalDbError> {
+        if !matches!(mutation, Mutation::DropCells { .. }) {
+            return Err(LocalDbError::new(
+                "write_drop_cells requires a DropCells member",
+            ));
+        }
+        let queued = self.enqueue_window(&[mutation], true, false, WindowKind::DropCells)?;
+        let version = queued.version()?;
+        let deadline = queued.submitted + self.outcome_timeout;
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
+        self.sequencer.wait(version, deadline, self.outcome_timeout)
+    }
+
+    /// Submits one batch of relocated copies; [`Self::finish_relocated`] waits
+    /// for it. The publisher applies it, so several can be in flight. Without
+    /// `block`, `None` when admission has no room now.
+    ///
+    /// The sequence and the ring slot of a submitted batch return only when its
+    /// caller finishes it, so a caller that holds one must not `block`.
+    ///
+    /// The batch takes an allocator version and publishes in order like any
+    /// other, so the cut cells advance over it, but it inserts nothing into the
+    /// index (`NativePublicationRouting::publish`) and replay skips it
+    /// (`CompleteBatch::is_relocated`).
+    pub(in crate::distributed::remote_db) fn submit_relocated(
+        self: &Arc<Self>,
+        mutations: &[Mutation],
+        block: bool,
+    ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
+        match self.enqueue_window(mutations, block, false, WindowKind::Relocated) {
+            Ok(queued) => Ok(Some(queued)),
+            Err(error) if !block && error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Waits for the publication of a submitted relocation copy, returning its
+    /// version, the owner address of its batch frame and the batch as written.
+    pub(in crate::distributed::remote_db) fn finish_relocated(
+        &self,
+        mut queued: QueuedWindow<'_>,
+    ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
+        let version = self.publisher.wait_owning_caller(
+            self,
+            queued.version()?,
+            // A relocated batch indexes nothing.
+            &[],
+            queued.submitted + self.outcome_timeout,
+        )?;
+        queued.abandon = false;
+        // The slot is owned until `queued` drops, so its durable receipt is
+        // still the one this batch published under.
+        let address = self
+            .durable_receipt(version.sequence)
+            .map(|receipt| receipt.appended().address())
+            .ok_or_else(|| LocalDbError::unknown(version, "relocation copy lost its receipt"))?;
+        // Relocation is maintenance, not an acknowledgement: it must not
+        // re-point after a fail-stop.
+        self.ensure_healthy()
+            .map_err(|error| LocalDbError::unknown(version, error))?;
+        let batch = queued
+            .relocated
+            .take()
+            .ok_or_else(|| LocalDbError::unknown(version, "relocation copy lost its batch"))?;
+        Ok((version, address, batch))
+    }
+
+    fn enqueue_window<'a>(
+        self: &'a Arc<Self>,
+        mutations: &[Mutation],
+        block: bool,
+        caller_applies: bool,
+        kind: WindowKind,
+    ) -> Result<QueuedWindow<'a>, LocalDbError> {
+        let allocated_version = Cell::new(None);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.enqueue_window_inner(mutations, block, caller_applies, kind, &allocated_version)
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                let error = match allocated_version.get() {
+                    Some(version) => {
+                        LocalDbError::unknown(version, "write caller panicked; recovery required")
+                    }
+                    None => LocalDbError::new("write caller panicked; recovery required"),
+                };
+                self.fail(copy_error(&error));
+                Err(error)
+            }
+        }
+    }
+
+    fn enqueue_window_inner<'a>(
+        self: &'a Arc<Self>,
+        mutations: &[Mutation],
+        block: bool,
+        caller_applies: bool,
+        kind: WindowKind,
+        allocated_version: &Cell<Option<BatchVersion>>,
+    ) -> Result<QueuedWindow<'a>, LocalDbError> {
+        let drop_cells = kind == WindowKind::DropCells;
+        self.ensure_writable()?;
+        // A DropCells member needs the publication barrier: only the
+        // dedicated entry point admits it, alone in its batch.
+        if mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::DropCells { .. }))
+            != drop_cells
+        {
+            return Err(LocalDbError::new(
+                "DropCells must be the only member in a batch",
+            ));
+        }
+        let validated = if kind == WindowKind::Relocated {
+            CompleteBatch::validated_relocated(
+                &self.shape,
+                mutations,
+                self.config.storage.batch_limits,
+            )
+        } else {
+            CompleteBatch::validated_mutations(
+                &self.shape,
+                mutations,
+                self.config.storage.batch_limits,
+            )
+        }
+        .map_err(LocalDbError::component)?;
+        let (first, second) = self.owner_candidates();
+        let owner = self.less_loaded_owner(first, second);
+        let owner = self.owner_with_room(owner, kind != WindowKind::Point)?;
+        // Two complete-batch metadata vectors (slot and owner, each with the
+        // member CRCs) and the reduced keys publication derives. Values have
+        // only the caller input and one canonical encoding.
+        let credit = validated
+            .encoded_len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(validated.routing_heap_bound()))
+            .and_then(|n| {
+                n.checked_add(mutations.len().checked_mul(
+                    2 * (std::mem::size_of::<Mutation>()
+                        + std::mem::size_of::<crate::distributed::types::RecordDescriptor>()
+                        + std::mem::size_of::<u32>()),
+                )?)
+            })
+            .and_then(|n| n.checked_add(2048))
+            .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
+        let mut plan = Planned {
+            validated,
+            owner,
+            bytes: credit,
+        };
+        let queued = self.enqueue_planned(
+            &mut plan,
+            block,
+            allocated_version,
+            drop_cells,
+            kind != WindowKind::Point,
+            caller_applies,
+            // Preparation ended: the admission budget starts here.
+            Instant::now(),
+        )?;
+        Ok(queued)
+    }
+
+    /// The candidate owners of the next batch this thread plans.
+    fn owner_candidates(&self) -> (usize, usize) {
+        if let Some(pinned) = self.test_hooks.pinned_owners() {
+            return pinned;
+        }
+        candidate_owners(next_owner_draw(), self.clients.len())
+    }
+
+    /// `owner`, or the next owner whose stream has room. `cold` batches
+    /// (relocation copies, cell drops) free space and keep a smaller reserve.
+    /// Refuses every batch once the open used its sequences: a batch past the
+    /// caps of an index position must not become durable.
+    fn owner_with_room(&self, owner: usize, cold: bool) -> Result<usize, LocalDbError> {
+        if self.sequencer.exhausted() {
+            return Err(sequences_exhausted(cold));
+        }
+        let owners = self.clients.len();
+        let mut hit = Full::Bytes;
+        (0..owners)
+            .map(|step| (owner + step) % owners)
+            .find(|&candidate| {
+                // Relaxed: a hint; the reserve covers a stale read.
+                let end = self.clients[candidate].granted_end.load(Ordering::Relaxed);
+                match self.room.full(candidate, end, cold) {
+                    Some(limit) => {
+                        hit = limit;
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .ok_or_else(|| {
+                let full = LocalDbError::with_kind(
+                    std::io::ErrorKind::StorageFull,
+                    self.room.full_error(hit),
+                );
+                // A refused copy ends the relocation pass; it must not stop
+                // the database, which still serves reads.
+                if cold { full.defer_relocation() } else { full }
+            })
+    }
+
+    /// Two choices: `first`, or `second` when it has fewer unfinished batches,
+    /// so a slow owner gets less new work. A tie keeps `first`.
+    fn less_loaded_owner(&self, first: usize, second: usize) -> usize {
+        let load = |owner: usize| self.admission.unfinished_of(owner);
+        if load(second) < load(first) {
+            second
+        } else {
+            first
+        }
+    }
+
+    /// Grant, allocate, encode and mark READY the planned batch.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_planned<'a>(
+        self: &'a Arc<Self>,
+        plan: &mut Planned<'_>,
+        block: bool,
+        allocated_version: &Cell<Option<BatchVersion>>,
+        drop_cells: bool,
+        cold: bool,
+        caller_applies: bool,
+        since: Instant,
+    ) -> Result<QueuedWindow<'a>, LocalDbError> {
+        // The absolute deadline bounds repeated contention with another fresh
+        // range and the admission credit wait, on the admission budget: a slow
+        // owner parks callers here (backpressure) instead of failing their
+        // outcome wait.
+        let deadline = since + self.config.effective_admission_timeout();
+        loop {
+            self.ensure_writable()?;
+            // The new version charges its owner until its terminal state.
+            let grant = plan.charge();
+            // The admission slot budget returns only through the tracker's
+            // cursor crossings (return_slots). When the ring nears capacity,
+            // wake the tracker before the reserve can block: a writer at the
+            // gating cursor forces the pass that frees the slots instead of
+            // waiting on a sleeping tracker. Two atomic loads; it fires only
+            // in the last `cursor_wake_k` slots of the ring, never per write
+            // at low concurrency.
+            let live = self.sequencer.retained();
+            if live + self.publisher.cursor_wake_k() as u64 >= self.sequencer.capacity() as u64 {
+                self.publisher.wake();
+            }
+            let credit = self
+                .admission
+                .reserve_grant(grant, block, deadline, || self.ensure_writable())?;
+            let mut queued = QueuedWindow {
+                core: self,
+                owned: None,
+                relocated: None,
+                submitted: since,
+                abandon: caller_applies,
+                _credit: credit,
+            };
+            // The plan needs no work here: the sparse-view budget is a standing
+            // reservation held by the publisher since open.
+            self.test_hooks.after_grant(self.config.timeout)?;
+            // The owner was chosen before the wait for this grant, and the
+            // writers granted since may have filled its stream. Look again
+            // before a version names it: a refused extent fails the database.
+            let open = self.owner_with_room(plan.owner, cold)?;
+            if open != plan.owner {
+                drop(queued);
+                plan.owner = open;
+                continue;
+            }
+            let owners = [(plan.owner, self.clients[plan.owner].queue.as_ref())];
+            // The owner-ordering stage is the caller's own allocation in the
+            // owner-order critical section.
+            // A fresh DropCells allocation holds the range gate outside its
+            // short allocate transaction and installs the barrier before it
+            // releases, so no higher batch with a row in the dropped cells can
+            // publish ahead of it. Order:
+            // range gate → owner order; it never takes Admission while
+            // holding the gate, and the publication actor takes the gate alone,
+            // never while it holds an index, owner or slot lock.
+            let mut range_allocation = drop_cells.then(|| self.range.allocate());
+            let mut allocation = None;
+            // The owner-order section allocates the version of the batch.
+            let allocated = OwnerQueue::with_owners(&owners, |owners| {
+                if let Err(error) = self.ensure_writable() {
+                    return Ok(AllocationResult::Closed(error));
+                }
+                if range_allocation
+                    .as_ref()
+                    .is_some_and(|allocation| allocation.busy())
+                {
+                    return Ok(AllocationResult::RangeBusy);
+                }
+                queued._credit.hand_to_slot(&plan.charge());
+                let (owner_sequence, sequence) = owners
+                    .reserve(plan.owner, || self.sequencer.draw())
+                    .ok_or_else(|| LocalDbError::new("allocation lost its locked owner"))?;
+                allocated_version.set(Some(BatchVersion {
+                    epoch: self.epoch,
+                    sequence,
+                }));
+                queued.owned = Some(sequence);
+                allocation = Some(Allocation {
+                    sequence,
+                    owner_sequence,
+                });
+                if let Some(range) = range_allocation.as_mut() {
+                    // The busy check above ran under the same gate, so this
+                    // always installs. The call is unconditional:
+                    // `debug_assert!` around a side effect would skip it
+                    // entirely in a release build, leaving the range
+                    // unbarriered and letting a higher sequence publish ahead
+                    // of the drop.
+                    let scope = match plan.validated.mutations() {
+                        [
+                            Mutation::DropCells {
+                                keyspace,
+                                first_cell,
+                                last_cell,
+                            },
+                        ] => Some(DropScope {
+                            keyspace: *keyspace,
+                            first: first_cell.clone(),
+                            last: last_cell.clone(),
+                        }),
+                        _ => None,
+                    };
+                    let installed = range.install(sequence, scope);
+                    debug_assert!(installed, "a fresh range lost the barrier it reserved");
+                }
+                Ok(AllocationResult::Allocated)
+            });
+            drop(range_allocation);
+            self.test_hooks.before_initialise();
+            // Outside the owner order: a drawn sequence owns its slot and its
+            // queue entry. Run whatever `allocated` says, so no drawn sequence
+            // stays without a slot.
+            if let Some(allocation) = &allocation {
+                // The ring slot returns at the prefix crossing.
+                let charge = WriteGrant {
+                    slots: 0,
+                    ..plan.charge()
+                };
+                self.sequencer.initialise(
+                    allocation.sequence,
+                    self.config.storage.database,
+                    self.epoch,
+                    charge,
+                );
+            }
+            self.test_hooks.after_initialise();
+            match allocated {
+                Ok(AllocationResult::RangeBusy) => {
+                    drop(queued);
+                    self.wait_range_barrier(deadline)?;
+                    if Instant::now() >= deadline {
+                        return Err(LocalDbError::new("write admission deadline expired"));
+                    }
+                    continue;
+                }
+                Ok(AllocationResult::Allocated) => {}
+                Ok(AllocationResult::Closed(error)) => return Err(error),
+                Err(error) => {
+                    self.fail(copy_error(&error));
+                    return Err(match allocated_version.get() {
+                        Some(version) => LocalDbError::unknown(version, error),
+                        None => error,
+                    });
+                }
+            }
+            let allocation =
+                allocation.ok_or_else(|| LocalDbError::new("write window lost its version"))?;
+            let version = queued.version()?;
+            self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
+            self.test_hooks
+                .before_preparation(self.config.timeout, || {
+                    self.stats.admitted_batches.load(Ordering::Relaxed)
+                })?;
+            let encoding = (|| {
+                // Every caller-caused encoding rejection (operation count,
+                // encoded size, unknown or destroyed keyspace, key length,
+                // routing shape, DropCells singleton) was checked by
+                // `validated_mutations`/`validated_relocated` before allocation
+                // above. Remaining encode errors are internal contract
+                // violations on an already-validated batch and fail-stop rather
+                // than leaving an allocated hole.
+                self.test_hooks.encoding(allocation.sequence)?;
+                // One batch per put, shared by the slot, the owner queue and
+                // the frame that carries it.
+                plan.validated
+                    .encode(self.config.storage.database, version)
+                    .map(Arc::new)
+                    .map_err(LocalDbError::component)
+            })();
+            // The encoded batch is queued for its owner from here.
+            queued.submitted = Instant::now();
+            let batch = match encoding {
+                Ok(batch) => batch,
+                Err(error) => {
+                    self.fail(copy_error(&error));
+                    return Err(LocalDbError::unknown(version, error));
+                }
+            };
+            let admitted = (|| {
+                self.ensure_healthy()?;
+                if batch.is_relocated() {
+                    queued.relocated = Some(Arc::clone(&batch));
+                }
+                let slot = self.sequencer.slot(allocation.sequence);
+                {
+                    let mut data = slot.data.lock();
+                    data.publication = Some(Arc::clone(&batch));
+                    data.caller_applies = caller_applies;
+                    data.waiting = caller_applies;
+                    // Slot READY and its publication payload precede owner READY.
+                    // CAS cannot overwrite a concurrent fail-stop UNKNOWN state.
+                    self.sequencer.transition(
+                        allocation.sequence,
+                        Resolution::Allocated,
+                        Resolution::Ready,
+                    )?;
+                }
+                Ok::<(), LocalDbError>(())
+            })();
+            // Before the handoff: a worker that takes a refused batch then
+            // sees the failure and publishes nothing for it.
+            if let Err(error) = &admitted {
+                self.fail(copy_error(error));
+            }
+            // The version is drawn, so its batch reaches the owner's queue
+            // also on a failing database: a stopping worker writes what the
+            // queue holds, and a version missing there would drop every
+            // confirmed write above it (`stop_writes`).
+            // One wake per READY handoff to a parked worker. A worker that
+            // was not parked rechecks its queue before it parks.
+            let woke = self.clients[plan.owner].queue.ready(
+                allocation.owner_sequence,
+                allocation.sequence,
+                batch,
+            );
+            let woken = woke.map_or(Ok(()), |at| self.wake_owner(plan.owner, at));
+            if let Err(error) = admitted.and(woken) {
+                self.fail(copy_error(&error));
+                return Err(LocalDbError::unknown(version, error));
+            }
+            return Ok(queued);
+        }
+    }
+}
+
+/// The refusal of a batch after the open drew its last sequence. Nothing of it
+/// is durable.
+fn sequences_exhausted(cold: bool) -> LocalDbError {
+    let full = LocalDbError::with_kind(
+        std::io::ErrorKind::StorageFull,
+        "this open used all its batch sequences; close and open the database again",
+    );
+    // A refused copy ends the relocation pass, not the database.
+    if cold { full.defer_relocation() } else { full }
+}
+
+/// Preserve the exact message and uncertain version of a fail-stop cause.
+pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> LocalDbError {
+    let mut copy = LocalDbError::new(error.message());
+    copy.uncertain_version = error.uncertain_version;
+    copy
+}
