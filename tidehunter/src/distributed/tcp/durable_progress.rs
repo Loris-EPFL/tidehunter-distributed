@@ -12,6 +12,9 @@ use super::super::storage::{LogDurableProgress, PartitionLog};
 use super::*;
 use std::sync::{Weak, mpsc};
 
+#[cfg(test)]
+mod tests;
+
 /// Longest wait an owner grants one poll; a longer request is capped.
 pub const DURABLE_PROGRESS_MAX_WAIT: Duration = Duration::from_secs(5);
 /// Parked polls per node. The coordinator keeps one poll per owner connection; a poll

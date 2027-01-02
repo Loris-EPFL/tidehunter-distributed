@@ -16,7 +16,8 @@ mod replay_page;
 pub(super) mod reply;
 mod serve;
 mod session;
-
+#[cfg(test)]
+mod tests;
 mod wait;
 
 pub(super) use client::ClientState;

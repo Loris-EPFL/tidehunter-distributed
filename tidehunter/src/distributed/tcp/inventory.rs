@@ -19,7 +19,8 @@ mod archive_retirement;
 mod bindings;
 mod capacity;
 mod fence;
-
+#[cfg(test)]
+mod file_maintenance;
 mod health;
 pub(super) use health::ActiveStream;
 pub(super) mod hooks;
@@ -28,7 +29,13 @@ pub(super) use open::read_live_target_marker;
 mod ready_binding;
 mod relocation;
 mod retirement;
+#[cfg_attr(any(test, feature = "test-utils"), path = "inventory/tests/fixture.rs")]
 mod target_open;
+#[cfg(any(test, feature = "test-utils"))]
+pub(super) use target_open::with_live_target_fixture;
+
+#[cfg(test)]
+pub use file_maintenance::FileMaintenanceStats;
 
 /// What may still be written to the file of a live binding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,7 +223,9 @@ pub struct NodeInventory {
     /// Value WAL files passed to a successful retirement unlink step by this
     /// process. The file inventory page reports it.
     value_wal_unlinks: u64,
-
+    /// Changed only under this mutex; see `FileMaintenanceStats`.
+    #[cfg(test)]
+    pub(super) file_maintenance: FileMaintenanceStats,
     /// Whether a live target is installed. Immutable after installation, so
     /// reading it needs no gate.
     pub(super) live_target_configured: bool,
@@ -584,3 +593,6 @@ fn persist(root: &Path, manifest: &Manifest) -> Result<(), TcpError> {
     )
     .map_err(TcpError::component)
 }
+
+#[cfg(test)]
+mod tests;

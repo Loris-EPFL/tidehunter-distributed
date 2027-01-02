@@ -37,7 +37,8 @@ mod run;
 use completion::{Ticket, release};
 use diag::ControlDiag;
 use flush::{FlushCommand, fail_queued_flush, flush_run};
-
+#[cfg(test)]
+use hooks::{AdoptPause, ControlLogSink};
 use hooks::{ContextHooks, ExportTimer, GateWait, GrantProbe, LeaseTiming, OwnerHooks};
 use owner::Shared;
 use queue::{Queue, is_maintenance_request, is_sealed_retirement, next_work};
@@ -46,6 +47,9 @@ use run::run;
 pub(super) use context::ControlContext;
 pub(super) use owner::ControlOwner;
 pub(super) use queue::{is_sealed_replay_page, is_stream_request};
+
+#[cfg(test)]
+mod tests;
 
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;

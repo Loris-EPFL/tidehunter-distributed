@@ -295,7 +295,8 @@ impl NodeInventory {
             unrecovered_unsynced_bytes,
             hooks: hooks::Hooks::default(),
             value_wal_unlinks: 0,
-
+            #[cfg(test)]
+            file_maintenance: FileMaintenanceStats::default(),
             live_target_configured: live_target.is_some(),
             archive_budget:
                 crate::distributed::nvmeof::target_accounting::ArchiveBudget::of_export(

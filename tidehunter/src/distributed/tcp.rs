@@ -38,6 +38,9 @@ mod relocation_scan;
 mod transport;
 mod wire;
 
+#[cfg(test)]
+mod tests;
+
 pub use super::nvmeof::LiveQueueGeometry;
 pub use client::Client;
 pub use config::{LIFECYCLE_TIMEOUT, NodeConfig, ServeShutdown, TcpLimits, TlsFiles};
@@ -48,6 +51,8 @@ pub use host::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostStatus, LiveTargetPool, OwnerHost,
     OwnerHostConfig,
 };
+#[cfg(test)]
+pub(crate) use inventory::FileMaintenanceStats;
 pub use inventory::NodeInventory;
 pub use live_client::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
@@ -77,7 +82,11 @@ pub(super) use wire::{APPEND_COMMAND_WINDOW, APPEND_SESSION_BYTES};
 pub(crate) use wire::{HARD_FRAME_LIMIT, HolderState, StatusReply};
 
 #[cfg(test)]
+pub(crate) use generation_control::tests::OwnerTrimCrash;
+#[cfg(test)]
 pub(crate) use live_control::ClientLiveArchive;
+#[cfg(test)]
+pub(crate) use tests::client::OwnerFault;
 
 // The submodules see these through `use super::*`.
 #[cfg(test)]
@@ -108,6 +117,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use tests::{encode_frame, read_frame, write_frame};
 use wire::*;
 
 /// Bounded milliseconds of a duration for a diagnostic line.

@@ -18,6 +18,10 @@ use std::os::fd::{AsRawFd, RawFd};
 mod hooks;
 pub(super) use hooks::Probe;
 use hooks::WaitProbe;
+#[cfg(test)]
+pub(super) use hooks::{HookEvent, SPIN_LIMIT, ScriptStep, WaitHook};
+#[cfg(test)]
+pub(super) mod tests;
 
 /// Prefix of every error that reports a missing or lost readiness capability on
 /// the progress lane. The owner sends it in its close notice (plain text, not a
