@@ -18,6 +18,13 @@ pub struct WalLayout {
     pub direct_io: bool,
     pub wal_file_size: u64,
     pub kind: WalKind,
+    /// Observability identity: metric label values and background-thread
+    /// name prefixes. Defaults to the kind name (`wal` / `index`); side WALs
+    /// override it with their generation directory name (`gen0001`, ...) so
+    /// every WAL publishes its own metric series instead of flapping a
+    /// shared one between unrelated address spaces. Not used for on-disk
+    /// file naming — that stays on `kind`.
+    pub label: String,
 }
 
 impl WalLayout {
@@ -105,6 +112,21 @@ impl WalLayout {
         WalFileId(offset / self.wal_file_size)
     }
 
+    /// Ids of the files that hold an offset below `offset`, lowest first:
+    /// every file entirely below it and, unless `offset` is the start of a
+    /// file, the one it is in.
+    pub(crate) fn files_holding_offsets_below(
+        &self,
+        offset: u64,
+    ) -> impl Iterator<Item = WalFileId> {
+        (0..offset.div_ceil(self.wal_file_size)).map(WalFileId)
+    }
+
+    /// The offset `file` starts at.
+    pub(crate) fn file_start(&self, file: WalFileId) -> u64 {
+        file.0 * self.wal_file_size
+    }
+
     pub fn file_for_map(&self, map_id: MapId) -> WalFileId {
         self.locate_file(self.map_range(map_id).start)
     }
@@ -130,6 +152,7 @@ impl WalLayout {
             max_maps: 1,
             direct_io: false,
             kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
         }
     }
 }
@@ -151,6 +174,7 @@ fn test_first_in_frag() {
         direct_io: false,
         wal_file_size: 1024,
         kind: WalKind::Replay,
+        label: WalKind::Replay.name().to_string(),
     };
 
     assert_eq!(0, layout.first_in_frag(MapId::new(0)));
@@ -167,6 +191,7 @@ fn test_wal_file_range() {
         direct_io: false,
         wal_file_size: 8192,
         kind: WalKind::Replay,
+        label: WalKind::Replay.name().to_string(),
     };
 
     // File 0 should contain positions 0..8192

@@ -132,6 +132,22 @@ impl IndexEntryKind {
     }
 }
 
+/// Where a live write landed in the `data` overlay (`IndexTable::insert` /
+/// `remove`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)] // pub only because `IndexTable::insert`/`remove` are pub; no external user
+pub enum WriteOrder {
+    /// The write is the key's latest position: it is the live value.
+    Latest,
+    /// A newer write to the key was already recorded (concurrent writers to
+    /// one key took the row lock out of WAL order), so this one was ordered
+    /// behind it. It is not the live value, but it is the key's as-of value
+    /// for every frontier between it and the newer write, which checkpoint
+    /// `get_at`, the relocation as-of view and the flush blob filter
+    /// (`retain_processed`) all read per position.
+    Stale,
+}
+
 // Compile time check to ensure IndexWalPosition consumes the same amount of memory as WalPosition
 const _: [u8; size_of::<WalPosition>()] = [0u8; size_of::<IndexWalPosition>()];
 
@@ -160,31 +176,73 @@ pub(super) fn data_latest_per_key(
 // ---------------------------------------------------------------------------
 
 impl IndexTable {
-    pub fn insert(&mut self, k: Bytes, v: WalPosition) -> Option<WalPosition> {
+    /// Records the write of `k` at `v` and reports whether it is the key's
+    /// latest position; see `checked_insert`.
+    pub fn insert(&mut self, k: Bytes, v: WalPosition) -> WriteOrder {
         self.checked_insert(k, IndexWalPosition::new_modified(v))
     }
 
-    pub fn remove(&mut self, k: Bytes, v: WalPosition) -> Option<WalPosition> {
+    /// Records the removal of `k` at `v`; see `insert`.
+    pub fn remove(&mut self, k: Bytes, v: WalPosition) -> WriteOrder {
         self.checked_insert(k, IndexWalPosition::new_removed(v))
     }
 
-    fn checked_insert(&mut self, k: Bytes, v: IndexWalPosition) -> Option<WalPosition> {
+    /// Records a live write in the `data` overlay.
+    ///
+    /// A write above the key's latest `data` position (the common case)
+    /// appends and becomes the live value. A write below it is stale: a
+    /// concurrent writer to the same key took the row lock out of WAL order.
+    /// The stale write is inserted in order behind the newer position rather
+    /// than dropped, because it is the key's as-of value for every frontier
+    /// between the two (`WriteOrder::Stale`). Neither `key_bytes` (per unique
+    /// key) nor `dirty_count` (per key, from its latest position) changes for
+    /// a stale write.
+    ///
+    /// Ordering consults `data` alone, never `flat`. The other in-flight
+    /// writes to the key are always still in `data` when a write lands:
+    ///   - a direct write holds its WAL guard until it is applied, so the
+    ///     tracker frontier, and with it every promote threshold, stays at or
+    ///     below it and nothing newer is promoted into `flat` meanwhile;
+    ///   - a batch write releases its guards at commit while its ops wait in
+    ///     `pending_data`, but every frontier capture reads `last_processed`
+    ///     before `promote_pending` under the row lock, and the live
+    ///     `insert`/`remove` run `promote_pending_for` first, so a pending op
+    ///     is applied (and ordered against `data` here) before anything newer
+    ///     leaves `data`.
+    ///
+    /// Every `flat` entry is therefore either an older processed write or
+    /// disk-derived, and disk-derived entries carry offsets that are
+    /// meaningless for ordering: a tombstone's `INVALID` sentinel (u64::MAX)
+    /// and a relocated copy's WAL-tail offset would both wrongly outrank a
+    /// genuine newer write, hiding a re-insert from the live view.
+    ///
+    /// See test_concurrent_single_value_update for the end-to-end test of
+    /// out-of-order writes.
+    fn checked_insert(&mut self, k: Bytes, v: IndexWalPosition) -> WriteOrder {
         let k = k.into_owned();
-        // Only update index entry if new entry has higher wal position then the previous entry
-        // See test_concurrent_single_value_update for details how this is tested
-        // todo handle this comparison correctly when we have data relocation
-        // todo might want a separate test with snapshot enabled
 
-        // Enforce the ordering assertion for keys promoted to flat but not yet
+        // Enforce the recency assertion for keys promoted to flat but not yet
         // in `data`. Done before `entry` so the immutable flat read doesn't
         // overlap the mutable `data` borrow the entry holds (the `contains_key`
         // probe is debug/test-only — release does a single `data` descent).
+        // Only `Modified`/`Removed`-kind flat entries with a genuine offset are
+        // checked: those are promoted in-memory writes, which are always
+        // older than a write landing now. A `Clean` flat entry is disk-derived
+        // (`maybe_load`, `rebase_on_as_of`) or a demoted in-memory write, and
+        // a disk-derived entry's offset says nothing about ordering: a
+        // relocated copy sits at a WAL-tail offset (or, promoted to a side
+        // WAL, at a generation-flagged one) that can exceed a write allocated
+        // before the copy, and a disk tombstone carries the `INVALID`
+        // sentinel. The check is `newer_than`, not raw offset order, so a
+        // flagged entry never outranks the incoming main-WAL write.
         #[cfg(any(debug_assertions, feature = "test_methods"))]
         if !self.data.contains_key(&k)
             && let Some(existing) = self.flat_binary_search(&k)
+            && !existing.is_clean()
+            && existing.offset != WalPosition::INVALID.offset()
         {
             assert!(
-                existing.offset < v.offset,
+                v.newer_than(&existing),
                 "Index WAL position must be increasing (flat)"
             );
         }
@@ -192,22 +250,39 @@ impl IndexTable {
         match self.data.entry(k) {
             Entry::Occupied(mut oc) => {
                 // `positions` is non-empty and ascending by IWP, so the latest
-                // is its last element and the new (strictly greater) position
-                // appends in order.
+                // is its last element. Raw offset order is correct here because
+                // `data` holds only genuine main-WAL (G0) writes — flagged
+                // positions (relocated side-WAL copies, tombstone sentinels)
+                // live exclusively in `flat`; see the `flat` field invariant.
                 let prev = *oc.get().last().unwrap();
+                if prev.offset > v.offset {
+                    // Stale: order it behind the newer position. Same canary
+                    // as below: a repeated offset is never a legitimate write.
+                    // Offsets are unique per key, so the slot found by offset
+                    // is the slot in IWP order.
+                    let positions = oc.get_mut();
+                    let slot = match positions.binary_search_by_key(&v.offset, |p| p.offset) {
+                        Err(slot) => slot,
+                        Ok(_) => panic!("Index WAL position must be unique per key"),
+                    };
+                    positions.insert(slot, v);
+                    return WriteOrder::Stale;
+                }
+                // The canary for a duplicate-key compressed batch or an
+                // ordering bug: a repeated offset is never a legitimate write.
                 assert!(
                     prev.offset < v.offset,
-                    "Index WAL position must be increasing"
+                    "Index WAL position must be unique per key"
                 );
                 adjust_dirty_count(&mut self.dirty_count, !prev.is_clean(), !v.is_clean());
                 oc.get_mut().push(v);
-                Some(prev.into_wal_position())
+                WriteOrder::Latest
             }
             Entry::Vacant(va) => {
                 self.key_bytes += va.key().len();
                 adjust_dirty_count(&mut self.dirty_count, false, !v.is_clean());
                 va.insert(smallvec![v]);
-                None
+                WriteOrder::Latest
             }
         }
     }
@@ -254,9 +329,17 @@ impl IndexTable {
         // (`iter_with_tombstones`), after the frontier filter has run.
         for (k, positions) in dirty.data.iter() {
             for v in positions {
+                // Contract check ("dirty is the fresher side") is only
+                // decidable when both offsets live in the main WAL: a flagged
+                // offset (relocated side-WAL copy / tombstone sentinel) is not
+                // ordered against a G0 offset by magnitude, and its true
+                // recency depends on which merge produced it — see
+                // `IndexWalPosition::newer_than`.
                 #[cfg(any(debug_assertions, feature = "test_methods"))]
                 if promote_to_clean
                     && let Some(found) = self.data_get_latest(k)
+                    && !WalPosition::offset_is_flagged(found.offset)
+                    && !WalPosition::offset_is_flagged(v.offset)
                     && found.offset > v.offset
                 {
                     panic!("found.offset {} > v.offset {}", found.offset, v.offset);
@@ -272,11 +355,11 @@ impl IndexTable {
 
         // ---- flat side: dirty's disk-derived `flat` folds into self.flat ----
         // Invariant: entries that originated on disk live only in `flat`, never
-        // in the `data` overlay. The old code lifted them into `data`, where
-        // the offset-based filters then misread them — most damagingly,
-        // `retain_processed` saw a disk tombstone's INVALID sentinel offset
-        // (u64::MAX) as an unprocessed post-frontier write and dropped it,
-        // resurrecting the value the tombstone shadowed in a deeper level.
+        // in the `data` overlay. Lifting them into `data` would expose them to
+        // the offset-based filters, which misread them — most damagingly,
+        // `retain_processed` would take a disk tombstone's INVALID sentinel
+        // offset (u64::MAX) for an unprocessed post-frontier write and drop
+        // it, resurrecting the value the tombstone shadows in a deeper level.
         // `flat`'s dirty-entry count: `fold_dirty_flat` tallies it while building
         // the new buffer, so the merged blob is not re-decoded here. When there
         // is no `dirty.flat` to fold, `self.flat` is unchanged and counted once.
@@ -306,19 +389,28 @@ impl IndexTable {
     /// `self.flat`, upholding the invariant that disk entries never enter the
     /// `data` overlay.
     ///
-    /// `dirty` is the fresher side, so on equal keys its flat entry wins over
-    /// `self.flat` — except where `dirty.data` already carries the key, in
-    /// which case the overlay (just merged into `self.data`) is freshest and
-    /// `self.flat`'s entry is kept untouched as the below-overlay value
-    /// (matching the prior behavior of skipping `dirty.flat` for overlay keys).
+    /// `dirty` is the fresher side on both halves, so its flat entry is always
+    /// taken: over `self.flat`'s entry on equal keys, and also when
+    /// `dirty.data` carries the same key. The merged table then holds that
+    /// key on both sides, exactly as `dirty` did: the overlay positions in
+    /// `data` and the older promoted value in `flat`, which `data` shadows.
+    /// That `flat` entry is the key's as-of value for every frontier below the
+    /// overlay positions. The flusher runs `retain_processed` after this
+    /// merge and drops the overlay positions above the flush frontier, so the
+    /// blob must find the `flat` entry beneath them, and `maybe_load` hands
+    /// the merged table to `get_at`, which falls through to `flat` the same
+    /// way. Keeping `self.flat`'s entry instead would leave the base's older
+    /// value for the key, and the flush completion clears the overlay's
+    /// `flat`, so the promoted value would survive nowhere. `dirty_count`
+    /// counts such a key on both sides, as the overlay already does.
     ///
-    /// For a key taken from `dirty.flat`, any now-stale `self.data` tuple is
-    /// dropped so the flat value is the one observed. In every production
-    /// caller `self` is a freshly-loaded merge base with empty `data`, so that
-    /// cleanup is a no-op there; it only matters for synthetic callers that
-    /// pre-seed `self.data` with values older than `dirty` (debug asserts
-    /// enforce the "older" contract on both the dropped tuples and equal-key
-    /// flat entries).
+    /// For a key taken from `dirty.flat` that `dirty.data` does not hold, any
+    /// now-stale `self.data` tuple is dropped so the flat value is the one
+    /// observed. In every production caller `self` is a freshly-loaded merge
+    /// base with empty `data`, so that cleanup is a no-op there; it only
+    /// matters for synthetic callers that pre-seed `self.data` with values
+    /// older than `dirty` (a debug assert enforces the "older" contract on
+    /// the dropped tuples).
     ///
     /// Returns the number of dirty (non-clean) entries in the rebuilt `flat`,
     /// so the caller can finish its stats without re-decoding the blob.
@@ -363,51 +455,48 @@ impl IndexTable {
                 }
                 Ordering::Greater => {
                     let (k, v) = dirty_it.next().unwrap();
-                    if dirty.data_contains_key(k) {
-                        continue; // overlay carries the fresher value
-                    }
                     let key = dirty.flat.slice_to_bytes(k);
-                    keys_from_dirty.push((key.clone(), v));
+                    if !dirty.data_contains_key(k) {
+                        keys_from_dirty.push((key.clone(), v));
+                    }
                     merged.push((key, demote(v)));
                 }
                 Ordering::Equal => {
-                    let (sk, sv) = self_it.next().unwrap();
+                    // Caller contract: `dirty` is the fresher side. The two
+                    // offsets are not comparable, so this is not asserted:
+                    // either side may be a disk tombstone (`INVALID`
+                    // sentinel) or a relocated copy, which sits at a
+                    // WAL-tail offset above genuine writes it predates (a
+                    // copy promoted into L1 under a held checkpoint versus
+                    // the newer overwrite that later reaches L0).
+                    self_it.next();
                     let (dk, dv) = dirty_it.next().unwrap();
-                    if dirty.data_contains_key(dk) {
-                        // Overlay is freshest; keep self.flat's entry beneath it.
-                        merged.push((self_flat.slice_to_bytes(sk), sv));
-                    } else {
-                        // Caller contract: `dirty` is the fresher side. Offsets
-                        // are comparable unless either side is a disk tombstone
-                        // (`INVALID` sentinel offset, meaningless for ordering).
-                        debug_assert!(
-                            sv.offset == WalPosition::INVALID.offset()
-                                || dv.offset == WalPosition::INVALID.offset()
-                                || dv.offset >= sv.offset,
-                            "fold_dirty_flat: dirty.flat entry at offset {} is older than \
-                             self.flat entry at offset {} for the same key",
-                            dv.offset,
-                            sv.offset
-                        );
-                        let key = dirty.flat.slice_to_bytes(dk);
+                    let key = dirty.flat.slice_to_bytes(dk);
+                    if !dirty.data_contains_key(dk) {
                         keys_from_dirty.push((key.clone(), dv));
-                        merged.push((key, demote(dv)));
                     }
+                    merged.push((key, demote(dv)));
                 }
             }
         }
 
         // Drop overlay positions shadowed by a value just taken from dirty.flat:
         // every position for that key is below the winner, so the whole key goes.
+        // A key `dirty.data` holds is not in this list: its overlay positions,
+        // folded into `self.data` above, are newer than its `flat` entry.
         for (key, winner) in keys_from_dirty {
             if let Some(stale) = self.data.remove(&key) {
                 for e in &stale {
                     // Caller contract: any same-key `self.data` position is older
                     // than the dirty.flat value shadowing it — dropping a newer
-                    // one here would lose a write. (A tombstone winner sits at the
-                    // INVALID sentinel offset u64::MAX, trivially satisfying this.)
+                    // one here would lose a write. Checkable only when both
+                    // offsets live in the main WAL; flagged offsets (relocated
+                    // copies, tombstone sentinels) carry no magnitude order
+                    // against G0 — see the Equal-arm comment above.
                     debug_assert!(
-                        e.offset <= winner.offset,
+                        WalPosition::offset_is_flagged(e.offset)
+                            || WalPosition::offset_is_flagged(winner.offset)
+                            || e.offset <= winner.offset,
                         "fold_dirty_flat: dropping self.data position at offset {} newer than \
                          the dirty.flat value at offset {} that shadows it",
                         e.offset,
@@ -602,6 +691,12 @@ impl IndexTable {
         self.flat = build_flat_bytes(kept, self.key_size);
     }
 
+    /// True when this table holds an entry for `k`, in the overlay or in
+    /// flat, tombstones included.
+    pub fn contains_key(&self, k: &[u8]) -> bool {
+        self.data_contains_key(k) || self.flat_binary_search(k).is_some()
+    }
+
     pub fn get(&self, k: &[u8]) -> Option<WalPosition> {
         // `data` (write buffer) takes priority over `flat` — its latest entry
         // for `k` shadows any flat entry for the same key.
@@ -622,10 +717,12 @@ impl IndexTable {
     /// The data overlay is searched for the latest *processed* position; if the
     /// key only has unprocessed positions there (a write that postdates the
     /// checkpoint), we fall through to `flat`. Falling through is correct
-    /// because, for any key, `data` entries always have a higher WAL offset
-    /// than a `flat` entry for the same key (data is the newer write buffer;
-    /// `promote_to_flat` only ever moves lower offsets down). So a processed
-    /// data entry, when present, is the freshest as-of-frontier value and wins.
+    /// because `data` shadows `flat` for the same key: a `flat` entry is
+    /// either an older processed write (`promote_to_flat` only moves
+    /// processed positions down) or disk-derived — a tombstone, or a
+    /// relocated copy that may sit at a higher WAL-tail offset yet holds the
+    /// as-of-frontier value. So a processed data entry, when present, is the
+    /// freshest as-of-frontier value and wins.
     ///
     /// `flat` is always safe to consult in full: by the unprocessed-write
     /// retention invariant (see the `crate::checkpoint` module docs) no user
@@ -638,16 +735,6 @@ impl IndexTable {
         }
         self.flat_binary_search(k)
             .map(|iwp| iwp.into_wal_position())
-    }
-
-    /// Similar to `get`, but returns the WAL position of the update operation for both
-    /// inserts and deletes.
-    pub fn get_update_position(&self, k: &Bytes) -> Option<WalPosition> {
-        if let Some(p) = self.data_get_latest(k) {
-            return Some(p.into_update_position());
-        }
-        self.flat_binary_search(k)
-            .map(|iwp| iwp.into_update_position())
     }
 
     /// If prev is None returns first entry.
@@ -805,6 +892,28 @@ impl IndexTable {
         self.iter_inner(true)
     }
 
+    /// Consumes a flat-only table — a blob as deserialized from disk — and
+    /// yields its entries in key order as zero-copy slices of the owned
+    /// flat. A tombstone is persisted with `WalPosition::INVALID` as its
+    /// position and decodes back as a `Removed` entry; like [`Self::iter`],
+    /// this skips those, so a caller sees only keys with a readable record.
+    /// [`Self::iter_with_tombstones`] is the borrowing variant that yields
+    /// them as `(key, WalPosition::INVALID)` instead, for callers that must
+    /// keep a tombstone shadowing a deeper level.
+    pub(crate) fn into_entries(self) -> impl Iterator<Item = (Bytes, WalPosition)> {
+        assert!(
+            self.data.is_empty(),
+            "into_entries: the table must be flat-only"
+        );
+        let IndexTable { flat, key_size, .. } = self;
+        let count = flat_count(&flat, key_size);
+        (0..count).filter_map(move |index| {
+            let (key, iwp) = flat_entry_at(&flat, key_size, index);
+            let pos = iwp.into_wal_position();
+            pos.is_valid().then(|| (flat.slice_to_bytes(key), pos))
+        })
+    }
+
     /// Merge `flat` and `data` into the table's logical view: one entry per
     /// unique key, with the `data` overlay shadowing `flat` on ties (matching
     /// [`Self::get`] priority). Keys are yielded in ascending order. Tombstones
@@ -888,11 +997,9 @@ impl IndexTable {
         if self.flat.is_empty() {
             // Fast path: only data entries (one per unique key, latest position).
             for (key, value) in self.data_iter_latest() {
-                let pos = if value.is_removed() {
-                    WalPosition::INVALID
-                } else {
-                    value.into_update_position()
-                };
+                // A tombstone, also one stored at the sentinel offset, is
+                // written as `INVALID`.
+                let pos = value.into_wal_position();
                 self.write_key_val(ks, out, visitor, key, pos);
             }
             return;
@@ -933,11 +1040,7 @@ impl IndexTable {
                 }
             };
 
-            let pos = if iwp.is_removed() {
-                WalPosition::INVALID
-            } else {
-                iwp.into_update_position()
-            };
+            let pos = iwp.into_wal_position();
             self.write_key_val(ks, out, visitor, &key, pos);
 
             if advance_flat {
@@ -998,9 +1101,10 @@ impl IndexTable {
     }
 
     /// Returns the key slice and WAL position for the entry at `idx`. O(1) via the offset table.
+    /// A tombstone is returned as `WalPosition::INVALID`.
     pub(super) fn flat_varlen_entry_at(buffer: &[u8], idx: usize) -> (&[u8], WalPosition) {
         let (key, iwp) = flat_entry_at(buffer, None, idx);
-        (key, iwp.into_update_position())
+        (key, iwp.into_wal_position())
     }
 
     /// Lower bound: smallest index `i` where `buffer[i].key >= key`.
@@ -1009,14 +1113,16 @@ impl IndexTable {
     }
 
     /// Binary-search a variable-length flat section for `key`.
-    /// Returns the WAL position if found, None otherwise.
+    /// Returns the WAL position if found, None otherwise. A tombstone is
+    /// found and returned as `WalPosition::INVALID`, so it shadows the key
+    /// in deeper levels.
     pub(super) fn flat_varlen_lookup(buffer: &[u8], key: &[u8]) -> Option<WalPosition> {
         let idx = flat_lower_bound(buffer, None, key);
         if idx >= flat_count(buffer, None) {
             return None;
         }
         let (found_key, iwp) = flat_entry_at(buffer, None, idx);
-        (found_key == key).then(|| iwp.into_update_position())
+        (found_key == key).then(|| iwp.into_wal_position())
     }
 
     /// Append `(key, WalPosition)` pairs as a variable-length flat section into `out`.
@@ -1259,14 +1365,35 @@ impl IndexTable {
         debug_assert_eq!(self.dirty_count, 0);
     }
 
-    /// Retain only unprocessed entries (those with WAL offset >= last_processed).
+    /// Retain only unprocessed positions (WAL offset >= `last_processed`),
+    /// per position: a key keeps the suffix of its list from its first
+    /// unprocessed position on, and a key with none is dropped. The mirror of
+    /// [`Self::retain_processed`].
     ///
     /// By the `flat` field invariant (no in-flight entries, see its doc),
     /// `flat` is cleared unconditionally. The BTreeMap still holds entries on
     /// both sides of the boundary and is filtered.
+    ///
+    /// Runs at flush completion (`clear_after_flush`) and at the
+    /// ForceRelocate completion that demotes a DirtyLoaded cell
+    /// (`update_relocated_position`), once the blob just written holds each
+    /// key's as-of-frontier position or has dropped it on purpose (relocation
+    /// cutoff, WAL floor, compactor, deepest-level tombstone strip). A
+    /// processed position must not stay behind a newer, unprocessed one for
+    /// the same key: a relocation flush re-points the processed position to a
+    /// copy and the run's GC reclaims its frame, so a checkpoint read that
+    /// still finds it in the overlay reads a reclaimed frame instead of
+    /// falling through to the copy in the blob.
     pub fn retain_unprocessed(&mut self, last_processed: LastProcessed) {
         self.flat = Bytes::default();
-        self.retain(|_, v| !last_processed.is_processed(v));
+        self.data.retain(|_, positions| {
+            positions.retain(|v| !last_processed.is_processed(v));
+            !positions.is_empty()
+        });
+        // Flat is empty, so the data side is the whole count.
+        let (kb, dc) = self.recount_data_stats();
+        self.key_bytes = kb;
+        self.dirty_count = dc;
     }
 
     /// Returns true if this index table has any unprocessed entries.
@@ -1283,9 +1410,52 @@ impl IndexTable {
 
     /// Retain only entries with offset >= last_processed. Applied to both flat and data.
     /// `retain_flat` runs first so `retain`'s internal recount sees the final flat.
-    pub fn retain_above_position(&mut self, last_processed: u64) {
-        self.retain_flat(|_, iwp| (iwp.offset >= last_processed).then_some(iwp));
-        self.retain(|_, v| v.offset >= last_processed);
+    ///
+    /// `last_processed` is a main-WAL (G0) offset, always below the
+    /// generation flag bit, so `iwp.offset >= last_processed` retains every
+    /// flagged entry (relocated side-WAL copies, tombstone sentinels) by
+    /// construction. That is the intended semantics: flagged entries are
+    /// durable outside the main WAL and no G0 cutoff can obsolete them —
+    /// the comparison doubles as the generation check.
+    ///
+    /// With `keep_tombstones`, nothing below the floor is dropped: a
+    /// tombstone is kept whatever its offset, and a value below the floor
+    /// turns into a tombstone at its offset. Either can shadow an older
+    /// flagged value of the same key, in this table or in a deeper level,
+    /// that the floor does not reach: a tombstone carries the G0 offset of
+    /// its Remove frame, and a value whose frame is gone must not let the
+    /// older one show. A key space with promoted records needs that;
+    /// elsewhere every value an entry below the floor shadows is below the
+    /// floor too.
+    ///
+    /// Returns whether any entry was dropped or turned into a tombstone.
+    pub fn retain_above_position(&mut self, last_processed: u64, keep_tombstones: bool) -> bool {
+        let keep = |iwp: &IndexWalPosition| {
+            iwp.offset >= last_processed || (keep_tombstones && iwp.is_removed())
+        };
+        let mut changed = false;
+        self.retain_flat(|_, iwp| {
+            if keep(&iwp) {
+                return Some(iwp);
+            }
+            changed = true;
+            keep_tombstones.then(|| iwp.into_removed())
+        });
+        self.data.retain(|_, positions| {
+            let latest = *positions.last().expect("data positions are never empty");
+            if keep(&latest) {
+                return true;
+            }
+            changed = true;
+            if keep_tombstones {
+                *positions = smallvec![latest.into_removed()];
+            }
+            keep_tombstones
+        });
+        let (kb, dc) = self.recount_stats();
+        self.key_bytes = kb;
+        self.dirty_count = dc;
+        changed
     }
 
     /// Compact index by retaining keys identified by the compactor.
@@ -1623,7 +1793,8 @@ impl IndexTable {
     /// and set semantics (an identical position is not duplicated). Creates the
     /// key's entry if absent. Used by merge/rebase paths where the incoming
     /// position is not guaranteed to be the largest for the key (the hot insert
-    /// path appends directly in `checked_insert`).
+    /// path appends directly in `checked_insert`, which also orders a stale
+    /// live write into the key's existing list).
     fn data_insert_sorted(&mut self, key: Bytes, iwp: IndexWalPosition) {
         let positions = self.data.entry(key).or_default();
         if let Err(pos) = positions.binary_search(&iwp) {
@@ -1890,6 +2061,33 @@ impl IndexTable {
 }
 
 impl IndexWalPosition {
+    /// Logical recency across WAL generations for two same-key positions.
+    ///
+    /// Data only flows *down* into deeper generations: relocation promotes an
+    /// as-of value into a side WAL and replaces its index entry, replay of a
+    /// key space with promoted records skips records already covered by the
+    /// `last_processed` of a cell that has levels, and the overlay
+    /// filters drop pre-frontier positions once flushed — so a stale G0 entry
+    /// never coexists with its own promoted copy. Hence when a G0 position
+    /// (generation flag bit clear) and a flagged position (promoted side-WAL
+    /// copy, or the INVALID disk-tombstone sentinel) coexist for one key, the
+    /// G0 write postdates the flagged entry. Within one class, raw WAL offset
+    /// order is write order.
+    ///
+    /// Positions from *different* non-G0 generations are not ordered by this
+    /// relation; single-hop promotion (everything lands in G1) means the case
+    /// cannot arise today. Revisit when multi-hop tiering lands.
+    ///
+    /// The live write path needs no such check: `checked_insert` orders a
+    /// write against `data` alone, which holds only G0 positions, and never
+    /// against a flagged `flat` entry.
+    // Only called from debug/test-gated assertions today; keep it compiled in
+    // release so the relation stays checked and available for future callers.
+    #[allow(dead_code)]
+    pub(super) fn newer_than(&self, other: &IndexWalPosition) -> bool {
+        WalPosition::offset_newer_than(self.offset, other.offset)
+    }
+
     fn new_clean(w: WalPosition) -> Self {
         debug_assert_ne!(w, WalPosition::INVALID);
         Self {
@@ -1918,8 +2116,11 @@ impl IndexWalPosition {
     }
 
     /// Constructs an IndexWalPosition from a WAL position read off disk.
-    /// `WalPosition::INVALID` is the on-disk marker for a tombstone; any other
-    /// position is treated as a clean entry.
+    /// `WalPosition::INVALID` is the on-disk marker for a tombstone, and any
+    /// position at its offset (`u64::MAX`) is one too: blobs written by
+    /// builds between `de06024` and `1866101` store tombstones with other
+    /// lengths (see `flat::decode_entry`). Any other position is treated as a
+    /// clean entry.
     ///
     /// For a tombstone the concrete `len` is semantically meaningless (there
     /// is no WAL frame) — `into_wal_position()` collapses the `Removed` arm
@@ -1929,7 +2130,7 @@ impl IndexWalPosition {
     /// (see `encode_kind_in_len` — it requires `len < 2^30`; the on-disk
     /// tombstone sentinel uses `len = u32::MAX`, which would violate that).
     fn from_disk(w: WalPosition) -> Self {
-        if w == WalPosition::INVALID {
+        if w.offset() == WalPosition::INVALID.offset() {
             Self {
                 offset: w.offset(),
                 len: 0,
@@ -1942,12 +2143,19 @@ impl IndexWalPosition {
 
     /// If the index position is clean or modified, return the corresponding wal position.
     /// If the index wal position is removed, returns WalPosition::INVALID.
+    ///
+    /// No record lives at the tombstone sentinel offset (`u64::MAX`), so an
+    /// entry there of any kind or length is a tombstone too and also returns
+    /// `INVALID`. Decoding already turns such entries from blobs into
+    /// Removed ones (`flat::decode_entry`, `from_disk`); this covers one
+    /// inserted into the overlay from such a position.
     fn into_wal_position(self) -> WalPosition {
         match self.kind {
+            IndexEntryKind::Removed => WalPosition::INVALID,
+            _ if self.offset == WalPosition::INVALID.offset() => WalPosition::INVALID,
             IndexEntryKind::Clean | IndexEntryKind::Modified => {
                 WalPosition::new(self.offset, self.len)
             }
-            IndexEntryKind::Removed => WalPosition::INVALID,
         }
     }
 
@@ -1962,6 +2170,14 @@ impl IndexWalPosition {
 
     pub fn is_removed(&self) -> bool {
         self.kind == IndexEntryKind::Removed
+    }
+
+    /// A tombstone at this entry's offset.
+    fn into_removed(self) -> Self {
+        Self {
+            kind: IndexEntryKind::Removed,
+            ..self
+        }
     }
 
     pub fn is_clean(&self) -> bool {
@@ -2036,6 +2252,22 @@ mod tests {
     use super::flat::{decode_kind_from_len, encode_kind_in_len};
     use super::*;
     use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeyType};
+
+    /// An entry at the tombstone sentinel offset is a tombstone whatever its
+    /// kind and length, in the overlay and once cleaned.
+    #[test]
+    fn test_sentinel_offset_entry_reads_as_tombstone() {
+        for len in [0, 0x3FFF_FFFF] {
+            let legacy = WalPosition::new(WalPosition::INVALID.offset(), len);
+            let mut table = IndexTable::default();
+            table.insert(Bytes::from(vec![1u8]), legacy);
+            table.insert(Bytes::from(vec![2u8]), WalPosition::test_value(100));
+            assert_eq!(table.get(&[1]), Some(WalPosition::INVALID), "overlay");
+            table.clean_self();
+            assert_eq!(table.get(&[1]), Some(WalPosition::INVALID), "cleaned");
+            assert_eq!(table.get(&[2]), Some(WalPosition::test_value(100)));
+        }
+    }
 
     #[test]
     fn test_encode_decode_kind_in_len() {
@@ -2355,6 +2587,41 @@ mod tests {
     }
 
     #[test]
+    fn test_retain_unprocessed_is_per_position() {
+        // Flush completion keeps only the unprocessed suffix of every key: a
+        // key overwritten past the frontier drops its processed position,
+        // which the blob holds (re-pointed to a copy after a relocation).
+        let mut index = IndexTable::default();
+        index.insert(vec![1].into(), WalPosition::test_value(100));
+        index.insert(vec![1].into(), WalPosition::test_value(500));
+        index.insert(vec![2].into(), WalPosition::test_value(200));
+        index.insert(vec![3].into(), WalPosition::test_value(400));
+        index.insert(vec![3].into(), WalPosition::test_value(600));
+        // Key 2 is fully processed and promotes into flat; the other keys
+        // keep their whole lists in the BTreeMap.
+        index.promote_to_flat_force(LastProcessed::new(300));
+        assert_eq!(index.flat_len(), 1);
+        assert_eq!(index.data.len(), 2);
+
+        index.retain_unprocessed(LastProcessed::new(300));
+
+        assert!(index.flat.is_empty());
+        assert_eq!(index.get(&[2]), None);
+        let positions =
+            |key: &[u8]| -> Vec<u64> { index.data[key].iter().map(|v| v.offset).collect() };
+        assert_eq!(positions(&[1]), vec![500]);
+        assert_eq!(positions(&[3]), vec![400, 600]);
+        assert_eq!(index.get_at(&[1], LastProcessed::new(300)), None);
+        assert_eq!(index.get(&[1]), Some(WalPosition::test_value(500)));
+        assert_eq!(
+            index.get_at(&[3], LastProcessed::new(500)),
+            Some(WalPosition::test_value(400))
+        );
+        assert_eq!(index.dirty_count(), 2);
+        assert_eq!(index.key_bytes, 2);
+    }
+
+    #[test]
     fn test_promote_to_flat_equal_key_unprocessed_keeps_flat() {
         // Coverage for `merge_walk`'s Equal-key handling under the filter: an
         // unprocessed BTreeMap write that shadows an existing flat entry must
@@ -2401,7 +2668,7 @@ mod tests {
 
         // Retain only entries with offset > 250
         let len_before = index.len();
-        index.retain_above_position(250);
+        assert!(index.retain_above_position(250, false));
         let len_after = index.len();
         assert_eq!(len_before - len_after, 2); // Removed 2 entries
 
@@ -3040,6 +3307,105 @@ mod tests {
             Some(WalPosition::INVALID),
             "tombstone failed to round-trip through serialize/deserialize"
         );
+    }
+
+    #[test]
+    fn test_insert_ignores_disk_tombstone_for_ordering() {
+        // A tombstone loaded from disk sits in `flat` with the INVALID
+        // sentinel offset (u64::MAX). It must neither order a later write as
+        // stale nor trip the flat ordering assert when that write lands.
+        let mut table = IndexTable::default();
+        table.insert(vec![1].into(), WalPosition::test_value(10));
+        table.remove(vec![2].into(), WalPosition::test_value(25));
+
+        let shape = KeyShape::new_single_config_indexing(
+            KeyIndexing::variable_length(),
+            1,
+            KeyType::uniform(1),
+            Default::default(),
+        );
+        let ks = shape.ks(KeySpace::first());
+        let mut buf = BytesMut::new();
+        table.serialize_index_entries(ks, &mut buf);
+        let mut loaded = IndexTable::deserialize_index_entries(ks, Bytes::from(buf.freeze()));
+        assert_eq!(loaded.get(&[2]), Some(WalPosition::INVALID));
+
+        // Re-inserting the tombstoned key is the key's latest write and
+        // shadows the tombstone.
+        let reinsert = WalPosition::test_value(30);
+        assert_eq!(loaded.insert(vec![2].into(), reinsert), WriteOrder::Latest);
+        assert_eq!(loaded.get(&[2]), Some(reinsert));
+        assert_eq!(
+            loaded.iter().collect::<Vec<_>>(),
+            vec![
+                (Bytes::from(vec![1]), WalPosition::test_value(10)),
+                (Bytes::from(vec![2]), reinsert),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_stale_write_is_ordered_behind_newer_write() {
+        // Two writers to one key applied out of WAL order: the later-applied
+        // write at the lower offset is stale. It must not become the live
+        // value, but every as-of view between the two offsets must see it.
+        let key: Bytes = vec![1].into();
+        let newer = WalPosition::test_value(30);
+        let stale = WalPosition::test_value(10);
+        let mut table = IndexTable::default();
+        assert_eq!(table.insert(key.clone(), newer), WriteOrder::Latest);
+        assert_eq!(table.insert(key.clone(), stale), WriteOrder::Stale);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.dirty_count(), 1);
+        assert_eq!(table.get(&key), Some(newer));
+        assert_eq!(table.get_at(&key, LastProcessed::new_test(20)), Some(stale));
+        assert_eq!(table.get_at(&key, LastProcessed::new_test(31)), Some(newer));
+        assert_eq!(table.get_at(&key, LastProcessed::new_test(10)), None);
+
+        // A stale write between two recorded positions lands in the middle.
+        let older = WalPosition::test_value(5);
+        let mut table = IndexTable::default();
+        assert_eq!(table.insert(key.clone(), older), WriteOrder::Latest);
+        assert_eq!(table.insert(key.clone(), newer), WriteOrder::Latest);
+        assert_eq!(table.insert(key.clone(), stale), WriteOrder::Stale);
+        assert_eq!(table.get(&key), Some(newer));
+        assert_eq!(table.get_at(&key, LastProcessed::new_test(6)), Some(older));
+        assert_eq!(table.get_at(&key, LastProcessed::new_test(11)), Some(stale));
+        assert_eq!(table.get_at(&key, LastProcessed::new_test(31)), Some(newer));
+
+        // A stale remove is an as-of tombstone behind the newer write.
+        let mut table = IndexTable::default();
+        assert_eq!(table.insert(key.clone(), newer), WriteOrder::Latest);
+        assert_eq!(table.remove(key.clone(), stale), WriteOrder::Stale);
+        assert_eq!(table.get(&key), Some(newer));
+        assert_eq!(
+            table.get_at(&key, LastProcessed::new_test(20)),
+            Some(WalPosition::INVALID)
+        );
+    }
+
+    #[test]
+    fn test_unmerge_flushed_keeps_stale_position() {
+        // A stale write recorded after the flush snapshot was taken is not in
+        // the blob, so the unmerge must leave it in the overlay while removing
+        // the flushed position below it.
+        let key: Bytes = vec![1].into();
+        let mut original = IndexTable::default();
+        original.insert(key.clone(), WalPosition::test_value(5));
+        original.insert(key.clone(), WalPosition::test_value(30));
+        let mut live = original.clone();
+        assert_eq!(
+            live.insert(key.clone(), WalPosition::test_value(10)),
+            WriteOrder::Stale
+        );
+        // Frontier 8: the flush covered position 5 only.
+        live.unmerge_flushed(&original, LastProcessed::new_test(8));
+        assert_eq!(live.get_at(&key, LastProcessed::new_test(8)), None);
+        assert_eq!(
+            live.get_at(&key, LastProcessed::new_test(11)),
+            Some(WalPosition::test_value(10))
+        );
+        assert_eq!(live.get(&key), Some(WalPosition::test_value(30)));
     }
 
     #[test]
@@ -3961,6 +4327,70 @@ mod tests {
         // All three positions coexist for [1]: the base @5 plus both dirty
         // positions — the below-latest @10 must survive the merge.
         assert_eq!(self_table.data.get([1].as_ref()).map(|p| p.len()), Some(3));
+    }
+
+    #[test]
+    fn test_merge_dirty_keeps_flat_entry_under_overlay_key() {
+        // A key promoted into the overlay's `flat` and then overwritten in
+        // `data` above the frontier: the merge must keep the `flat` entry
+        // (the as-of value) beneath the overlay position, on both the flush
+        // path (`_and_clean`) and the load path (`_no_clean`). [1] has an
+        // older base entry that must not win; [2] has none.
+        let frontier = LastProcessed::new(25);
+        let mut base = IndexTable::default();
+        base.insert(vec![1].into(), WalPosition::test_value(10));
+        base.demote_data_modified_to_clean();
+        base.promote_to_flat(LastProcessed::new(u64::MAX));
+
+        let mut dirty = IndexTable::default();
+        dirty.insert(vec![1].into(), WalPosition::test_value(20));
+        dirty.insert(vec![2].into(), WalPosition::test_value(21));
+        dirty.promote_to_flat(frontier);
+        dirty.insert(vec![1].into(), WalPosition::test_value(30));
+        dirty.insert(vec![2].into(), WalPosition::test_value(31));
+        assert!(dirty.data_contains_key(&[1]) && dirty.data_contains_key(&[2]));
+        assert_eq!(
+            dirty.get_at(&[1], frontier),
+            Some(WalPosition::test_value(20))
+        );
+
+        let mut merged = base.clone();
+        merged.merge_dirty_and_clean(&dirty);
+        assert_eq!(merged.get(&[1]), Some(WalPosition::test_value(30)));
+        assert_eq!(merged.get(&[2]), Some(WalPosition::test_value(31)));
+        assert_eq!(
+            merged.get_at(&[1], frontier),
+            Some(WalPosition::test_value(20))
+        );
+        assert_eq!(
+            merged.get_at(&[2], frontier),
+            Some(WalPosition::test_value(21))
+        );
+        // The flusher's frontier filter then drops the overlay positions, and
+        // the blob serializes the `flat` entries.
+        merged.retain_processed(frontier);
+        assert_eq!(
+            merged.iter_with_tombstones().collect::<Vec<_>>(),
+            vec![
+                (Bytes::from(vec![1]), WalPosition::test_value(20)),
+                (Bytes::from(vec![2]), WalPosition::test_value(21)),
+            ]
+        );
+
+        let mut loaded = base;
+        loaded.merge_dirty_no_clean(&dirty);
+        assert_eq!(loaded.get(&[1]), Some(WalPosition::test_value(30)));
+        assert_eq!(
+            loaded.get_at(&[1], frontier),
+            Some(WalPosition::test_value(20))
+        );
+        assert_eq!(
+            loaded.get_at(&[2], frontier),
+            Some(WalPosition::test_value(21))
+        );
+        // Both sides stay dirty on the load path and are counted as the
+        // overlay counted them.
+        assert_eq!(loaded.dirty_count(), dirty.dirty_count());
     }
 
     #[test]

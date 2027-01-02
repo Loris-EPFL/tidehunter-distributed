@@ -38,6 +38,10 @@ struct WalMapperThread {
 /// mmapped ahead of time so the writer never waits for a map to appear.
 pub(super) const INITIAL_MAPS_BUFFER: usize = 2;
 
+/// The fewest maps a WAL with a writer can be configured with: the writer's
+/// fragment and the [`INITIAL_MAPS_BUFFER`] lookahead.
+pub(crate) const MIN_MAX_MAPS: usize = INITIAL_MAPS_BUFFER + 1;
+
 /// Background worker that performs `remove_file` calls and closes the
 /// underlying `File` off the mapper thread. Sparse GC can produce large
 /// delete batches; running the syscalls (or `File::drop`, which closes the
@@ -54,14 +58,16 @@ struct UnlinkMessage {
 }
 
 impl UnlinkWorker {
-    fn start(metrics: Arc<Metrics>, kind: &'static str) -> Self {
+    fn start(metrics: Arc<Metrics>, label: String) -> Self {
         let (sender, receiver) = mpsc::channel::<UnlinkMessage>();
-        let time_mcs = metrics.wal_unlinker_time_mcs.with_label_values(&[kind]);
+        let time_mcs = metrics
+            .wal_unlinker_time_mcs
+            .with_label_values(&[label.as_str()]);
         let retry_count = metrics
             .wal_unlinker_close_retry_count
-            .with_label_values(&[kind]);
+            .with_label_values(&[label.as_str()]);
         let jh = thread::Builder::new()
-            .name("wal-unlinker".to_string())
+            .name(format!("{label}-unlinker"))
             .spawn(move || {
                 for msg in receiver {
                     let _timer = time_mcs.clone().mcs_timer();
@@ -160,16 +166,16 @@ impl WalMapper {
             !maps.maps.is_empty(),
             "Should not pass empty maps to WalMapper::start"
         );
-        let min_max_maps = INITIAL_MAPS_BUFFER + 1;
-        if layout.max_maps < min_max_maps {
+        if layout.max_maps < MIN_MAX_MAPS {
             panic!(
-                "Provided layout with max_maps {}, minimum allowed {min_max_maps}",
+                "Provided layout with max_maps {}, minimum allowed {MIN_MAX_MAPS}",
                 layout.max_maps
             );
         }
         let maps = WalMaps::clone(&maps);
         let (sender, receiver) = mpsc::sync_channel(5);
-        let unlinker = UnlinkWorker::start(metrics.clone(), layout.kind.name());
+        let unlinker = UnlinkWorker::start(metrics.clone(), layout.label.clone());
+        let mapper_thread_name = format!("{}-mapper", layout.label);
         let this = WalMapperThread {
             maps,
             maps_arc,
@@ -181,7 +187,7 @@ impl WalMapper {
             unlinker,
         };
         let jh = thread::Builder::new()
-            .name("wal-mapper".to_string())
+            .name(mapper_thread_name)
             .spawn(move || this.run())
             .expect("failed to start wal-mapper thread");
         let sender = Some(sender);
@@ -439,6 +445,13 @@ impl WalMaps {
 
     pub fn contains(&self, map_id: MapId) -> bool {
         self.maps.contains_key(&map_id)
+    }
+
+    /// Marks every map below `map_id` non-writeable, as finalization does.
+    pub fn mark_readonly_below(&mut self, map_id: MapId) {
+        for (_, map) in self.maps.range_mut(..map_id) {
+            map.writeable = false;
+        }
     }
 
     pub fn map(
