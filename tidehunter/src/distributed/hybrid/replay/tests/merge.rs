@@ -243,7 +243,7 @@ fn over_wide_start_is_read_again_by_the_source() {
     let (frames, _) = drain(source);
     // The early batch is read a second time. With no region cut the source
     // yields it; the cut filter is what keeps it out of the index (see the
-    // `below_the_region_cut` tests at the end of this file).
+    // `below_the_region_cut` tests in `region_cut.rs`).
     assert_eq!(sequences(&frames), vec![1, 2]);
     assert_eq!(frames.len(), 4);
 }
