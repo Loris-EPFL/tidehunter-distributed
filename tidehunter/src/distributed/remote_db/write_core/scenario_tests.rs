@@ -12,6 +12,7 @@ mod lost_writes;
 mod open_limits;
 mod owner_death;
 mod visibility;
+mod wait_prefix;
 
 use super::core::WriteCore;
 use super::sequencer::Resolution;

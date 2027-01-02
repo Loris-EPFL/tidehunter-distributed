@@ -17,6 +17,7 @@ use crate::distributed::hybrid::position::{MAX_EPOCH, SEQUENCE_LIMIT};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::distributed::remote_db::owner_sessions::OwnerConnections;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
+use crate::distributed::restarted_limit;
 use crate::distributed::sharded_counter::ShardedCounter;
 use crate::key_shape::KeyShape;
 use parking_lot::Mutex;
@@ -382,6 +383,65 @@ impl WriteCore {
     ) -> Result<(), LocalDbError> {
         self.wait_published_inner(next)
             .map_err(|error| self.with_first_failure_version(error))
+    }
+
+    /// Waits until every version drawn before this call is published, so that
+    /// the next open keeps all of them, also after a crash of the coordinator.
+    /// Unlike [`Self::wait_published_before`] it parks only on the slots of
+    /// the unpublished versions: it registers no waiter for the tracker, so
+    /// writes do no extra work for it.
+    pub(in crate::distributed::remote_db) fn wait_confirmed_prefix(
+        &self,
+    ) -> Result<(), LocalDbError> {
+        self.wait_confirmed_below(self.sequencer.next())
+            .map_err(|error| self.with_first_failure_version(error))
+    }
+
+    fn wait_confirmed_below(&self, next: u64) -> Result<(), LocalDbError> {
+        self.ensure_healthy()?;
+        let mut deadline = std::time::Instant::now() + self.outcome_timeout;
+        let mut sequence = self.floor.value();
+        loop {
+            // Every version below `reuse_next` is published and retired.
+            sequence = sequence.max(self.sequencer.reuse_next());
+            if sequence >= next {
+                break;
+            }
+            if self.sequencer.resolution(sequence) != Some(Resolution::Published) {
+                let slot = self.sequencer.slot(sequence);
+                // The outcome is set and `slot.done` notified under
+                // `slot.data`, so no wakeup is lost.
+                let mut data = slot.data.lock();
+                loop {
+                    match self.sequencer.generation(sequence) {
+                        // Retired and reused.
+                        Some(generation) if generation > sequence => break,
+                        Some(generation) if generation == sequence && data.outcome.is_some() => {
+                            break;
+                        }
+                        // Unresolved, or drawn and not yet initialised.
+                        _ => {}
+                    }
+                    self.ensure_healthy()?;
+                    if slot.done.wait_until(&mut data, deadline).timed_out()
+                        && data.outcome.is_none()
+                    {
+                        // A paused process starts its limit again, as every
+                        // outcome wait does.
+                        deadline =
+                            restarted_limit(deadline, self.outcome_timeout).ok_or_else(|| {
+                                LocalDbError::with_kind(
+                                    std::io::ErrorKind::TimedOut,
+                                    "an earlier write was not confirmed before the deadline",
+                                )
+                            })?;
+                    }
+                }
+            }
+            sequence += 1;
+        }
+        // A failed earlier write stops the database.
+        self.ensure_healthy()
     }
 
     /// Names the first causal failure's uncertain version on `error` unless

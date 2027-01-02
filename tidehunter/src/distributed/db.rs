@@ -297,6 +297,26 @@ impl Db {
                 .map_err(|e| call_error(&remote.db, e)),
         }
     }
+    /// Waits until every write and batch that had its version before this call
+    /// is confirmed: after it returns, a crash of the coordinator drops none of
+    /// them. Call it before recording elsewhere that their work is done.
+    ///
+    /// No sync is run, so a power failure on a storage host can still lose them
+    /// ([`Self::flush`] covers that). Writes that start during the call are not
+    /// waited for and no write is delayed. Does nothing on a native database.
+    ///
+    /// # Errors
+    /// The database stopped, or an earlier write was not confirmed within the
+    /// outcome timeout.
+    pub fn wait_confirmed_prefix(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Native(_) => Ok(()),
+            Backend::Remote(remote) => remote
+                .db
+                .wait_confirmed_prefix()
+                .map_err(|e| call_error(&remote.db, e)),
+        }
+    }
     /// Native: rebuild the control region. Remote: the same forced snapshot
     /// over the coordinator's native index (every dirty cell flushed, one
     /// region stored). No write gate is taken.
