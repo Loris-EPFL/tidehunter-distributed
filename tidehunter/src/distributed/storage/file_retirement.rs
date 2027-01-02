@@ -28,10 +28,10 @@
 //! it can grow.
 //!
 //! Lock order: `persistence` -> `state` or `read_admission`. Reservation and
-//! rollback hold `persistence` before taking the admission write guard. The
-//! lease paths do not wait for persistence while holding admission. The
-//! admission write guard is never held across target I/O, root install or
-//! unlink. A sealed rollback clears only newly closed, not-yet-retired counters.
+//! rollback hold `persistence` before taking the admission write guard. A grant
+//! takes no `persistence`. The admission write guard is never held across
+//! target I/O, root install or unlink. A sealed rollback clears only newly
+//! closed, not-yet-retired counters.
 use super::*;
 
 mod reservation;

@@ -9,7 +9,6 @@ pub(crate) enum LivePausePoint {
     ValidatedBeforePublish,
     CloseSuffix,
     AfterFrame,
-    LeaseWaitingForPersistence,
     LeasePreparingFile,
     PrepareBeforePublish,
     ColdReadBeforePin,
@@ -53,7 +52,6 @@ pub(crate) enum CrashCut {
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(crate) struct LiveTestLeaseTiming {
-    pub persistence_wait_ns: u64,
     pub state_wait_ns: u64,
     pub inventory_wait_ns: u64,
     pub publication_call_ns: u64,

@@ -47,6 +47,8 @@ pub(crate) fn device_number(_rdev: u64) -> String {
     String::new()
 }
 
+pub(crate) fn disable_access_time(_file: &File) {}
+
 pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
     Err(unsupported())
 }

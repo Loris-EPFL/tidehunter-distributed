@@ -159,6 +159,8 @@ pub(in crate::distributed::tcp) struct OwnerHooks {
     pub(in crate::distributed::tcp) barrier_cap_ms: AtomicU64,
     /// The next syncer spawn fails.
     pub(in crate::distributed::tcp) fail_syncer_spawn: AtomicBool,
+    /// The next seal thread spawn fails.
+    pub(in crate::distributed::tcp) fail_sealer_spawn: AtomicBool,
     /// Pause inside a stream request's worker, before it takes any storage
     /// lock. A test holds the append ticket without blocking the flusher.
     pub(in crate::distributed::tcp) before_stream_request: Once,
@@ -188,6 +190,7 @@ impl Default for OwnerHooks {
             ),
             barrier_cap_ms: AtomicU64::new(super::super::FLUSH_BARRIER_TIMEOUT.as_millis() as u64),
             fail_syncer_spawn: AtomicBool::new(false),
+            fail_sealer_spawn: AtomicBool::new(false),
             before_stream_request: Mutex::new(None),
             barrier_enqueued: Mutex::new(None),
             flush_barriers_sent: AtomicU64::new(0),
@@ -231,6 +234,15 @@ impl OwnerHooks {
         // Relaxed: read by the next barrier; tests order the store before the
         // request.
         Duration::from_millis(self.barrier_cap_ms.load(Ordering::Relaxed))
+    }
+
+    /// `Err` when the test armed a failed spawn of the next seal thread.
+    pub(in crate::distributed::tcp) fn spawn_sealer(&self) -> std::io::Result<()> {
+        // Relaxed: a test arms this before it calls.
+        if self.fail_sealer_spawn.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected seal thread spawn failure"));
+        }
+        Ok(())
     }
 
     /// `Err` when the test armed a failed spawn of the next syncer.

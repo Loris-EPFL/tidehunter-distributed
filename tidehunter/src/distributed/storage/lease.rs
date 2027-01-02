@@ -235,41 +235,20 @@ impl PartitionLog {
         {
             return answer;
         }
-        let initial_state_wait_ns = state_timer.elapsed_ns();
-        let (range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
-        if ready {
-            state.hooks.lease_waited(0, initial_state_wait_ns);
-            // Readiness proves reserve_external needs no mapper request.
-            // The pinned allocator range cannot retire while this state owns it.
-            return self.reserve_live_extent_grant(&mut state, range, after.is_some(), request);
-        }
-        drop(state);
-        self.hooks.lease_waiting_for_persistence();
-        let persistence_timer = Stopwatch::start();
-        let _persistence = self.persistence.lock();
-        let persistence_wait_ns = persistence_timer.elapsed_ns();
-        let state_timer = Stopwatch::start();
-        let mut state = self.state.lock();
-        if let Some(answer) =
-            self.repeated_grant_locked(&state, authority, after, allow_repeated, request)
-        {
-            return answer;
-        }
-        state.hooks.lease_waited(
-            persistence_wait_ns,
-            initial_state_wait_ns + state_timer.elapsed_ns(),
-        );
-        // State may have changed while waiting for persistence. Recheck authority,
-        // lifecycle, token, geometry and readiness before any allocator mutation.
-        let (mut range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
-        if !ready {
-            // Prepare the file before taking `state` again: the mapper's
-            // fallocate must never hold the owner state lock. Holding persistence
-            // freezes the writer position, so the validated range cannot move
-            // while it is prepared.
-            let config = self.config();
-            let file =
-                crate::wal::position::WalFileId::from_u64(range.start / config.wal_file_bytes);
+        state.hooks.lease_waited(state_timer.elapsed_ns());
+        let (mut range, mut ready) = self.validate_live_extent_grant(&state, authority, after)?;
+        // A grant takes no `persistence`: a sync in flight delays none. An
+        // unprepared file is allocated with no lock held and the grant is then
+        // decided again; `state` is all that moves the allocator.
+        let mut prepared = None;
+        while !ready {
+            let file = crate::wal::position::WalFileId::from_u64(
+                range.start / self.config().wal_file_bytes,
+            );
+            // Another grant may have moved the allocator into a further file.
+            if prepared == Some(file) {
+                break;
+            }
             let preparer = state
                 .writer
                 .as_ref()
@@ -277,17 +256,22 @@ impl PartitionLog {
                 .external_file_preparer();
             drop(state);
             self.hooks.lease_preparing_file();
-            preparer
-                .ensure(file)
-                .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
+            let ensured = preparer.ensure(file);
+            // Dropped before `state` is taken again: a seal holds it while it
+            // drops the writer and joins the mapper, which waits for every sender.
+            drop(preparer);
+            ensured.map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
+            prepared = Some(file);
             state = self.state.lock();
             if let Some(answer) =
                 self.repeated_grant_locked(&state, authority, after, allow_repeated, request)
             {
                 return answer;
             }
-            range = self.validate_live_extent_grant(&state, authority, after)?.0;
+            (range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
         }
+        // The file is ready, so reserve_external needs no mapper request. The
+        // pinned allocator range cannot retire while this state owns it.
         self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)
     }
 
@@ -412,7 +396,7 @@ impl PartitionLog {
             .ok_or(StorageError::Sealed)?
             .external_file_preparer();
         // Never enter the mapper's file preparation while `state` is held. The
-        // lease slow path prepared the file before this lock; a refusal here is
+        // grant prepared the file before this lock; a refusal here is
         // a caller invariant failure, not a reason to fallocate under `state`.
         // The check precedes the fatal poison below, so this refusal leaves
         // state unchanged.

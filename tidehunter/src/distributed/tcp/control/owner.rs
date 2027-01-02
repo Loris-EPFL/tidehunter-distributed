@@ -30,7 +30,8 @@ pub(super) struct Shared {
     // Cold: taken at the first lease of each log, live fencing and shutdown,
     // never per put; it serializes the creation of a log's frontier.
     pub(super) syncers: Mutex<Vec<SyncerSlot>>,
-    // Leaf lock: never hold with `syncers`; join off-lock.
+    // Leaf lock: never hold with `syncers`; join off-lock. A preparer owns the
+    // thread that seals its log's files and joins it before it ends.
     pub(super) preparers: Mutex<Vec<PreparerSlot>>,
     // Parked durable-progress polls. Log syncers notify it after each sync.
     pub(super) progress: HubSender,
@@ -98,58 +99,89 @@ impl Shared {
     /// queue coalesces triggers because the worker recomputes the target.
     /// Shutdown sets stopping, wakes publication retries, drops the sender and joins.
     pub(super) fn trigger_file_preparation(&self, log: &Arc<PartitionLog>) {
+        // A failed thread start is the error of the next lease.
+        let _ = self.with_file_threads(log, |slot| {
+            let _ = slot.trigger.try_send(());
+        });
+    }
+
+    /// Runs `then` on the log's preparer, starting it and the thread that seals
+    /// the log's files on first use. A failed start records nothing, so the next
+    /// call tries again.
+    pub(super) fn with_file_threads(
+        &self,
+        log: &Arc<PartitionLog>,
+        then: impl FnOnce(&PreparerSlot),
+    ) -> Result<(), TcpError> {
         let mut slots = self.preparers.lock();
-        let slot = if let Some(index) = slots.iter().position(|slot| Arc::ptr_eq(&slot.log, log)) {
-            &slots[index]
-        } else {
-            let (trigger, receiver) = mpsc::sync_channel::<()>(1);
-            let owner = log.clone();
-            let context = self.context.clone();
-            let stopping = Arc::new(AtomicBool::new(false));
-            let worker_stopping = stopping.clone();
-            let waiting_for_gate = GateWait::default();
-            let worker_waiting = waiting_for_gate.clone();
-            let worker = match thread::Builder::new()
-                .name("value-wal-file-prep".into())
-                .spawn(move || {
-                    // Intended receive loop: sender closure terminates it.
-                    while receiver.recv().is_ok() {
-                        // Acquire observes shutdown before any new preparation.
-                        if worker_stopping.load(Ordering::Acquire) {
-                            break;
-                        }
-                        // Fatal I/O errors poison the log in this method.
-                        // Allocation errors leave the grant path as the retry.
-                        if let Ok(Some(file)) = owner.prepare_next_live_file() {
-                            context.publish_prepared_file(
-                                &owner,
-                                file,
-                                &worker_stopping,
-                                &worker_waiting,
-                            );
-                        }
-                        // Maintenance after preparation: the prepared
-                        // successor always goes first. A seal is bounded,
-                        // takes no lifecycle gate and changes no namespace.
-                        if !worker_stopping.load(Ordering::Acquire) {
+        if let Some(slot) = slots.iter().find(|slot| Arc::ptr_eq(&slot.log, log)) {
+            then(slot);
+            return Ok(());
+        }
+        let stopping = Arc::new(AtomicBool::new(false));
+        // Seals run beside preparation: a seal syncs a whole file, and the next
+        // file must not wait for that. A seal takes no lifecycle gate and
+        // changes no namespace. Capacity one: a pending kick covers later ones.
+        let (seal, sealable) = mpsc::sync_channel::<()>(1);
+        let sealer = {
+            let (context, owner, stopping) = (self.context.clone(), log.clone(), stopping.clone());
+            self.hooks.spawn_sealer().and_then(|()| {
+                thread::Builder::new()
+                    .name("value-wal-seal".into())
+                    .spawn(move || {
+                        while sealable.recv().is_ok() {
+                            // Acquire observes shutdown before any new seal.
+                            if stopping.load(Ordering::Acquire) {
+                                break;
+                            }
                             context.seal_ready_files(&owner);
                         }
-                    }
-                }) {
-                Ok(worker) => worker,
-                // Preparation is optional; the grant still performs the work.
-                Err(_) => return,
-            };
-            slots.push(PreparerSlot {
-                log: log.clone(),
-                trigger,
-                stopping,
-                waiting_for_gate,
-                worker,
-            });
-            &slots[slots.len() - 1]
+                    })
+            })?
         };
-        let _ = slot.trigger.try_send(());
+        let (trigger, receiver) = mpsc::sync_channel::<()>(1);
+        let owner = log.clone();
+        let context = self.context.clone();
+        let worker_stopping = stopping.clone();
+        let waiting_for_gate = GateWait::default();
+        let worker_waiting = waiting_for_gate.clone();
+        // A failed spawn drops `seal`, which ends the sealer.
+        let worker = thread::Builder::new()
+            .name("value-wal-file-prep".into())
+            .spawn(move || {
+                // Intended receive loop: sender closure terminates it.
+                while receiver.recv().is_ok() {
+                    // Acquire observes shutdown before any new preparation.
+                    if worker_stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Fatal I/O errors poison the log in this method.
+                    // Allocation errors leave the grant path as the retry.
+                    if let Ok(Some(file)) = owner.prepare_next_live_file() {
+                        context.publish_prepared_file(
+                            &owner,
+                            file,
+                            &worker_stopping,
+                            &worker_waiting,
+                        );
+                    }
+                    let _ = seal.try_send(());
+                }
+                // Closing the channel ends the sealer.
+                drop(seal);
+                if let Err(panic) = sealer.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            })?;
+        slots.push(PreparerSlot {
+            log: log.clone(),
+            trigger,
+            stopping,
+            waiting_for_gate,
+            worker,
+        });
+        then(&slots[slots.len() - 1]);
+        Ok(())
     }
 
     pub(super) fn join_preparer(&self, slot: PreparerSlot) -> Result<(), TcpError> {

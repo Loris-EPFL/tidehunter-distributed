@@ -83,6 +83,34 @@ pub(crate) fn device_number(rdev: u64) -> String {
     format!("{}:{}", libc::major(rdev), libc::minor(rdev))
 }
 
+/// `FS_NOATIME_FL` of `linux/fs.h`.
+pub(crate) const NO_ACCESS_TIME: libc::c_int = 0x80;
+
+/// The inode flags of `file`, those `chattr` changes.
+pub(crate) fn inode_flags(file: &File) -> io::Result<libc::c_int> {
+    let mut flags: libc::c_int = 0;
+    // SAFETY: file retains its descriptor for the call. The kernel writes one
+    // int into `flags`, whatever type the request number names.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags)
+}
+
+/// Stop access time updates of the file for every opener, the kernel target
+/// among them (`chattr +A`). Where writes keep moving the modification time,
+/// a read otherwise starts a journal transaction and can wait for a commit. A
+/// filesystem that refuses the flag keeps updating the time.
+pub(crate) fn disable_access_time(file: &File) {
+    let Ok(flags) = inode_flags(file) else {
+        return;
+    };
+    let flags = flags | NO_ACCESS_TIME;
+    // SAFETY: file retains its descriptor for the call and the kernel only
+    // reads one int from `flags`.
+    unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) };
+}
+
 /// Allocate `len` bytes from offset 0, which must fit `off_t`.
 pub(crate) fn allocate(file: &File, len: u64) -> io::Result<()> {
     let len = libc::off_t::try_from(len)

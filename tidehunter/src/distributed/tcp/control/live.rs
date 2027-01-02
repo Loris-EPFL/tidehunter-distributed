@@ -4,10 +4,10 @@
 use super::*;
 
 impl ControlContext {
-    /// One bounded seal kick on the file preparer thread. A storage-detected
-    /// corruption below the durable position has already poisoned the log;
-    /// readers follow it. An I/O error only leaves the file unsealed until a
-    /// later kick. Takes neither the inventory nor the gate.
+    /// One bounded seal kick on the log's seal thread, beside file preparation.
+    /// A storage-detected corruption below the durable position has already
+    /// poisoned the log; readers follow it. An I/O error only leaves the file
+    /// unsealed until a later kick. Takes neither the inventory nor the gate.
     pub(super) fn seal_ready_files(&self, log: &Arc<PartitionLog>) {
         if let Err(error) = log.seal_ready_files()
             && !matches!(error, StorageError::Io(_))
