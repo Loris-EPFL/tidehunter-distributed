@@ -28,7 +28,6 @@ pub(super) use open::read_live_target_marker;
 mod ready_binding;
 mod relocation;
 mod retirement;
-#[cfg_attr(any(test, feature = "test-utils"), path = "inventory/tests/fixture.rs")]
 mod target_open;
 
 /// What may still be written to the file of a live binding.

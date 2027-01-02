@@ -9,28 +9,56 @@
 //! It is always an explicit opt-in (`Transport::TcpTrusted`), never a default,
 //! fallback or downgrade.
 
+mod archive_retirement_wait;
+mod capacity;
 pub mod checkpoint;
 mod client_profile;
+mod config;
+mod control;
+mod deadline_io;
+mod durable_progress;
 mod error;
+mod generation_control;
+mod holder;
 pub mod host;
+mod inventory;
+mod listener;
 mod live_wire;
+mod node;
 mod progress_wait;
+mod reactor;
+mod transport;
 mod wire;
 
 pub use super::nvmeof::LiveQueueGeometry;
+pub use config::{LIFECYCLE_TIMEOUT, NodeConfig, ServeShutdown, TcpLimits, TlsFiles};
+pub use durable_progress::{DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport};
 pub use error::TcpError;
+pub use generation_control::{InventoryGeneration, OwnerGenerationState, TrimReadiness};
+pub use host::{
+    DatabaseLiveTarget, DatabaseProvisionSpec, HostStatus, LiveTargetPool, OwnerHost,
+    OwnerHostConfig,
+};
+pub use inventory::NodeInventory;
 pub use live_wire::{
     ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim, FencePrepareReport,
     LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased, LiveRecordLocation,
     LiveRecordLocations,
 };
+pub use node::StorageNode;
+pub use transport::Transport;
+pub use wire::{NodeStatus, RecoveryPage};
 
 pub(crate) use client_profile::ClientTlsConfig;
+pub(crate) use config::{CONTROLLER_LOSS_REPROBE, STALE_AUTHORITY, controller_teardown_deadline};
 pub(crate) use error::{
     WireError, is_lost_io_errno, is_transient_break, is_transient_errno, namespace_open_error,
 };
 pub(crate) use host::identity as host_identity;
 pub(crate) use progress_wait::WakeFd;
+pub(crate) use reactor::HostClient;
+pub(super) use wire::{APPEND_COMMAND_WINDOW, APPEND_SESSION_BYTES};
+pub(crate) use wire::{HARD_FRAME_LIMIT, HolderState, StatusReply};
 
 // The submodules see these through `use super::*`.
 #[cfg(test)]
@@ -42,6 +70,8 @@ use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority
 use crate::key_shape::KeyShape;
 use crate::metrics::Metrics;
 use bincode::Options;
+use config::*;
+use deadline_io::DeadlineIo;
 use parking_lot::Mutex;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{

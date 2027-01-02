@@ -2,41 +2,6 @@
 use super::*;
 use crate::distributed::remote_db::file_inventory::{FileInventoryReply, MAX_FILE_INVENTORY_PAGE};
 
-impl Client {
-    /// One sorted owner WAL file page of `source_generation`, strictly after
-    /// `after`. Read-only: same authentication as retirement, no side effects.
-    pub(crate) fn file_inventory_page(
-        &mut self,
-        authority_generation: u64,
-        source_generation: u64,
-        after: Option<u64>,
-        limit: u16,
-    ) -> Result<FileInventoryReply, TcpError> {
-        if limit == 0 || limit > MAX_FILE_INVENTORY_PAGE || source_generation > authority_generation
-        {
-            return Err(TcpError::new("invalid file inventory page request"));
-        }
-        let bytes = self.expected.wal_file_bytes;
-        let partition = self.expected.partition;
-        match self.request(Request::FileInventoryPage {
-            authority_generation,
-            source_generation,
-            after,
-            limit,
-        })? {
-            Response::FileInventoryPage(reply) => {
-                match page_fault(&reply, partition, source_generation, after, limit, bytes) {
-                    None => Ok(*reply),
-                    Some(fault) => {
-                        self.wrong_response("FileInventoryPage", format_args!("{fault}"))
-                    }
-                }
-            }
-            response => self.wrong_variant("FileInventoryPage", &response, "FileInventoryPage"),
-        }
-    }
-}
-
 /// The first condition that the reply to a page request does not meet.
 fn page_fault(
     reply: &FileInventoryReply,
