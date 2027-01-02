@@ -20,6 +20,25 @@ Each key space has a name and some parameters are configured per key space.
 * Some of the configurations for key spaces currently cannot be changed in an existing database.
 * Note that currently Tidehunter works better with comparatively large values of 512 bytes and more.
 
+# Distributed mode
+
+With the `experimental-distributed` feature, the values of one database live on several storage
+machines and the index stays in the application process. Storage nodes export their value WALs
+over NVMe-oF (TCP or RDMA), and the application reads and writes them directly. The goal is the
+guarantees of a single-node database; see [distributed Tidehunter](docs/distributed.md) for how
+it works, where the guarantees are weaker and how to run it.
+
+It needs Linux, and root both for the storage nodes, which use the `nvmet` kernel modules, and
+for the application, which connects with `nvme-tcp` or `nvme-rdma`.
+
+```bash
+cargo build --release -p tidehunter --features experimental-distributed
+cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods
+# Against the kernel target of this host; only the test programs run as root:
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" \
+  cargo test -p tidehunter --features experimental-distributed --test kernel_nvme_tcp -- --ignored --test-threads=1
+```
+
 # Key distribution
 
 Unlike other key-value stores like RocksDB or sled, Tidehunter generally requires knowledge about the structure of the keys used in the key space.
