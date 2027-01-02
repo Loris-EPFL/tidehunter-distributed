@@ -1,0 +1,205 @@
+use super::*;
+use crate::distributed::tcp::LiveQueueGeometry;
+#[test]
+fn local_file_reuses_write_queue() {
+    use crate::distributed::nvmeof::{
+        live_io::{LiveIo, LiveIoResult, LiveSubmitOutcome},
+        live_namespace::{LiveNamespace, LiveNamespaceAccess},
+    };
+    use std::os::unix::fs::FileExt;
+    use std::time::{Duration, Instant};
+    let dir = tempdir::TempDir::new("live-writer-reuse").unwrap();
+    let path = dir.path().join("wal");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(8192).unwrap();
+    drop(file);
+    let namespace =
+        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadWrite).unwrap();
+    let mut io = LiveIo::new(namespace, 1, 8191).unwrap();
+    for index in 0..2 {
+        let frame = vec![index as u8 + 1; 4096];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            io.submit_write(1, index * 4096, &frame, deadline).unwrap(),
+            LiveSubmitOutcome::Submitted
+        );
+        loop {
+            let mut completions = io.progress();
+            if let Some(completion) = completions.pop() {
+                assert!(matches!(completion.result, Ok(LiveIoResult::Written)));
+                break;
+            }
+            assert!(Instant::now() < deadline, "local write did not retire");
+            std::thread::yield_now();
+        }
+    }
+    assert!(io.shutdown().is_empty());
+    let file = std::fs::File::open(path).unwrap();
+    let mut bytes = [0u8; 8192];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    assert!(bytes[..4096].iter().all(|&b| b == 1));
+    assert!(bytes[4096..].iter().all(|&b| b == 2));
+}
+
+#[test]
+fn rejects_invalid_initiator_identity_and_queue_limits() {
+    let mut config = LiveClientConfig {
+        host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
+        host_id: [1; 16],
+        owner_identities: Default::default(),
+        leased_write_window: Some(4),
+        max_inflight_requests: 32,
+        max_inflight_bytes: 4096,
+        connect_timeout_ms: 1000,
+        io_timeout_ms: 1000,
+        queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
+        archive_read_io_cap: None,
+    };
+    assert!(config.validate().is_ok());
+    let mut old = serde_json::to_value(&config).unwrap();
+    old.as_object_mut().unwrap().remove("queue_geometry");
+    for (key, value) in [
+        ("leased_durability", "native"),
+        ("leased_sync", "native"),
+        ("leased_flush_min_frame_bytes", "native"),
+        ("export_mode", "per_owner"),
+    ] {
+        let mut unknown = serde_json::to_value(&config).unwrap();
+        unknown[key] = serde_json::json!(value);
+        let error = serde_json::from_value::<LiveClientConfig>(unknown)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unknown field `{key}`")),
+            "{key}: {error}"
+        );
+    }
+    old.as_object_mut().unwrap().remove("leased_write_window");
+    assert!(!old.as_object().unwrap().contains_key("owner_identities"));
+    let restored: LiveClientConfig = serde_json::from_value(old).unwrap();
+    assert_eq!(restored.queue_geometry, LiveQueueGeometry::default());
+    assert_eq!(restored.leased_write_window, None);
+    assert!(restored.owner_identities.is_empty());
+    config.leased_write_window = None;
+    assert!(config.validate().is_ok());
+    config.leased_write_window = Some(0);
+    assert!(config.validate().is_err());
+    config.leased_write_window = Some(config.max_inflight_requests + 1);
+    assert!(config.validate().is_err());
+    config.leased_write_window = Some(config.max_inflight_requests);
+    assert!(config.validate().is_ok());
+    config.leased_write_window = Some(4);
+    // The current controllers keep sixteen queues: only the archive takes more.
+    for io_queues in [0, 17, 48] {
+        config.queue_geometry.io_queues = io_queues;
+        assert_eq!(
+            config.validate(),
+            Err("invalid live queue geometry"),
+            "{io_queues} write queues"
+        );
+    }
+    config.queue_geometry = LiveQueueGeometry::default();
+    config.host_id = [0; 16];
+    assert!(config.validate().is_err());
+    config.host_id = [1; 16];
+    config.host_nqn.push(',');
+    assert!(config.validate().is_err());
+    config.host_nqn.pop();
+    config.max_inflight_requests = 0;
+    assert!(config.validate().is_err());
+    config.max_inflight_requests = 32769;
+    assert!(config.validate().is_err());
+    config.max_inflight_requests = 1;
+    config.leased_write_window = Some(1);
+    config.io_timeout_ms = 0;
+    assert!(config.validate().is_err());
+    let first = LiveInitiatorIdentity {
+        host_nqn: "nqn.2026-01.test:owner-0".into(),
+        host_id: [2; 16],
+    };
+    let second = LiveInitiatorIdentity {
+        host_nqn: "nqn.2026-01.test:owner-1".into(),
+        host_id: [3; 16],
+    };
+    config.io_timeout_ms = 1000;
+    config.owner_identities = [(0, first.clone()), (1, second.clone())].into();
+    assert!(config.validate().is_ok());
+    assert_eq!(config.for_owner(0).unwrap().host_nqn, first.host_nqn);
+    assert_eq!(config.for_owner(1).unwrap().host_id, second.host_id);
+    assert!(config.for_owner(2).is_err());
+    config.owner_identities.get_mut(&1).unwrap().host_nqn = first.host_nqn;
+    assert!(config.validate().is_err());
+    config.owner_identities.get_mut(&1).unwrap().host_nqn = second.host_nqn;
+    config.owner_identities.get_mut(&1).unwrap().host_id = first.host_id;
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn archive_geometry_knobs_parse_default_and_validate() {
+    let mut config = LiveClientConfig {
+        host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
+        host_id: [1; 16],
+        owner_identities: Default::default(),
+        leased_write_window: None,
+        max_inflight_requests: 32,
+        max_inflight_bytes: 4096,
+        connect_timeout_ms: 1000,
+        io_timeout_ms: 1000,
+        queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
+        archive_read_io_cap: None,
+    };
+    let mut serialized = serde_json::to_value(&config).unwrap();
+    assert!(
+        !serialized
+            .as_object()
+            .unwrap()
+            .contains_key("archive_io_queues"),
+        "an absent archive_io_queues is not serialized"
+    );
+    assert!(
+        !serialized
+            .as_object()
+            .unwrap()
+            .contains_key("archive_queue_size"),
+        "an absent archive_queue_size is not serialized"
+    );
+    let restored: LiveClientConfig = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(restored.archive_io_queues, None);
+    assert_eq!(restored.archive_queue_size, None);
+    assert_eq!(restored.archive_read_io_cap, None);
+    serialized["archive_io_queues"] = serde_json::json!(8);
+    serialized["archive_queue_size"] = serde_json::json!(32);
+    serialized["archive_read_io_cap"] = serde_json::json!(4);
+    let restored: LiveClientConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(restored.archive_io_queues, Some(8));
+    assert_eq!(restored.archive_queue_size, Some(32));
+    assert_eq!(restored.archive_read_io_cap, Some(4));
+    assert!(restored.validate().is_ok());
+    for (field, value) in [
+        ("archive_io_queues", 0),
+        ("archive_io_queues", 49),
+        ("archive_queue_size", 1),
+        ("archive_queue_size", 129),
+        ("archive_read_io_cap", 0),
+        ("archive_read_io_cap", 49),
+    ] {
+        let mut bad = config.clone();
+        match field {
+            "archive_io_queues" => bad.archive_io_queues = Some(value),
+            "archive_queue_size" => bad.archive_queue_size = Some(value),
+            "archive_read_io_cap" => bad.archive_read_io_cap = Some(value),
+            _ => unreachable!(),
+        }
+        assert!(bad.validate().is_err(), "{field}={value} must be rejected");
+    }
+    config.archive_queue_size = Some(2);
+    for queues in [16, 17, 32, 48] {
+        config.archive_io_queues = Some(queues);
+        config.archive_read_io_cap = Some(queues);
+        assert!(config.validate().is_ok(), "{queues} archive queues");
+    }
+}

@@ -278,4 +278,24 @@ use test_access::prelude::*;
 mod tests;
 
 #[cfg(test)]
+mod leased_tests;
+
+#[cfg(test)]
+mod copy_durable_pass_tests;
+#[cfg(test)]
+mod crash_image;
+
+#[cfg(test)]
 mod pipeline_tests;
+
+#[cfg(test)]
+mod packing_bytes_tests;
+
+#[cfg(test)]
+mod stream_bound_tests;
+
+#[cfg(test)]
+mod stream_room_tests;
+
+#[cfg(test)]
+mod pending_limit_tests;
