@@ -349,3 +349,6 @@ fn decode_tasks(desc: &KeySpaceDesc, tasks: &[DecodeTask]) -> Vec<DecodeOutcome>
         .map(|task| decode_entry_at(desc, task.key.borrowed(), task.position, &task.frame))
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

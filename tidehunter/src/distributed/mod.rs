@@ -59,4 +59,7 @@ pub mod types;
 #[path = "group_model_tests.rs"]
 mod group_model;
 #[cfg(test)]
+#[path = "model_tests.rs"]
+mod model;
+#[cfg(test)]
 pub(crate) mod test_bounds;

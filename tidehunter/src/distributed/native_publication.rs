@@ -186,3 +186,6 @@ impl<E: fmt::Display> fmt::Display for NativePublicationError<E> {
 }
 
 impl<E: std::error::Error + 'static> std::error::Error for NativePublicationError<E> {}
+
+#[cfg(test)]
+mod tests;

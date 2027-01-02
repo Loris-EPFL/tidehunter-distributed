@@ -410,3 +410,6 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<P> + Sy
 
 #[cfg(test)]
 pub(crate) mod hooks;
+
+#[cfg(test)]
+mod tests;
