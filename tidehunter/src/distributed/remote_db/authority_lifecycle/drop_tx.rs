@@ -351,7 +351,12 @@ pub(crate) fn reap_quarantines(directory: &Path) -> io::Result<()> {
         {
             match reap_one(&entry.path(), false) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                // In use, or removed by a reaper that ran beside this one.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }

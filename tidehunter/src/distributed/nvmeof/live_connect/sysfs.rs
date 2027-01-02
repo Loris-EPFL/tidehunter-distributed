@@ -216,7 +216,8 @@ pub(super) fn retire_controller_with_before_delete(
                     Err(error) => return Err(error),
                 }
             }
-            Err(error) if vanished(&error) => {
+            // `verify` reports a controller that is gone or replaced as lost.
+            Err(error) if vanished(&error) || controller_lost(&error) => {
                 *state = DeletionState::Uncertain;
             }
             Err(error)

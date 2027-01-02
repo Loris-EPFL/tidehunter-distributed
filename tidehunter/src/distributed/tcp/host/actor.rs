@@ -7,9 +7,7 @@
 //! full")` before any effect. The reply send never blocks (capacity one, one
 //! reply per job); a session that timed out has dropped its receiver and the
 //! finished job's reply is discarded. Shutdown: the handle drops the sender,
-//! the actor finishes its current job, drains no further jobs (each pending
-//! reply channel closes, which the session reports as an unknown outcome)
-//! and exits; the handle joins it.
+//! the actor runs every job already queued and exits; the handle joins it.
 //!
 //! Every persisted step is followed by a named `HostStep` boundary.
 

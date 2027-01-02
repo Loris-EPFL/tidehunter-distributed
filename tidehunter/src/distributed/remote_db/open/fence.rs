@@ -53,6 +53,8 @@ pub(super) fn reserve_and_fence(
         let record = path.join(durable_cut::REFUSED);
         return Err(LocalDbError::refuse_recorded_lost_writes(lost, &record));
     }
+    // Recovery reads it after the fence; one that cannot be read fails here.
+    durable_cut::confirmed_mark(path)?;
     // The stored fronts say where an owner may start scanning an unsealed
     // stream and what that scan must reach; the table open reuses them.
     let region = HybridRegionStore::read(&path.join(CONTROL_REGION_FILE))?;

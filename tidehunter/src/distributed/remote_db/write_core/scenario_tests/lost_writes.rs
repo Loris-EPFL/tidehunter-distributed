@@ -453,6 +453,9 @@ fn an_unreadable_record_of_confirmed_writes_fails_the_open() {
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&record, &bytes).unwrap();
 
+    let manifest = root.join(MANIFEST);
+    let next_generation = || read_authority_manifest(&manifest).unwrap().next_generation;
+    let reserved = next_generation();
     let error = fixture
         .try_open_with(fixture.config.clone())
         .err()
@@ -460,6 +463,11 @@ fn an_unreadable_record_of_confirmed_writes_fails_the_open() {
     let text = error.to_string();
     assert!(text.contains(&record.display().to_string()), "{text}");
     assert_eq!(std::fs::read(&record).unwrap(), bytes, "the record stays");
+    assert_eq!(
+        next_generation(),
+        reserved,
+        "a refused open reserves no generation"
+    );
     std::fs::remove_file(record).unwrap();
     fixture.open().shutdown().unwrap();
 }

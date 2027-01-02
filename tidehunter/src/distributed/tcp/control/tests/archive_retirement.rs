@@ -137,6 +137,19 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
         status.shards[0].live_namespaces, 0,
         "the retired namespaces must leave the shard empty"
     );
+    // The files this retirement unlinked are counted.
+    let Response::FileInventoryPage(files) = live_fencing::extent_exchange(
+        &node,
+        Request::FileInventoryPage {
+            authority_generation: 2,
+            source_generation: 1,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected a file inventory page");
+    };
+    assert_eq!(files.value_wal_unlinks, entries.len() as u64);
     for entry in &entries {
         let archive_ns = temp
             .path()
