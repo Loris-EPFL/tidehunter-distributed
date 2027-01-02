@@ -218,8 +218,8 @@ fn concurrent_batches_do_not_share_results() {
     });
 }
 
-/// The gate names both thresholds: a small page and a large page take the
-/// pooled path, a page below both takes the caller path.
+/// A page at or above the break-even takes the pooled path; a smaller one
+/// decodes on the caller.
 #[test]
 fn worth_pooling_follows_the_measured_payload_break_even() {
     assert!(
@@ -307,11 +307,13 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
             }
             std::thread::yield_now();
         }
-        assert_eq!(
-            pool.hooks.gate.full(),
-            0,
-            "two batches per worker queue without a waiting producer"
-        );
+        // The workers are released before a failed check: the scope joins its
+        // producers, which wait for them.
+        let full = pool.hooks.gate.full();
+        if full != 0 {
+            pool.hooks.gate.release();
+            panic!("two batches per worker queue without a waiting producer, {full} waited");
+        }
         // The tenth batch finds every queue full and waits for a slot.
         scope.spawn(move || {
             let tasks: Vec<DecodeTask> = (0..=WORKERS)
@@ -333,12 +335,9 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
             }
             std::thread::yield_now();
         }
-        assert_eq!(
-            finished.load(Ordering::Acquire),
-            0,
-            "no batch completes while the workers are held"
-        );
+        let early = finished.load(Ordering::Acquire);
         pool.hooks.gate.release();
+        assert_eq!(early, 0, "no batch completes while the workers are held");
     });
     assert_eq!(
         finished.load(Ordering::Acquire),
