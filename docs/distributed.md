@@ -312,9 +312,13 @@ version and use the same transport.
 
 ## Requirements and host settings
 
+[Operating distributed Tidehunter](operating-distributed.md) has the host settings, the ports,
+what opening costs and what relocation costs in SSD writes.
+
 * Linux and root on every machine. Storage nodes need the `nvmet` module with `nvmet-tcp` or
-  `nvmet-rdma` and a mounted configfs. Coordinators need `nvme-tcp` or `nvme-rdma`: they connect
-  through `/dev/nvme-fabrics` and use the block devices.
+  `nvmet-rdma` and a mounted configfs; also with RDMA they need `nvmet-tcp` and `nvme-tcp`, since a
+  node write-protects its files through an NVMe/TCP connection to itself. Coordinators need
+  `nvme-tcp` or `nvme-rdma`: they connect through `/dev/nvme-fabrics` and use the block devices.
 * **The storage network must be private.** Values go over NVMe-oF unencrypted and
   unauthenticated, also when the control sessions use mutual TLS: a target admits a host by the
   name it states. On the control sessions every certificate that the client CA signed counts as
