@@ -45,6 +45,7 @@ jobs:
         run: |
           cargo clippy -p tidehunter --lib --features experimental-distributed -- -D warnings
           cargo clippy -p tidehunter --all-targets --features experimental-distributed,test-utils -- -D warnings
+          cargo clippy -p walrus-store --all-targets --features test-utils,lab -- -D warnings
 
       - name: Check linting of the synchronisation cores
         run: |
@@ -100,6 +101,10 @@ jobs:
         run: |
           cargo test -p tidehunter-sync-core --features shuttle
           cargo test -p tidehunter-sync-core --features loom
+
+      - name: Run the Walrus store tests
+        if: matrix.name == 'engine'
+        run: cargo test -p walrus-store
 
       # These run the test program again under strace.
       - name: Check the sync system calls
