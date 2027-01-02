@@ -309,8 +309,68 @@ fn re_read_pages_stop_at_page_boundaries() {
         offset: 4096 + 512,
         len: 9000,
         paged: Some(0),
+        piece: 0,
     };
     assert_eq!(retry.next_page(0), (0, 3584), "first page ends at 8192");
     assert_eq!(retry.next_page(3584), (3584, 4096), "a whole middle page");
     assert_eq!(retry.next_page(7680), (7680, 1320), "the tail of the range");
+}
+
+/// A fixture whose 4 MiB file holds a byte pattern, and the pattern.
+fn large_fixture() -> (tempdir::TempDir, LiveIo, Vec<u8>) {
+    let (dir, io) = fixture_limits(4 << 20, 4, 8 << 20);
+    let data: Vec<u8> = (0..4_u32 << 20).map(|n| (n % 251) as u8).collect();
+    std::fs::write(dir.path().join("wal"), &data).unwrap();
+    (dir, io, data)
+}
+
+/// A large read of a partly cached range is read again in large pieces, halved
+/// only around the uncached pages, not page by page.
+#[test]
+fn a_partly_cached_large_read_is_read_again_in_pieces() {
+    let (_dir, mut io, data) = large_fixture();
+    // An unaligned start and length; cold pages at both ends and inside.
+    let (start, len) = (12 << 10, 3 << 20);
+    io.hooks.cold_pages = vec![12 << 10, (1 << 20) + 4096, (3 << 20) + 8192];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        io.submit_reads(21, &[(start as u64, len)], deadline)
+            .unwrap(),
+        LiveSubmitOutcome::Submitted
+    );
+    let done = completion(&mut io);
+    let Ok(LiveIoResult::Reads(records)) = done.result else {
+        panic!("the read must succeed: {:?}", done.result);
+    };
+    assert_eq!(records[0].as_ref(), &data[start..start + len]);
+    assert!(
+        io.hooks.commands_seen < 60,
+        "{} commands for 768 pages",
+        io.hooks.commands_seen
+    );
+    let stats = io.stats();
+    assert_eq!(
+        (stats.read_eio_retries, stats.read_eio_exhausted),
+        (1, 0),
+        "one re-read, nothing exhausted"
+    );
+    assert_eq!(io.credit(), io.capacity());
+}
+
+/// A page that fails alone ends the read: the halving stops at one page.
+#[test]
+fn a_page_that_keeps_failing_ends_a_large_read() {
+    let (_dir, mut io, _data) = large_fixture();
+    io.hooks.dead_page = Some((2 << 20) + 4096);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.submit_reads(22, &[(0, 3 << 20)], deadline).unwrap();
+    let done = completion(&mut io);
+    let Err(LiveIoError::Io(error)) = done.result else {
+        panic!("a dead page must fail the read: {:?}", done.result);
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    let stats = io.stats();
+    assert_eq!((stats.read_eio_retries, stats.read_eio_exhausted), (1, 1));
+    assert!(io.hooks.commands_seen < 60, "{}", io.hooks.commands_seen);
+    assert_eq!(io.credit(), io.capacity());
 }

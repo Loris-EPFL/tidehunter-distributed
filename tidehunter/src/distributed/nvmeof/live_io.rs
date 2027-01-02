@@ -157,7 +157,8 @@ struct Operation {
     retry: Retry,
 }
 
-/// Page size of a page-by-page retry after an `EIO`, for a read or a write.
+/// Page size of a retry after an `EIO`: a write is rewritten page by page, and a
+/// read is split no further than this.
 ///
 /// Linux nvmet file namespaces with `buffered_io` first try the command with
 /// `IOCB_NOWAIT` (`nvmet_file_execute_rw` in
@@ -170,15 +171,17 @@ struct Operation {
 /// reads: five failures over 50 ms). A one-page command cannot be partial: its
 /// page is ready (the copy succeeds) or not (`-EAGAIN` before the copy, and
 /// nvmet completes it on its blocking workqueue). So after an `EIO` the
-/// operation repeats its range one page per command, in order, at the same file
-/// offsets from the same buffer. A read changes no state, so repeating it is
-/// always safe; a write repeats bytes that the first command wrote identically
-/// or did not write at all. An `EIO` on a one-page command, any other error, a
-/// cancel or the deadline ends the retry and is terminal.
+/// operation repeats its range in smaller commands, in order, at the same file
+/// offsets from the same buffer: a write one page per command, a read in pieces
+/// of [`RETRY_PIECE`], where a piece that fails is halved, down to one page.
+/// A read changes no state, so repeating it is always safe; a write repeats
+/// bytes that the first command wrote identically or did not write at all. An
+/// `EIO` on a one-page command, any other error, a cancel or the deadline ends
+/// the retry and is terminal.
 ///
 /// A rewrite duplicates no write. No new frame, offset or buffer is allocated:
 /// the command reuses its own. The original command's CQE has arrived before
-/// the next page command is submitted, so at most one command of the range is
+/// the next one is submitted, so at most one command of the range is
 /// outstanding. The frame's leased range has no other writer: block frames are
 /// reserved contiguously and disjoint, and a packed layout allows one page
 /// write in flight, whose next flush waits for this operation's terminal
@@ -193,6 +196,19 @@ struct Operation {
 /// unknown-write verdict.
 const RETRY_PAGE: usize = 4096;
 
+/// Largest piece of a read's retry: one NVMe command on the fabrics used.
+const RETRY_PIECE: u32 = 1 << 20;
+
+/// The piece a read's retry tries at file offset `at`: the largest block that
+/// `at` is aligned to, up to [`RETRY_PIECE`]. The rest of a halved piece is
+/// then read in blocks of its own alignment, and no list of halves is kept.
+fn piece_at(at: u64) -> u32 {
+    match at & at.wrapping_neg() {
+        0 => RETRY_PIECE,
+        aligned => aligned.min(u64::from(RETRY_PIECE)) as u32,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Retry {
     target: FileTarget,
@@ -200,6 +216,8 @@ struct Retry {
     len: u32,
     /// Bytes of the range already retried; `None` until the first `EIO`.
     paged: Option<u32>,
+    /// Length a read's retry tries next.
+    piece: u32,
 }
 
 impl Retry {
@@ -211,6 +229,27 @@ impl Retry {
         let to_boundary = RETRY_PAGE - (at % RETRY_PAGE as u64) as usize;
         let left = (self.len - done) as usize;
         (done as usize, to_boundary.min(left) as u32)
+    }
+
+    /// The next command of a retry that has `done` bytes: buffer offset and
+    /// length.
+    fn next_command(&self, write: bool, done: u32) -> (usize, u32) {
+        if write {
+            self.next_page(done)
+        } else {
+            (done as usize, self.piece.min(self.len - done))
+        }
+    }
+
+    /// File offset and length of the command in flight.
+    fn current(&self, write: bool) -> (u64, u32) {
+        match self.paged {
+            None => (self.offset, self.len),
+            Some(done) => {
+                let (at, len) = self.next_command(write, done);
+                (self.offset + at as u64, len)
+            }
+        }
     }
 }
 

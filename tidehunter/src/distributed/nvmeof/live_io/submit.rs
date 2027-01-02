@@ -326,6 +326,7 @@ impl LiveIo {
                     offset,
                     len: len as u32,
                     paged: None,
+                    piece: 0,
                 },
             },
         );

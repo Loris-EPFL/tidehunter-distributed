@@ -32,6 +32,13 @@ pub(super) struct Hooks {
     pub(super) failed_write_requests: Vec<(u64, i32)>,
     /// `(request, result)` overrides of single CQEs.
     pub(super) completion_results: Vec<(u64, i32)>,
+    /// Page offsets a partly cached target has not cached: a command of more
+    /// than one page that covers one of them fails with `EIO`.
+    pub(super) cold_pages: Vec<u64>,
+    /// A page whose every command fails with `EIO`.
+    pub(super) dead_page: Option<u64>,
+    /// Commands seen while `cold_pages` or `dead_page` are set.
+    pub(super) commands_seen: usize,
     /// Requests whose completions are kept back.
     pub(super) held_ids: Vec<u64>,
     pub(super) held_completions: Vec<LiveCompletion>,
@@ -122,7 +129,23 @@ impl Hooks {
         }
     }
 
-    pub(super) fn completion_result(&mut self, request: u64, result: i32) -> i32 {
+    pub(super) fn completion_result(
+        &mut self,
+        request: u64,
+        offset: u64,
+        len: u32,
+        result: i32,
+    ) -> i32 {
+        if !self.cold_pages.is_empty() || self.dead_page.is_some() {
+            self.commands_seen += 1;
+            let end = offset + u64::from(len);
+            let covers = |page: u64| page < end && offset < page + 4096;
+            if self.dead_page.is_some_and(covers)
+                || (len > 4096 && self.cold_pages.iter().any(|&page| covers(page)))
+            {
+                return -libc::EIO;
+            }
+        }
         if let Some((_, failed)) = self
             .failed_write_requests
             .iter()

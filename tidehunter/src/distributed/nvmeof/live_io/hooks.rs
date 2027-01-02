@@ -64,9 +64,16 @@ impl Hooks {
     #[inline]
     pub(super) fn release_held(&mut self, _on_completion: &mut impl FnMut(LiveCompletion)) {}
 
-    /// The result a CQE of `request` is handled with.
+    /// The result a CQE of `request` is handled with, for the command of `len`
+    /// bytes at `offset`.
     #[inline]
-    pub(super) fn completion_result(&mut self, _request: u64, result: i32) -> i32 {
+    pub(super) fn completion_result(
+        &mut self,
+        _request: u64,
+        _offset: u64,
+        _len: u32,
+        result: i32,
+    ) -> i32 {
         result
     }
 

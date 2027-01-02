@@ -1,47 +1,63 @@
-//! What one frame CQE does: queue the next page of a failed range, or retire the
-//! operation and, with the last one, complete its request.
+//! What one frame CQE does: queue the next command of a failed range, or retire
+//! the operation and, with the last one, complete its request.
 
 use super::*;
 
 /// The step after a CQE of an operation.
 enum Step {
-    /// Submit the next one-page command of the range.
-    Page(Retry),
+    /// Submit the next command of the range.
+    Next(Retry),
     /// The operation is terminal with this result.
     End { result: i32, page_failed: bool },
 }
 
 /// Decides what follows `result`. `may_retry` is asked only after an error, so a
 /// success reads no clock.
-fn after_cqe(retry: Retry, result: i32, may_retry: impl Fn() -> bool) -> Step {
+fn after_cqe(retry: Retry, write: bool, result: i32, may_retry: impl Fn() -> bool) -> Step {
     let end = |result| Step::End {
         result,
         page_failed: false,
     };
     let Some(done) = retry.paged else {
         return if result == -libc::EIO && may_retry() {
-            Step::Page(Retry {
+            Step::Next(Retry {
                 paged: Some(0),
+                piece: piece_at(retry.offset),
                 ..retry
             })
         } else {
             end(result)
         };
     };
-    let (_, page) = retry.next_page(done);
-    if result != page as i32 {
-        return Step::End {
-            result,
-            page_failed: true,
+    let (_, len) = retry.next_command(write, done);
+    if result != len as i32 {
+        // A read piece that failed or came back short is read again in halves,
+        // down to a piece inside one page.
+        let halve = !write
+            && len > RETRY_PAGE as u32
+            && (result == -libc::EIO || (0..len as i32).contains(&result));
+        return if !halve {
+            Step::End {
+                result,
+                page_failed: true,
+            }
+        } else if may_retry() {
+            Step::Next(Retry {
+                piece: len.next_power_of_two() / 2,
+                ..retry
+            })
+        } else {
+            end(-libc::EIO)
         };
     }
-    let done = done + page;
+    let done = done + len;
     if done == retry.len {
-        // Every page arrived: the operation is complete.
+        // Every command arrived: the operation is complete.
         end(retry.len as i32)
     } else if may_retry() {
-        Step::Page(Retry {
+        Step::Next(Retry {
             paged: Some(done),
+            piece: piece_at(retry.offset + u64::from(done)),
             ..retry
         })
     } else {
@@ -51,7 +67,7 @@ fn after_cqe(retry: Retry, result: i32, may_retry: impl Fn() -> bool) -> Step {
 
 impl LiveIo {
     /// Handles the CQE of the operation `token`. Returns true when it queued a
-    /// page of the range again.
+    /// command of the range again.
     pub(super) fn complete_operation(
         &mut self,
         token: u64,
@@ -68,7 +84,10 @@ impl LiveIo {
             std::process::abort()
         };
         let (cancelled, deadline) = (req.cancelled_at.is_some(), req.deadline);
-        let result = self.hooks.completion_result(op.request, result);
+        let (offset, len) = op.retry.current(op.write);
+        let result = self
+            .hooks
+            .completion_result(op.request, offset, len, result);
         let errno = if op.write {
             // A successful write clears the record, so the value always names
             // the latest write's outcome and never an older failure.
@@ -86,7 +105,8 @@ impl LiveIo {
         let closed_write = op.write && self.closed;
         let may_retry = || !cancelled && clock() < deadline && !closed_write;
         let write = op.write;
-        let (op, result) = match after_cqe(op.retry, result, may_retry) {
+        let first_failure = op.retry.paged.is_none();
+        let (op, result) = match after_cqe(op.retry, write, result, may_retry) {
             Step::End {
                 result,
                 page_failed,
@@ -96,15 +116,15 @@ impl LiveIo {
                 }
                 (op, result)
             }
-            Step::Page(retry) => {
-                if retry.paged == Some(0) {
+            Step::Next(retry) => {
+                if first_failure {
                     if write {
                         self.stats.write_eio_retries += 1;
                     } else {
                         self.stats.read_eio_retries += 1;
                     }
                 }
-                let Some(op) = self.resubmit_page(token, op, retry) else {
+                let Some(op) = self.resubmit(token, op, retry) else {
                     return true;
                 };
                 self.count_exhausted_retry(write);
@@ -123,16 +143,16 @@ impl LiveIo {
         }
     }
 
-    /// Queues the next page of `op` under the same token. A full submission
+    /// Queues the next command of `op` under the same token. A full submission
     /// queue hands the operation back.
-    fn resubmit_page(&mut self, token: u64, mut op: Operation, retry: Retry) -> Option<Operation> {
-        let (at, page) = retry.next_page(retry.paged.unwrap_or(0));
+    fn resubmit(&mut self, token: u64, mut op: Operation, retry: Retry) -> Option<Operation> {
+        let (at, len) = retry.next_command(op.write, retry.paged.unwrap_or(0));
         let offset = retry.offset + at as u64;
         let entry = if op.write {
             Sqe::Write {
                 fd: retry.target.file,
                 buf: op.buffer.slice()[at..].as_ptr(),
-                len: page,
+                len,
                 offset,
                 fixed_file: retry.target.fixed_file,
             }
@@ -140,22 +160,22 @@ impl LiveIo {
             Sqe::Read {
                 fd: retry.target.file,
                 buf: op.buffer.slice_mut()[at..].as_mut_ptr(),
-                len: page,
+                len,
                 offset,
                 fixed_file: retry.target.fixed_file,
             }
         };
-        // SAFETY: the SQE names one page of `op.buffer`, which moves back into
+        // SAFETY: the SQE names part of `op.buffer`, which moves back into
         // `operations` below and stays there until this token's next terminal
-        // CQE; a read page is the kernel's to fill and a write page holds the
-        // same bytes the first command sent, which only the kernel reads. The
-        // file target is the one the first submission used, held open as for it.
+        // CQE; a read's part is the kernel's to fill and a write page holds the
+        // same bytes the first command sent, which only the kernel reads. No
+        // other command of the operation is outstanding. The file target is the
+        // one the first submission used, held open as for it.
         if !unsafe { self.ring.push(&[(entry, token)]) } {
             return Some(op);
         }
         if op.write {
-            self.hooks
-                .write_retried(offset, op.buffer.slice(), at, page);
+            self.hooks.write_retried(offset, op.buffer.slice(), at, len);
         }
         // The next enter consumes this SQE; its token must be queued so that
         // submission accounting finds the operation.
