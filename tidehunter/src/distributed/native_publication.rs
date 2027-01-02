@@ -1,0 +1,188 @@
+//! Bridge from an authoritative durable batch to native index publication.
+//!
+//! Publication inserts one entry per mutation into the coordinator's native
+//! `LargeTable` at a version-carrying [`VersionPosition`], in batch order, so a
+//! complete application batch becomes visible together and no value byte is
+//! copied into a second storage engine. The position orders by
+//! `(batch, operation_index)` and addresses the member frame in its owner's
+//! value WAL, which the remote read path fetches.
+//!
+//! Call inside the enclosing engine's ordered publication critical section. Any
+//! failure after durable authority requires recovery, even when the index
+//! transaction drops every staged entry; it cannot abort that durable batch.
+
+use super::codec::{CodecError, CompleteBatch, Mutation};
+use super::hybrid::location::LocationTable;
+use super::hybrid::position::VersionPosition;
+use super::hybrid::table::{HybridTable, PublishedMutation};
+use super::storage::{DurableBatch, LocalDbError};
+use super::types::{BatchVersion, PhysicalValueAddress};
+use smallvec::SmallVec;
+use std::convert::Infallible;
+use std::fmt;
+
+/// Publish one complete batch into the coordinator's native index: insert
+/// every member at its version-carrying position, or apply a `DropCells`
+/// range at this version. One call per batch, so no reader observes a
+/// partially inserted batch. This path does no O(value) work under the lock.
+///
+/// The batch is one this process validated and encoded; untrusted bytes must
+/// pass `CompleteBatch::decode` first.
+///
+/// `source` is the writer's own mutation list the batch was encoded from, in
+/// member order, or empty. The index keeps a key of `source` as it is, as
+/// native keeps its caller's.
+pub(crate) fn publish(
+    batch: &CompleteBatch,
+    durable: DurableBatch,
+    table: &HybridTable,
+    source: &[Mutation],
+) -> Result<(), NativePublicationError<LocalDbError>> {
+    let receipt = durable.appended();
+    // The receipt must name this batch and this version: anything else is a
+    // substitution.
+    let version = batch.version();
+    if receipt.id() != batch.id() || receipt.version() != version {
+        return Err(NativePublicationError::ReceiptMismatch);
+    }
+    // Every flush and promotion cut is at most the applied prefix, so a
+    // version at or above it is above everything its cells have flushed or
+    // promoted. The prefix cannot pass this version before this publication
+    // returns. Recovery replays in version order and does not come here.
+    debug_assert!(
+        version >= table.cuts().applied(),
+        "published version {version:?} is below the applied prefix {:?}",
+        table.cuts().applied(),
+    );
+    if let Some((keyspace, first, last)) = batch.drop_cells() {
+        return table
+            .drop_cells(keyspace, first.clone(), last.clone(), version)
+            .map_err(NativePublicationError::Install);
+    }
+    if batch.is_relocated() {
+        // A copy is never indexed at its own version: that would override a
+        // later write of the key with the stale value (native replay skips
+        // relocated records the same way). Its bytes still count toward the
+        // snapshot cadence, as native counts them in its WAL position.
+        return table
+            .insert_published(&[], u64::from(receipt.address().len))
+            .map_err(NativePublicationError::Install);
+    }
+    // Filled in place: returning the inline rows would copy them twice.
+    let mut members = SmallVec::new();
+    published_members(
+        &mut members,
+        batch,
+        version,
+        receipt.address(),
+        table.locations(),
+    )?;
+    table
+        .insert_published_from(&members, source, u64::from(receipt.address().len))
+        .map_err(NativePublicationError::Install)
+}
+
+/// The index rows one complete batch inserts, in batch order. Every position
+/// is derived from the trusted durable receipt: the member frame the read path
+/// fetches (`batch offset + descriptor offset`) and the
+/// CRC-32 of its entry, as its record header carries it.
+fn published_members<'a, E>(
+    members: &mut SmallVec<[PublishedMutation<'a>; 16]>,
+    batch: &'a CompleteBatch,
+    version: BatchVersion,
+    address: PhysicalValueAddress,
+    locations: &LocationTable,
+) -> Result<(), NativePublicationError<E>> {
+    let location_id = locations
+        .location_id(address.partition, address.segment_generation)
+        .ok_or_else(|| {
+            NativePublicationError::Position(LocalDbError::new(format!(
+                "published batch names stream ({}, {}) not in the location table",
+                address.partition, address.segment_generation
+            )))
+        })?;
+    check_address(batch, address)?;
+    members.reserve(batch.mutations().len());
+    for (&descriptor, mutation) in batch.record_descriptors().iter().zip(batch.mutations()) {
+        let key = mutation
+            .point_key()
+            .ok_or(NativePublicationError::InvalidRouting)?;
+        members.push(PublishedMutation {
+            keyspace: mutation.keyspace(),
+            key: key.as_ref(),
+            kind: descriptor.kind,
+            position: VersionPosition::member(
+                version,
+                location_id,
+                address,
+                descriptor.operation_index,
+                descriptor,
+            )
+            .map_err(NativePublicationError::Position)?,
+            value: match mutation {
+                Mutation::Put { value, .. } => Some(value),
+                Mutation::Delete { .. } | Mutation::DropCells { .. } => None,
+            },
+        });
+    }
+    Ok(())
+}
+
+/// The receipt's address must cover exactly the batch it is taken to name.
+fn check_address<E>(
+    batch: &CompleteBatch,
+    address: PhysicalValueAddress,
+) -> Result<(), NativePublicationError<E>> {
+    if address.len as usize == batch.encoded().len() {
+        Ok(())
+    } else {
+        Err(NativePublicationError::Codec(CodecError::InvalidReference))
+    }
+}
+
+/// The index positions the members of `batch` take when it is stored at
+/// `address`: the version-carrying member frames a reader fetches. A relocation
+/// pass uses them to re-point an entry at the copy it wrote.
+///
+/// # Errors
+/// A codec error when `address` does not describe `batch`.
+pub(crate) fn member_positions(
+    batch: &CompleteBatch,
+    address: PhysicalValueAddress,
+) -> Result<Vec<(PhysicalValueAddress, u32)>, NativePublicationError> {
+    check_address(batch, address)?;
+    let mut positions = Vec::with_capacity(batch.mutations().len());
+    for &descriptor in batch.record_descriptors() {
+        let crc = batch
+            .member_payload_crc(&descriptor)
+            .ok_or(NativePublicationError::InvalidRouting)?;
+        let member_address =
+            crate::distributed::types::OwnerPosition::member_address(address, descriptor)
+                .ok_or(NativePublicationError::InvalidRouting)?;
+        positions.push((member_address, crc));
+    }
+    Ok(positions)
+}
+
+#[derive(Debug)]
+pub enum NativePublicationError<E = Infallible> {
+    Codec(CodecError),
+    ReceiptMismatch,
+    InvalidRouting,
+    Position(LocalDbError),
+    Install(E),
+}
+
+impl<E: fmt::Display> fmt::Display for NativePublicationError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Codec(error) => write!(f, "native publication batch validation: {error}"),
+            Self::ReceiptMismatch => f.write_str("durable receipt does not match complete batch"),
+            Self::InvalidRouting => f.write_str("mutation cannot use the native cell routing"),
+            Self::Position(error) => write!(f, "invalid index position: {error}"),
+            Self::Install(error) => write!(f, "native index installation failed: {error}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for NativePublicationError<E> {}
