@@ -404,6 +404,17 @@ impl Fixture {
         self.hosts.clear();
     }
 
+    /// Drop the fixture's kernel targets, as a reboot of the owners does. A
+    /// restart from an older image of the files needs it: a surviving target
+    /// names them as they were after the image, and the owner would seal a file
+    /// that the image holds unfinished.
+    pub(super) fn drop_kernel_targets(&self) {
+        for config in &self.host_configs {
+            std::fs::remove_dir_all(config.root.with_extension("configfs"))
+                .expect("remove a stopped owner's configfs");
+        }
+    }
+
     /// Reopen every stopped owner with its commissioned fixture target.
     pub(super) fn restart_owners(&mut self) -> Result<(), TcpError> {
         self.shutdown = Arc::new(ServeShutdown::new()?);
