@@ -50,6 +50,10 @@ impl ContextHooks {
         Deferred
     }
 
+    pub(in crate::distributed::tcp) fn before_sweep_generation(&self) -> Deferred {
+        Deferred
+    }
+
     pub(in crate::distributed::tcp) fn before_publish_live_leases(&self) {}
 
     pub(in crate::distributed::tcp) fn refuses_holder_check(&self) -> bool {

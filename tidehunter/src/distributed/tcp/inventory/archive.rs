@@ -75,6 +75,13 @@ impl NodeInventory {
                 .get(&sealed_epoch)
                 .ok_or_else(|| TcpError::new("sealed archive generation missing"))?;
             let file_bytes = log.config().wal_file_bytes;
+            // A record that cannot be read fails the open: taken for a missing
+            // one, a punched file would be left out without a word.
+            let end = crate::distributed::storage::trim_sealed_end(
+                &epoch_path(&self.config.root, sealed_epoch),
+                sealed_epoch,
+            )
+            .map_err(TcpError::component)?;
             for file_index in log.retained_file_indices().map_err(TcpError::component)? {
                 let Some((path, metadata)) = log
                     .live_file_metadata(file_index)
@@ -87,8 +94,11 @@ impl NodeInventory {
                         "invalid WAL file",
                     )));
                 }
-                if metadata.len() == file_bytes
-                    && metadata.blocks().saturating_mul(512) >= file_bytes
+                // A sealed generation may have given back the blocks above
+                // its end.
+                let required =
+                    crate::distributed::storage::required_allocation(end, file_index, file_bytes);
+                if metadata.len() == file_bytes && metadata.blocks().saturating_mul(512) >= required
                 {
                     segments.push(
                         log.live_segment_of(file_index, path, &metadata)

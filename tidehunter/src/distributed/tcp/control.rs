@@ -33,6 +33,7 @@ mod owner;
 mod publication;
 mod queue;
 mod run;
+mod space;
 
 use completion::{Ticket, release};
 use diag::ControlDiag;

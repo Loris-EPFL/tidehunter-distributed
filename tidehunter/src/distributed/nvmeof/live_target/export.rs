@@ -24,12 +24,15 @@ impl LiveTargetManager {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&identity.path)?;
         let m = file.metadata()?;
+        // A sealed generation may have given back the blocks above its end.
+        let required =
+            crate::distributed::storage::required_allocation_of(&identity.path, identity.bytes);
         if !m.is_file()
             || m.nlink() != 1
             || m.dev() != identity.device
             || m.ino() != identity.inode
             || m.len() != identity.bytes
-            || m.blocks().saturating_mul(512) < identity.bytes
+            || m.blocks().saturating_mul(512) < required
         {
             return Err(invalid(
                 "WAL backing file identity, size or allocation changed",

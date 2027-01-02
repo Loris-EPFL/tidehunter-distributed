@@ -12,8 +12,10 @@ mod coordinator;
 use cluster::{
     Coordinator, Node, assert_no_subsystem_is_published, database_config, scratch_directory,
 };
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The subprocess entry point of [`Coordinator`].
 #[test]
@@ -43,6 +45,57 @@ fn a_killed_coordinator_reopens_with_every_flushed_write() {
     reopened.close();
     node.stop();
     assert_no_subsystem_is_published();
+}
+
+/// A newer open leaves an older log's preallocated files with only their
+/// written blocks, and they still read through their exports.
+#[test]
+#[ignore = "needs root and nvmet-tcp"]
+fn reopened_logs_keep_only_their_written_blocks() {
+    let directory = scratch_directory();
+    let mut node = Node::start(directory.path(), "node", 0);
+    let database = database_config(directory.path(), 1, &[&node]);
+    let mut writer = Coordinator::open(&database);
+    writer.run("put 0 300");
+    writer.run("flush");
+    writer.close();
+    for _ in 0..2 {
+        let mut reopened = Coordinator::open(&database);
+        reopened.run("check 0 300");
+        reopened.close();
+    }
+
+    let files = wal_files_of_generation(&directory.path().join("node"), 1);
+    assert!(!files.is_empty(), "no file of the first generation");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Some(file) = files.iter().find(|file| {
+        let metadata = std::fs::metadata(file).expect("a retained file");
+        metadata.blocks() * 512 >= metadata.len()
+    }) {
+        assert!(Instant::now() < deadline, "{file:?} is still whole");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut reopened = Coordinator::open(&database);
+    reopened.run("check 0 300");
+    reopened.close();
+    node.stop();
+    assert_no_subsystem_is_published();
+}
+
+/// The WAL files of `generation` in every database below `root`.
+fn wal_files_of_generation(root: &Path, generation: u64) -> Vec<PathBuf> {
+    let directory = format!("epoch_{generation:016x}");
+    std::fs::read_dir(root)
+        .expect("the node root")
+        .map(|database| database.expect("node entry").path().join(&directory))
+        .filter_map(|directory| std::fs::read_dir(directory).ok())
+        .flatten()
+        .map(|entry| entry.expect("generation entry").path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("wal_"))
+        })
+        .collect()
 }
 
 #[test]

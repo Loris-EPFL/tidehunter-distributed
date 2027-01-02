@@ -95,6 +95,31 @@ pub(crate) fn allocate(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Give back the blocks of `len` bytes from `offset`; the file keeps its
+/// length and reads zeros there. A file system without hole punching returns
+/// `EOPNOTSUPP`.
+pub(crate) fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let bounds = |value| {
+        libc::off_t::try_from(value)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "hole exceeds off_t"))
+    };
+    let (offset, len) = (bounds(offset)?, bounds(len)?);
+    // SAFETY: file retains its descriptor for the call, which reads and writes
+    // no memory of this process; offset and len are nonnegative.
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset,
+            len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Mark an entry as naming a registered file index instead of a descriptor.
 fn with_fixed_file(entry: io_uring::squeue::Entry, fixed_file: bool) -> io_uring::squeue::Entry {
     if fixed_file {

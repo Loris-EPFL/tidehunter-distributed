@@ -11,6 +11,7 @@ use crate::distributed::remote_db::durable_cut::{
 };
 use crate::distributed::remote_db::fencing_generations::read_authority_manifest;
 use crate::distributed::remote_db::manifest::MANIFEST;
+use crate::distributed::remote_db::sealed_space_tests::wait_given_back;
 use crate::distributed::storage::LostWrites;
 use std::path::PathBuf;
 
@@ -86,6 +87,36 @@ fn an_open_that_would_drop_confirmed_writes_is_refused_until_named() {
         assert_eq!(reopened.recovery_stats().cut_below_confirmed, 0);
         reopened.shutdown().unwrap();
     }
+}
+
+/// A refused open fences, so the owners give back the blocks above the sealed
+/// ends before anyone accepts the loss: what recovery and the accepting open
+/// read lies below them.
+#[test]
+fn giving_blocks_back_during_a_refused_open_loses_nothing() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let lost = LostWrites {
+        epoch: db.epoch(),
+        first: 1,
+        last: 21,
+    };
+    stop_with_a_batch_unwritten(db, 20);
+    assert_eq!(refusal(&fixture, None), Some(lost));
+    wait_given_back(&fixture);
+
+    let mut config = fixture.config.clone();
+    config.accept_lost_writes = Some(lost);
+    let mut accepted = fixture.try_open_with(config).expect("the named loss");
+    assert_eq!(accepted.recovery_stats().cut_below_confirmed, 21);
+    assert_eq!(value(&mut accepted, 999), Some(vec![1; 32]));
+    assert_eq!(value(&mut accepted, 2000), None);
+    wait_given_back(&fixture);
+    accepted.shutdown().unwrap();
+    drop(accepted);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 999), Some(vec![1; 32]));
+    reopened.shutdown().unwrap();
 }
 
 /// A refusal from the record fences no server: with the writes all there, as
