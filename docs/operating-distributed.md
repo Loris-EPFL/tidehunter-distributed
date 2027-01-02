@@ -8,8 +8,7 @@ it are in [distributed.md](distributed.md).
 
 **Mount the file system of a node's `root` with `noatime`.** Without it, reading a WAL file that is
 being written updates the file's access time, and the read can then wait for the file system's
-journal. On ext4 this delayed the grant of write space. Newer builds also set the no-access-time
-attribute on the WAL files they prepare; the mount option covers every file in either case.
+journal. On ext4 this made a node take 1 to 2 s to adopt written data, and puts waited for it.
 
 **Ports.** `s` is the slot of a database on the host, from 0 to `host.max_databases` - 1.
 
@@ -39,8 +38,9 @@ that relocation has not deleted.
   of 1 GiB. It is fixed when the database is created. Larger files mean fewer of them, and
   relocation frees space in larger steps, since it deletes whole files.
 * The index is stored after a process has written `index.snapshot_written_bytes` of values
-  (8 GiB by default), after an hour, and by relocation. A process that stops before that leaves
-  its writes to be replayed again by the next open. An application that restarts often can call
+  (8 GiB by default), after an hour, and by relocation; closing the database does not store it. A
+  process that stops before that leaves its writes to be replayed again by the next open. An
+  application that restarts often can call
   `Db::force_rebuild_control_region()` after `open`: the next open then replays only what was
   written after that call.
 
@@ -55,9 +55,10 @@ therefore grow with the number of passes, not only with the data you write.
   pass every minute over about 4 GB of live data per host, each host's SSD took 139 GB, while the
   load wrote at most about 30 GB of new values to each.
 * Ask for passes by the amount written (after every N bytes of new values) rather than by the
-  clock. By the clock, a slower period writes more bytes per stored byte: in one application run
-  with a pass every 30 s, 1.32 bytes were written per stored byte when the work took 954 s, and
-  1.99 when the same work took 2,881 s. With a pass every 2.6 GB written it was 1.34.
+  clock: by the clock, the longer the same work takes, the more passes there are and the more is
+  written. Fewer passes write less and keep more. In one application run on two storage hosts, a
+  pass every 30 s wrote 1.99 bytes per stored byte and kept 1.36 bytes of disk per live byte; a
+  pass after every 2.6 GB written wrote 1.34 and kept 2.07.
 * With a pass after every N bytes written to a log, the log settles near its live data plus
   N × 100 / percent. Choose N from the space you can spare, as a share of the log rather than a
   fixed number.
