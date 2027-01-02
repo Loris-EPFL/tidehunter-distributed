@@ -4,9 +4,9 @@
 use super::*;
 
 /// Namespaces the deferred teardown removes per hold of the lifecycle gate. A
-/// resolve of an exported file, a pin release and a grant take that gate, so
-/// each waits for one step. A removal takes milliseconds: a larger step would
-/// let reads miss their deadline right after a reopen.
+/// request that must first publish a file takes that gate, so it waits for one
+/// step. A removal takes milliseconds: a larger step would let reads miss their
+/// deadline right after a reopen.
 const ARCHIVE_TEARDOWN_STEP: usize = 1;
 
 impl ControlContext {

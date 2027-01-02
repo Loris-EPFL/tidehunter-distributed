@@ -259,6 +259,54 @@ fn a_close_refuses_a_nonzero_byte_in_the_packed_tail_padding() {
     assert!(log.state.lock().poison.is_some());
 }
 
+/// A seal drops a torn frame behind the adopted prefix with the unused tail,
+/// but never steps over it into a successor that holds frames.
+#[test]
+fn a_seal_does_not_step_over_a_torn_frame_in_the_adopted_page() {
+    for successor_written in [false, true] {
+        let temp = tempdir::TempDir::new("packed-seal-torn").unwrap();
+        let config = packed_extent_config();
+        let path = temp.path().join("stream");
+        let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+        let first = log.lease_live_extent(authority(&config)).unwrap();
+        let next = log
+            .prelease_live_extent(authority(&config), first.token)
+            .unwrap();
+        let (page, fill) = packed_page(&config, first.start, &frames_of(&config, &[0], None));
+        let bytes = first.segment.bytes;
+        write_at(&first.segment.path, first.start % bytes, &page);
+        let end = first.start + fill as u64;
+        assert!(
+            !end.is_multiple_of(4096),
+            "premise: the last page has padding"
+        );
+        write_tail_marker(&first.segment.path, bytes, end, first.end);
+        // The torn write of the frame behind the adopted prefix.
+        write_at(&first.segment.path, end % bytes, &[1]);
+        if successor_written {
+            let (page, _) = packed_page(&config, next.start, &frames_of(&config, &[1], None));
+            write_at(&next.segment.path, next.start % bytes, &page);
+        }
+
+        let sealed = log.seal_live_epoch(authority(&config), || Ok(()));
+
+        if successor_written {
+            assert!(
+                matches!(
+                    sealed,
+                    Err(StorageError::Invalid(
+                        "live frames beyond a torn extent tail"
+                    ))
+                ),
+                "{sealed:?}"
+            );
+        } else {
+            sealed.unwrap();
+            assert_eq!(log.receipt_count(), 1);
+        }
+    }
+}
+
 /// A skip marker above the persisted strict root proves the extent close drained
 /// every earlier frame; live recovery crosses it and keeps the successor's
 /// frames, subject to the scanned bound.
@@ -603,17 +651,16 @@ fn a_replay_page_refuses_unmarked_zero_padding() {
         &[2, 3],
     );
     assert!(first_fill < 4096 && later_fill < 4096);
-    let forged_end = extent.start + 2 * 4096 + later_fill as u64;
-    // The forged scan end is above the hole the page rewrite left: without the
-    // marker rule the scan would read the later page as the next frame.
+    // The scan ends above the hole the page rewrite left: without the marker
+    // rule it would skip the rest of the fragment, the later page included.
     let page = log.replay_groups(
         ReplayStart {
             at: 0,
-            end: forged_end,
+            end: extent.end,
             proof: StartProof::Walk,
             live: true,
         },
-        forged_end,
+        extent.end,
         None,
         None,
         256,
@@ -827,11 +874,11 @@ fn a_torn_page_before_the_marker_is_refused() {
         &log,
         ReplayStart {
             at: extent.start,
-            end: marker,
+            end: extent.end,
             proof: StartProof::Resolved,
             live: true,
         },
-        marker,
+        extent.end,
     );
     assert!(
         matches!(page, Err(StorageError::Invalid(BOUNDARY))),
@@ -1020,11 +1067,11 @@ fn a_non_live_stream_does_not_cross_packed_padding() {
         &log,
         ReplayStart {
             at: extent.start,
-            end: marker,
+            end: extent.end,
             proof: StartProof::Resolved,
             live: false,
         },
-        marker,
+        extent.end,
     );
     assert!(
         matches!(page, Err(StorageError::Invalid(BOUNDARY))),

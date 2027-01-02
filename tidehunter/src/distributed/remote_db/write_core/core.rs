@@ -6,6 +6,7 @@ use super::super::{
     AuthorityManifest, LocalDbError, LocalDbStats, ReadCache, ReadService, RecoveryStats,
     RemoteDatabaseConfig, StreamPosition, concurrent, failure_context, record_first_failure,
 };
+use super::confirmed_mark::ConfirmedMark;
 use super::floor::{FloorWait, PublishedFloor};
 use super::hooks::CoreHooks;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
@@ -177,8 +178,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub concurrent_failure: Arc<AtomicBool>,
     pub first_failure: Arc<OnceLock<super::super::FirstFailure>>,
     pub stopped: AtomicBool,
-    /// The confirmed versions of this failed core are on file.
-    confirmed_marked: AtomicBool,
+    /// The record of the confirmed versions a fail-stop leaves.
+    confirmed: Arc<ConfirmedMark>,
     pub closing: AtomicBool,
     pub clients: Vec<super::super::ClientWorker>,
     /// Set when this epoch is tracked under durable-prefix recovery. Open
@@ -252,7 +253,7 @@ impl WriteCore {
             concurrent_failure: open.concurrent_failure,
             first_failure: open.first_failure,
             stopped: AtomicBool::new(false),
-            confirmed_marked: AtomicBool::new(false),
+            confirmed: Arc::default(),
             closing: AtomicBool::new(false),
             clients: open.clients,
             durable_cut: OnceLock::new(),
@@ -512,16 +513,82 @@ impl WriteCore {
         self.reads.begin_poison();
     }
 
-    /// Records the highest confirmed version for the next open to compare
-    /// with what it recovers.
-    fn mark_confirmed(&self, sequence: u64) {
-        let version = crate::distributed::types::BatchVersion {
+    /// `error` as it leaves the database. After a fail-stop it waits until the
+    /// confirmed versions are recorded, so that an application that exits on
+    /// its first error leaves them to the next open. The caller holds no slot
+    /// lock.
+    pub(in crate::distributed::remote_db) fn after_fail_stop(
+        &self,
+        error: LocalDbError,
+    ) -> LocalDbError {
+        // SeqCst, as `ensure_healthy`: after this load no publisher confirms a
+        // further version, see `highest_confirmed`.
+        let failed = self.concurrent_failure.load(Ordering::SeqCst) || self.reads.failed();
+        if !failed || self.record_confirmed() {
+            error
+        } else {
+            error.note("the versions confirmed before the failure are not recorded on disk")
+        }
+    }
+
+    /// Records the highest confirmed version for the next open to compare with
+    /// what it recovers, once. True when it is on disk; see
+    /// [`ConfirmedMark::wait`]. The caller holds no slot lock.
+    fn record_confirmed(&self) -> bool {
+        if self.confirmed.unclaimed() {
+            // Read before the claim. No sweep turns a slot unknown before a
+            // claim, so the value of the caller that gets it saw none.
+            let (version, above_unfinished) = self.highest_confirmed();
+            if self.confirmed.claim() {
+                if above_unfinished {
+                    eprintln!(
+                        "the database stopped with confirmed writes above unfinished ones: \
+                         unless those are still written out, the next open is refused, since it \
+                         would drop confirmed writes"
+                    );
+                }
+                match version {
+                    Some(version) => self.confirmed.write(
+                        self.path.clone(),
+                        version,
+                        self.test_hooks.before_confirmed_mark(),
+                    ),
+                    None => self.confirmed.finish(true),
+                }
+            }
+        }
+        self.confirmed.wait()
+    }
+
+    /// The highest version this failed open confirmed, and whether an
+    /// unfinished one lies below it. A publisher checks health under its slot
+    /// lock before it publishes, so each lock taken here after the failure flag
+    /// leaves no version to appear later.
+    fn highest_confirmed(&self) -> (Option<crate::distributed::types::BatchVersion>, bool) {
+        let next = self.sequencer.next();
+        // Below the floor, read before any slot turns unknown, every version
+        // was published.
+        let floor = self.sequencer.reuse_next();
+        let mut confirmed = floor.checked_sub(1);
+        let mut unfinished = None;
+        for sequence in (floor..next).take(self.sequencer.capacity()) {
+            let _data = self.sequencer.slot(sequence).data.lock();
+            match self.sequencer.resolution(sequence) {
+                Some(Resolution::Published) => confirmed = Some(sequence),
+                Some(_) => {
+                    unfinished.get_or_insert(sequence);
+                }
+                None => {}
+            }
+        }
+        let above_unfinished = unfinished
+            .zip(confirmed)
+            .is_some_and(|(unfinished, confirmed)| unfinished < confirmed);
+        let version = confirmed.map(|sequence| crate::distributed::types::BatchVersion {
             epoch: self.epoch,
             sequence,
-        };
-        if let Err(error) = super::super::durable_cut::mark_confirmed(&self.path, version) {
-            eprintln!("cannot record the confirmed versions at the fail-stop: {error}");
-        }
+        });
+        (version, above_unfinished)
     }
 
     /// Idempotent completion. It may run from the publication actor and from
@@ -533,26 +600,16 @@ impl WriteCore {
     pub(super) fn finish_failure(&self) {
         self.admission.close();
         self.reads.poison();
+        // Before any outcome is installed, on every sweep: a caller that takes
+        // one finds the record of the confirmed versions.
+        self.record_confirmed();
         let next = self.sequencer.next();
-        // The first sweep records the highest confirmed version. Below the
-        // floor, read before any slot turns unknown, every version was
-        // published. Relaxed: the flag only keeps the file from being written
-        // again.
-        let record = !self.confirmed_marked.swap(true, Ordering::Relaxed);
-        let floor = self.sequencer.reuse_next();
-        let mut confirmed = floor.checked_sub(1);
-        let mut unfinished = None;
-        for sequence in (floor..next).take(self.sequencer.capacity()) {
+        for sequence in (self.sequencer.reuse_next()..next).take(self.sequencer.capacity()) {
             let slot = self.sequencer.slot(sequence);
             let mut data = slot.data.lock();
             let Some(resolution) = self.sequencer.resolution(sequence) else {
                 continue;
             };
-            if resolution == Resolution::Published {
-                confirmed = Some(sequence);
-            } else {
-                unfinished.get_or_insert(sequence);
-            }
             if matches!(
                 resolution,
                 Resolution::Allocated
@@ -586,16 +643,6 @@ impl WriteCore {
             drop(data);
             if let Some(charge) = charge {
                 ChargeToken::new(self).add(charge);
-            }
-        }
-        if record && let Some(sequence) = confirmed {
-            self.mark_confirmed(sequence);
-            if unfinished.is_some_and(|unfinished| unfinished < sequence) {
-                eprintln!(
-                    "the database stopped with confirmed writes above unfinished ones: unless \
-                     those are still written out, the next open is refused, since it would drop \
-                     confirmed writes"
-                );
             }
         }
         // Every floor shard is gated and notified, so a caller that registered

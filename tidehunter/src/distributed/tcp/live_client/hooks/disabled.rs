@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::{LeasedWriter, PendingTarget};
 use crate::distributed::nvmeof::live_io::LiveIo;
@@ -78,6 +78,11 @@ impl WriterHooks {
         _len: usize,
         _skip: bool,
     ) {
+    }
+
+    #[inline]
+    pub(in super::super) fn flight_deadline(&mut self, deadline: Instant) -> Instant {
+        deadline
     }
 
     #[inline]

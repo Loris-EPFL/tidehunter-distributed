@@ -1723,21 +1723,6 @@ impl<P: IndexPosition> IndexTable<P> {
         self.flat.len()
     }
 
-    /// Promote BTreeMap entries below `last_processed` into the flat array,
-    /// merging with any existing flat content. Entries at or above
-    /// `last_processed` are unprocessed (still in flight in the WAL) and remain
-    /// in the BTreeMap. BTreeMap entries override flat entries for the same key.
-    ///
-    /// This is the only path that grows `flat`, so it establishes the invariant
-    /// that **every flat entry has WAL offset < the `last_processed` snapshot
-    /// observed at its most recent promote**. Callers downstream (`has_unprocessed`,
-    /// `retain_unprocessed`, `clean_self` tombstone stripping) rely on this:
-    /// because `last_processed` is monotonically non-decreasing, any later call
-    /// observing a `LastProcessed` value L sees all flat entries as processed
-    /// (offset < L).
-    ///
-    /// Pass `LastProcessed::new(u64::MAX)` to promote unconditionally (used by
-    /// the test-only `promote_to_flat_force`).
     /// Whether [`Self::promote_to_flat`] would drain this table. Lets
     /// `promote_flat_job` skip the deep clone of tables a promote would leave
     /// unchanged.
@@ -1774,6 +1759,22 @@ impl<P: IndexPosition> IndexTable<P> {
             .sum()
     }
 
+    /// Promote BTreeMap entries below `last_processed` into the flat array,
+    /// merging with any existing flat content. Entries at or above
+    /// `last_processed` are unprocessed (still in flight in the WAL) and remain
+    /// in the BTreeMap. BTreeMap entries override flat entries for the same key.
+    ///
+    /// This is the only path that grows `flat`, so it establishes the invariant
+    /// that **every flat entry has WAL offset < the `last_processed` snapshot
+    /// observed at its most recent promote**. Callers downstream (`has_unprocessed`,
+    /// `retain_unprocessed`, `clean_self` tombstone stripping) rely on this:
+    /// because `last_processed` is monotonically non-decreasing, any later call
+    /// observing a `LastProcessed` value L sees all flat entries as processed
+    /// (offset < L).
+    ///
+    /// Pass `LastProcessed::new(u64::MAX)` to promote unconditionally (used by
+    /// the test-only `promote_to_flat_force`).
+    ///
     /// Returns `true` if the flat buffer was updated, `false` if nothing changed.
     ///
     /// Folds only processed overlay positions (offset `< last_processed`) into

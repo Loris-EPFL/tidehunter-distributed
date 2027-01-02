@@ -228,13 +228,24 @@ impl PartitionLog {
                         // Sealing excludes new writes/adoptions. The local
                         // allocation pins the inode during unlocked suffix I/O.
                         drop(state);
-                        let suffix = self.validate_live_extent_close(
+                        // The checks of a close: the adopted prefix's last
+                        // page, then every page above it.
+                        let suffix = Self::validate_tail_padding(
                             &open.allocation.file,
                             &mut open.buffer,
                             open.adoption.adopted_end,
                             end,
                             open.extent.segment.bytes,
-                        );
+                        )
+                        .and_then(|()| {
+                            self.validate_live_extent_close(
+                                &open.allocation.file,
+                                &mut open.buffer,
+                                open.adoption.adopted_end,
+                                end,
+                                open.extent.segment.bytes,
+                            )
+                        });
                         let mut state = self.state.lock();
                         match suffix {
                             Ok(()) => {

@@ -42,10 +42,10 @@ fn default_owner_limits_admit_an_automatic_coordinator_and_its_reopen() {
     use crate::distributed::remote_db::RemoteDatabaseConfig;
     let limits = TcpLimits::default();
     limits.validate().unwrap();
-    // Default owner limits admit two session sets with one pin-control session.
-    assert!(
-        limits.max_connections >= RemoteDatabaseConfig::generated_owner_connection_limit().unwrap()
-    );
+    // Default owner limits admit two session sets with one pin-control session,
+    // for every database a default host takes.
+    let each = RemoteDatabaseConfig::generated_owner_connection_limit().unwrap();
+    assert!(limits.max_connections >= super::host::DEFAULT_MAX_DATABASES * each);
 }
 
 #[test]

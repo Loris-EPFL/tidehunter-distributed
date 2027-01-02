@@ -72,6 +72,12 @@ fn remote_error(e: super::storage::LocalDbError) -> DbError {
     let kind = remote_error_kind(&e);
     DbError::Io(std::io::Error::new(kind, e))
 }
+/// [`remote_error`] of a call on an open database: after a fail-stop no error
+/// leaves before the confirmed versions are recorded.
+fn call_error(db: &ConcurrentRemoteDatabase, e: super::storage::LocalDbError) -> DbError {
+    remote_error(db.after_fail_stop(e))
+}
+
 /// The same error for each slot when one failed page has no per-slot cause.
 fn remote_error_copy(e: &super::storage::LocalDbError) -> DbError {
     DbError::Io(std::io::Error::new(remote_error_kind(e), e.to_string()))
@@ -138,7 +144,7 @@ impl Remote {
             // ordered by it.
             self.write_commit_errors.fetch_add(1, Ordering::Relaxed);
         }
-        commit.map(drop).map_err(remote_error)
+        commit.map(drop).map_err(|e| call_error(&self.db, e))
     }
     /// Join the relocation worker, then take the database out of its `Arc`.
     fn into_database(self) -> Result<ConcurrentRemoteDatabase> {
@@ -266,7 +272,10 @@ impl Db {
     pub fn validate_cached_read(&self) -> Result<()> {
         match &self.backend {
             Backend::Native(_) => Ok(()),
-            Backend::Remote(remote) => remote.db.validate_cached_read().map_err(remote_error),
+            Backend::Remote(remote) => remote
+                .db
+                .validate_cached_read()
+                .map_err(|e| call_error(&remote.db, e)),
         }
     }
     /// Native: persist the value WAL. Remote: the owners' durability barrier
@@ -282,7 +291,10 @@ impl Db {
             }
             // Covers every version allocated before this call; commits that
             // start later keep running, as under native's flush.
-            Backend::Remote(remote) => remote.db.flush_durable().map_err(remote_error),
+            Backend::Remote(remote) => remote
+                .db
+                .flush_durable()
+                .map_err(|e| call_error(&remote.db, e)),
         }
     }
     /// Native: rebuild the control region. Remote: the same forced snapshot
@@ -295,7 +307,7 @@ impl Db {
                 .db
                 .force_rebuild_index()
                 .map(|_| ())
-                .map_err(remote_error),
+                .map_err(|e| call_error(&remote.db, e)),
         }
     }
     /// Closes the database, as native's call of this name. A remote database
@@ -410,7 +422,7 @@ impl Db {
             db.drop_cells_in_range(ks, from, to)?;
             return self.native_barrier();
         }
-        // One singleton DropCells batch under the commit gate; see
+        // One singleton DropCells batch; remote writes take no gate. See
         // `drop_cells::drop_remote_cells`.
         self.drop_remote_cells(ks, from, to)
     }

@@ -126,6 +126,7 @@ impl ControlContext {
         if !self.poison_pending.load(Ordering::Acquire) {
             return;
         }
+        self.hooks.before_poison_publication();
         // Record pins protect in-flight I/O. Idle controller pins protect
         // exports only and must not delay terminal authority publication.
         // A held live-control gate defers publication, as a held lifecycle
@@ -133,6 +134,12 @@ impl ControlContext {
         let Some(_gate) = self.live_control_gate.try_lock() else {
             return;
         };
+        // The fence that recovers a failure clears the flag under this gate, so
+        // the read above may be stale. Taking the gate after that fence released
+        // it makes its store visible here.
+        if !self.poison_pending.load(Ordering::Acquire) {
+            return;
+        }
         // A lifecycle step holds the gate while it releases the inventory
         // across its syncs; its intermediate states (cleared pins, a fence
         // that resets `terminal` at its end) must not publish terminal

@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 /// Default host database bound: perpetual, checkpoints, the current and next
 /// epoch databases and their consensus stores at Sui's default retention,
 /// plus margin.
-const DEFAULT_MAX_DATABASES: usize = 16;
+pub(super) const DEFAULT_MAX_DATABASES: usize = 16;
 /// Hard ceiling of `max_databases`; keeps slot ranges and the catalogue small.
 const MAX_DATABASES: usize = 4096;
 

@@ -49,8 +49,8 @@ pub(crate) fn frame_len_is_valid(
     end: u64,
     max_frame: u64,
 ) -> bool {
-    // Frames start 8-aligned because every member and both headers are
-    // 8-aligned and the extent starts on a page boundary.
+    // Frames start 8-aligned because the frame header is 8 bytes, every member
+    // is padded to 8 bytes and the extent starts on a page boundary.
     start.is_multiple_of(8)
         && len >= PACKED_MIN_FRAME_BYTES
         && len.is_multiple_of(8)

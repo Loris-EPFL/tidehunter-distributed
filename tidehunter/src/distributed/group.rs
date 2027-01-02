@@ -106,9 +106,10 @@ pub(crate) struct LiveFrame {
 }
 
 impl LiveFrame {
-    /// The members are not validated again: every `CompleteBatch` constructor
-    /// checks its mutations against a schema and limits, and the batches of a
-    /// frame are built under its log's.
+    /// The members are not validated again: a writer builds its batches with
+    /// the constructors that check the mutations against the schema and limits
+    /// of the log. [`CompleteBatch::from_accepted`], which checks neither, is
+    /// for readers.
     pub(crate) fn new(batches: FrameBatches, limits: GroupLimits) -> Result<Self, GroupError> {
         let len = frame_len_of(&batches, limits)?;
         Ok(Self { batches, len })

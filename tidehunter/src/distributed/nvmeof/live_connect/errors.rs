@@ -147,7 +147,11 @@ pub(crate) fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error
         if let Some(found) = current.downcast_ref::<T>() {
             return Some(found);
         }
-        current = current.source()?;
+        // `source` of an `io::Error` skips the error it wraps.
+        current = match current.downcast_ref::<io::Error>() {
+            Some(error) => error.get_ref()?,
+            None => current.source()?,
+        };
     }
 }
 
@@ -165,8 +169,7 @@ pub(crate) fn is_refused_connect(error: &io::Error) -> bool {
 
 /// The errno of the control write behind a definitive rejection.
 fn rejection_errno(error: &io::Error) -> Option<i32> {
-    // Two walks: `source` of an `io::Error` skips the error it wraps, so one
-    // walk from `error` would jump over the rejection's `FabricsWriteError`.
+    // Two walks: only a control write below the rejection counts.
     error_chain_find::<DefinitiveFabricsRejection>(error)
         .and_then(|rejection| error_chain_find::<FabricsWriteError>(&rejection.cause))
         .and_then(|write| write.cause.raw_os_error())

@@ -4,7 +4,8 @@
 /// mutex.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FileMaintenanceStats {
-    /// Files whose retirement finished unlink, directory sync and cleanup.
+    /// Serving-stream files whose retirement finished unlink, directory sync
+    /// and cleanup.
     pub retired_files: u64,
     /// Retirement requests that made no durable decision.
     pub busy_retirements: u64,

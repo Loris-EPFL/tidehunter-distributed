@@ -1,11 +1,10 @@
 //! Reading a value by native index position over the leased value WAL.
 //!
 //! The native index resolves a key to a [`VersionPosition`]; the position
-//! carries the exact member frame on its owner and the CRC-32 of that member's
-//! native entry. This module fetches precisely those bytes through the existing
-//! asynchronous read lanes, verifies the CRC the coordinator computed when it
-//! published the member, decodes the native [`WalEntry`] with the native helper,
-//! and caches only the value bytes.
+//! carries the address and length of the member frame on its owner. This module
+//! fetches precisely those bytes through the existing asynchronous read lanes,
+//! checks the CRC-32 stored in the frame, decodes the native [`WalEntry`] with
+//! the native helper, and caches only the value bytes.
 //!
 //! There is no reference descriptor, no batch digest, no index pin and no
 //! retained cut here. A read at an older cut is resolved by the native index
@@ -455,16 +454,17 @@ impl ValueReader {
     /// Resolves a position to its owner lane and full owner address with one
     /// array load of the frozen location table. The address length of a large
     /// record is a bound ([`VersionPosition::max_len`]) that stops at the end
-    /// of the record's WAL file.
+    /// of the record's fragment.
     fn resolve(
         &self,
         position: VersionPosition,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
         let (node, mut address) = position.resolve(&self.locations)?;
         if position.exact_len().is_none() {
-            // A record does not cross a file, so the cut keeps all of it.
-            let file_bytes = self.lanes.wal_file_bytes();
-            let left = file_bytes - address.offset % file_bytes;
+            // A record does not cross a fragment, so the cut keeps all of it. A
+            // file holds whole fragments.
+            let fragment_bytes = self.lanes.fragment_bytes();
+            let left = fragment_bytes - address.offset % fragment_bytes;
             address.len = address.len.min(u32::try_from(left).unwrap_or(u32::MAX));
         }
         Ok((node, address))

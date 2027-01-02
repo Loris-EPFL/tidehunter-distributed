@@ -311,6 +311,10 @@ impl Client {
             for write in &mut self.live_leased.packed.inflight {
                 write.deadline = deadline;
             }
+            // The queue judges a completion by the deadline of its request.
+            if let Some(writer) = self.live_writer.as_mut() {
+                writer.io.retime_writes(deadline);
+            }
         }
     }
 

@@ -68,8 +68,9 @@ pub(super) struct CacheTable {
     pub(super) policy: ReadCachePolicy,
     pub(super) budget_bytes: usize,
     pub(super) metadata_bytes: usize,
-    // Reserve a quarter of resident bytes from unrelated keyspaces; protected
-    // entries may use the rest of the shared budget when it is available.
+    // Bytes kept from unprotected key spaces: the configured percentage of the
+    // payload budget. Protected entries may also use the rest of the shared
+    // budget when it is available.
     pub(super) protected_reserve_bytes: usize,
     pub(super) protected_retained_bytes: usize,
     pub(super) regular_retained_bytes: usize,

@@ -92,6 +92,11 @@ impl CoreHooks {
     pub(crate) fn claim_won(&self, _sequence: u64) {}
 
     #[inline]
+    pub(crate) fn before_confirmed_mark(&self) -> impl Fn() + Clone + Send + 'static {
+        || {}
+    }
+
+    #[inline]
     pub(crate) fn before_apply(&self) {}
 
     #[inline]

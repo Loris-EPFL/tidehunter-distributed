@@ -1010,13 +1010,9 @@ fn a_relocation_start_below_the_stream_end_blocks() {
 fn an_incomplete_position_blocks() {
     let positions = BTreeMap::from([stream_position(0, 3, 8 << 20, false)]);
     let fronts = [front(0, 3, 8 << 20)];
-    assert!(!generation_unused(
-        &positions,
-        &BTreeMap::new(),
-        &fronts,
-        3,
-        &[0]
-    ));
+    // The other terms are satisfied, so only completeness decides.
+    let starts = BTreeMap::from([((0, 3), 8 << 20)]);
+    assert!(!generation_unused(&positions, &starts, &fronts, 3, &[0]));
 }
 
 #[test]

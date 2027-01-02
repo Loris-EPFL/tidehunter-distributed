@@ -1180,6 +1180,7 @@ fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
     resume.send(()).unwrap();
     db.wait_for_background_threads_to_finish().unwrap();
     fixture.stop_owners();
+    fixture.drop_kernel_targets();
     restore_in_place(&owner_image, fixture.owner_database_root(0));
     restore_in_place(&coordinator_image, &fixture.authority());
     // The restore leaves what was written later; a cut process records nothing.
@@ -1269,6 +1270,7 @@ fn crash(
     });
     finish();
     fixture.stop_owners();
+    fixture.drop_kernel_targets();
     for (node, owner_image) in owner_images.iter().enumerate() {
         restore_in_place(owner_image, fixture.owner_database_root(node));
     }
@@ -2649,6 +2651,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
     for restart in 1..=3 {
         fixture.stop_owners();
         if restart == 1 {
+            fixture.drop_kernel_targets();
             restore_in_place(&owner_image, fixture.owner_database_root(0));
             restore_in_place(&coordinator_image, &fixture.authority());
         }

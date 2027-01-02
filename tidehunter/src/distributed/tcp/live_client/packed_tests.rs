@@ -67,6 +67,12 @@ fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
         .self_adopt_live_extent()
         .expect("the owner adopts the packed prefix");
     let (bytes, start, end) = read_extent(&client);
+    // The opportunistic scan reports success when it adopts nothing.
+    assert_eq!(
+        fixture.node.log_for_test(1).durable_progress().appended_end,
+        end,
+        "the owner adopted both packed frames"
+    );
     assert_eq!(
         end - start,
         (first_len

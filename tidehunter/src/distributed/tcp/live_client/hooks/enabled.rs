@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::{LeasedWriter, PendingTarget, test_holds::TestHolds};
 use crate::distributed::nvmeof::live_io::LiveIo;
@@ -87,6 +87,8 @@ pub(in super::super) struct WriterHooks {
     pub(in super::super) fail_next_queue_open: bool,
     pub(in super::super) next_submit_result: Option<i32>,
     pub(in super::super) delay_write: bool,
+    /// The next flight is submitted past its deadline.
+    pub(in super::super) expire_flight: bool,
     pub(in super::super) corrupt_next_digest: bool,
     pub(in super::super) invalidate_adoption_token: bool,
     /// Pins the periodic coalescing trigger.
@@ -198,6 +200,15 @@ impl WriterHooks {
     ) {
         self.holds.write_submitted(io, id, offset, len, skip);
         self.submitted_ids.push(id);
+    }
+
+    /// The deadline a flight and its queued write are submitted with.
+    pub(in super::super) fn flight_deadline(&mut self, deadline: Instant) -> Instant {
+        if std::mem::take(&mut self.expire_flight) {
+            Instant::now()
+        } else {
+            deadline
+        }
     }
 
     pub(in super::super) fn delay_write(&mut self, config: Option<&LiveClientConfig>) {

@@ -136,6 +136,8 @@ impl InlineGate {
                         }
                         return Err(controller_lost_error());
                     }
+                    // The typed cause is what lets the opener resume.
+                    Err(Refusal::Failed(error)) if controller_lost(&error) => return Err(error),
                     Err(Refusal::Failed(error)) => {
                         return Err(io::Error::new(
                             error.kind(),

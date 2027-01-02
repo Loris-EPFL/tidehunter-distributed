@@ -124,6 +124,12 @@ impl ConcurrentRemoteDatabase {
         self.database.core.ensure_healthy()
     }
 
+    /// `error` of a call, once the fail-stop that may have caused it has left
+    /// its record (`WriteCore::after_fail_stop`).
+    pub(crate) fn after_fail_stop(&self, error: LocalDbError) -> LocalDbError {
+        self.database.core.after_fail_stop(error)
+    }
+
     /// The shared write core, for maintenance passes in sibling modules.
     pub(super) fn write_core(&self) -> &Arc<super::write_core::core::WriteCore> {
         &self.database.core

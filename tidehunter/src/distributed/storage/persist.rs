@@ -266,6 +266,12 @@ impl PartitionLog {
         self.fail_frontier("writer poisoned");
     }
 
+    /// An incomplete live frame poisoned this log: a higher fence can still
+    /// recover it, unlike every other poison.
+    pub(crate) fn poisoned_by_incomplete_frame(&self) -> bool {
+        self.state.lock().poison == Some(WriterPoison::IncompleteLiveFrame)
+    }
+
     /// A failed or uncertain persistence fails the frontier, so no waiter and no
     /// native-tier acknowledgement can succeed after it.
     fn fail_frontier(&self, reason: &str) {

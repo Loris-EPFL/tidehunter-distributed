@@ -360,9 +360,9 @@ impl NodeInventory {
             let state = owner_state(e.state);
             let durable_end = match self.logs.get(&e.epoch) {
                 Some(log) => log.synced_frontier(),
-                // Owner open creates or recovers a log for every Sealed and Active
-                // generation. Reporting 0 for one would read as an empty stream
-                // (covered, trim-eligible, nothing to relocate), so refuse instead.
+                // An unsealed Active generation has no log until its fence scan.
+                // Reporting 0 for it would read as an empty stream (covered,
+                // trim-eligible, nothing to relocate), so refuse instead.
                 None if matches!(
                     state,
                     OwnerGenerationState::Sealed | OwnerGenerationState::Active

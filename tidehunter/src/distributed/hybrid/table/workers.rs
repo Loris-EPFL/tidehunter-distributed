@@ -69,12 +69,16 @@ impl Loader<VersionPosition> for TableInner {
     }
 
     /// The hybrid has no version floor; what is reclaimed is below a retired
-    /// stream start.
+    /// stream start. Tombstones always stay for the caller's `clean_self`,
+    /// which drops each with the value it shadows: a tombstone's position does
+    /// not say whether that value is gone. Its stream can be retired past it
+    /// while the value lies in another, and a sharded promote gives it location
+    /// 0 at offset 0.
     fn retain_live_entries(
         &self,
         table: &mut IndexTable<VersionPosition>,
         _ks: &KeySpaceDesc,
-        keep_tombstones: bool,
+        _keep_tombstones: bool,
     ) {
         let _: bool = table.retain_positions(
             |position| {
@@ -82,7 +86,7 @@ impl Loader<VersionPosition> for TableInner {
                     .locations
                     .below_retired_start(position.location_id(), position.offset())
             },
-            keep_tombstones,
+            true,
         );
     }
 

@@ -237,6 +237,7 @@ impl State {
 pub(crate) struct ReadService {
     state: Arc<State>,
     direct: Arc<direct::DirectReads>,
+    fragment_bytes: u64,
     max_bytes: usize,
     timeout: Duration,
 }
@@ -246,9 +247,9 @@ impl ReadService {
         self.direct.request_budget(self.max_bytes)
     }
 
-    /// Bytes of one owner WAL file.
-    pub(crate) fn wal_file_bytes(&self) -> u64 {
-        self.direct.wal_file_bytes()
+    /// Bytes of one fragment of an owner WAL.
+    pub(crate) fn fragment_bytes(&self) -> u64 {
+        self.fragment_bytes
     }
 
     /// Count a relocation pass deferred by a filter read.
@@ -308,6 +309,7 @@ impl ReadService {
         Ok(Self {
             state,
             direct: Arc::new(direct),
+            fragment_bytes: config.storage.fragment_bytes,
             max_bytes: config.max_pending_read_bytes,
             timeout: config.timeout,
         })

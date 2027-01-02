@@ -299,6 +299,8 @@ mod crash_image;
 mod relocation_copy_cas_tests;
 
 #[cfg(test)]
+mod promote_after_relocation_tests;
+#[cfg(test)]
 mod relocation_tests;
 
 #[cfg(test)]

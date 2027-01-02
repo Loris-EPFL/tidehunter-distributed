@@ -41,8 +41,8 @@ pub(crate) enum TargetAccess {
     Unknown,
 }
 
-/// One owner WAL file, observed with `lstat` on the exact regular file. The
-/// partition and fencing generation are those of the request.
+/// One owner WAL file, observed with `fstat` on a descriptor opened with
+/// `O_NOFOLLOW`. The partition and fencing generation are those of the request.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WalFileObservation {
     pub file_start: u64,
