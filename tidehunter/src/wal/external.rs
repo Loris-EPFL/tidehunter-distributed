@@ -82,6 +82,8 @@ impl ExternalPreparation {
             ));
         }
         crate::distributed::sys::allocate(file, len)?;
+        // Once per file: its readers must not write its access time.
+        crate::distributed::sys::disable_access_time(file);
         // A file created in this run is a hole or a fallocated extent: every
         // read inside it sees zeros, the recovery scan stops at the first one,
         // and a writer starting in it has nothing to clear (files.rs). Only a

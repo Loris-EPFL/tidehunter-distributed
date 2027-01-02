@@ -379,6 +379,25 @@ fn a_seal_completes_while_a_grant_prepares_its_file() {
     grant.join().unwrap();
 }
 
+/// No reader of a granted WAL file writes its access time, the kernel target
+/// that opens it itself among them. The coordinator's writes keep moving the
+/// modification time, so each read would otherwise start a journal transaction
+/// and wait for a commit in progress.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_granted_file_keeps_its_access_time() {
+    let (_temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap();
+    let file = std::fs::File::open(&extent.segment.path).unwrap();
+    // The flag itself: a test filesystem mounted without access times would
+    // pass any check of the time.
+    assert_ne!(
+        crate::distributed::sys::inode_flags(&file).unwrap()
+            & crate::distributed::sys::NO_ACCESS_TIME,
+        0
+    );
+}
+
 #[test]
 fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     let (_temp, config, log, current) = prepared_boundary();
