@@ -10,6 +10,21 @@ members = [
     "scripts/generate_target_configs",
     "tests/concurrent_test",
     "tools/tideconsole",
+    "integrations/walrus-store",
+]
+# All members but `walrus-store`: it enables `experimental-distributed` on the
+# engine, which a plain `cargo build` or `cargo test` must not.
+default-members = [
+    "tidehunter",
+    "tidehunter-sync-core",
+    "benchmarks/random_access_speed_test",
+    "benchmarks/benchmark",
+    "benchmarks/read_window_test",
+    "benchmarks/index_benchmark",
+    "benchmarks/wal_benchmark",
+    "scripts/generate_target_configs",
+    "tests/concurrent_test",
+    "tools/tideconsole",
 ]
 resolver = "2"
 

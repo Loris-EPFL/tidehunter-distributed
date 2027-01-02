@@ -1,0 +1,1248 @@
+Apply to MystenLabs/walrus, tag mainnet-v1.62.0 (5c1f6473eefedeb7aa70dd6dccce4428bccf0690), in a checkout
+next to one of this repository named tidehunter-distributed: git apply walrus-mainnet-v1.62.0.patch
+Then build with --features tidehunter (tests: --features tidehunter-test, WALRUS_TEST_TIDEHUNTER=1 for
+in-process servers, or the path of a StoreConfig file for running servers, see ../lab/run.sh).
+Walrus needs Rust 1.99; cargo adds the new packages to its lock file on the first build.
+
+From ac07af2eb407be335331cbc3773dd21c03ef96ff Mon Sep 17 00:00:00 2001
+From: Loris-EPFL <tran.loris@gmail.com>
+Date: Tue, 29 Dec 2026 05:07:53 +0100
+Subject: [PATCH] feat(storage): optionally keep slivers and metadata on
+ distributed TideHunter
+
+Behind the `tidehunter` feature and `tidehunter_slivers` in the database config; default builds are unchanged.
+Bookkeeping tables stay on RocksDB. Values are durable in TideHunter before RocksDB names them;
+deletions commit in RocksDB first. A node cannot switch backends once used.
+node:: tests: 520 passed on RocksDB and on TideHunter (in-process storage servers).
+---
+ crates/walrus-service/Cargo.toml              |   5 +
+ crates/walrus-service/src/node.rs             |   2 +
+ crates/walrus-service/src/node/storage.rs     | 218 ++++++++++++-
+ .../src/node/storage/database_config.rs       |  43 +++
+ .../walrus-service/src/node/storage/shard.rs  |  17 +-
+ .../src/node/storage/sliver_store.rs          | 236 +++++++++++++-
+ .../src/node/storage/tidehunter_tables.rs     | 289 ++++++++++++++++++
+ 7 files changed, 795 insertions(+), 15 deletions(-)
+ create mode 100644 crates/walrus-service/src/node/storage/tidehunter_tables.rs
+
+diff --git a/crates/walrus-service/Cargo.toml b/crates/walrus-service/Cargo.toml
+index 1450787..b38f0bf 100644
+--- a/crates/walrus-service/Cargo.toml
++++ b/crates/walrus-service/Cargo.toml
+@@ -58,6 +58,10 @@ node = [
+   "dep:typed-store",
+   "dep:x509-cert",
+ ]
++# Slivers and metadata on distributed TideHunter instead of RocksDB.
++tidehunter = ["dep:walrus-store", "node"]
++# Tests with in-process TideHunter storage servers.
++tidehunter-test = ["tidehunter", "walrus-store/test-utils"]
+ test-utils = [
+   "client",
+   "dep:tempfile",
+@@ -176,6 +180,7 @@ walrus-core = { workspace = true, features = ["sui-types", "utoipa"] }
+ walrus-proc-macros = { workspace = true, features = ["derive-api-errors"] }
+ walrus-sdk = { workspace = true, features = ["test-utils"] }
+ walrus-storage-node-client.workspace = true
++walrus-store = { path = "../../../tidehunter-distributed/integrations/walrus-store", optional = true }
+ walrus-sui = { workspace = true, features = ["utoipa"] }
+ walrus-test-utils = { workspace = true, optional = true }
+ walrus-utils = { workspace = true, features = ["backoff", "config", "http", "log", "metrics", "tokio-metrics"] }
+diff --git a/crates/walrus-service/src/node.rs b/crates/walrus-service/src/node.rs
+index ed1cc5f..46c2f06 100644
+--- a/crates/walrus-service/src/node.rs
++++ b/crates/walrus-service/src/node.rs
+@@ -39,6 +39,8 @@ use rand::{Rng, SeedableRng, rngs::StdRng, thread_rng};
+ use recovery_symbol_service::{RecoverySymbolRequest, RecoverySymbolService};
+ use serde::Serialize;
+ use start_epoch_change_finisher::StartEpochChangeFinisher;
++#[cfg(feature = "tidehunter")]
++pub use storage::TideHunterConfig;
+ pub use storage::{DatabaseConfig, DatabaseTableOptionsFactory, NodeStatus, Storage};
+ use storage::{StorageShardLock, blob_info::PerObjectBlobInfoApi};
+ #[cfg(msim)]
+diff --git a/crates/walrus-service/src/node/storage.rs b/crates/walrus-service/src/node/storage.rs
+index 09bafc4..1ed7b9f 100644
+--- a/crates/walrus-service/src/node/storage.rs
++++ b/crates/walrus-service/src/node/storage.rs
+@@ -72,8 +72,15 @@ pub(crate) mod blob_info_snapshot;
+ pub(crate) mod constants;
+ 
+ mod database_config;
++#[cfg(feature = "tidehunter")]
++pub use database_config::TideHunterConfig;
+ pub use database_config::{DatabaseConfig, DatabaseTableOptionsFactory};
+ 
++#[cfg(feature = "tidehunter")]
++mod tidehunter_tables;
++#[cfg(feature = "tidehunter")]
++use tidehunter_tables::TideHunterTables;
++
+ mod event_cursor_table;
+ pub(super) use event_cursor_table::EventProgress;
+ pub(crate) use event_cursor_table::event_cursor_cf_options;
+@@ -360,6 +367,9 @@ pub struct Storage {
+     db_table_opts_factory: DatabaseTableOptionsFactory,
+     metrics: Arc<CommonDatabaseMetrics>,
+     metrics_registry: Registry,
++    /// The sliver and metadata tables, when they are not the RocksDB column families.
++    #[cfg(feature = "tidehunter")]
++    tidehunter: Option<TideHunterTables>,
+ }
+ 
+ /// An opaque lock object that can be required to later access the shards map.
+@@ -493,9 +503,6 @@ impl Storage {
+             )?
+         };
+ 
+-        let sliver_store =
+-            SliverStore::new_rocksdb(Arc::clone(&database), db_table_opts_factory.clone());
+-
+         let node_status = DBMap::reopen(
+             &database,
+             Some(node_status_cf_name),
+@@ -529,13 +536,27 @@ impl Storage {
+             )?;
+         }
+ 
+-        let metadata = DBMap::reopen(
++        let metadata: DBMap<BlobId, BlobMetadata> = DBMap::reopen(
+             &database,
+             Some(metadata_cf_name),
+             &ReadWriteOptions::default(),
+             false,
+         )?;
+ 
++        let sliver_store =
++            SliverStore::new_rocksdb(Arc::clone(&database), db_table_opts_factory.clone());
++        #[cfg(feature = "tidehunter")]
++        let tidehunter = TideHunterTables::open(
++            path,
++            &db_config,
++            metadata.safe_iter()?.next().transpose()?.is_some(),
++        )?;
++        #[cfg(feature = "tidehunter")]
++        let sliver_store = match &tidehunter {
++            Some(tables) => sliver_store.with_tidehunter(tables.clone()),
++            None => sliver_store,
++        };
++
+         let event_cursor = EventCursorTable::reopen(&database)?;
+         let pending_recover_blobs = PendingRecoverBlobsTable::reopen(&database)?;
+         let snapshot_publication = SnapshotPublicationTable::reopen(&database)?;
+@@ -580,6 +601,8 @@ impl Storage {
+             db_table_opts_factory,
+             metrics,
+             metrics_registry,
++            #[cfg(feature = "tidehunter")]
++            tidehunter,
+         };
+ 
+         // TODO(WAL-1111): Check if this is actually needed.
+@@ -826,6 +849,10 @@ impl Storage {
+         &self,
+         metadata: &VerifiedBlobMetadataWithId,
+     ) -> Result<(), TypedStoreError> {
++        #[cfg(feature = "tidehunter")]
++        if let Some(tables) = &self.tidehunter {
++            return tables.put_metadata(metadata.blob_id(), metadata.metadata());
++        }
+         self.metadata
+             .insert(metadata.blob_id(), metadata.metadata())
+     }
+@@ -866,6 +893,18 @@ impl Storage {
+             ..Default::default()
+         };
+ 
++        #[cfg(feature = "tidehunter")]
++        if let Some(tables) = self.tidehunter.clone() {
++            let response = self
++                .put_metadata_in_tidehunter(tables, *blob_id, metadata.clone())
++                .await;
++            self.metrics.observe_operation_duration(
++                labels.with_response(response.as_ref()),
++                start.elapsed(),
++            );
++            return response;
++        }
++
+         let mut batch = self.metadata.batch();
+         batch.insert_batch(&self.metadata, [(blob_id, metadata)])?;
+         self.blob_info
+@@ -880,6 +919,28 @@ impl Storage {
+         response
+     }
+ 
++    /// The metadata in TideHunter, then its flag in the blob info.
++    #[cfg(feature = "tidehunter")]
++    async fn put_metadata_in_tidehunter(
++        &self,
++        tables: TideHunterTables,
++        blob_id: BlobId,
++        metadata: BlobMetadata,
++    ) -> Result<(), TypedStoreError> {
++        let blob_info = self.blob_info.clone();
++        let mut batch = self.metadata.batch();
++        // One blocking task, so that a dropped caller cannot separate the two writes. The lock
++        // keeps a deletion of this blob from removing the metadata between them.
++        tokio::task::spawn_blocking(move || {
++            let _blob_updates = blob_info.lock_blob_updates(&blob_id, "metadata");
++            tables.put_metadata(&blob_id, &metadata)?;
++            blob_info.set_metadata_stored(&mut batch, &blob_id, true)?;
++            batch.write()
++        })
++        .map(utils::unwrap_or_resume_unwind)
++        .await
++    }
++
+     /// Returns the blob info for `blob_id`.
+     #[tracing::instrument(skip_all)]
+     pub(crate) fn get_blob_info(
+@@ -1239,6 +1300,14 @@ impl Storage {
+             return Ok(false);
+         }
+ 
++        // The values in TideHunter go after the commit: a failed commit keeps them, and the blob
++        // update lock held above keeps a new registration out until they are gone.
++        #[cfg(feature = "tidehunter")]
++        if let Some(tables) = &self.tidehunter {
++            let shards: Vec<u16> = shards.iter().map(|shard| shard.id().0).collect();
++            tables.delete_blob(blob_id, &shards)?;
++        }
++
+         // Record successful deletion in metrics.
+         walrus_utils::with_label!(
+             node_metrics.garbage_collection_blob_data_deletion_attempts_total,
+@@ -1306,6 +1375,12 @@ impl Storage {
+             ..Labels::default()
+         };
+ 
++        #[cfg(feature = "tidehunter")]
++        let response = match &self.tidehunter {
++            Some(tables) => tables.metadata(blob_id),
++            None => self.metadata.get(blob_id),
++        };
++        #[cfg(not(feature = "tidehunter"))]
+         let response = self.metadata.get(blob_id);
+ 
+         self.metrics
+@@ -1323,6 +1398,20 @@ impl Storage {
+     /// must only be used if the blob cannot be reregistered, for example for invalid blobs.
+     #[tracing::instrument(skip_all)]
+     pub async fn delete_blob_data(&self, blob_id: &BlobId) -> Result<(), TypedStoreError> {
++        #[cfg(feature = "tidehunter")]
++        if let Some(tables) = self.tidehunter.clone() {
++            // Both tables are in TideHunter, so this writes nothing to RocksDB.
++            let shards: Vec<u16> = self
++                .existing_shards()
++                .await
++                .iter()
++                .map(|shard| shard.0)
++                .collect();
++            let blob_id = *blob_id;
++            return tokio::task::spawn_blocking(move || tables.delete_blob(&blob_id, &shards))
++                .map(utils::unwrap_or_resume_unwind)
++                .await;
++        }
+         let mut batch = self.metadata.batch();
+         self.delete_metadata(&mut batch, blob_id, false)?;
+         self.delete_slivers(&mut batch, blob_id).await?;
+@@ -1337,6 +1426,17 @@ impl Storage {
+         blob_id: &BlobId,
+         update_blob_info: bool,
+     ) -> Result<(), TypedStoreError> {
++        // TideHunter cannot join the batch: the flag commits at once, then the value goes.
++        #[cfg(feature = "tidehunter")]
++        if let Some(tables) = &self.tidehunter {
++            if update_blob_info {
++                let mut flag = self.metadata.batch();
++                self.blob_info
++                    .set_metadata_stored(&mut flag, blob_id, false)?;
++                flag.write()?;
++            }
++            return tables.delete_metadata(blob_id);
++        }
+         batch.delete_batch(&self.metadata, [blob_id])?;
+         if update_blob_info {
+             self.blob_info.set_metadata_stored(batch, blob_id, false)?;
+@@ -1670,6 +1770,10 @@ impl Storage {
+     /// Clears the metadata in the storage for testing purposes.
+     #[cfg(test)]
+     pub fn clear_metadata_in_test(&self) -> Result<(), TypedStoreError> {
++        #[cfg(feature = "tidehunter-test")]
++        if let Some(tables) = &self.tidehunter {
++            tables.clear_metadata()?;
++        }
+         tracing::info!("clear metadata in test");
+         self.metadata.schedule_delete_all()?;
+         self.metadata.flush()?;
+@@ -1882,6 +1986,112 @@ pub(crate) mod tests {
+         Ok(())
+     }
+ 
++    /// Slivers and metadata read back unchanged after the storage is closed and reopened, on
++    /// either sliver backend.
++    #[test]
++    #[cfg_attr(msim, ignore)]
++    fn slivers_and_metadata_survive_a_reopen() -> TestResult {
++        let metadata = walrus_core::test_utils::verified_blob_metadata();
++        let blob_id = *metadata.blob_id();
++        let spec: StorageSpec = &[(SHARD_INDEX, vec![(BLOB_ID, WhichSlivers::Both)])];
++        let directory = Runtime::new()?.block_on(async {
++            let storage = populated_storage(spec).await?;
++            storage
++                .inner
++                .update_blob_info(0, &BlobRegistered::for_testing(blob_id).into())?;
++            storage
++                .inner
++                .update_blob_info(1, &BlobCertified::for_testing(blob_id).into())?;
++            storage
++                .inner
++                .put_metadata(&blob_id, metadata.metadata())
++                .await?;
++            TestResult::Ok(storage.temp_dir)
++        })?;
++
++        Runtime::new()?.block_on(async {
++            let storage = Storage::open(
++                directory.path(),
++                DatabaseConfig::default(),
++                MetricConf::default(),
++                Registry::default(),
++            )?;
++            let shard = storage
++                .shard_storage(SHARD_INDEX)
++                .await
++                .expect("shard exists");
++            assert_eq!(
++                shard.get_sliver(&BLOB_ID, SliverType::Primary)?,
++                Some(get_sliver(SliverType::Primary, 10))
++            );
++            assert_eq!(
++                shard.get_sliver(&BLOB_ID, SliverType::Secondary)?,
++                Some(get_sliver(SliverType::Secondary, 11))
++            );
++            assert_eq!(
++                storage
++                    .get_metadata(&blob_id)?
++                    .map(|m| m.metadata().clone()),
++                Some(metadata.metadata().clone())
++            );
++            assert!(storage.has_metadata(&blob_id)?);
++            #[cfg(feature = "tidehunter")]
++            assert_eq!(
++                storage.metadata.safe_iter()?.next().is_none(),
++                storage.tidehunter.is_some(),
++                "exactly one backend holds the metadata"
++            );
++            TestResult::Ok(())
++        })
++    }
++
++    /// A node cannot move its slivers and metadata between the backends by changing its
++    /// configuration: it would no longer find them.
++    #[cfg(feature = "tidehunter-test")]
++    #[test]
++    #[cfg_attr(msim, ignore)]
++    fn refuses_to_change_the_sliver_backend_of_a_used_node() -> TestResult {
++        /// One node start in a runtime of its own, whose end releases the database locks.
++        fn start(
++            directory: &std::path::Path,
++            owners: Option<u16>,
++            metadata: Option<&VerifiedBlobMetadataWithId>,
++        ) -> TestResult {
++            let config = DatabaseConfig {
++                tidehunter_slivers: owners.map(|owners| TideHunterConfig::LocalFixture { owners }),
++                ..Default::default()
++            };
++            Runtime::new()?.block_on(async {
++                let storage = Storage::open(
++                    directory,
++                    config,
++                    MetricConf::default(),
++                    Registry::default(),
++                )?;
++                if let Some(metadata) = metadata {
++                    storage.put_verified_metadata_without_blob_info(metadata)?;
++                }
++                Ok(())
++            })
++        }
++        if std::env::var_os("WALRUS_TEST_TIDEHUNTER").is_some() {
++            // The variable overrides the choice made here.
++            return Ok(());
++        }
++        let metadata = walrus_core::test_utils::verified_blob_metadata();
++
++        let rocksdb_node = TempDir::new()?;
++        start(rocksdb_node.path(), None, Some(&metadata))?;
++        let error = start(rocksdb_node.path(), Some(1), None).expect_err("RocksDB holds metadata");
++        assert!(error.to_string().contains("empty node"), "{error}");
++
++        let tidehunter_node = TempDir::new()?;
++        start(tidehunter_node.path(), Some(1), None)?;
++        let error = start(tidehunter_node.path(), None, None).expect_err("TideHunter has slivers");
++        assert!(error.to_string().contains("tidehunter_slivers"), "{error}");
++        Ok(())
++    }
++
+     /// An invalidation, which only the aggregate table records, is written to a format-2 snapshot
+     /// with the epoch and event of its `InvalidBlobID` event, and left out of a format-1 one; a
+     /// blob that is not invalid adds no entry.
+diff --git a/crates/walrus-service/src/node/storage/database_config.rs b/crates/walrus-service/src/node/storage/database_config.rs
+index be3be26..b354459 100644
+--- a/crates/walrus-service/src/node/storage/database_config.rs
++++ b/crates/walrus-service/src/node/storage/database_config.rs
+@@ -390,6 +390,27 @@ pub struct DatabaseConfig {
+     /// storage option config.
+     /// If set, only the column families used in shard storage will use the shared block cache.
+     pub shared_shard_storage_block_cache_config: Option<SharedBlockCacheConfig>,
++
++    /// Keep the sliver and metadata tables on distributed TideHunter instead of RocksDB.
++    /// Only for a new node: the tables cannot move later.
++    #[cfg(feature = "tidehunter")]
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub tidehunter_slivers: Option<TideHunterConfig>,
++}
++
++/// Where the distributed TideHunter database of a node runs.
++#[cfg(feature = "tidehunter")]
++#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++pub enum TideHunterConfig {
++    /// The storage servers and settings in this `walrus_store::StoreConfig` JSON file.
++    ConfigFile(std::path::PathBuf),
++    /// In-process storage servers below the database directory, for tests.
++    #[cfg(feature = "tidehunter-test")]
++    LocalFixture {
++        /// Number of storage servers.
++        owners: u16,
++    },
+ }
+ 
+ impl DatabaseConfig {
+@@ -398,6 +419,26 @@ impl DatabaseConfig {
+         self.global.clone()
+     }
+ 
++    /// The TideHunter database of the sliver and metadata tables, if any.
++    ///
++    /// With the `tidehunter-test` feature, `WALRUS_TEST_TIDEHUNTER` chooses for every test
++    /// storage that does not choose itself: `1` for in-process servers, else the path of a
++    /// `walrus_store::StoreConfig` file of running servers.
++    #[cfg(feature = "tidehunter")]
++    pub(super) fn tidehunter(&self) -> Option<TideHunterConfig> {
++        #[cfg(feature = "tidehunter-test")]
++        if self.tidehunter_slivers.is_none()
++            && let Some(value) = std::env::var_os("WALRUS_TEST_TIDEHUNTER")
++        {
++            return Some(if value == "1" {
++                TideHunterConfig::LocalFixture { owners: 1 }
++            } else {
++                TideHunterConfig::ConfigFile(value.into())
++            });
++        }
++        self.tidehunter_slivers.clone()
++    }
++
+     /// Returns true if the storage node should use OptimisticTransactionDB.
+     pub fn use_optimistic_transaction_db(&self) -> bool {
+         self.global.use_optimistic_transaction_db
+@@ -585,6 +626,8 @@ impl Default for DatabaseConfig {
+             event_store: None,
+             init_state: None,
+             shared_shard_storage_block_cache_config: None,
++            #[cfg(feature = "tidehunter")]
++            tidehunter_slivers: None,
+         }
+     }
+ }
+diff --git a/crates/walrus-service/src/node/storage/shard.rs b/crates/walrus-service/src/node/storage/shard.rs
+index 9c60580..615e84b 100644
+--- a/crates/walrus-service/src/node/storage/shard.rs
++++ b/crates/walrus-service/src/node/storage/shard.rs
+@@ -47,7 +47,7 @@ use super::{
+     blob_info::{BlobInfo, BlobInfoIterator, CertifiedBlobInfoApi},
+     constants,
+     metrics::{CommonDatabaseMetrics, Labels, OperationType},
+-    sliver_store::{ShardSliverStore, SliverStore},
++    sliver_store::{ShardSliverStore, SliverStore, StagedSlivers},
+ };
+ use crate::node::{
+     StorageNodeInner,
+@@ -789,6 +789,7 @@ impl ShardStorage {
+                     next_starting_blob_id,
+                 );
+                 let mut batch = self.slivers.batch(sliver_type);
++                let mut staged = StagedSlivers::new();
+ 
+                 walrus_utils::with_label!(
+                     node.metrics.sync_shard_sync_sliver_progress,
+@@ -825,6 +826,7 @@ impl ShardStorage {
+                     next_blob_info,
+                     &mut blob_info_iter,
+                     &mut batch,
++                    &mut staged,
+                     config,
+                 )?;
+ 
+@@ -836,7 +838,7 @@ impl ShardStorage {
+ 
+                 // Record sync progress.
+                 last_synced_blob_id = fetched_slivers.last().map(|(id, _)| *id);
+-                let use_sst = config.sst_ingestion_config.is_some();
++                let use_sst = config.sst_ingestion_config.is_some() && self.slivers.supports_sst();
+                 if use_sst {
+                     let sst_file_threshold = config
+                         .sst_ingestion_config
+@@ -861,6 +863,8 @@ impl ShardStorage {
+                     self.record_last_synced_blob_id(&mut batch, sliver_type, last_synced_blob_id)?;
+                 }
+ 
++                // Slivers outside the batch become durable before the progress that covers them.
++                self.slivers.write_staged(sliver_type, staged).await?;
+                 batch.write()?;
+ 
+                 walrus_utils::with_label!(
+@@ -953,10 +957,11 @@ impl ShardStorage {
+         mut next_blob_info: NextBlobInfo,
+         blob_info_iter: &mut BlobInfoIterator,
+         batch: &mut DBBatch,
++        staged: &mut StagedSlivers,
+         config: &crate::node::config::ShardSyncConfig,
+     ) -> BatchFetchedSliversOutcome {
+         let mut cleared_blob_ids = Vec::new();
+-        let use_sst = config.sst_ingestion_config.is_some();
++        let use_sst = config.sst_ingestion_config.is_some() && self.slivers.supports_sst();
+         for (blob_id, sliver) in fetched_slivers.iter() {
+             tracing::debug!(
+                 walrus.blob_id = %blob_id,
+@@ -1016,7 +1021,8 @@ impl ShardStorage {
+                     .map_err(|e| SyncShardClientError::Internal(anyhow::anyhow!(e)))?;
+             } else {
+                 assert_eq!(sliver_type, sliver.r#type());
+-                self.slivers.insert_in_batch(batch, blob_id, sliver)?;
++                self.slivers
++                    .insert_in_batch(batch, staged, blob_id, sliver)?;
+             }
+ 
+             next_blob_info = self.check_and_record_missing_blobs(
+@@ -1537,6 +1543,9 @@ impl ShardStorage {
+ 
+     /// Deletes the storage for the shard.
+     pub fn delete_shard_storage(&self) -> Result<(), TypedStoreError> {
++        // Before the column families, whose presence records the shard, so that an interrupted
++        // removal is repeated.
++        self.slivers.drop_shard_data()?;
+         // Drop column families in reverse order of creation in ShardStorage::create_or_reopen.
+         self.database
+             .drop_cf(&self.cf_names.secondary_slivers)
+diff --git a/crates/walrus-service/src/node/storage/sliver_store.rs b/crates/walrus-service/src/node/storage/sliver_store.rs
+index e04b522..92d88c0 100644
+--- a/crates/walrus-service/src/node/storage/sliver_store.rs
++++ b/crates/walrus-service/src/node/storage/sliver_store.rs
+@@ -33,6 +33,8 @@ use walrus_core::{
+     encoding::{PrimarySliver, SecondarySliver},
+ };
+ 
++#[cfg(feature = "tidehunter")]
++use super::tidehunter_tables::{TideHunterTables, store_error};
+ use super::{
+     DatabaseTableOptionsFactory,
+     constants,
+@@ -40,6 +42,10 @@ use super::{
+ };
+ use crate::utils;
+ 
++/// Slivers for a backend that cannot join a RocksDB write batch: encoded values, written with
++/// [`ShardSliverStore::write_staged`] before the batch that names them. Empty on RocksDB.
++pub(crate) type StagedSlivers = Vec<(BlobId, Vec<u8>)>;
++
+ /// Primary sliver data stored in the database.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum PrimarySliverData {
+@@ -92,6 +98,17 @@ pub(crate) struct SliverStore {
+ #[derive(Debug)]
+ enum SliverStoreBackend {
+     RocksDb(RocksDbSliverStore),
++    #[cfg(feature = "tidehunter")]
++    TideHunter(TideHunterSliverStore),
++}
++
++/// Slivers in distributed TideHunter. A shard still has its, empty, RocksDB sliver column
++/// families: their presence is what records that the shard exists.
++#[cfg(feature = "tidehunter")]
++#[derive(Debug)]
++struct TideHunterSliverStore {
++    markers: RocksDbSliverStore,
++    tables: TideHunterTables,
+ }
+ 
+ #[derive(Debug)]
+@@ -113,6 +130,20 @@ impl SliverStore {
+         }
+     }
+ 
++    /// Keeps slivers in `tables` instead. Call before any shard is opened.
++    #[cfg(feature = "tidehunter")]
++    pub(super) fn with_tidehunter(self, tables: TideHunterTables) -> Self {
++        let backend = match Arc::try_unwrap(self.backend).expect("no shard is open yet") {
++            SliverStoreBackend::RocksDb(markers) => {
++                SliverStoreBackend::TideHunter(TideHunterSliverStore { markers, tables })
++            }
++            SliverStoreBackend::TideHunter(store) => SliverStoreBackend::TideHunter(store),
++        };
++        Self {
++            backend: Arc::new(backend),
++        }
++    }
++
+     /// Opens the backend storage for one Walrus shard.
+     pub(super) fn open_shard(
+         &self,
+@@ -121,6 +152,24 @@ impl SliverStore {
+     ) -> Result<ShardSliverStore, TypedStoreError> {
+         match self.backend.as_ref() {
+             SliverStoreBackend::RocksDb(store) => store.open_shard(shard, metrics),
++            #[cfg(feature = "tidehunter")]
++            SliverStoreBackend::TideHunter(store) => {
++                let ShardSliverStore {
++                    metrics,
++                    backend: ShardSliverStoreBackend::RocksDb(markers),
++                } = store.markers.open_shard(shard, metrics)?
++                else {
++                    unreachable!("the RocksDB store opens RocksDB shards")
++                };
++                Ok(ShardSliverStore {
++                    metrics,
++                    backend: ShardSliverStoreBackend::TideHunter(TideHunterShardSliverStore {
++                        tables: store.tables.clone(),
++                        shard,
++                        markers,
++                    }),
++                })
++            }
+         }
+     }
+ 
+@@ -155,6 +204,18 @@ impl SliverStore {
+                 .await?
+                 .is_none())
+             }
++            // Index lookups only, in one blocking task.
++            #[cfg(feature = "tidehunter")]
++            SliverStoreBackend::TideHunter(store) => {
++                let tables = store.tables.clone();
++                let shards: Vec<u16> = shards.iter().map(|(shard, _)| shard.0).collect();
++                utils::unwrap_or_resume_unwind(
++                    tokio::task::spawn_blocking(move || {
++                        tables.contains_pairs_in_all(&blob_id, &shards)
++                    })
++                    .await,
++                )
++            }
+         }
+     }
+ 
+@@ -181,6 +242,11 @@ impl SliverStore {
+                 }
+                 Ok(true)
+             }
++            #[cfg(feature = "tidehunter")]
++            SliverStoreBackend::TideHunter(store) => {
++                let shards: Vec<u16> = shards.iter().map(|(shard, _)| shard.0).collect();
++                store.tables.contains_pairs_in_all(blob_id, &shards)
++            }
+         }
+     }
+ }
+@@ -246,6 +312,17 @@ pub(crate) struct ShardSliverStore {
+ #[derive(Debug, Clone)]
+ enum ShardSliverStoreBackend {
+     RocksDb(RocksDbShardSliverStore),
++    #[cfg(feature = "tidehunter")]
++    TideHunter(TideHunterShardSliverStore),
++}
++
++#[cfg(feature = "tidehunter")]
++#[derive(Debug, Clone)]
++struct TideHunterShardSliverStore {
++    tables: TideHunterTables,
++    shard: ShardIndex,
++    /// The empty RocksDB column families of the shard; write batches are made from them.
++    markers: RocksDbShardSliverStore,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -288,6 +365,27 @@ impl ShardSliverStore {
+                     )
+                 }
+             },
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => {
++                let (tables, shard) = (store.tables.clone(), store.shard);
++                utils::unwrap_or_resume_unwind(
++                    tokio::task::spawn_blocking(move || match sliver {
++                        Sliver::Primary(primary) => tables.put_sliver(
++                            shard,
++                            SliverType::Primary,
++                            &blob_id,
++                            &PrimarySliverData::from(primary),
++                        ),
++                        Sliver::Secondary(secondary) => tables.put_sliver(
++                            shard,
++                            SliverType::Secondary,
++                            &blob_id,
++                            &SecondarySliverData::from(secondary),
++                        ),
++                    })
++                    .await,
++                )
++            }
+         };
+         self.metrics.observe_operation_duration(
+             sliver_labels(
+@@ -334,6 +432,11 @@ impl ShardSliverStore {
+                 .primary_slivers
+                 .get(blob_id)
+                 .map(|sliver| sliver.map(Into::into)),
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => Ok(store
++                .tables
++                .sliver::<PrimarySliverData>(store.shard, SliverType::Primary, blob_id)?
++                .map(Into::into)),
+         }
+     }
+ 
+@@ -343,6 +446,11 @@ impl ShardSliverStore {
+                 .secondary_slivers
+                 .get(blob_id)
+                 .map(|sliver| sliver.map(Into::into)),
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => Ok(store
++                .tables
++                .sliver::<SecondarySliverData>(store.shard, SliverType::Secondary, blob_id)?
++                .map(Into::into)),
+         }
+     }
+ 
+@@ -364,6 +472,12 @@ impl ShardSliverStore {
+             (ShardSliverStoreBackend::RocksDb(store), SliverType::Secondary) => {
+                 store.secondary_slivers.may_contain_key(blob_id)
+             }
++            #[cfg(feature = "tidehunter")]
++            (ShardSliverStoreBackend::TideHunter(store), _) => {
++                store
++                    .tables
++                    .contains_sliver(store.shard, sliver_type, blob_id)
++            }
+         };
+         self.metrics.observe_operation_duration(
+             sliver_labels(
+@@ -395,6 +509,12 @@ impl ShardSliverStore {
+             (ShardSliverStoreBackend::RocksDb(store), SliverType::Secondary) => {
+                 store.secondary_slivers.contains_key(blob_id)
+             }
++            #[cfg(feature = "tidehunter")]
++            (ShardSliverStoreBackend::TideHunter(store), _) => {
++                store
++                    .tables
++                    .contains_sliver(store.shard, sliver_type, blob_id)
++            }
+         };
+         self.metrics.observe_operation_duration(
+             sliver_labels(
+@@ -421,6 +541,17 @@ impl ShardSliverStore {
+                     |_| store.secondary_slivers.multi_get(blob_ids),
+                 )
+                 .transpose(),
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => match sliver_type {
++                SliverType::Primary => store
++                    .tables
++                    .slivers(store.shard, sliver_type, blob_ids)
++                    .map(ByAxis::Primary),
++                SliverType::Secondary => store
++                    .tables
++                    .slivers(store.shard, sliver_type, blob_ids)
++                    .map(ByAxis::Secondary),
++            },
+         };
+ 
+         self.metrics.observe_operation_duration(
+@@ -454,24 +585,46 @@ impl ShardSliverStore {
+         Ok(output)
+     }
+ 
++    #[cfg_attr(
++        not(feature = "tidehunter"),
++        allow(clippy::infallible_destructuring_match)
++    )]
+     pub(crate) fn batch(&self, sliver_type: SliverType) -> DBBatch {
+-        match (&self.backend, sliver_type) {
+-            (ShardSliverStoreBackend::RocksDb(store), SliverType::Primary) => {
+-                store.primary_slivers.batch()
+-            }
+-            (ShardSliverStoreBackend::RocksDb(store), SliverType::Secondary) => {
+-                store.secondary_slivers.batch()
+-            }
++        let tables = match &self.backend {
++            ShardSliverStoreBackend::RocksDb(store) => store,
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => &store.markers,
++        };
++        match sliver_type {
++            SliverType::Primary => tables.primary_slivers.batch(),
++            SliverType::Secondary => tables.secondary_slivers.batch(),
+         }
+     }
+ 
++    /// Adds a sliver to `batch`, or to `staged` for a backend that cannot join it.
++    #[cfg_attr(not(feature = "tidehunter"), allow(unused_variables))]
+     pub(crate) fn insert_in_batch(
+         &self,
+         batch: &mut DBBatch,
++        staged: &mut StagedSlivers,
+         blob_id: &BlobId,
+         sliver: &Sliver,
+     ) -> Result<(), TypedStoreError> {
+         match (&self.backend, sliver) {
++            #[cfg(feature = "tidehunter")]
++            (ShardSliverStoreBackend::TideHunter(_), sliver) => {
++                let value = match sliver {
++                    Sliver::Primary(primary) => {
++                        bcs::to_bytes(&PrimarySliverData::from(primary.clone()))
++                    }
++                    Sliver::Secondary(secondary) => {
++                        bcs::to_bytes(&SecondarySliverData::from(secondary.clone()))
++                    }
++                }
++                .map_err(|error| TypedStoreError::SerializationError(error.to_string()))?;
++                staged.push((*blob_id, value));
++                Ok(())
++            }
+             (ShardSliverStoreBackend::RocksDb(store), Sliver::Primary(primary)) => batch
+                 .insert_batch(
+                     &store.primary_slivers,
+@@ -487,6 +640,51 @@ impl ShardSliverStore {
+         }
+     }
+ 
++    /// Writes the slivers that [`Self::insert_in_batch`] staged; durable when it returns. Call it
++    /// before committing the batch that records them.
++    #[cfg_attr(
++        not(feature = "tidehunter"),
++        allow(unused_variables, clippy::unused_async)
++    )]
++    pub(crate) async fn write_staged(
++        &self,
++        sliver_type: SliverType,
++        staged: StagedSlivers,
++    ) -> Result<(), TypedStoreError> {
++        if staged.is_empty() {
++            return Ok(());
++        }
++        match &self.backend {
++            ShardSliverStoreBackend::RocksDb(_) => {
++                unreachable!("RocksDB stages slivers in the write batch")
++            }
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => {
++                let (tables, shard) = (store.tables.clone(), store.shard);
++                utils::unwrap_or_resume_unwind(
++                    tokio::task::spawn_blocking(move || {
++                        tables.put_slivers(shard, sliver_type, staged)
++                    })
++                    .await,
++                )
++            }
++        }
++    }
++
++    /// Whether shard sync may ingest SST files. Without it, slivers go through the write batch.
++    pub(crate) fn supports_sst(&self) -> bool {
++        matches!(self.backend, ShardSliverStoreBackend::RocksDb(_))
++    }
++
++    /// Removes the shard's slivers that dropping its column families does not remove.
++    pub(crate) fn drop_shard_data(&self) -> Result<(), TypedStoreError> {
++        match &self.backend {
++            ShardSliverStoreBackend::RocksDb(_) => Ok(()),
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => store.tables.drop_shard(store.shard),
++        }
++    }
++
+     pub(crate) fn push_sst(
+         &self,
+         blob_id: BlobId,
+@@ -518,6 +716,10 @@ impl ShardSliverStore {
+                     .expect("lock should succeed")
+                     .push(blob_id, SecondarySliverData::from(secondary.clone()))
+             }
++            #[cfg(feature = "tidehunter")]
++            (ShardSliverStoreBackend::TideHunter(_), _) => {
++                Err(store_error("SST ingestion is a RocksDB path"))
++            }
+         }
+     }
+ 
+@@ -536,6 +738,8 @@ impl ShardSliverStore {
+                 }
+                 Ok(())
+             }
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(_) => Ok(()),
+         }
+     }
+ 
+@@ -561,9 +765,15 @@ impl ShardSliverStore {
+                 sst_file_threshold,
+                 compact_after_sync,
+             ),
++            #[cfg(feature = "tidehunter")]
++            (ShardSliverStoreBackend::TideHunter(_), _) => {
++                Err(store_error("SST ingestion is a RocksDB path"))
++            }
+         }
+     }
+ 
++    /// TideHunter cannot join the batch: the pair is deleted at once, so the batch must not hold
++    /// a record that names it.
+     pub(crate) fn delete_pair_in_batch(
+         &self,
+         batch: &mut DBBatch,
+@@ -575,9 +785,15 @@ impl ShardSliverStore {
+                 batch.delete_batch(&store.secondary_slivers, std::iter::once(blob_id))?;
+                 Ok(())
+             }
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(store) => {
++                store.tables.delete_sliver_pair(store.shard, blob_id)
++            }
+         }
+     }
+ 
++    /// Does nothing for TideHunter: [`Storage`][super::Storage] deletes the values after the
++    /// transaction commits.
+     pub(crate) fn delete_pair_in_transaction(
+         &self,
+         transaction: &Transaction<'_, rocksdb::OptimisticTransactionDB>,
+@@ -591,6 +807,8 @@ impl ShardSliverStore {
+                 }
+                 Ok(())
+             }
++            #[cfg(feature = "tidehunter")]
++            ShardSliverStoreBackend::TideHunter(_) => Ok(()),
+         }
+     }
+ 
+@@ -605,6 +823,10 @@ impl ShardSliverStore {
+                 .secondary_slivers
+                 .safe_iter()?
+                 .try_fold(0, |count, entry| entry.map(|_| count + 1)),
++            #[cfg(feature = "tidehunter")]
++            (ShardSliverStoreBackend::TideHunter(store), _) => {
++                store.tables.count_slivers(store.shard, sliver_type)
++            }
+         }
+     }
+ }
+diff --git a/crates/walrus-service/src/node/storage/tidehunter_tables.rs b/crates/walrus-service/src/node/storage/tidehunter_tables.rs
+new file mode 100644
+index 0000000..e28e1cb
+--- /dev/null
++++ b/crates/walrus-service/src/node/storage/tidehunter_tables.rs
+@@ -0,0 +1,289 @@
++// Copyright (c) Walrus Foundation
++// SPDX-License-Identifier: Apache-2.0
++
++//! The sliver and metadata tables on distributed TideHunter.
++//!
++//! The other tables stay on RocksDB, and no write is atomic over the two stores.
++//! The order of the writes keeps them consistent:
++//!
++//! - A value is durable in TideHunter before RocksDB names it: the metadata
++//!   flag of the blob info, the shard sync progress, the event cursor.
++//! - A deletion commits in RocksDB first and removes the values after it, under
++//!   the blob's update lock. A crash in between leaves an unused value: a space
++//!   leak, never a wrong or missing one, because the blob id fixes the content.
++
++use std::{path::Path, sync::Arc};
++
++use serde::{Serialize, de::DeserializeOwned};
++use typed_store::TypedStoreError;
++use walrus_core::{BlobId, ShardIndex, SliverType};
++use walrus_store::{Axis, SliverKey, Store, StoreConfig};
++
++use super::database_config::{DatabaseConfig, TideHunterConfig};
++
++/// The coordinator directory of the database, inside the node's database
++/// directory. It also records that this node's slivers are not in RocksDB.
++const COORDINATOR_DIR: &str = "tidehunter";
++
++#[derive(Debug, Clone)]
++pub(crate) struct TideHunterTables {
++    inner: Arc<Inner>,
++}
++
++struct Inner {
++    /// `None` only while the last handle drops.
++    store: Option<Store>,
++    /// The in-process storage servers of a test; stopped after the store.
++    #[cfg(feature = "tidehunter-test")]
++    _cluster: Option<walrus_store::testing::LocalCluster>,
++}
++
++impl std::fmt::Debug for Inner {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("TideHunterTables")
++    }
++}
++
++impl Drop for Inner {
++    fn drop(&mut self) {
++        if let Some(store) = self.store.take()
++            && let Err(error) = store.close()
++        {
++            tracing::warn!(%error, "closing the TideHunter store failed");
++        }
++    }
++}
++
++pub(super) fn store_error(error: impl std::fmt::Display) -> TypedStoreError {
++    TypedStoreError::TaskError(format!("tidehunter store: {error}"))
++}
++
++fn axis(sliver_type: SliverType) -> Axis {
++    match sliver_type {
++        SliverType::Primary => Axis::Primary,
++        SliverType::Secondary => Axis::Secondary,
++    }
++}
++
++fn sliver_key(shard: ShardIndex, sliver_type: SliverType, blob_id: &BlobId) -> SliverKey {
++    SliverKey {
++        shard: shard.0,
++        axis: axis(sliver_type),
++        blob_id: blob_id.0,
++    }
++}
++
++fn decode<T: DeserializeOwned>(
++    value: Option<walrus_store::Bytes>,
++) -> Result<Option<T>, TypedStoreError> {
++    value
++        .map(|bytes| bcs::from_bytes(&bytes))
++        .transpose()
++        .map_err(|error| TypedStoreError::SerializationError(error.to_string()))
++}
++
++/// The same value encoding as the RocksDB column families.
++fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, TypedStoreError> {
++    bcs::to_bytes(value).map_err(|error| TypedStoreError::SerializationError(error.to_string()))
++}
++
++impl TideHunterTables {
++    /// Opens the tables the configuration asks for, or none.
++    ///
++    /// `rocksdb_has_values` says whether RocksDB holds metadata: a node with
++    /// stored blobs cannot switch, and a switched node cannot switch back.
++    pub(super) fn open(
++        path: &Path,
++        config: &DatabaseConfig,
++        rocksdb_has_values: bool,
++    ) -> anyhow::Result<Option<Self>> {
++        let coordinator = path.join(COORDINATOR_DIR);
++        let Some(source) = config.tidehunter() else {
++            anyhow::ensure!(
++                !coordinator.exists(),
++                "this database keeps its slivers in TideHunter ({}); \
++                configure `tidehunter_slivers`",
++                coordinator.display()
++            );
++            return Ok(None);
++        };
++        anyhow::ensure!(
++            coordinator.exists() || !rocksdb_has_values,
++            "`tidehunter_slivers` needs an empty node: RocksDB already holds blobs, \
++            which the node would no longer find"
++        );
++        let inner = match source {
++            TideHunterConfig::ConfigFile(file) => {
++                let config: StoreConfig = serde_json::from_slice(&std::fs::read(&file)?)?;
++                Inner {
++                    store: Some(Store::open(&coordinator, config)?),
++                    #[cfg(feature = "tidehunter-test")]
++                    _cluster: None,
++                }
++            }
++            #[cfg(feature = "tidehunter-test")]
++            TideHunterConfig::LocalFixture { owners } => {
++                let cluster = walrus_store::testing::LocalCluster::start(
++                    &path.join("tidehunter-test-servers"),
++                    owners,
++                )?;
++                let store = Store::open_local_fixture(&coordinator, cluster.config())?;
++                Inner {
++                    store: Some(store),
++                    _cluster: Some(cluster),
++                }
++            }
++        };
++        Ok(Some(Self {
++            inner: Arc::new(inner),
++        }))
++    }
++
++    fn store(&self) -> &Store {
++        self.inner
++            .store
++            .as_ref()
++            .expect("the store is taken only in drop")
++    }
++
++    pub(super) fn put_sliver<T: Serialize>(
++        &self,
++        shard: ShardIndex,
++        sliver_type: SliverType,
++        blob_id: &BlobId,
++        value: &T,
++    ) -> Result<(), TypedStoreError> {
++        self.store()
++            .put_sliver(sliver_key(shard, sliver_type, blob_id), encode(value)?)
++            .map_err(store_error)
++    }
++
++    /// Stores several slivers of one shard and type; durable when it returns,
++    /// not atomic.
++    pub(super) fn put_slivers(
++        &self,
++        shard: ShardIndex,
++        sliver_type: SliverType,
++        slivers: Vec<(BlobId, Vec<u8>)>,
++    ) -> Result<(), TypedStoreError> {
++        self.store()
++            .put_slivers(
++                slivers
++                    .into_iter()
++                    .map(|(blob_id, value)| (sliver_key(shard, sliver_type, &blob_id), value)),
++            )
++            .map_err(store_error)
++    }
++
++    pub(super) fn sliver<T: DeserializeOwned>(
++        &self,
++        shard: ShardIndex,
++        sliver_type: SliverType,
++        blob_id: &BlobId,
++    ) -> Result<Option<T>, TypedStoreError> {
++        decode(
++            self.store()
++                .sliver(sliver_key(shard, sliver_type, blob_id))
++                .map_err(store_error)?,
++        )
++    }
++
++    pub(super) fn slivers<T: DeserializeOwned>(
++        &self,
++        shard: ShardIndex,
++        sliver_type: SliverType,
++        blob_ids: &[BlobId],
++    ) -> Result<Vec<Option<T>>, TypedStoreError> {
++        let blob_ids: Vec<_> = blob_ids.iter().map(|id| id.0).collect();
++        self.store()
++            .slivers(shard.0, axis(sliver_type), &blob_ids)
++            .map_err(store_error)?
++            .into_iter()
++            .map(decode)
++            .collect()
++    }
++
++    pub(super) fn contains_sliver(
++        &self,
++        shard: ShardIndex,
++        sliver_type: SliverType,
++        blob_id: &BlobId,
++    ) -> Result<bool, TypedStoreError> {
++        self.store()
++            .contains_sliver(sliver_key(shard, sliver_type, blob_id))
++            .map_err(store_error)
++    }
++
++    pub(super) fn contains_pairs_in_all(
++        &self,
++        blob_id: &BlobId,
++        shards: &[u16],
++    ) -> Result<bool, TypedStoreError> {
++        self.store()
++            .contains_pairs_in_all(&blob_id.0, shards)
++            .map_err(store_error)
++    }
++
++    pub(super) fn put_metadata<T: Serialize>(
++        &self,
++        blob_id: &BlobId,
++        value: &T,
++    ) -> Result<(), TypedStoreError> {
++        self.store()
++            .put_metadata(&blob_id.0, encode(value)?)
++            .map_err(store_error)
++    }
++
++    pub(super) fn metadata<T: DeserializeOwned>(
++        &self,
++        blob_id: &BlobId,
++    ) -> Result<Option<T>, TypedStoreError> {
++        decode(self.store().metadata(&blob_id.0).map_err(store_error)?)
++    }
++
++    pub(super) fn delete_metadata(&self, blob_id: &BlobId) -> Result<(), TypedStoreError> {
++        self.store()
++            .delete_metadata(&blob_id.0)
++            .map_err(store_error)
++    }
++
++    pub(super) fn delete_sliver_pair(
++        &self,
++        shard: ShardIndex,
++        blob_id: &BlobId,
++    ) -> Result<(), TypedStoreError> {
++        self.store()
++            .delete_sliver_pair(shard.0, &blob_id.0)
++            .map_err(store_error)
++    }
++
++    pub(super) fn delete_blob(
++        &self,
++        blob_id: &BlobId,
++        shards: &[u16],
++    ) -> Result<(), TypedStoreError> {
++        self.store()
++            .delete_blob(&blob_id.0, shards)
++            .map_err(store_error)
++    }
++
++    pub(super) fn drop_shard(&self, shard: ShardIndex) -> Result<(), TypedStoreError> {
++        self.store().drop_shard(shard.0).map_err(store_error)
++    }
++
++    #[cfg(test)]
++    pub(super) fn count_slivers(
++        &self,
++        shard: ShardIndex,
++        sliver_type: SliverType,
++    ) -> Result<usize, TypedStoreError> {
++        self.store()
++            .count_slivers(shard.0, axis(sliver_type))
++            .map_err(store_error)
++    }
++
++    #[cfg(test)]
++    pub(super) fn clear_metadata(&self) -> Result<(), TypedStoreError> {
++        self.store().clear_metadata().map_err(store_error)
++    }
++}
+-- 
+2.43.0
+
