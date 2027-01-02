@@ -1,0 +1,25 @@
+name: Sui Soak Kit
+
+on:
+  pull_request:
+    paths: ["scripts/sui-soak/**", ".github/workflows/sui-soak.yaml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    name: Check the soak kit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
+      - name: Shell scripts
+        run: |
+          set -euo pipefail
+          cd scripts/sui-soak
+          for script in *.sh soak.env; do bash -n "$script"; done
+          shellcheck -x -s bash soak.env common.sh start.sh stop.sh status.sh kill-test.sh
+      - name: Alarm rules and rendered configs
+        working-directory: scripts/sui-soak
+        run: python3 -B -m unittest -v
