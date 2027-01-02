@@ -368,6 +368,40 @@ fn a_trim_runs_while_the_sweep_is_paused() {
     db.shutdown().expect("shutdown");
 }
 
+/// The next open fences while the sweep of the open before it still runs: that
+/// sweep does not cover the generation this fence seals, so the owner sweeps
+/// once more when it is done.
+#[test]
+fn a_fence_during_a_sweep_has_the_newly_sealed_generation_given_back() {
+    let fixture = Fixture::new();
+    let mut expected = BTreeMap::new();
+    sealed_and_unswept(&fixture, &mut expected);
+    let mut releases = Vec::new();
+    for node in &fixture.nodes {
+        node.join_space_sweep_for_test();
+        let (release, parked) = mpsc::sync_channel::<()>(1);
+        node.set_before_sweep_generation_hook(Box::new(move || {
+            let _ = parked.recv_timeout(PROGRESS_CAP);
+        }));
+        releases.push(release);
+    }
+    let db = fixture.open();
+    write_round(&db, 1, &mut expected);
+    db.shutdown().expect("shutdown");
+    drop(db);
+
+    let mut db = fixture.open();
+    for release in releases {
+        release.send(()).expect("the sweep is parked");
+    }
+    for node in &fixture.nodes {
+        node.join_space_sweep_for_test();
+    }
+    wait_given_back(&fixture);
+    assert_values(&mut db, &expected);
+    db.shutdown().expect("shutdown");
+}
+
 /// Relocation copies forward what a punched generation holds, retires its
 /// files, and the next open trims it.
 #[test]
