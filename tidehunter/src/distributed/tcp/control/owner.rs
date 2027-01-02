@@ -466,6 +466,7 @@ impl Drop for ControlOwner {
             eprintln!("superseded archive shards are still exported at shutdown: {error}");
         }
         self.shared.context.join_archive_stager();
+        self.shared.context.stop_space_sweep();
         {
             let slots = std::mem::take(&mut *self.shared.preparers.lock());
             for slot in slots {

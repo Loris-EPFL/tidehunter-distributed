@@ -21,7 +21,7 @@ fn empty_sealed_directory_without_target_id_is_adopted() {
     let identity = manager.identity().unwrap();
     drop(manager);
     fs::remove_file(f.config.state_dir.join(TARGET_ID)).unwrap();
-    let mut reopened = f.open().unwrap();
+    let mut reopened = reopen_after_drop(&f, None).unwrap();
     assert_ne!(
         reopened.identity().unwrap().registry_id,
         identity.registry_id
@@ -161,8 +161,7 @@ fn a_copied_scope_lock_descriptor_refuses_the_reopen_until_it_closes() {
     // SAFETY: `copied` is an owned descriptor returned by `dup` above.
     let closed = unsafe { libc::close(copied) };
     assert_eq!(closed, 0, "close the copied descriptor");
-    let mut reopened = f
-        .open_existing(identity)
+    let mut reopened = reopen_after_drop(&f, Some(identity))
         .expect("the scope frees when its last descriptor closes");
     reopened.shutdown().unwrap();
 }

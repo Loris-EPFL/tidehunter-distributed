@@ -224,6 +224,14 @@ impl StorageNode {
         self.control_context.join_archive_stager();
     }
 
+    pub(crate) fn join_space_sweep_for_test(&self) {
+        self.control_context.join_space_sweep();
+    }
+
+    pub(crate) fn set_before_sweep_generation_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.hooks.before_sweep_generation.lock() = Some(hook);
+    }
+
     pub(crate) fn set_archive_revoker_for_test(&self, handle: control::ArchiveRevokerHandle) {
         self.control_context.archive_revoker.lock().push(handle);
     }

@@ -40,8 +40,9 @@ type FilterCall = (Vec<u8>, Vec<u8>, Decision);
 
 /// Filter decisions, read by every filtered keyspace of one database.
 struct Policy {
-    /// `sequence << 8 | member` of the Stop member, or `NO_STOP`. Earlier
-    /// members of the Stop batch are removed: the whole batch must survive.
+    /// `sequence << 8 | member` of the Stop member, or `NO_STOP`. The filter
+    /// removes earlier members of the Stop batch, and a pass drops them with
+    /// the rest below the Stop record.
     stop: AtomicU64,
     /// Puts of sequences below it are removed; all others are kept.
     remove_below: AtomicU64,
@@ -939,8 +940,9 @@ fn first_in_second_file(offsets: &[u64]) -> u64 {
 
 /// Fixtures (a)–(d) against native's whole-file gate: below one
 /// complete file the pass is `NoWork` (filters called, nothing removed);
-/// from a Stop at or after the first file boundary it removes the older
-/// `Remove` rows and keeps every member of the Stop batch.
+/// from a Stop at or after the first file boundary it removes every `Remove`
+/// row below the Stop record, earlier members of the Stop batch included, and
+/// keeps the rest.
 #[test]
 fn stop_semantics_follow_the_native_whole_file_gate() {
     const WRITES: u64 = 130;
@@ -1309,9 +1311,10 @@ fn assert_state(
 ///
 /// D24: for a filtered keyspace the WAL-based pass copies nothing and drops
 /// every entry below its terminal (`relocation/mod.rs` `relocate_stripe`,
-/// `RelocationFlush::Cutoff`). The Stop is placed at member 0 of its batch, so
-/// no earlier member of that batch exists: both arms then keep exactly the
-/// Stop record and every later record, and the same keys survive.
+/// `RelocationFlush::Cutoff`). The Stop is placed at member 0 of its batch, or
+/// at member 1, where the member before it lies below the Stop record and goes.
+/// Both arms then keep exactly the Stop record and every later record, and the
+/// same keys survive.
 ///
 /// The oracle runs with every entry in L0. Native's cutoff prunes only the L0
 /// it rebuilds, so a key that lives only in a promoted, unloaded L1 blob is not
@@ -1354,9 +1357,7 @@ fn one_owner_matches_native_gate_callbacks_frontiers_and_state() {
                 (true, false),
                 "{case}: premise, the forced native flush leaves every entry in L0"
             );
-            // Positions come from each arm's index: a pass without a Stop
-            // would already reclaim on both arms (clean tail at the
-            // processed upper), so no probe pass runs.
+            // Positions come from each arm's index; no probe pass runs.
             let leased_offset = |sequence: u64| address(&leased, a, sequence).offset;
             let stop = (0..WRITES)
                 .find(|&sequence| {

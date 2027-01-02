@@ -338,7 +338,7 @@ fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
     )
     .expect("open table");
 
-    // Ten two-member batches: with a budget of two entries, the driver buffers
+    // Eight two-member batches: with a budget of two entries, the driver buffers
     // one batch and spills at the next boundary. The last batch of each key
     // wins, and every batch lands in version order.
     const BATCHES: u64 = 8;

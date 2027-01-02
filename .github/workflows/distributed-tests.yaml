@@ -133,6 +133,12 @@ jobs:
           sudo modprobe -a nvmet nvmet-tcp nvme-tcp
           mountpoint -q /sys/kernel/config || sudo mount -t configfs none /sys/kernel/config
 
+      # udisks2 reads new disks without taking their lock, so it can read a
+      # namespace as its last path goes. The kernel logs that as failed I/O,
+      # which the commissioning proof refuses.
+      - name: Stop udisks2
+        run: sudo systemctl mask --now udisks2.service
+
       - name: Run the kernel tests
         env:
           # Only the test programs run as root, not the build.
@@ -150,5 +156,5 @@ jobs:
           # First: it refuses a host whose nvmet has ports or subsystems.
           run 1 --lib -- distributed::nvmeof::live_connect::tests::kernel::real_commissioning_disconnect_repeats_without_failed_block_io --ignored --exact
           run 5 --lib -- nvmeof::kernel_write_protect_tests --ignored
-          run 8 --test kernel_nvme_tcp -- --ignored
+          run 9 --test kernel_nvme_tcp -- --ignored
           run 1 --lib -- distributed::tcp::reactor::tests::silent_peer::a_silent_peer_keeps_its_session_and_a_lost_one_does_not --ignored --exact

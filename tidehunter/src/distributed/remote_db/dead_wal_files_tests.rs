@@ -1,13 +1,13 @@
 //! The coordinator pass over dead WAL files on the leased ordinary-file fixture.
 //!
 //! * A dead, durably sealed file of the serving fencing generation is
-//!   unlinked by `retire_history_before` while a writer keeps appending into
-//!   later files, with no authority restart.
-//! * Crash equivalence: the GC run and a no-GC control (shadow mode keeps
-//!   the same logical pruning, checkpoints and floor and suppresses every
-//!   physical retirement) are crashed after the same writes, including at
-//!   each owner-side retirement boundary, and must reopen to the same
-//!   logical state, read directly from the owner WAL. A crash freezes the
+//!   unlinked by a relocation pass while a writer keeps appending into later
+//!   files, with no authority restart.
+//! * Crash equivalence: the GC run and a no-GC control (the same writes with
+//!   no relocation pass, so no file is retired) are crashed after the same
+//!   writes, the GC run also at each owner-side retirement boundary, and must
+//!   reopen to the same logical state, read directly from the owner WAL. A
+//!   crash freezes the
 //!   on-disk image both processes leave at that instant (a process kill
 //!   keeps the page cache, so file contents are the image) before any
 //!   teardown I/O, then restarts both processes on that image.

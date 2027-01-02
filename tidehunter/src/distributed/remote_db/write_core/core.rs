@@ -11,12 +11,13 @@ use super::floor::{FloorWait, PublishedFloor};
 use super::hooks::CoreHooks;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
-use super::sequencer::{Resolution, Sequencer};
+use super::sequencer::{Resolution, Sequencer, SlotData};
 use crate::distributed::hybrid::location::MAX_LOCATIONS;
 use crate::distributed::hybrid::position::{MAX_EPOCH, SEQUENCE_LIMIT};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::distributed::remote_db::owner_sessions::OwnerConnections;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
+use crate::distributed::restarted_limit;
 use crate::distributed::sharded_counter::ShardedCounter;
 use crate::key_shape::KeyShape;
 use parking_lot::Mutex;
@@ -189,6 +190,9 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub test_hooks: CoreHooks,
+    /// The armed hold of one write.
+    #[cfg(feature = "test-utils")]
+    pub(super) write_hold: super::write_hold::HoldSlot,
     pub(super) sequencer: Sequencer,
 }
 
@@ -260,6 +264,8 @@ impl WriteCore {
             live_pool: open.live_pool,
             live_metrics: open.live_metrics,
             test_hooks: CoreHooks::default(),
+            #[cfg(feature = "test-utils")]
+            write_hold: Default::default(),
             sequencer: Sequencer::with_next(capacity, published_next),
             publisher,
         });
@@ -382,6 +388,74 @@ impl WriteCore {
     ) -> Result<(), LocalDbError> {
         self.wait_published_inner(next)
             .map_err(|error| self.with_first_failure_version(error))
+    }
+
+    /// Holds the next write unconfirmed until the returned hold drops.
+    #[cfg(feature = "test-utils")]
+    pub(in crate::distributed::remote_db) fn hold_next_write(
+        &self,
+    ) -> super::write_hold::WriteHold {
+        self.write_hold.arm()
+    }
+
+    /// Waits until every version drawn before this call is published, so that
+    /// the next open keeps all of them, also after a crash of the coordinator.
+    /// This relies on the versions of an owner's log rising with its offsets
+    /// (`OwnerQueue` draws them under the owner's lock and the worker consumes
+    /// them in that order): frames complete in any order, but every frame below
+    /// a waited version holds only waited versions.
+    /// Unlike [`Self::wait_published_before`] it parks only on the slots of
+    /// the unpublished versions: it registers no waiter for the tracker, so
+    /// writes do no extra work for it.
+    pub(in crate::distributed::remote_db) fn wait_confirmed_prefix(
+        &self,
+    ) -> Result<(), LocalDbError> {
+        self.wait_confirmed_below(self.sequencer.next())
+            .map_err(|error| self.with_first_failure_version(error))
+    }
+
+    fn wait_confirmed_below(&self, next: u64) -> Result<(), LocalDbError> {
+        self.ensure_healthy()?;
+        let mut deadline = std::time::Instant::now() + self.outcome_timeout;
+        let mut sequence = self.floor.value();
+        loop {
+            // Every version below `reuse_next` is published and retired.
+            sequence = sequence.max(self.sequencer.reuse_next());
+            if sequence >= next {
+                break;
+            }
+            if self.sequencer.resolution(sequence) != Some(Resolution::Published) {
+                let slot = self.sequencer.slot(sequence);
+                // The outcome is set and `slot.done` notified under
+                // `slot.data`, so no wakeup is lost.
+                let mut data = slot.data.lock();
+                // A slot that is not yet initialised still holds the outcome of
+                // its earlier generation.
+                let resolved = |data: &SlotData| match self.sequencer.generation(sequence) {
+                    // Retired and reused.
+                    Some(generation) if generation > sequence => true,
+                    Some(generation) => generation == sequence && data.outcome.is_some(),
+                    None => false,
+                };
+                while !resolved(&data) {
+                    self.ensure_healthy()?;
+                    if slot.done.wait_until(&mut data, deadline).timed_out() && !resolved(&data) {
+                        // A paused process starts its limit again, as every
+                        // outcome wait does.
+                        deadline =
+                            restarted_limit(deadline, self.outcome_timeout).ok_or_else(|| {
+                                LocalDbError::with_kind(
+                                    std::io::ErrorKind::TimedOut,
+                                    "an earlier write was not confirmed before the deadline",
+                                )
+                            })?;
+                    }
+                }
+            }
+            sequence += 1;
+        }
+        // A failed earlier write stops the database.
+        self.ensure_healthy()
     }
 
     /// Names the first causal failure's uncertain version on `error` unless

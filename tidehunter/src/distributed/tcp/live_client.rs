@@ -184,7 +184,7 @@ struct Extent {
     /// predicate converges under continuous load instead of racing new bytes.
     rollover: bool,
     /// At most [`PREFIX_HISTORY_LIMIT`] boundaries; a full history settles
-    /// before the next submission.
+    /// before the next submission. The last writes of a fail-stop go past it.
     prefixes: std::collections::VecDeque<LeasedPrefix>,
 }
 

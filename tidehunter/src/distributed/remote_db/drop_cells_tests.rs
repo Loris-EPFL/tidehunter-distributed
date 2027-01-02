@@ -1,9 +1,9 @@
 //! Remote `DropCells` end to end over real loopback owners: one batch through
 //! the adapter whatever the key count, validation before any slot, the
 //! shared write gate, native-equivalent digests before and after restart,
-//! cache eviction beside historical reads, reopen in both ACK tiers and both
-//! checkpoint orderings, retry identity, the preflight capacity abort and
-//! publication-barrier concurrency with point writers.
+//! cache eviction beside historical reads, reopen in every checkpoint
+//! ordering, retry identity and publication-barrier concurrency with point
+//! writers.
 
 use super::pipeline_tests::Fixture;
 use super::tests::{fail_stop_without_checkpoint, recovery_metrics, reopen_result};

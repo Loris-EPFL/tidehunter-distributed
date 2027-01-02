@@ -42,6 +42,12 @@ pub(in crate::distributed::tcp) struct ControlContext {
     pub(in crate::distributed::tcp) deferred_archive_revoke: Mutex<Vec<String>>,
     /// Background staging of the next epoch's archive shard after Seal.
     pub(in crate::distributed::tcp) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
+    /// The thread that gives back the blocks of sealed generations.
+    pub(in crate::distributed::tcp) space_sweep: Mutex<Option<JoinHandle<()>>>,
+    /// The generation it has still to sweep. Taken inside `space_sweep`.
+    pub(in crate::distributed::tcp) space_sweep_request: Arc<Mutex<space::SweepRequest>>,
+    /// Ends that thread early at shutdown.
+    pub(in crate::distributed::tcp) space_sweep_stop: Arc<AtomicBool>,
     /// Last background staging error, surfaced at the next archive open.
     pub(in crate::distributed::tcp) failed_archive_stage: Mutex<Option<String>>,
     /// The holder of the serving generation. A leaf lock: the fence binds it

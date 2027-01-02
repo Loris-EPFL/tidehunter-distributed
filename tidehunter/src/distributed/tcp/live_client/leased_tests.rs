@@ -2035,12 +2035,11 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
     client.close_leased_extent(&mut Vec::new()).unwrap();
 }
 
-/// A preleased successor that lives on another namespace binding cannot share
-/// the bound queue, and a rebind is illegal while the closing grant's frames
-/// still owe CQEs. The switch defers, writes no marker, keeps the successor,
-/// and proceeds once the release walk has emptied the ring.
+/// While the current grant still owes completions the extent switch defers: it
+/// writes no marker, keeps the successor, and proceeds once the release walk has
+/// emptied the ring.
 #[test]
-fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty() {
+fn leased_switch_defers_while_the_current_grant_owes_completions() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
@@ -2058,21 +2057,16 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
             "frame {sequence} was not submitted"
         );
     }
-    // The successor names another namespace, as a file rollover onto a new
-    // export does. Restored below so the post-release retry can open it.
-    let successor = client.live_leased.next.as_mut().expect("a prelease");
-    let original_nsid = successor.binding.nsid;
-    successor.binding.nsid += 1;
     let LeasedSubmit::Deferred(batches) = client
         .submit_test_batches(1, vec![fixture.page_batch(3, 2)], true)
         .unwrap()
     else {
-        panic!("the switch ran across a namespace rebind with slots in flight");
+        panic!("the switch ran with completions owed to the current grant");
     };
     assert_eq!(batches.len(), 1, "the deferred frame changed its batches");
     assert!(
         client.live_leased.closing.is_none(),
-        "the closing grant was retired before the rebind was legal"
+        "the current grant was retired with completions owed"
     );
     assert!(
         client.live_leased.next.is_some(),
@@ -2081,15 +2075,8 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     assert_eq!(
         fixture.metrics.counts().leased_skip_markers,
         0,
-        "the tail marker was written before the rebind was legal"
+        "the tail marker was written with completions owed"
     );
-    client
-        .live_leased
-        .next
-        .as_mut()
-        .expect("a prelease")
-        .binding
-        .nsid = original_nsid;
     let mut released = Vec::new();
     client.leased_test_release_held();
     client.drain_leased_flights(&mut released).unwrap();

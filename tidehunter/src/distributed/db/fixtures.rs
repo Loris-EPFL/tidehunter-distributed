@@ -10,6 +10,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 impl Db {
+    /// The next write or batch of a remote database is submitted and then
+    /// stays unconfirmed, in its caller, until the returned hold drops; later
+    /// writes complete meanwhile. Drop the hold before the database, and before
+    /// the outcome timeout of a write. `None` for a native database.
+    #[cfg(feature = "test-utils")]
+    pub fn hold_next_write_for_test(&self) -> Option<super::WriteHold> {
+        match &self.backend {
+            super::Backend::Native(_) => None,
+            super::Backend::Remote(remote) => Some(remote.db.hold_next_write()),
+        }
+    }
+
     /// `open_remote` over the ordinary-file live I/O fixture (`buffered`
     /// selects buffered fixture I/O).
     #[cfg(feature = "test-utils")]

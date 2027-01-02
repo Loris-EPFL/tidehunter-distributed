@@ -172,6 +172,10 @@ fn accepted_asynchronous_control_reply_is_drained_before_session_close() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     write(&mut client, &fixture, 0);
+    // The prelease of the successor is still pending after the write: harvest
+    // it, or no adoption is submitted.
+    client.wait_leased_control(&mut Vec::new()).unwrap();
+    assert!(!client.checkpoint_control_pending());
     client.submit_leased_adoption(true).unwrap();
     assert!(
         client.checkpoint_control_pending(),

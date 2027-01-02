@@ -8,9 +8,9 @@
 //! Trim eligibility is the native value watermark, not an index root: the
 //! durable control region must cover each stream of the candidate and no
 //! adopted relocation start may leave a suffix. Native reclaims owner WAL only
-//! from relocation, so a cycle first seeds both terms at the stream ends
-//! ([`Harness::settle`]) and retires the sealed files; a generation whose files
-//! never retire stays retained, which is asserted too.
+//! from relocation, so the cycles here trim only empty or aborted generations;
+//! a generation whose files never retire stays retained, which is asserted
+//! too.
 
 use super::super::durable_cut;
 use super::super::pipeline_tests::Fixture;
@@ -357,8 +357,8 @@ fn trim_marker(point: TrimCrash) -> &'static str {
 }
 
 fn cycles(cycles: usize, failed: usize) {
-    // Every open trims its predecessor: the cycle seeded both watermark terms
-    // and retired its sealed files before closing.
+    // Every open trims its predecessor, which holds no live value: it is empty
+    // or absent on the owners without any retirement.
     let harness = Harness::seeded_with(Seed::RootByTwo);
     let base_bytes = harness.manifest_bytes();
     let mut next = harness.manifest().next_generation;

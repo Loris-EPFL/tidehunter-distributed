@@ -43,6 +43,27 @@ Writes of one key may reach the index in any order; the index keeps the one with
 version. A tracker thread advances the longest prefix of versions that are all in the index,
 which snapshots, relocation and recovery use.
 
+### Waiting for earlier writes
+
+A write returns when its own batch is confirmed; an earlier one may still be in flight, and a
+crash of the coordinator then drops the returned write too (the table of guarantees below).
+`Db::wait_confirmed_prefix` closes that window where the application needs it: it returns when
+every write that had its version before the call is confirmed and in the index. Call it before
+recording elsewhere, for example in another database, that the work of those writes is done.
+
+- On a distributed database, after it returns a crash of the coordinator or of a storage process
+  drops none of those writes.
+- It runs no sync: a power failure on a storage host can still lose them. `flush` covers that.
+- It covers one database. A marker written afterwards into a second database can itself be lost,
+  but it then names nothing that the first database lacks.
+- It does not wait for writes that start during the call, holds no lock and no share of the write
+  limits, and adds no work to writes. It takes as long as the slowest earlier write in flight.
+- It fails when the database stops, or when an earlier write is not confirmed within the outcome
+  timeout.
+- Writes of callers that do not call it keep the window above.
+- On a single-node database the call returns at once: it waits for nothing and adds no
+  guarantee there.
+
 A batch must fit one frame and a frame one WAL fragment. The largest batch is set by the
 `batch_limits` of the database, and a batch holds at most 999,999 writes.
 
@@ -188,6 +209,13 @@ seconds (20 passes at the default), and a pass copies at most that percent of th
 in single-node, the application asks for passes (`start_relocation`): ask often enough for that
 size to fit the disk, or raise the percent, which makes each pass copy more.
 
+Every open writes a new log on each owner, in preallocated WAL files of its own. Once a newer
+open has fenced a log, its owner gives back the blocks above the log's end by punching holes;
+names and lengths stay. What a reopen leaves behind is the data that was written, as on a single
+node, which writes on in the same files. This needs a file system that punches holes, such as
+ext4 or XFS; on another one the files stay whole. A build without this refuses punched files, so
+a database cannot go back to it.
+
 ## Guarantees compared with single-node
 
 The goal is the single-node contract.
@@ -200,7 +228,7 @@ The goal is the single-node contract.
 | State after a crash is a prefix of the write order | Same |
 | A flush makes every earlier write survive a power failure | Same |
 | Values are checked against their CRC and key on every read | Same |
-| What a crash can lose | **Weaker.** Recovery stops at the first missing write and drops the returned writes after it. Single-node has the same kind of window, but only for as long as a write is being copied into its own memory. Here it lasts as long as the slowest write in flight to any owner, so even a crash of the coordinator alone can lose a returned write. A returned flush protects everything before it |
+| What a crash can lose | **Weaker.** Recovery stops at the first missing write and drops the returned writes after it. Single-node has the same kind of window, but only for as long as a write is being copied into its own memory. Here it lasts as long as the slowest write in flight to any owner, so even a crash of the coordinator alone can lose a returned write. A returned flush protects everything before it; a returned `wait_confirmed_prefix` protects it against a crash, without a sync |
 | What the failure of an owner can lose | **Weaker.** While the coordinator runs, an owner's failure can leave returned writes above one that cannot be written out. The next open is refused until the configuration accepts that loss |
 | An error from a write | **Weaker.** A write that timed out can still be applied |
 | Availability | **Weaker.** A failed owner stops the database until it returns; there are no replicas |
@@ -284,9 +312,13 @@ version and use the same transport.
 
 ## Requirements and host settings
 
+[Operating distributed Tidehunter](operating-distributed.md) has the host settings, the ports,
+what opening costs and what relocation costs in SSD writes.
+
 * Linux and root on every machine. Storage nodes need the `nvmet` module with `nvmet-tcp` or
-  `nvmet-rdma` and a mounted configfs. Coordinators need `nvme-tcp` or `nvme-rdma`: they connect
-  through `/dev/nvme-fabrics` and use the block devices.
+  `nvmet-rdma` and a mounted configfs; also with RDMA they need `nvmet-tcp` and `nvme-tcp`, since a
+  node write-protects its files through an NVMe/TCP connection to itself. Coordinators need
+  `nvme-tcp` or `nvme-rdma`: they connect through `/dev/nvme-fabrics` and use the block devices.
 * **The storage network must be private.** Values go over NVMe-oF unencrypted and
   unauthenticated, also when the control sessions use mutual TLS: a target admits a host by the
   name it states. On the control sessions every certificate that the client CA signed counts as
