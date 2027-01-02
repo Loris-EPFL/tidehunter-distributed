@@ -562,7 +562,7 @@ fn a_pass_whose_copies_cannot_be_synced_stores_nothing_and_the_next_pass_complet
 /// injected failure fires at the top of the owner's progress nudge, before it
 /// looks at what is persisted, so it may hit an owner whose copies are already
 /// synced. An owner fsync failure of the copies is the claim of
-/// `a_failed_owner_persist_of_the_copies_never_re_points_the_index`.
+/// `a_failed_owner_persist_of_the_copies_never_reaches_a_stored_region`.
 ///
 /// Every ordering is forced by hooks, not by time: the persist that would
 /// sync the copies is parked for the whole sequence, so no background round
@@ -2465,14 +2465,12 @@ fn a_busy_sealed_retirement_reply_is_counted_but_completion_is_not() {
 ///
 /// Generation 1 writes until its newest write lies in the second fragment of a
 /// file, so the stream ends exactly at a file boundary when the generation
-/// closes. Generation 2 writes the keys that stay, and one pass removes every
-/// generation-1 value: the whole sealed generation is dead, so every file of it
-/// retires, including the one that ends at the allocator. The owner then
-/// restarts (a crash: no shutdown of the owner state) and the database opens
-/// again. Before fix A' the owner recovered its end from the scan origin only
-/// and the open failed for good with "sealed WAL ends below the required
-/// position". Every kept key must read back byte-equal, and the removed keys
-/// must stay removed.
+/// closes. Generation 2 writes more keys and the scan's Stop, and a pass copies
+/// every generation-1 value out: the whole sealed generation is dead, so every
+/// file of it retires, including the one that ends at the allocator. The owner
+/// then restarts (a crash: no shutdown of the owner state) and the database opens
+/// again: the generation is sealed and its last data file is gone, and the
+/// owner must take its end from the SEAL. Every key must read back byte-equal.
 #[test]
 fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_every_key() {
     let mut fixture = fixture_with(shape());
@@ -2500,16 +2498,9 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
             break;
         }
     }
-    // The stop record lies above the data set, so the scan has a target and
-    // the certified bytes are below it.
-    stop_marker(&db);
-    let marker = db
-        .remote_for_test()
-        .hybrid_table()
-        .get(db.ks("s"), &key(STOP_MARKER), newest_cut())
-        .expect("lookup")
-        .expect("indexed");
-    let stream_end = marker.offset() + u64::from(marker.len());
+    let last = indexed_address(&db, ks, &key(old_keys - 1));
+    let stream_end = last.offset + u64::from(last.len);
+    let last_data_file = stream_end / FILE;
     db.remote_for_test()
         .write_core()
         .flush_durable()
@@ -2524,6 +2515,9 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
         batch.write(ks, key(sequence), marked_value(NEW_MARK, sequence));
         batch.commit().expect("write");
     }
+    // The Stop lies in generation 2, so the scan has a target and all of
+    // generation 1 is below it: no record keeps its last file.
+    stop_marker(&db);
     db.remote_for_test()
         .write_core()
         .flush_durable()
@@ -2552,8 +2546,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
             .filter(|name| {
                 name.strip_prefix("wal_")
                     .and_then(|index| u64::from_str_radix(index, 16).ok())
-                    // The marker's own file holds a frame the generation needs.
-                    .is_some_and(|index| index * FILE < marker.offset() - marker.offset() % FILE)
+                    .is_some_and(|index| index <= last_data_file)
             })
             .collect()
     };
@@ -2579,7 +2572,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
     }
     let retired_after_pass = retired_after_pass.unwrap_or_else(|| {
         panic!(
-            "generation 1 kept its WAL files {:?} after three passes: stream-bound leak",
+            "generation 1 kept its WAL files {:?} after six passes: stream-bound leak",
             wal_files()
         )
     });
@@ -2602,7 +2595,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
         else {
             continue;
         };
-        if index * FILE < stream_end {
+        if index <= last_data_file {
             continue;
         }
         lookahead += 1;
@@ -2644,10 +2637,9 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
     db.wait_for_background_threads_to_finish().unwrap();
 
     // The owner restarts three times in a row. The first restart is a kill: the
-    // image is restored in place, so generation 1 has no SEAL record when the
-    // owner recovers it (the no-SEAL floor path); the first recovery writes the
-    // SEAL and the later ones read it back. Every open must succeed and serve
-    // every key.
+    // image is restored in place. Generation 1 has its SEAL there, written when
+    // generation 2 opened, so each recovery takes the sealed path. Every open
+    // must succeed and serve every key.
     for restart in 1..=3 {
         fixture.stop_owners();
         if restart == 1 {

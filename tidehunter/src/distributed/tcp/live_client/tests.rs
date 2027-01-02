@@ -107,6 +107,8 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     config.host_nqn.push(',');
     assert!(config.validate().is_err());
     config.host_nqn.pop();
+    // No window, so only the bounds of the request count can refuse.
+    config.leased_write_window = None;
     config.max_inflight_requests = 0;
     assert!(config.validate().is_err());
     config.max_inflight_requests = 32769;

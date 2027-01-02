@@ -20,15 +20,11 @@ fn two_keyspace_table(dir: &tempdir::TempDir, cuts: &CutSources) -> HybridTable 
 
 /// (a)+(b)+(c): flush a cell of each keyspace, then
 /// * the raw frame is `[WAL_ENTRY_INDEX = 2][keyspace id][blob]`, the blob a
-///   whole number of `(key + 48 B position)` elements;
+///   whole number of `(key + 24 B position)` elements;
 /// * `load` returns the same rows (same physical address and CRC) per keyspace;
 /// * `index_reader` (random reads, prefix skipped) finds every key at the same
 ///   position, and misses an absent key: the lazy-read consumer
 ///   (`LargeTable::lookup_disk_levels` calls exactly this `lookup_unloaded`).
-///
-/// Negative control (mutation run): hand the raw frame to `deserialize_index`
-/// in `HybridLoader::load`: the table decode panics with "fixed-size index blob
-/// length 54 is not a multiple of element size 52" (one entry).
 #[test]
 fn a_flushed_cell_loads_back_through_the_real_index_wal_and_agrees_with_the_reader() {
     let dir = tempdir::TempDir::new("hybrid-loader-roundtrip").expect("scratch directory");
@@ -67,7 +63,7 @@ fn a_flushed_cell_loads_back_through_the_real_index_wal_and_agrees_with_the_read
             assert_eq!(
                 elements % (4 + VersionPosition::LENGTH),
                 0,
-                "the blob is a header plus whole 52-byte elements"
+                "the blob is a header plus whole elements of a 4-byte key and a position"
             );
             assert_eq!(
                 elements / (4 + VersionPosition::LENGTH),

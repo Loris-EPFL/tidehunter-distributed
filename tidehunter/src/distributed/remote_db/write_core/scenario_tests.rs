@@ -190,7 +190,6 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
             on_owner(0, || core.submit(vec![put(seed as u32, 1)])).unwrap(),
             version(&core, seed)
         );
-        // `submit`: an acknowledged write would wait for the held floor below.
         wait_for("batch published beyond the held floor", || {
             core.publication_settled(seed)
         });
@@ -221,8 +220,8 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
         version(&core, 0)
     );
     // Only sequence 0's slot returned; the parked writer reuses it. Its
-    // acknowledgement waits for the held prefix (sequence 1), so the reuse is
-    // observed from the sequencer; the result follows the publication below.
+    // acknowledgement is its own outcome; the reuse is observed from the
+    // sequencer.
     wait_for("parked writer reused sequence 0's slot", || {
         core.sequencer.generation(0) == Some(CAPACITY)
     });
@@ -248,7 +247,6 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
 
     resume_publish.send(()).unwrap();
     core.wait_settled().unwrap();
-    // The parked writer's acknowledgement waited for sequence 1's publication.
     assert_eq!(
         blocked.recv_timeout(WAIT).unwrap().unwrap(),
         version(&core, CAPACITY)
@@ -850,7 +848,6 @@ fn flush_waits_only_for_writes_allocated_before_it() {
     first_publishing.recv_timeout(WAIT).unwrap();
     // Sequence 1 on owner 1 publishes beyond the held floor.
     assert_eq!(
-        // `submit`: an acknowledged write would wait for the held floor below.
         on_owner(1, || core.submit(vec![put(2, 2)])).unwrap(),
         version(&core, 1)
     );

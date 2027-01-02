@@ -1,7 +1,11 @@
 //! The production trim path (`trim_generation_online`: prepare under both
 //! gates, delete with no gate, finish under both gates). The restart reads only
-//! the durable state, which is exactly the state at the crash boundary: every
-//! ledger install, unlink and directory removal syncs before it returns.
+//! the durable state, which is the state at the crash boundary: every ledger
+//! install, unlink and directory removal syncs before it returns. Two cuts are
+//! the exception, `AfterLookaheadMarkerUnlink` and `AfterLookaheadFileUnlink`:
+//! they fail between an unlink and the sync of its directory, so after a power
+//! failure the entry may still exist, and the restart here covers only the case
+//! where the unlink persisted.
 //! The live-target tests use the journal-only target fixture: they are not
 //! evidence of kernel namespace I/O drain.
 

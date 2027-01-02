@@ -4,8 +4,8 @@
 //!
 //! The Exact checkpoint lifecycle cases (start/progress/adopt a checkpoint,
 //! index-byte pressure, resident identities) are gone with the Exact index;
-//! their hybrid counterparts live in `hybrid/snapshot_tests.rs` (snapshot
-//! stages and crash cuts) and `hybrid/replay_tests.rs`.
+//! their hybrid counterparts live in `hybrid/snapshot/tests.rs` (snapshot
+//! stages and crash cuts) and `hybrid/replay/tests.rs`.
 
 use super::pipeline_tests::Fixture;
 use super::write_core::write::owner_pin::on_owner;

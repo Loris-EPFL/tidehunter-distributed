@@ -265,8 +265,8 @@ fn active_stream_lookup_takes_no_inventory_lock() {
     );
 }
 
-/// The retired CheckpointPosition tag reaches the owner as a clear refusal,
-/// not as a position proof or a flush barrier.
+/// A command being executed still counts toward both the command and the byte
+/// bound.
 #[test]
 fn active_commands_retain_both_queue_bounds() {
     for bytes_full in [false, true] {

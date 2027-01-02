@@ -1,6 +1,5 @@
 //! Cut-front, latch and allocation-watermark contract.
 
-use super::allocation::UNSET_OFFSET;
 use super::cut::{
     AppliedFront, CutCell, CutLatches, PublishedFront, ValueBytes, compose_last_processed,
 };
@@ -235,28 +234,46 @@ fn an_empty_stream_replays_from_its_tail() {
     );
 }
 
+/// `fronts` reads the tail before the front. A writer reserves and applies one
+/// extent after the other; no front a reader gets lies above the oldest
+/// unapplied offset, also when a reservation falls between its two loads.
 #[test]
 fn an_interleaved_reservation_is_never_behind_the_returned_front() {
-    // Deterministic model of the reader: tail load, then a reserve stores its
-    // front, then the reader loads front. `fronts` must not exceed the
-    // reserved offset.
-    let view = view(1);
+    const EXTENTS: u64 = 200_000;
+    let view = Arc::new(view(1));
     view.publish_tail(0, 0);
     view.publish_front(0, None);
-
-    let (tail_seen, front_before) = view.raw(0);
-    assert_eq!(front_before, UNSET_OFFSET);
-
-    // The worker reserves offset 50 (end 100): front = min(MAX, 50), then tail.
-    view.publish_front(0, Some(front_before.min(50)));
-    view.publish_tail(0, 100);
-
-    let (_, front_after) = view.raw(0);
-    let replay_from = tail_seen.min(front_after);
-    assert!(
-        replay_from <= 50,
-        "a reservation after the tail load must still be replayed",
-    );
+    // The oldest unapplied offset, and the tail while none is.
+    let oldest = Arc::new(AtomicU64::new(0));
+    let writer = {
+        let view = Arc::clone(&view);
+        let oldest = Arc::clone(&oldest);
+        std::thread::spawn(move || {
+            for extent in 0..EXTENTS {
+                let end = (extent + 1) * 10;
+                // Reserved: the front names it before the tail passes it.
+                view.publish_front(0, Some(extent * 10));
+                view.publish_tail(0, end);
+                // Unapplied for a moment, for a reader to see it so.
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+                // Applied: the queue is empty again. A reader that sees the
+                // front cleared (Acquire) sees this offset.
+                oldest.store(end, Ordering::Release);
+                view.publish_front(0, None);
+            }
+        })
+    };
+    while !writer.is_finished() {
+        let replay_from = view.fronts()[0].replay_from;
+        let unapplied = oldest.load(Ordering::Acquire);
+        assert!(
+            replay_from <= unapplied,
+            "replay from {replay_from} would skip the extent at {unapplied}",
+        );
+    }
+    writer.join().unwrap();
 }
 
 #[test]

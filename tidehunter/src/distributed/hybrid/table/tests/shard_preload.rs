@@ -48,9 +48,9 @@ const SHARDED_KEYS: u8 = 40;
 /// Auto-shard threshold that the fixture promotes under.
 ///
 /// The header index format writes a fixed 1024-byte header (`HEADER_SIZE`) in
-/// front of every blob, so `n` entries serialize to `1024 + n * 52` (4-byte
-/// key plus the 48-byte position). A 1600-byte threshold is above ten entries
-/// (1544) and below twenty (2064), so the 40 keys split by median into four
+/// front of every blob, so `n` entries serialize to `1024 + n * 28` (4-byte
+/// key plus the 24-byte position). A 1500-byte threshold is above ten entries
+/// (1304) and below twenty (1584), so the 40 keys split by median into four
 /// shards of ten keys each, and a touched shard stays one blob.
 const SHARD_THRESHOLD: usize = 1500;
 /// Stride between consecutive key leading bytes. Leaving three unused byte

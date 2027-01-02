@@ -125,7 +125,7 @@ fn replaced_backing_file_blocks_revocation_claim() {
     assert_eq!(attribute(&namespace.join("enable")).unwrap(), "1");
     drop(manager);
     // Recovery disables the namespace and seals the file it named.
-    let mut reopened = f.open().unwrap();
+    let mut reopened = reopen_after_drop(&f, None).unwrap();
     assert!(!namespace.exists());
     assert!(reopened.sealed_file(&f.file.path).unwrap().is_some());
     reopened.shutdown().unwrap();

@@ -502,7 +502,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
 /// slice, even though the kernel's wake went to a descriptor the wait never
 /// reads. The frame write can complete late, so the CQE can post after
 /// one clamp; the test repeats the bounded wait until the frame is released
-/// and asserts that no wait in the loop polled.
+/// and asserts that no wait in the loop drained that other descriptor.
 #[test]
 fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
     let fixture = Fixture::new(32768);
@@ -513,8 +513,10 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
     client.set_worker_wake(registered.registration());
     // A work wait would poll `worker_wake`. Point it at the inert descriptor
     // while the ring keeps the registered one: a flight wait must still end
-    // without touching either descriptor.
+    // without draining either descriptor.
     client.live_leased.worker_wake = Some(inert.registration());
+    // A wait that drained the descriptor would consume this signal.
+    inert.signal();
 
     assert!(
         matches!(
@@ -545,7 +547,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
         counts.leased_worker_waits > before.leased_worker_waits,
         "no wait was counted for the synced write"
     );
-    assert_eq!(inert.take(), None, "a wait polled the inert descriptor");
+    assert_eq!(inert.take(), Some(1), "a wait drained the inert descriptor");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     client.clear_worker_wake();
 }
