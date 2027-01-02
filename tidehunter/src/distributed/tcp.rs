@@ -12,8 +12,10 @@
 mod archive_retirement_wait;
 mod capacity;
 pub mod checkpoint;
+mod client;
 mod client_profile;
 mod config;
+mod connect_shared;
 mod control;
 mod deadline_io;
 mod durable_progress;
@@ -23,14 +25,21 @@ mod holder;
 pub mod host;
 mod inventory;
 mod listener;
+pub(crate) mod live_archive;
+mod live_client;
+mod live_control;
+pub(super) mod live_read;
+mod live_recovery;
 mod live_wire;
 mod node;
 mod progress_wait;
 mod reactor;
+mod relocation_scan;
 mod transport;
 mod wire;
 
 pub use super::nvmeof::LiveQueueGeometry;
+pub use client::Client;
 pub use config::{LIFECYCLE_TIMEOUT, NodeConfig, ServeShutdown, TcpLimits, TlsFiles};
 pub use durable_progress::{DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport};
 pub use error::TcpError;
@@ -40,6 +49,9 @@ pub use host::{
     OwnerHostConfig,
 };
 pub use inventory::NodeInventory;
+pub use live_client::{
+    DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
+};
 pub use live_wire::{
     ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim, FencePrepareReport,
     LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased, LiveRecordLocation,
@@ -55,10 +67,17 @@ pub(crate) use error::{
     WireError, is_lost_io_errno, is_transient_break, is_transient_errno, namespace_open_error,
 };
 pub(crate) use host::identity as host_identity;
+pub(crate) use live_client::{
+    BreakKind, LeasedMembers, LeasedSubmit, LiveGroupBudget, Receipts, ResumeReaper,
+};
+pub(crate) use live_recovery::{RecoveryControl, RecoveryStage};
 pub(crate) use progress_wait::WakeFd;
 pub(crate) use reactor::HostClient;
 pub(super) use wire::{APPEND_COMMAND_WINDOW, APPEND_SESSION_BYTES};
 pub(crate) use wire::{HARD_FRAME_LIMIT, HolderState, StatusReply};
+
+#[cfg(test)]
+pub(crate) use live_control::ClientLiveArchive;
 
 // The submodules see these through `use super::*`.
 #[cfg(test)]

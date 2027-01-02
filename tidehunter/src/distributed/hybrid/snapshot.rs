@@ -56,7 +56,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg_attr(test, path = "snapshot/tests/hooks.rs")]
 pub(super) mod hooks;
 
 /// Cadence of the snapshot thread. Native hardcodes one death check per second,

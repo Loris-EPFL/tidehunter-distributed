@@ -480,7 +480,6 @@ impl ReadCache {
 }
 
 #[path = "read_cache/hooks.rs"]
-#[cfg_attr(test, path = "read_cache/test_hooks.rs")]
 mod hooks;
 mod stats;
 mod table;

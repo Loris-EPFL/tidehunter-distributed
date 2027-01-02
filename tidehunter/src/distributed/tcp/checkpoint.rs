@@ -12,3 +12,137 @@ pub(crate) enum RetirementResult {
     Completed,
     Busy,
 }
+
+impl Client {
+    pub fn retirement_files(
+        &mut self,
+        authority_epoch: u64,
+        epoch: u64,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<u64>, TcpError> {
+        if limit == 0 || limit > 256 || epoch >= authority_epoch {
+            return Err(TcpError::new("invalid retained WAL file page"));
+        }
+        match self.request(Request::RetirementFiles {
+            authority_epoch,
+            epoch,
+            after,
+            limit,
+        })? {
+            Response::RetirementFiles(files)
+                if files.len() <= limit
+                    && files.windows(2).all(|pair| pair[0] < pair[1])
+                    && files.iter().all(|offset| {
+                        offset % self.expected.wal_file_bytes == 0
+                            && after.is_none_or(|after| *offset > after)
+                    }) =>
+            {
+                Ok(files)
+            }
+            response => self.wrong_variant("RetirementFiles", &response, "RetirementFiles within the page limit with strictly increasing, file-aligned offsets after the cursor"),
+        }
+    }
+
+    pub(crate) fn retire_files_if_idle(
+        &mut self,
+        authority_epoch: u64,
+        epoch: u64,
+        files: Vec<u64>,
+    ) -> Result<RetirementResult, TcpError> {
+        if files.len() > 256
+            || epoch >= authority_epoch
+            || files.windows(2).any(|pair| pair[0] >= pair[1])
+            || files
+                .iter()
+                .any(|offset| offset % self.expected.wal_file_bytes != 0)
+        {
+            return Err(TcpError::new("invalid retained WAL retirement decision"));
+        }
+        let request = Request::RetireWalFiles {
+            authority_epoch,
+            epoch,
+            files: files
+                .into_iter()
+                .map(|file_start| RetireProof {
+                    file_start,
+                    inode: None,
+                    seal_generation: None,
+                })
+                .collect(),
+            witness: None,
+        };
+        self.retirement_reply(request)
+    }
+
+    /// Retire durably sealed files of the serving stream (`epoch ==
+    /// authority_epoch`). Every proof names the exact inode and seal; the
+    /// witness comes from one adopted Exact root. The coordinator proved the
+    /// files unreferenced by every retained root and view; a coordinator read
+    /// holds its index pin until its terminal completion, so no read of a
+    /// proved file is in flight. The owner drains its own target I/O.
+    pub(crate) fn retire_sealed_files(
+        &mut self,
+        authority_epoch: u64,
+        proofs: Vec<RetireProof>,
+        witness: RetirementWitness,
+    ) -> Result<RetirementResult, TcpError> {
+        let bytes = self.expected.wal_file_bytes;
+        if proofs.is_empty()
+            || proofs.len() > 256
+            || proofs
+                .windows(2)
+                .any(|pair| pair[0].file_start >= pair[1].file_start)
+            || proofs.iter().any(|proof| {
+                proof.file_start % bytes != 0
+                    || proof.inode.is_none()
+                    || proof.seal_generation.is_none()
+            })
+        {
+            return Err(TcpError::new("invalid sealed WAL retirement decision"));
+        }
+        let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
+        let outcome = self.retirement_reply(Request::RetireWalFiles {
+            authority_epoch,
+            epoch: authority_epoch,
+            files: proofs,
+            witness: Some(witness),
+        })?;
+        if outcome == RetirementResult::Completed {
+            self.forget_retired_members(authority_epoch, &files);
+        }
+        Ok(outcome)
+    }
+
+    /// Close the pool's handles of retired files of the serving export of
+    /// `epoch`. Its controllers are shared with live files and stay connected.
+    ///
+    /// The NQN and namespace ID name one file index of one epoch, and WAL
+    /// positions never go back, so no later file takes them. A handle closes
+    /// only when its last user drops it.
+    fn forget_retired_members(&self, epoch: u64, files: &[u64]) {
+        let Some(pool) = &self.live_pool else {
+            return;
+        };
+        let (database, partition) = (self.expected.inventory.database, self.expected.partition);
+        let bytes = self.expected.wal_file_bytes;
+        pool.forget_members(files.iter().map(|start| {
+            let name = wal_export_name(
+                FILES_PER_SUBSYSTEM,
+                database,
+                partition,
+                epoch,
+                start / bytes,
+            );
+            (name.nqn, name.nsid)
+        }));
+    }
+
+    fn retirement_reply(&mut self, request: Request) -> Result<RetirementResult, TcpError> {
+        match self.request(request)? {
+            Response::Retired(RetirementOutcome::Completed) => Ok(RetirementResult::Completed),
+            Response::Retired(RetirementOutcome::Busy) => Ok(RetirementResult::Busy),
+            response => self.wrong_variant("RetireWalFiles", &response, "Retired"),
+        }
+    }
+}

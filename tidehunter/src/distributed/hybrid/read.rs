@@ -34,7 +34,6 @@ use std::time::{Duration, Instant};
 
 mod batch;
 mod decode;
-#[cfg_attr(test, path = "read/tests/hooks.rs")]
 mod hooks;
 pub(super) use decode::{MemberKey, decode_entry_at};
 pub(crate) use decode::{SourceRecord, index_key_sum};

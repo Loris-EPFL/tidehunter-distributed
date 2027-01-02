@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 mod buffers;
 mod complete;
 mod enter;
-#[cfg_attr(test, path = "live_io/tests/hooks.rs")]
 mod hooks;
 mod plan;
 mod reap;

@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::Shutdown;
 use std::sync::mpsc;
 
+mod client;
 mod hooks;
 mod host_session;
 mod replay_page;
@@ -18,6 +19,7 @@ mod session;
 
 mod wait;
 
+pub(super) use client::ClientState;
 use hooks::LongPoll;
 pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;

@@ -2,6 +2,7 @@
 //! file backing, one permanent export subsystem per owner).
 
 pub mod live_connect;
+pub mod live_io;
 pub mod live_metrics;
 pub mod live_namespace;
 pub mod live_pool;

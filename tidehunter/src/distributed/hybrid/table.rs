@@ -70,7 +70,6 @@ use std::thread;
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
 mod counters;
-#[cfg_attr(test, path = "table/tests/hooks.rs")]
 mod hooks;
 mod lookup;
 mod open;

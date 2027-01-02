@@ -40,3 +40,12 @@ impl StorageNode {
         String::new()
     }
 }
+
+impl Client {
+    pub(in crate::distributed::tcp) fn injected_fault(
+        &mut self,
+        _request: &Request,
+    ) -> Result<(), TcpError> {
+        Ok(())
+    }
+}

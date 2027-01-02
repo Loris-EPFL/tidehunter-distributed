@@ -49,6 +49,11 @@ mod latch;
 // todo remove re-export
 pub use minibytes;
 
+#[cfg(all(feature = "experimental-distributed", feature = "test_methods"))]
+pub use distributed::db::{
+    RelocationCallback, RelocationGate, RelocationObservation, RelocationStreamId,
+    RelocationTestError, RelocationWorkerWitness, StreamObservation,
+};
 pub use index::index_table::IndexWalPosition;
 pub use relocation::{Decision, RelocationStrategy, compute_target_position_from_ratio};
 

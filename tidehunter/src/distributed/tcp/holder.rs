@@ -72,3 +72,52 @@ impl HolderCell {
         }
     }
 }
+
+/// The coordinator's client methods. They live beside the cell that answers
+/// them, so the wire pair reads as one contract.
+impl super::Client {
+    /// Attach this owner's takeover flag, set once the owner answered that
+    /// another open took the database. Only a write worker's client gets one;
+    /// every other client leaves it unset.
+    pub(crate) fn set_superseded_flag(&mut self, superseded: Arc<AtomicBool>) {
+        self.superseded = Some(superseded);
+    }
+
+    /// Refuse a write step of a superseded open: the gate of a resume and of a
+    /// queue connect, which could otherwise run to their own bounds.
+    pub(crate) fn ensure_held(&self) -> Result<(), TcpError> {
+        match &self.superseded {
+            // Acquire pairs with the watch's Release store.
+            Some(superseded) if superseded.load(Ordering::Acquire) => Err(TcpError::with_kind(
+                std::io::ErrorKind::ConnectionAborted,
+                format!(
+                    "this open no longer holds the database on owner partition {}",
+                    self.expected.partition
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Ask the owner what became of the generation `authority_epoch` that
+    /// `holder` fenced, within `budget` and never more than the session's own
+    /// timeout.
+    pub(crate) fn check_holder(
+        &mut self,
+        authority_epoch: u64,
+        holder: [u8; 16],
+        budget: Duration,
+    ) -> Result<HolderState, TcpError> {
+        let previous = self.timeout;
+        self.timeout = previous.min(budget);
+        let reply = self.request(super::Request::CheckHolder {
+            authority_epoch,
+            holder,
+        });
+        self.timeout = previous;
+        match reply? {
+            super::Response::Holder { state } => Ok(state),
+            response => self.wrong_variant("CheckHolder", &response, "Holder"),
+        }
+    }
+}

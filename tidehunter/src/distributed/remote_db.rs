@@ -12,10 +12,16 @@
 //! Values remain on the selected node's native WAL. The coordinator retains only
 //! native-routed index references and bounded in-flight complete batches.
 
-pub(crate) mod file_inventory;
-
 use super::codec::{CompleteBatch, Mutation};
 use super::group::FrameBatches;
+pub use super::hybrid::HybridIndexConfig;
+use super::hybrid::StoredSnapshot;
+use super::hybrid::loader::{CutSources, allocation_capacity};
+use super::hybrid::position::VersionPosition;
+use super::hybrid::read::{ValueReader, is_empty_value_position};
+use super::hybrid::region::{HybridRegionStore, StreamFront};
+use super::hybrid::replay::{ReplayTransport, replay_into};
+use super::hybrid::table::{HybridTable, ResolvedValue};
 use super::nvmeof::MAX_ARCHIVE_IO_QUEUES;
 use super::storage::{
     DurableBatch, PartitionConfig, ScanStart, StaticInventory, WAL_REPLAY_WINDOW_BATCHES,
@@ -23,7 +29,10 @@ use super::storage::{
     read_metadata_payload,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig, LostWrites};
-use super::tcp::{NodeStatus, OwnerGenerationState, TlsFiles};
+use super::tcp::{
+    Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
+    Receipts, TlsFiles,
+};
 use super::types::{BatchVersion, MutationVersion};
 use crate::db::CONTROL_REGION_FILE;
 use crate::key_shape::{KeyShape, KeySpace};
@@ -41,3 +50,218 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+mod hooks;
+use hooks::*;
+mod client_worker;
+mod config;
+mod manifest;
+mod open;
+mod read;
+mod stats;
+pub(crate) use client_worker::StreamControls;
+use client_worker::*;
+pub(crate) use config::PACKED_PAGE_INFLIGHT_DEFAULT;
+pub use config::{RemoteDatabaseConfig, RemoteEndpoint};
+use manifest::*;
+pub use stats::RecoveryStats;
+mod callback_starts;
+
+mod stream_positions;
+use stream_positions::{OwnerTail, check_stream_bound, seed_positions};
+mod failure;
+pub(crate) mod holder_watch;
+pub(in crate::distributed::remote_db) use failure::{
+    FirstFailure, failure_context, record_first_failure,
+};
+mod authority_lifecycle;
+pub(crate) use authority_lifecycle::drop_db;
+pub use authority_lifecycle::{AuthorityLifecycle, OwnerControlConfig};
+mod concurrent;
+mod dead_wal_files;
+mod owner_sessions;
+mod relocation;
+pub(crate) use concurrent::ConcurrentRemoteDatabase;
+pub use concurrent::LiveFinalShutdownEvidence;
+pub(crate) use relocation::RelocationReport;
+#[cfg(feature = "test_methods")]
+pub(crate) use relocation::{CallbackDecision, RelocationGate};
+mod durable_cut;
+pub use durable_cut::DurableCutStats;
+
+use durable_cut::RecoveryReason;
+mod archive_retirement;
+mod fencing_generations;
+pub(crate) mod file_inventory;
+use fencing_generations::AuthorityGeneration;
+
+pub(crate) mod pending_read;
+pub(crate) mod write_core;
+use write_core::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
+use write_core::owner_queue::OwnerQueue;
+use write_core::owner_sender::{OrderedCommand, OwnerSender};
+use write_core::transport_budget::{
+    AppendByteBudget, DEFAULT_OWNER_APPEND_OCCUPANCY, validate_owner_occupancy,
+};
+use write_core::worker_group::{GroupDrain, WorkerPolicy, take_ready_group};
+pub(crate) mod read_cache;
+mod transports;
+use pending_read::{PositionHashBuilder, ReadService};
+pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
+use read_cache::{ReadCache, ReadCachePolicy};
+
+pub(crate) struct RemoteDatabase {
+    core: Arc<write_core::core::WriteCore>,
+    /// Handles exposed by the declared shape after canonical reconciliation.
+    keyspaces: HashMap<String, KeySpace>,
+    /// The value path over the owners' read lanes; shared with the concurrent
+    /// facade so a read is one fetch, one CRC check and one native decode.
+    reader: Arc<ValueReader>,
+    /// The holder check threads, one per owner. Dropped after `Drop::drop`
+    /// stopped and joined them.
+    holder_watch: holder_watch::HolderWatch,
+    /// The one DMA reaper of detached live write queues, joined by
+    /// `Drop::drop`.
+    resume_reaper: super::tcp::ResumeReaper,
+    // The shared core joins every worker before this directory lock is dropped.
+    _lock: DbLock,
+}
+
+impl RemoteDatabase {
+    pub(crate) fn key_shape(&self) -> &KeyShape {
+        &self.core.shape
+    }
+
+    pub(crate) fn exposed_keyspaces(&self) -> &HashMap<String, KeySpace> {
+        &self.keyspaces
+    }
+
+    /// Summed byte tail of the serving owner streams, the snapshot cadence
+    /// current position.
+    pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
+        self.core.table.owner_stream_tail_bytes()
+    }
+
+    /// Whether a relocation pass is running, which turns off the snapshot
+    /// thread's byte trigger (native `Db::relocation_running`). `Acquire`
+    /// pairs with the pass's `Release` store; the flag orders no data.
+    pub(crate) fn relocation_running(&self) -> bool {
+        self.core
+            .relocation_running
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// One native snapshot pass (the cadence thread's call).
+    pub(crate) fn snapshot_index(&self) -> Result<StoredSnapshot, LocalDbError> {
+        self.ensure_healthy()?;
+        self.core.snapshot_table()
+    }
+
+    /// Retries the files a retirement left (the cadence thread's call). A
+    /// closed or failed database retires nothing.
+    pub(crate) fn retire_left_files(&self) {
+        if self.ensure_healthy().is_ok() {
+            self.core.retire_left_files();
+        }
+    }
+
+    /// A failed snapshot pass is fail-stop, as native's `expect` on its pass
+    /// is: the exact cause becomes the engine's first recorded failure.
+    ///
+    /// A close is the exception: it stops the publisher and the write workers
+    /// under a running pass, which then fails. The close's own pass reports a
+    /// real failure to store.
+    pub(crate) fn record_snapshot_failure(&self, error: &LocalDbError) {
+        // Acquire pairs with the close's AcqRel swap. The close sets the flag
+        // before it stops anything, so a pass that saw a stop sees it here.
+        if self.core.closing.load(std::sync::atomic::Ordering::Acquire) {
+            eprintln!("warning: snapshot pass failed during close: {error}");
+            return;
+        }
+        self.poison(error);
+    }
+
+    /// The database identity provisioned at this path's first open.
+    pub fn database_id(&self) -> [u8; 16] {
+        self.core.config.storage.database
+    }
+
+    fn ensure_healthy(&self) -> Result<(), LocalDbError> {
+        self.core.ensure_healthy()
+    }
+
+    /// A failed or mismatched verified read is fail-stop for the whole engine.
+    /// The read's exact error becomes the first recorded cause.
+    pub(super) fn poison(&self, cause: &LocalDbError) {
+        self.core.fail(write_core::write::copy_error(cause));
+    }
+
+    pub fn drain(&self) -> Result<(), LocalDbError> {
+        self.core.drain()
+    }
+
+    pub fn recovery_stats(&self) -> RecoveryStats {
+        self.core.stats.recovery()
+    }
+    pub fn shutdown(&self) -> Result<(), LocalDbError> {
+        self.close_engine(|core| core.shutdown())
+    }
+}
+
+impl Drop for RemoteDatabase {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+        // The clients that hand queues over live in `core`, which drops after
+        // this function, so the reaper stops on its stop message rather than on
+        // a closed channel. Queues already sent are drained first.
+        self.resume_reaper.finish();
+    }
+}
+
+/// An I/O failure of the coordinator, with its kind kept.
+fn io_error(error: std::io::Error) -> LocalDbError {
+    LocalDbError::with_kind(error.kind(), error.to_string())
+}
+
+/// Bound independent endpoint operations by the available CPU parallelism.
+/// Scoped ownership joins every started operation on errors/panics.
+fn endpoint_map<T: Send, R: Send>(
+    items: &mut [T],
+    operation: impl Fn(usize, &mut T) -> Result<R, LocalDbError> + Sync,
+) -> Result<Vec<R>, LocalDbError> {
+    let mut output = Vec::with_capacity(items.len());
+    let parallelism = crate::parallelism::available();
+    for (wave, chunk) in items.chunks_mut(parallelism).enumerate() {
+        let results = thread::scope(|scope| {
+            let operation = &operation;
+            let mut handles = Vec::with_capacity(chunk.len());
+            let mut results = Vec::with_capacity(chunk.len());
+            for (slot, item) in chunk.iter_mut().enumerate() {
+                match thread::Builder::new()
+                    .spawn_scoped(scope, move || operation(wave * parallelism + slot, item))
+                {
+                    Ok(handle) => {
+                        handles.push(handle);
+                        results.push(None);
+                    }
+                    Err(error) => {
+                        results.push(Some(Err(io_error(error))));
+                        break;
+                    }
+                }
+            }
+            for (slot, handle) in handles.into_iter().enumerate() {
+                results[slot] = Some(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(LocalDbError::new("endpoint worker panicked"))),
+                );
+            }
+            results
+        });
+        // Consume errors only after all threads in this wave have joined.
+        for result in results.into_iter().flatten() {
+            output.push(result?);
+        }
+    }
+    Ok(output)
+}

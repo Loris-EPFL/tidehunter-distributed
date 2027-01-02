@@ -207,3 +207,77 @@ impl<'a> OwnerProgress<'a> {
         Ok(true)
     }
 }
+
+impl Client {
+    /// Wait for readiness instead of the active pause while control request
+    /// `id` awaits its reply, at most until the exchange deadline. Returns
+    /// `true` when this sweep ended in a wait, `false` when local work remains.
+    /// The stop wake of a progress client ends the
+    /// exchange with an error; it never certifies or skips anything.
+    pub(super) fn park_reply(&mut self, id: u64) -> Result<bool, TcpError> {
+        match self.wait_reply(id) {
+            Ok(Some(Woke::Stop)) => {
+                self.fail_connection();
+                Err(TcpError::new(
+                    "durable progress wait stopped: the coordinator poller is stopping",
+                ))
+            }
+            Ok(parked) => Ok(parked.is_some()),
+            Err(error) => {
+                self.fail_connection();
+                Err(error)
+            }
+        }
+    }
+
+    fn wait_reply(&mut self, id: u64) -> Result<Option<Woke>, TcpError> {
+        if let Some(wait) = &self.progress_wait {
+            wait.probe.sweep(self.reactor.progressed);
+            if !wait.probe.readiness_enabled() {
+                return Ok(None);
+            }
+        }
+        let Some((control, deadline)) = self.reactor.control else {
+            return Ok(None);
+        };
+        if control != id
+            || self.reactor.progressed
+            || self.reactor.control_result.is_some()
+            || !self.stream.wait_quiet()
+        {
+            return Ok(None);
+        }
+        let mut set = WaitSet::new(deadline);
+        set.socket(&self.stream.sock.socket)?;
+        if let Some(wait) = &self.progress_wait {
+            set.stop(&wait.stop)?;
+            set.instrument(&wait.probe, id);
+        }
+        Ok(Some(set.wait().map_err(TcpError::wait_unavailable)?))
+    }
+
+    /// Park until the pending correlated session exchange's reply or `wake_fd`
+    /// becomes readable, bounded only by that exchange's existing deadline.
+    /// Without such an exchange, or with buffered output, it returns at once:
+    /// the caller progresses instead of parking.
+    pub(crate) fn wait_session_reply_or_wake(
+        &mut self,
+        wake_fd: std::os::fd::RawFd,
+    ) -> Result<(), TcpError> {
+        let Some((_, deadline)) = self.reactor.control else {
+            return Ok(());
+        };
+        if !self.stream.wait_quiet() {
+            return Ok(());
+        }
+        let mut set = WaitSet::new(deadline);
+        set.socket(&self.stream.sock.socket)?;
+        set.wake_fd(wake_fd).map_err(TcpError::wait_unavailable)?;
+        // A lost peer shows in the next progress turn, which resumes a
+        // transport break.
+        if set.wait().map_err(TcpError::wait_unavailable)? == Woke::Completion {
+            crate::distributed::sys::consume_eventfd(wake_fd).map_err(TcpError::component)?;
+        }
+        Ok(())
+    }
+}
