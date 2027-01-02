@@ -110,6 +110,8 @@ impl ControlContext {
         }
         // The epoch is active and installed: from here its holder keeps it.
         self.holder.bind(epoch, holder);
+        // Every older generation is sealed now.
+        self.spawn_space_sweep(epoch);
         status.max_frame_bytes = limits.max_frame_bytes;
         status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;

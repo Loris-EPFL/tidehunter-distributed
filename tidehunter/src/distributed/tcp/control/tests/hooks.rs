@@ -49,6 +49,9 @@ pub(in crate::distributed::tcp) struct ContextHooks {
     /// Runs in the next deferred teardown after its first removal, with no
     /// gate held.
     pub(in crate::distributed::tcp) after_first_teardown_step: Once,
+    /// Runs in the next space sweep before its first generation, with no lock
+    /// held.
+    pub(in crate::distributed::tcp) before_sweep_generation: Once,
     /// Parks a `ResolveLiveRecords` after its file leases exist (counters
     /// incremented) and before the token is published.
     pub(in crate::distributed::tcp) before_publish_live_leases: Once,
@@ -115,6 +118,10 @@ impl ContextHooks {
 
     pub(in crate::distributed::tcp) fn after_first_teardown_step(&self) -> Deferred {
         Deferred(self.after_first_teardown_step.lock().take())
+    }
+
+    pub(in crate::distributed::tcp) fn before_sweep_generation(&self) -> Deferred {
+        Deferred(self.before_sweep_generation.lock().take())
     }
 
     pub(in crate::distributed::tcp) fn before_publish_live_leases(&self) {
