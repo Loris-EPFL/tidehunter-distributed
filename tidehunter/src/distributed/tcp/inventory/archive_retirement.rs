@@ -458,6 +458,9 @@ impl NodeInventory {
             inventory
                 .released(|| log.unlink_pending_retirements(&pending_entries))
                 .map_err(TcpError::component)?;
+            inventory.value_wal_unlinks = inventory
+                .value_wal_unlinks
+                .saturating_add(u64::try_from(pending_entries.len()).unwrap_or(u64::MAX));
             inventory
                 .released(|| super::retirement::finish_tombstones(target, &log, &pending_entries))
                 .map_err(TcpError::component)?;
