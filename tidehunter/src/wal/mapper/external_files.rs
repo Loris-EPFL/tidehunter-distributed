@@ -3,6 +3,10 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "mapper_tests.rs"]
+mod tests;
+
 impl UnlinkWorker {
     /// No thread: an owner stream closes and removes its retired files on the
     /// mapper thread, so that a node does not run a thread per stream for it.

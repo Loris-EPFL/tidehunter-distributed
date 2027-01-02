@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod loader_cadence_tests;
+
 /// Decode one native WAL entry payload taken from a distributed member frame.
 ///
 /// The distributed value path verifies the member frame itself (its length

@@ -1,5 +1,21 @@
 use super::*;
 
+#[cfg(feature = "experimental-distributed")]
+#[path = "cadence_tests.rs"]
+mod cadence_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "cell_update_tests.rs"]
+mod cell_update_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "entry_extra_tests.rs"]
+mod entry_extra_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "flush_cut_tests.rs"]
+mod flush_cut_tests;
+#[cfg(feature = "experimental-distributed")]
+#[path = "flush_stamp_tests.rs"]
+mod flush_stamp_tests;
+
 impl<P: IndexPosition> LargeTable<P> {
     /// Test-only: positions held in the in-memory overlays of all cells.
     #[cfg(all(test, feature = "experimental-distributed"))]

@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[cfg(test)]
+mod logical_tests;
+#[cfg(test)]
+mod merge_tests;
+#[cfg(test)]
+mod version_tests;
+
 impl<P: IndexPosition> IndexTable<P> {
     /// Test-only: the number of entries in the flat buffer.
     #[cfg(test)]

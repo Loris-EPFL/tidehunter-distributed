@@ -135,3 +135,11 @@ impl ExternalPreparation {
         Ok(())
     }
 }
+
+/// Test-only FIEMAP probe shared by WAL and owner prewrite tests.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod fiemap;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "external_tests.rs"]
+mod tests;
