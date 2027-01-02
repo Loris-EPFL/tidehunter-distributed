@@ -1,11 +1,13 @@
 // See docs/snapshot_mechanism.md for an overview of how the flusher integrates
 // with the two-pass snapshot mechanism.
+#[cfg(feature = "experimental-distributed")]
+use crate::background_health::{BackgroundHealth, BackgroundThread};
 use crate::cell::CellId;
 use crate::context::KsContext;
 use crate::db::Db;
-use crate::index::index_format::IndexFormat;
 use crate::index::index_table::IndexTable;
 use crate::index::levels::{IndexLevels, IndexShard};
+use crate::index::position::{IndexPosition, PositionIndexFormat};
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::Loader;
 use crate::metrics::Metrics;
@@ -21,40 +23,69 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-pub struct IndexFlusher {
-    senders: Vec<mpsc::Sender<FlusherCommand>>,
+pub struct IndexFlusher<P: IndexPosition = WalPosition> {
+    senders: Vec<mpsc::Sender<FlusherCommand<P>>>,
     metrics: Arc<Metrics>,
 }
 
-pub(crate) struct IndexFlusherThread {
-    db: Weak<Db>,
-    receiver: mpsc::Receiver<FlusherCommand>,
+pub(crate) struct IndexFlusherThread<P: IndexPosition = WalPosition, H: FlusherHost<P> = Db> {
+    db: Weak<H>,
+    receiver: mpsc::Receiver<FlusherCommand<P>>,
     metrics: Arc<Metrics>,
     thread_id: usize,
 }
 
-pub enum FlusherCommand {
-    Command(IndexFlushCommand),
+/// What a flusher thread needs from the database it works for: [`Db`], or
+/// the coordinator of the distributed store.
+pub trait FlusherHost<P: IndexPosition>: Loader<P> + Send + Sync + 'static {
+    fn update_flushed_index(
+        &self,
+        ks: KeySpace,
+        cell: CellId,
+        original: Arc<IndexTable<P>>,
+        new_levels: IndexLevels,
+    );
+
+    fn update_relocated_index(&self, ks: KeySpace, cell: CellId, new_levels: IndexLevels);
+
+    fn ks_context(&self, ks: KeySpace) -> &KsContext;
+
+    /// Called between the flush work and its visible completion.
+    fn before_flush_completion(&self) {}
+
+    /// Where a failed flusher thread is reported, if anywhere.
+    #[cfg(feature = "experimental-distributed")]
+    fn background_health(&self) -> Option<Arc<BackgroundHealth>> {
+        None
+    }
+}
+
+pub enum FlusherCommand<P: IndexPosition = WalPosition> {
+    Command(IndexFlushCommand<P>),
     Barrier(Arc<SendGuard>),
 }
 
-pub struct IndexFlushCommand {
+pub struct IndexFlushCommand<P: IndexPosition = WalPosition> {
     pub(crate) ks: KeySpace,
     pub(crate) cell: CellId,
-    pub(crate) flush_kind: FlushKind,
+    pub(crate) flush_kind: FlushKind<P>,
+    /// The frontier captured when the flush was requested, for a position
+    /// whose frontier can fall before the flush runs. `()` natively.
+    pub(crate) cut: P::RequestCut,
 }
 
-impl IndexFlushCommand {
-    pub fn new(ks: KeySpace, cell: CellId, flush_kind: FlushKind) -> Self {
+impl<P: IndexPosition> IndexFlushCommand<P> {
+    pub fn new(ks: KeySpace, cell: CellId, flush_kind: FlushKind<P>) -> Self {
         Self {
             ks,
             cell,
             flush_kind,
+            cut: Default::default(),
         }
     }
 }
 
-pub enum FlushKind {
+pub enum FlushKind<P: IndexPosition = WalPosition> {
     /// Flush dirty contents, producing a new on-disk level state.
     ///
     /// - `dirty` is the dirty/loaded in-memory index provided by the caller.
@@ -76,7 +107,7 @@ pub enum FlushKind {
     ///   reflushed at a fresh position. This is how dirty sharded cells
     ///   evacuate stale shards that re-sharding leaves untouched.
     Flush {
-        dirty: Arc<IndexTable>,
+        dirty: Arc<IndexTable<P>>,
         current_levels: IndexLevels,
         loaded: bool,
         relocate_positions: HashSet<WalPosition>,
@@ -100,16 +131,16 @@ pub enum FlushKind {
     },
 }
 
-impl IndexFlusher {
-    pub fn new(senders: Vec<mpsc::Sender<FlusherCommand>>, metrics: Arc<Metrics>) -> Self {
+impl<P: IndexPosition> IndexFlusher<P> {
+    pub fn new(senders: Vec<mpsc::Sender<FlusherCommand<P>>>, metrics: Arc<Metrics>) -> Self {
         assert!(!senders.is_empty(), "Must have at least one flusher thread");
         Self { senders, metrics }
     }
 
     /// Start flusher threads with the given receivers and database reference
-    pub fn start_threads(
-        receivers: Vec<mpsc::Receiver<FlusherCommand>>,
-        db: Weak<Db>,
+    pub fn start_threads<H: FlusherHost<P>>(
+        receivers: Vec<mpsc::Receiver<FlusherCommand<P>>>,
+        db: Weak<H>,
         metrics: Arc<Metrics>,
     ) -> Vec<JoinHandle<()>> {
         receivers
@@ -118,18 +149,34 @@ impl IndexFlusher {
             .map(|(thread_id, receiver)| {
                 let flusher_thread =
                     IndexFlusherThread::new(db.clone(), receiver, metrics.clone(), thread_id);
+                let run = move || flusher_thread.run();
+                #[cfg(feature = "experimental-distributed")]
+                let run = {
+                    let health = db.upgrade().and_then(|db| db.background_health());
+                    move || match health {
+                        Some(health) => health.run(BackgroundThread::Flusher, run),
+                        None => run(),
+                    }
+                };
 
                 thread::Builder::new()
                     .name(format!("flusher-{thread_id}"))
-                    .spawn(move || flusher_thread.run())
+                    .spawn(run)
                     .unwrap()
             })
             .collect()
     }
 
-    pub fn request_flush(&self, ks: KeySpace, cell: CellId, flush_kind: FlushKind) {
+    pub fn request_flush(
+        &self,
+        ks: KeySpace,
+        cell: CellId,
+        flush_kind: FlushKind<P>,
+        cut: P::RequestCut,
+    ) {
         let thread_index = self.get_thread_for_cell(&cell);
-        let command = IndexFlushCommand::new(ks, cell, flush_kind);
+        let mut command = IndexFlushCommand::new(ks, cell, flush_kind);
+        command.cut = cut;
         self.metrics.flush_pending.add(1);
         self.senders[thread_index]
             .send(FlusherCommand::Command(command))
@@ -162,7 +209,7 @@ impl IndexFlusher {
 }
 
 /// Returns `(min_key, max_key)` from a non-empty sorted slice of entries.
-fn shard_bounds(entries: &[(Bytes, WalPosition)]) -> (Vec<u8>, Vec<u8>) {
+fn shard_bounds<P>(entries: &[(Bytes, P)]) -> (Vec<u8>, Vec<u8>) {
     (
         entries
             .first()
@@ -181,7 +228,7 @@ fn shard_bounds(entries: &[(Bytes, WalPosition)]) -> (Vec<u8>, Vec<u8>) {
 /// and a cutoff never combine: a cutoff flush that changes nothing returns
 /// without a level set, which would discard shards the updates had
 /// rewritten.
-pub enum RelocationFlush {
+pub enum RelocationFlush<P: IndexPosition = WalPosition> {
     /// A regular flush, which a clean cell skips; the other variants flush
     /// a clean cell too.
     None,
@@ -189,17 +236,17 @@ pub enum RelocationFlush {
     /// compare-and-set on the key's latest position, which must be below
     /// the frontier or, for the copy of a side-WAL record, exactly the
     /// position the copy was made from.
-    Updates(RelocationUpdates),
+    Updates(RelocationUpdates<P>),
     /// Drop the L0 and overlay entries below this position: relocation-filter
     /// key spaces reclaim their values instead of copying them, and deeper
     /// levels shed theirs on their next rewrite.
-    Cutoff(u64),
+    Cutoff(P::Offset),
 }
 
-impl IndexFlusherThread {
+impl<P: IndexPosition, H: FlusherHost<P>> IndexFlusherThread<P, H> {
     pub fn new(
-        db: Weak<Db>,
-        receiver: mpsc::Receiver<FlusherCommand>,
+        db: Weak<H>,
+        receiver: mpsc::Receiver<FlusherCommand<P>>,
         metrics: Arc<Metrics>,
         thread_id: usize,
     ) -> Self {
@@ -228,13 +275,16 @@ impl IndexFlusherThread {
                     let ks_context = db.ks_context(command.ks);
                     let is_relocation =
                         matches!(command.flush_kind, FlushKind::ForceRelocate { .. });
-                    if let Some((original_index, new_levels)) =
-                        Self::handle_command(&*db, &command, ks_context, RelocationFlush::None)
-                    {
+                    if let Some((original_index, new_levels)) = IndexFlusherThread::handle_command(
+                        &*db,
+                        &command,
+                        ks_context,
+                        RelocationFlush::None,
+                    ) {
                         // Failpoint between the flush work and its visible
                         // completion: lets tests pause here to interleave
                         // writes with an in-flight flush deterministically.
-                        db.large_table.fp.fp_flush_before_completion();
+                        db.before_flush_completion();
                         if is_relocation {
                             db.update_relocated_index(command.ks, command.cell, new_levels);
                         } else {
@@ -255,13 +305,17 @@ impl IndexFlusherThread {
             }
         }
     }
+}
 
-    pub(crate) fn handle_command<L: Loader>(
+// The flush work needs only a `Loader`, so it is not tied to the host of the
+// thread.
+impl IndexFlusherThread {
+    pub(crate) fn handle_command<P: IndexPosition, L: Loader<P>>(
         loader: &L,
-        command: &IndexFlushCommand,
+        command: &IndexFlushCommand<P>,
         ctx: &KsContext,
-        relocation: RelocationFlush,
-    ) -> Option<(Arc<IndexTable>, IndexLevels)> {
+        relocation: RelocationFlush<P>,
+    ) -> Option<(Arc<IndexTable<P>>, IndexLevels)> {
         // Sharded ForceRelocate short-circuits before the merge-build
         // path below, which would collapse the shard btree into one blob.
         if let FlushKind::ForceRelocate {
@@ -355,7 +409,9 @@ impl IndexFlusherThread {
         // disk-derived entries (relocated copies at WAL-tail offsets, i.e.
         // >= the frontier) into `data`, where this offset predicate would
         // misread them as unprocessed in-flight writes and drop them.
-        merged_l0.retain_processed(loader.last_processed_wal_position());
+        merged_l0.retain_processed(
+            P::requested_cut(command.cut).unwrap_or_else(|| loader.last_processed_wal_position()),
+        );
 
         // `RelocationUpdates::apply` uses compare-and-set semantics — it can
         // only rewrite positions for keys already in the table it is applied
@@ -510,11 +566,11 @@ impl IndexFlusherThread {
     /// `None`. The `expect` here matches the other flusher `load` call sites —
     /// a failure indicates a corrupt or missing blob and isn't recoverable on
     /// this thread.
-    fn load_l1_or_default<L: Loader>(
+    fn load_l1_or_default<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ctx: &KsContext,
         l1: Option<WalPosition>,
-    ) -> IndexTable {
+    ) -> IndexTable<P> {
         match l1 {
             Some(pos) => loader
                 .load(&ctx.ks_config, pos)
@@ -536,14 +592,18 @@ impl IndexFlusherThread {
     /// keeps them and turns the values below it into tombstones, so
     /// `clean_self` drops each together with the flat entry it shadows (see
     /// `IndexTable::retain_above_position`).
-    fn process_l1_blob<L: Loader>(loader: &L, ctx: &KsContext, table: &mut IndexTable) {
-        let _: bool = table.retain_above_position(loader.min_wal_position(), ctx.has_promoted());
+    fn process_l1_blob<P: IndexPosition, L: Loader<P>>(
+        loader: &L,
+        ctx: &KsContext,
+        table: &mut IndexTable<P>,
+    ) {
+        loader.retain_live_entries(table, &ctx.ks_config, ctx.has_promoted());
         Self::run_compactor(ctx, table);
         table.clean_self();
     }
 
     // todo - result of compactor is not applied to in-memory index for DirtyLoaded
-    fn run_compactor(ctx: &KsContext, index: &mut IndexTable) {
+    fn run_compactor<P: IndexPosition>(ctx: &KsContext, index: &mut IndexTable<P>) {
         if let Some(compactor) = ctx.ks_config.compactor() {
             let pre_compact_len = index.len();
             index.compact_with(|iter| (compactor)(iter));
@@ -560,17 +620,17 @@ impl IndexFlusherThread {
     /// auto-sharding disabled), splits in-memory and flushes one blob per
     /// shard. The split is a pure in-memory partition of `new_l1` — no
     /// further shards are loaded from disk.
-    fn write_promoted_l1<L: Loader>(
+    fn write_promoted_l1<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ctx: &KsContext,
         ks: KeySpace,
-        new_l1: IndexTable,
+        new_l1: IndexTable<P>,
     ) -> IndexLevels {
         let threshold = ctx.config.auto_shard_threshold();
         let serialized = ctx
             .ks_config
             .index_format()
-            .serialize_index(&new_l1, &ctx.ks_config);
+            .serialize_index_for(&new_l1, &ctx.ks_config);
         if serialized.len() > threshold {
             return Self::flush_split_l1(loader, ctx, ks, new_l1, threshold);
         }
@@ -587,15 +647,15 @@ impl IndexFlusherThread {
     /// A shard that's still oversize after collapsing to a single entry
     /// is written as-is — the WAL layer will panic if the frame exceeds
     /// the fragment, matching the design's "reshape the keyspace" guidance.
-    fn flush_split_l1<L: Loader>(
+    fn flush_split_l1<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ctx: &KsContext,
         ks: KeySpace,
-        new_l1: IndexTable,
+        new_l1: IndexTable<P>,
         size_limit: usize,
     ) -> IndexLevels {
-        let entries: Vec<(Bytes, WalPosition)> = new_l1.iter().collect();
-        let mut shard_tables: Vec<(Vec<u8>, Vec<u8>, IndexTable)> = Vec::new();
+        let entries: Vec<(Bytes, P)> = new_l1.iter().collect();
+        let mut shard_tables: Vec<(Vec<u8>, Vec<u8>, IndexTable<P>)> = Vec::new();
         Self::split_recursive(&entries, &ctx.ks_config, size_limit, &mut shard_tables);
         debug_assert!(
             !shard_tables.is_empty(),
@@ -622,10 +682,10 @@ impl IndexFlusherThread {
     /// Flushes each `(min_key, max_key, table)` triple as its own WAL blob
     /// and inserts the resulting `IndexShard` into `target` keyed by
     /// `min_key`. Returns the total `frame_len` written.
-    fn flush_shard_tables<L: Loader>(
+    fn flush_shard_tables<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ks: KeySpace,
-        tables: &[(Vec<u8>, Vec<u8>, IndexTable)],
+        tables: &[(Vec<u8>, Vec<u8>, IndexTable<P>)],
         target: &mut BTreeMap<Vec<u8>, IndexShard>,
     ) -> u64 {
         let mut total_bytes = 0u64;
@@ -640,17 +700,17 @@ impl IndexFlusherThread {
     /// Re-sharding promote: partitions `merged_l0` by owning shard,
     /// rewrites touched shards (re-splitting on overflow), and preserves
     /// untouched shard positions.
-    fn write_sharded_promote<L: Loader>(
+    fn write_sharded_promote<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ctx: &KsContext,
         ks: KeySpace,
-        merged_l0: &IndexTable,
+        merged_l0: &IndexTable<P>,
         current_shards: &BTreeMap<Vec<u8>, IndexShard>,
     ) -> IndexLevels {
         // `iter_with_tombstones` collapses Removed→INVALID and discards the
         // original offset. Use the WAL tail as the placeholder so the merge
         // path's monotonic-offset assertion holds.
-        let tombstone_placeholder = WalPosition::new(loader.current_wal_position().max(1), 1);
+        let tombstone_placeholder = P::tail(loader.current_wal_position());
         let first_owner: &[u8] = current_shards
             .keys()
             .next()
@@ -661,7 +721,7 @@ impl IndexFlusherThread {
         // btree key fall to the first shard so they extend it leftward.
         // Partition keys borrow into `current_shards`, so the routing loop
         // does not allocate per dirty key.
-        let mut partitions: BTreeMap<&[u8], IndexTable> = BTreeMap::new();
+        let mut partitions: BTreeMap<&[u8], IndexTable<P>> = BTreeMap::new();
         for (key, pos) in merged_l0.iter_with_tombstones() {
             let owner: &[u8] = current_shards
                 .range::<[u8], _>((Bound::Unbounded, Bound::Included(key.as_ref())))
@@ -692,7 +752,7 @@ impl IndexFlusherThread {
         if new_shards.is_empty() {
             // Every shard got tombstoned out. Fall back to a single empty
             // L1 blob so the cell still has a valid post-promote shape.
-            let empty = IndexTable::default();
+            let empty = IndexTable::<P>::default();
             let pos = loader
                 .flush(ks, &empty)
                 .expect("Failed to flush empty post-collapse L1");
@@ -713,13 +773,13 @@ impl IndexFlusherThread {
     /// a btree key of `current_shards`. Records the L1 shard metrics and
     /// returns the new shard btree, which is empty only when the cleanup
     /// emptied every rewritten shard and no other shard existed.
-    fn rewrite_shards<'a, L: Loader, T>(
+    fn rewrite_shards<'a, P: IndexPosition, L: Loader<P>, T>(
         loader: &L,
         ctx: &KsContext,
         ks: KeySpace,
         current_shards: &'a BTreeMap<Vec<u8>, IndexShard>,
         mut work: BTreeMap<&'a [u8], T>,
-        mut rewrite: impl FnMut(&mut IndexTable, T) -> bool,
+        mut rewrite: impl FnMut(&mut IndexTable<P>, T) -> bool,
     ) -> BTreeMap<Vec<u8>, IndexShard> {
         // `usize::MAX` when auto-sharding is disabled, so a rewrite never
         // splits the shard.
@@ -746,7 +806,7 @@ impl IndexFlusherThread {
             // Untouched shards keep their blobs until a later rewrite touches
             // them.
             Self::process_l1_blob(loader, ctx, &mut shard_table);
-            let entries: Vec<(Bytes, WalPosition)> = shard_table.iter().collect();
+            let entries: Vec<(Bytes, P)> = shard_table.iter().collect();
             if entries.is_empty() {
                 // All entries in this shard's range were tombstoned out.
                 continue;
@@ -754,13 +814,13 @@ impl IndexFlusherThread {
             let serialized = ctx
                 .ks_config
                 .index_format()
-                .serialize_index(&shard_table, &ctx.ks_config);
+                .serialize_index_for(&shard_table, &ctx.ks_config);
             let sub_shards = if serialized.len() <= split_threshold {
                 let (min_key, max_key) = shard_bounds(&entries);
                 vec![(min_key, max_key, shard_table)]
             } else {
                 split_events += 1;
-                let mut sub_shards: Vec<(Vec<u8>, Vec<u8>, IndexTable)> = Vec::new();
+                let mut sub_shards: Vec<(Vec<u8>, Vec<u8>, IndexTable<P>)> = Vec::new();
                 Self::split_recursive(&entries, &ctx.ks_config, split_threshold, &mut sub_shards);
                 sub_shards
             };
@@ -801,17 +861,17 @@ impl IndexFlusherThread {
     /// (its own L0 slot, if any, is ignored): `levels` when no shard changed,
     /// the rewritten shard set otherwise, or an empty set when the cleanup
     /// emptied every shard.
-    fn apply_relocation_updates_sharded<L: Loader>(
+    fn apply_relocation_updates_sharded<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ctx: &KsContext,
         ks: KeySpace,
-        merged_l0: &mut IndexTable,
+        merged_l0: &mut IndexTable<P>,
         levels: IndexLevels,
-        updates: RelocationUpdates,
+        updates: RelocationUpdates<P>,
     ) -> IndexLevels {
         let frontier = updates.last_processed();
         let mut local = RelocationUpdates::new(frontier);
-        let mut by_shard: BTreeMap<&[u8], RelocationUpdates> = BTreeMap::new();
+        let mut by_shard: BTreeMap<&[u8], RelocationUpdates<P>> = BTreeMap::new();
         for update in updates.into_updates() {
             if merged_l0.contains_key(update.reduced_key()) {
                 local.push(update);
@@ -854,7 +914,7 @@ impl IndexFlusherThread {
     /// - Flush post-pass: rewrite the blobs the normal merge/promote left
     ///   in place (e.g. untouched shards under re-sharding, or the L1 or
     ///   shards beneath a flush that took the L0-write branch or wrote no L0).
-    fn relocate_in_levels<L: Loader>(
+    fn relocate_in_levels<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ctx: &KsContext,
         ks: KeySpace,
@@ -940,7 +1000,7 @@ impl IndexFlusherThread {
 
     /// Loads the blob at `pos` and reflushes it at a fresh WAL position.
     /// `label` names the blob ("shard", "L0") for `expect` messages.
-    fn reflush_blob_at<L: Loader>(
+    fn reflush_blob_at<P: IndexPosition, L: Loader<P>>(
         loader: &L,
         ctx: &KsContext,
         ks: KeySpace,
@@ -958,17 +1018,17 @@ impl IndexFlusherThread {
     /// Recursively bisect `entries` by index. Appends each chunk that
     /// fits `size_limit` (or has a single entry, which is always
     /// accepted) to `out`.
-    fn split_recursive(
-        entries: &[(Bytes, WalPosition)],
+    fn split_recursive<P: IndexPosition>(
+        entries: &[(Bytes, P)],
         ks: &KeySpaceDesc,
         size_limit: usize,
-        out: &mut Vec<(Vec<u8>, Vec<u8>, IndexTable)>,
+        out: &mut Vec<(Vec<u8>, Vec<u8>, IndexTable<P>)>,
     ) {
         if entries.is_empty() {
             return;
         }
         let table = Self::build_shard_table(entries);
-        let serialized = ks.index_format().serialize_index(&table, ks);
+        let serialized = ks.index_format().serialize_index_for(&table, ks);
         if serialized.len() <= size_limit || entries.len() == 1 {
             let (min_key, max_key) = shard_bounds(entries);
             out.push((min_key, max_key, table));
@@ -979,7 +1039,7 @@ impl IndexFlusherThread {
         Self::split_recursive(&entries[mid..], ks, size_limit, out);
     }
 
-    fn build_shard_table(entries: &[(Bytes, WalPosition)]) -> IndexTable {
+    fn build_shard_table<P: IndexPosition>(entries: &[(Bytes, P)]) -> IndexTable<P> {
         let mut table = IndexTable::default();
         for (k, v) in entries {
             table.insert(k.clone(), *v);

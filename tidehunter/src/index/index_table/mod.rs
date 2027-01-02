@@ -1,16 +1,21 @@
-mod flat;
+#[cfg(feature = "experimental-distributed")]
+mod distributed_access;
+pub(crate) mod flat;
 use flat::{
     FlatIter, append_flat_varlen, build_flat_bytes, flat_count, flat_entry_at, flat_lower_bound,
-    flat_upper_bound, merge_into_flat,
+    flat_upper_bound, merge_into_flat_for,
 };
 
 use crate::index::index_format::Direction;
+use crate::index::position::{IndexCut, IndexPosition, TaggedPosition};
 use crate::key_shape::KeySpaceDesc;
 #[cfg(test)]
 use crate::primitives::cursor::SliceCursor;
 use crate::primitives::slice_buf::SliceBuf;
 use crate::primitives::var_int::{MAX_U16_VARINT, deserialize_u16_varint, serialize_u16_varint};
-use crate::wal::position::{HasOffset, LastProcessed, WalPosition};
+#[cfg(test)]
+use crate::wal::position::LastProcessed;
+use crate::wal::position::{HasOffset, WalPosition};
 use bytes::{Buf, BufMut, BytesMut};
 use minibytes::Bytes;
 use smallvec::{SmallVec, smallvec};
@@ -25,18 +30,18 @@ use std::ops::Bound;
 /// `IndexWalPosition` (so the last element is the latest). Inline capacity 1
 /// keeps the common single-write-per-key case allocation-free; the rare key
 /// rewritten again before promotion spills its extra positions to the heap.
-pub(super) type DataPositions = SmallVec<[IndexWalPosition; 1]>;
+pub(super) type DataPositions<T = IndexWalPosition> = SmallVec<[T; 1]>;
 
 /// The `data` write buffer: one entry per key, mapping the key to its ordered
 /// positions. A `BTreeMap` (vs. a flat `BTreeSet<(key, position)>`) lets the
 /// hot insert path reach a key with a single tree descent via `entry`, stores
 /// each key once, and makes `data.len()` the unique-key count the rest of the
 /// impl assumes.
-pub(super) type DataOverlay = BTreeMap<Bytes, DataPositions>;
+pub(super) type DataOverlay<T = IndexWalPosition> = BTreeMap<Bytes, DataPositions<T>>;
 
-#[derive(Default, Clone, Debug)]
+#[derive(Clone, Debug)]
 #[doc(hidden)]
-pub struct IndexTable {
+pub struct IndexTable<P: IndexPosition = WalPosition> {
     /// Write buffer: new entries land here before the next `promote_to_flat` call.
     /// `promote_to_flat` drains only entries whose WAL offset is below the
     /// supplied `last_processed`; unprocessed (in-flight) entries remain here
@@ -47,7 +52,7 @@ pub struct IndexTable {
     /// `IndexWalPosition`). Observable semantics treat the entry with the
     /// largest `IndexWalPosition` — the last vec element — as the live value
     /// for that key.
-    data: DataOverlay,
+    data: DataOverlay<P::Tagged>,
     /// Sum of unique key lengths currently in `data` (each key counted once,
     /// regardless of how many positions exist for it). Maintained
     /// incrementally where cheap, recomputed via `recount_data_stats`
@@ -100,15 +105,28 @@ pub struct IndexTable {
     key_size: Option<usize>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+impl<P: IndexPosition> Default for IndexTable<P> {
+    fn default() -> Self {
+        IndexTable {
+            data: BTreeMap::new(),
+            key_bytes: 0,
+            dirty_count: 0,
+            flat: Bytes::default(),
+            key_size: None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IndexWalPosition {
     pub(super) offset: u64,
     pub(super) len: u32,
     pub(super) kind: IndexEntryKind,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug, PartialOrd, Ord)]
-pub(super) enum IndexEntryKind {
+#[derive(Copy, Clone, Eq, PartialEq, Debug, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub enum IndexEntryKind {
     Clean,
     Modified,
     Removed,
@@ -123,7 +141,7 @@ impl IndexEntryKind {
         }
     }
 
-    pub(super) fn from_u8(b: u8) -> Self {
+    pub(crate) fn from_u8(b: u8) -> Self {
         match b {
             1 => IndexEntryKind::Modified,
             2 => IndexEntryKind::Removed,
@@ -164,9 +182,9 @@ fn adjust_dirty_count(dirty_count: &mut usize, was_dirty: bool, is_dirty: bool) 
 /// Iterate one entry per key — the key and its latest (largest IWP) position.
 /// Each key's `positions` vec is kept ascending, so the latest is its last
 /// element. Keys are yielded in ascending order (`BTreeMap` iteration).
-pub(super) fn data_latest_per_key(
-    data: &DataOverlay,
-) -> impl Iterator<Item = (&Bytes, &IndexWalPosition)> + '_ {
+pub(super) fn data_latest_per_key<T>(
+    data: &BTreeMap<Bytes, SmallVec<[T; 1]>>,
+) -> impl Iterator<Item = (&Bytes, &T)> + '_ {
     data.iter()
         .map(|(k, positions)| (k, positions.last().expect("data positions are never empty")))
 }
@@ -175,16 +193,39 @@ pub(super) fn data_latest_per_key(
 // IndexTable implementation
 // ---------------------------------------------------------------------------
 
-impl IndexTable {
+impl<P: IndexPosition> IndexTable<P> {
     /// Records the write of `k` at `v` and reports whether it is the key's
     /// latest position; see `checked_insert`.
-    pub fn insert(&mut self, k: Bytes, v: WalPosition) -> WriteOrder {
-        self.checked_insert(k, IndexWalPosition::new_modified(v))
+    pub fn insert(&mut self, k: Bytes, v: P) -> WriteOrder {
+        self.insert_settled(k, v, || P::Cut::NONE)
     }
 
     /// Records the removal of `k` at `v`; see `insert`.
-    pub fn remove(&mut self, k: Bytes, v: WalPosition) -> WriteOrder {
-        self.checked_insert(k, IndexWalPosition::new_removed(v))
+    pub fn remove(&mut self, k: Bytes, v: P) -> WriteOrder {
+        self.remove_settled(k, v, || P::Cut::NONE)
+    }
+
+    /// [`Self::insert`] that also drops the key's superseded versions, for a
+    /// position type with [`IndexPosition::DROP_SUPERSEDED`]. `settled` is the
+    /// loader's `last_processed`, now or earlier; it is read only when the key
+    /// already has a version here.
+    pub(crate) fn insert_settled(
+        &mut self,
+        k: Bytes,
+        v: P,
+        settled: impl FnOnce() -> P::Cut,
+    ) -> WriteOrder {
+        self.checked_insert(k, v.tag(IndexEntryKind::Modified), settled)
+    }
+
+    /// [`Self::remove`] that also drops superseded versions.
+    pub(crate) fn remove_settled(
+        &mut self,
+        k: Bytes,
+        v: P,
+        settled: impl FnOnce() -> P::Cut,
+    ) -> WriteOrder {
+        self.checked_insert(k, v.tag(IndexEntryKind::Removed), settled)
     }
 
     /// Records a live write in the `data` overlay.
@@ -218,7 +259,12 @@ impl IndexTable {
     ///
     /// See test_concurrent_single_value_update for the end-to-end test of
     /// out-of-order writes.
-    fn checked_insert(&mut self, k: Bytes, v: IndexWalPosition) -> WriteOrder {
+    fn checked_insert(
+        &mut self,
+        k: Bytes,
+        v: P::Tagged,
+        settled: impl FnOnce() -> P::Cut,
+    ) -> WriteOrder {
         let k = k.into_owned();
 
         // Enforce the recency assertion for keys promoted to flat but not yet
@@ -239,7 +285,7 @@ impl IndexTable {
         if !self.data.contains_key(&k)
             && let Some(existing) = self.flat_binary_search(&k)
             && !existing.is_clean()
-            && existing.offset != WalPosition::INVALID.offset()
+            && !existing.is_sentinel()
         {
             assert!(
                 v.newer_than(&existing),
@@ -254,14 +300,21 @@ impl IndexTable {
                 // `data` holds only genuine main-WAL (G0) writes — flagged
                 // positions (relocated side-WAL copies, tombstone sentinels)
                 // live exclusively in `flat`; see the `flat` field invariant.
+                // Before the push, so a key written again and again stays at
+                // two slots. At least the newest version remains.
+                if P::DROP_SUPERSEDED {
+                    Self::drop_superseded(oc.get_mut(), settled());
+                }
                 let prev = *oc.get().last().unwrap();
-                if prev.offset > v.offset {
+                if v.into_update_position()
+                    .precedes(prev.into_update_position())
+                {
                     // Stale: order it behind the newer position. Same canary
                     // as below: a repeated offset is never a legitimate write.
                     // Offsets are unique per key, so the slot found by offset
                     // is the slot in IWP order.
                     let positions = oc.get_mut();
-                    let slot = match positions.binary_search_by_key(&v.offset, |p| p.offset) {
+                    let slot = match positions.binary_search_by(|p| p.search_cmp(&v)) {
                         Err(slot) => slot,
                         Ok(_) => panic!("Index WAL position must be unique per key"),
                     };
@@ -271,7 +324,8 @@ impl IndexTable {
                 // The canary for a duplicate-key compressed batch or an
                 // ordering bug: a repeated offset is never a legitimate write.
                 assert!(
-                    prev.offset < v.offset,
+                    prev.into_update_position()
+                        .precedes(v.into_update_position()),
                     "Index WAL position must be unique per key"
                 );
                 adjust_dirty_count(&mut self.dirty_count, !prev.is_clean(), !v.is_clean());
@@ -338,11 +392,16 @@ impl IndexTable {
                 #[cfg(any(debug_assertions, feature = "test_methods"))]
                 if promote_to_clean
                     && let Some(found) = self.data_get_latest(k)
-                    && !WalPosition::offset_is_flagged(found.offset)
-                    && !WalPosition::offset_is_flagged(v.offset)
-                    && found.offset > v.offset
+                    && !found.into_update_position().is_flagged()
+                    && !v.into_update_position().is_flagged()
+                    && v.into_update_position()
+                        .precedes(found.into_update_position())
                 {
-                    panic!("found.offset {} > v.offset {}", found.offset, v.offset);
+                    panic!(
+                        "found.position {:?} > v.position {:?}",
+                        found.into_update_position(),
+                        v.into_update_position()
+                    );
                 }
                 let incoming = if promote_to_clean && !v.is_removed() {
                     v.as_clean_modified()
@@ -366,7 +425,7 @@ impl IndexTable {
         let flat_dirty = if !dirty.flat.is_empty() {
             self.fold_dirty_flat(dirty, promote_to_clean)
         } else {
-            FlatIter::new(&self.flat, self.key_size)
+            FlatIter::<P::Tagged>::new(&self.flat, self.key_size)
                 .filter(|(_, v)| !v.is_clean())
                 .count()
         };
@@ -424,7 +483,7 @@ impl IndexTable {
         // promotes to a var-len `flat` (`key_size = None`) even in a fixed-size
         // keyspace, while a disk-loaded base is fixed. Keys are length-consistent
         // for a keyspace, so `build_flat_bytes` re-encodes them either way.
-        let demote = |iwp: IndexWalPosition| {
+        let demote = |iwp: P::Tagged| {
             if promote_to_clean && !iwp.is_removed() {
                 iwp.as_clean_modified()
             } else {
@@ -433,13 +492,14 @@ impl IndexTable {
         };
 
         let self_flat = std::mem::take(&mut self.flat);
-        let mut self_it = FlatIter::new(&self_flat, self.key_size).peekable();
-        let mut dirty_it = FlatIter::new(&dirty.flat, dirty.key_size).peekable();
+        let mut self_it = FlatIter::<P::Tagged>::new(&self_flat, self.key_size).peekable();
+        let mut dirty_it = FlatIter::<P::Tagged>::new(&dirty.flat, dirty.key_size).peekable();
         // Upper bound on the merged entry count (O(1) flat_count each); sizing
         // up front avoids the reallocation growth of an unbounded push loop.
-        let cap = flat_count(&self_flat, self.key_size) + flat_count(&dirty.flat, dirty.key_size);
-        let mut merged: Vec<(Bytes, IndexWalPosition)> = Vec::with_capacity(cap);
-        let mut keys_from_dirty: Vec<(Bytes, IndexWalPosition)> = Vec::new();
+        let cap = flat_count::<P>(&self_flat, self.key_size)
+            + flat_count::<P>(&dirty.flat, dirty.key_size);
+        let mut merged: Vec<(Bytes, P::Tagged)> = Vec::with_capacity(cap);
+        let mut keys_from_dirty: Vec<(Bytes, P::Tagged)> = Vec::new();
 
         loop {
             let ord = match (self_it.peek(), dirty_it.peek()) {
@@ -494,13 +554,15 @@ impl IndexTable {
                     // copies, tombstone sentinels) carry no magnitude order
                     // against G0 — see the Equal-arm comment above.
                     debug_assert!(
-                        WalPosition::offset_is_flagged(e.offset)
-                            || WalPosition::offset_is_flagged(winner.offset)
-                            || e.offset <= winner.offset,
-                        "fold_dirty_flat: dropping self.data position at offset {} newer than \
-                         the dirty.flat value at offset {} that shadows it",
-                        e.offset,
-                        winner.offset
+                        e.into_update_position().is_flagged()
+                            || winner.into_update_position().is_flagged()
+                            || !winner
+                                .into_update_position()
+                                .precedes(e.into_update_position()),
+                        "fold_dirty_flat: dropping self.data position at {:?} newer than \
+                         the dirty.flat value at {:?} that shadows it",
+                        e.into_update_position(),
+                        winner.into_update_position()
                     );
                 }
             }
@@ -520,11 +582,11 @@ impl IndexTable {
     ///
     /// Runs under the cell's row mutex at flush completion: one linear pass
     /// over the overlay plus, if a promote raced the flush, one `flat` rebuild.
-    pub fn unmerge_flushed(&mut self, original: &Self, last_processed: LastProcessed) {
+    pub fn unmerge_flushed(&mut self, original: &Self, last_processed: P::Cut) {
         // Walk original.data; remove matching entries from self.data. Entries
         // that promote_flat_job moved into self.flat since the snapshot are
         // recorded for the flat-rebuild pass below.
-        let mut pending_flat: HashMap<Bytes, IndexWalPosition> = HashMap::new();
+        let mut pending_flat: HashMap<Bytes, P::Tagged> = HashMap::new();
         for (k, orig_positions) in original.data.iter() {
             // Per-key offsets must ascend strictly (unique): the
             // `processed_prefix` partition boundary and the cursor walk below
@@ -564,10 +626,14 @@ impl IndexTable {
             // and wrongly identify distinct tombstones). Originals with no
             // live match were promoted into flat; route the newest of them to
             // the flat rebuild (flat holds one entry per key).
-            let mut last_unmatched: Option<IndexWalPosition> = None;
+            let mut last_unmatched: Option<P::Tagged> = None;
             let mut oi = 0;
             live.retain(|sv| {
-                while oi < processed.len() && processed[oi].offset < sv.offset {
+                while oi < processed.len()
+                    && processed[oi]
+                        .into_update_position()
+                        .precedes(sv.into_update_position())
+                {
                     last_unmatched = Some(processed[oi]);
                     oi += 1;
                 }
@@ -597,9 +663,10 @@ impl IndexTable {
             let orig_flat_bytes = original.flat.clone();
             let self_flat_bytes = std::mem::take(&mut self.flat);
             // Peekable iterator over original flat avoids a full Vec allocation.
-            let mut orig_it = FlatIter::new(&orig_flat_bytes, original.key_size).peekable();
-            let mut kept: Vec<(Bytes, IndexWalPosition)> = Vec::new();
-            for (sk, s_iwp) in FlatIter::new(&self_flat_bytes, self.key_size) {
+            let mut orig_it =
+                FlatIter::<P::Tagged>::new(&orig_flat_bytes, original.key_size).peekable();
+            let mut kept: Vec<(Bytes, P::Tagged)> = Vec::new();
+            for (sk, s_iwp) in FlatIter::<P::Tagged>::new(&self_flat_bytes, self.key_size) {
                 // Advance orig_it past entries with keys smaller than sk.
                 while orig_it.peek().map(|(ok, _)| *ok < sk).unwrap_or(false) {
                     orig_it.next();
@@ -645,7 +712,7 @@ impl IndexTable {
     /// recomputed after.
     fn retain<F>(&mut self, f: F)
     where
-        F: FnMut(&Bytes, &IndexWalPosition) -> bool,
+        F: FnMut(&Bytes, &P::Tagged) -> bool,
     {
         self.drop_data_keys(f);
         let (kb, dc) = self.recount_stats();
@@ -660,7 +727,7 @@ impl IndexTable {
     /// side (see `promote_to_flat_inner`).
     fn drop_data_keys<F>(&mut self, mut f: F)
     where
-        F: FnMut(&Bytes, &IndexWalPosition) -> bool,
+        F: FnMut(&Bytes, &P::Tagged) -> bool,
     {
         // Keep a key (and thus all its positions) iff its latest IWP passes `f`.
         self.data
@@ -677,13 +744,13 @@ impl IndexTable {
     /// depends on caller context.
     fn retain_flat<F>(&mut self, mut keep: F)
     where
-        F: FnMut(&[u8], IndexWalPosition) -> Option<IndexWalPosition>,
+        F: FnMut(&[u8], P::Tagged) -> Option<P::Tagged>,
     {
         if self.flat.is_empty() {
             return;
         }
         let old_flat = std::mem::take(&mut self.flat);
-        let kept: Vec<(Bytes, IndexWalPosition)> = FlatIter::new(&old_flat, self.key_size)
+        let kept: Vec<(Bytes, P::Tagged)> = FlatIter::<P::Tagged>::new(&old_flat, self.key_size)
             .filter_map(|(k, iwp)| {
                 keep(k, iwp).map(|new_iwp| (old_flat.slice_to_bytes(k), new_iwp))
             })
@@ -697,7 +764,7 @@ impl IndexTable {
         self.data_contains_key(k) || self.flat_binary_search(k).is_some()
     }
 
-    pub fn get(&self, k: &[u8]) -> Option<WalPosition> {
+    pub fn get(&self, k: &[u8]) -> Option<P> {
         // `data` (write buffer) takes priority over `flat` — its latest entry
         // for `k` shadows any flat entry for the same key.
         if let Some(p) = self.data_get_latest(k) {
@@ -729,7 +796,7 @@ impl IndexTable {
     /// value newer than the frontier ever reaches flat. (Relocated copies in
     /// flat can sit at offsets `>= last_processed`, but they hold the
     /// as-of-frontier value, so reading them unfiltered is still correct.)
-    pub fn get_at(&self, k: &[u8], last_processed: LastProcessed) -> Option<WalPosition> {
+    pub fn get_at(&self, k: &[u8], last_processed: P::Cut) -> Option<P> {
         if let Some(p) = self.data_get_latest_processed(k, last_processed) {
             return Some(p.into_wal_position());
         }
@@ -744,7 +811,7 @@ impl IndexTable {
     /// Returns tuple of a key, value.
     ///
     /// This works even if prev is set to Some(k), but the value at k does not exist (for ex. was deleted).
-    pub fn next_entry(&self, prev: Option<Bytes>, reverse: bool) -> Option<(Bytes, WalPosition)> {
+    pub fn next_entry(&self, prev: Option<Bytes>, reverse: bool) -> Option<(Bytes, P)> {
         self.next_entry_directional(prev.as_deref(), Direction::from_bool(reverse))
     }
 
@@ -765,8 +832,8 @@ impl IndexTable {
         &self,
         prev: Option<&[u8]>,
         direction: Direction,
-    ) -> Option<(Bytes, WalPosition)> {
-        let data_cand: Option<(&Bytes, &IndexWalPosition)> = match direction {
+    ) -> Option<(Bytes, P)> {
+        let data_cand: Option<(&Bytes, &P::Tagged)> = match direction {
             Direction::Forward => self.data_next_forward(prev),
             Direction::Backward => self.data_next_reverse(prev),
         };
@@ -807,8 +874,8 @@ impl IndexTable {
         &self,
         prev: Option<Bytes>,
         reverse: bool,
-        last_processed: LastProcessed,
-    ) -> Option<(Bytes, WalPosition)> {
+        last_processed: P::Cut,
+    ) -> Option<(Bytes, P)> {
         self.next_entry_directional_at(
             prev.as_deref(),
             Direction::from_bool(reverse),
@@ -831,9 +898,9 @@ impl IndexTable {
         &self,
         prev: Option<&[u8]>,
         direction: Direction,
-        last_processed: LastProcessed,
-    ) -> Option<(Bytes, WalPosition)> {
-        let data_cand: Option<(Bytes, IndexWalPosition)> = match direction {
+        last_processed: P::Cut,
+    ) -> Option<(Bytes, P)> {
+        let data_cand: Option<(Bytes, P::Tagged)> = match direction {
             Direction::Forward => self.data_next_forward_at(prev, last_processed),
             Direction::Backward => self.data_next_reverse_at(prev, last_processed),
         };
@@ -881,14 +948,14 @@ impl IndexTable {
         self.data.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (Bytes, WalPosition)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (Bytes, P)> + '_ {
         self.iter_inner(false)
     }
 
     /// Same as `iter()` but yields tombstones as `(key, WalPosition::INVALID)`
     /// instead of skipping them. Used by serializers that want to persist
     /// tombstones on disk (two-level LSM L0 over L1).
-    pub fn iter_with_tombstones(&self) -> impl Iterator<Item = (Bytes, WalPosition)> + '_ {
+    pub fn iter_with_tombstones(&self) -> impl Iterator<Item = (Bytes, P)> + '_ {
         self.iter_inner(true)
     }
 
@@ -900,15 +967,15 @@ impl IndexTable {
     /// [`Self::iter_with_tombstones`] is the borrowing variant that yields
     /// them as `(key, WalPosition::INVALID)` instead, for callers that must
     /// keep a tombstone shadowing a deeper level.
-    pub(crate) fn into_entries(self) -> impl Iterator<Item = (Bytes, WalPosition)> {
+    pub(crate) fn into_entries(self) -> impl Iterator<Item = (Bytes, P)> {
         assert!(
             self.data.is_empty(),
             "into_entries: the table must be flat-only"
         );
         let IndexTable { flat, key_size, .. } = self;
-        let count = flat_count(&flat, key_size);
+        let count = flat_count::<P>(&flat, key_size);
         (0..count).filter_map(move |index| {
-            let (key, iwp) = flat_entry_at(&flat, key_size, index);
+            let (key, iwp) = flat_entry_at::<P::Tagged>(&flat, key_size, index);
             let pos = iwp.into_wal_position();
             pos.is_valid().then(|| (flat.slice_to_bytes(key), pos))
         })
@@ -925,9 +992,9 @@ impl IndexTable {
     /// keys are `Bytes` clones (owner refcount bump). No per-entry heap copy of
     /// the key bytes is made, and the equal-key case folds the shadowing in
     /// directly rather than via a separate `data_contains_key` membership probe.
-    fn iter_combined(&self) -> impl Iterator<Item = (Bytes, IndexWalPosition)> + '_ {
+    fn iter_combined(&self) -> impl Iterator<Item = (Bytes, P::Tagged)> + '_ {
         let flat = &self.flat;
-        let mut flat_it = FlatIter::new(flat, self.key_size).peekable();
+        let mut flat_it = FlatIter::<P::Tagged>::new(flat, self.key_size).peekable();
         let mut data_it = self.data_iter_latest().peekable();
         std::iter::from_fn(move || {
             // Resolve to an owned `Ordering` first so the peek borrows end
@@ -960,10 +1027,7 @@ impl IndexTable {
         })
     }
 
-    fn iter_inner(
-        &self,
-        include_tombstones: bool,
-    ) -> impl Iterator<Item = (Bytes, WalPosition)> + '_ {
+    fn iter_inner(&self, include_tombstones: bool) -> impl Iterator<Item = (Bytes, P)> + '_ {
         self.iter_combined().filter_map(move |(k, iwp)| {
             let pos = iwp.into_wal_position();
             (include_tombstones || pos.is_valid()).then_some((k, pos))
@@ -1009,11 +1073,11 @@ impl IndexTable {
         let flat = &self.flat[..];
 
         // Keep a single stateful FlatIter alive for O(N) sequential traversal.
-        let mut flat_iter = FlatIter::new(flat, self.key_size);
-        let mut cur_flat: Option<(Vec<u8>, IndexWalPosition)> =
+        let mut flat_iter = FlatIter::<P::Tagged>::new(flat, self.key_size);
+        let mut cur_flat: Option<(Vec<u8>, P::Tagged)> =
             flat_iter.next().map(|(k, iwp)| (k.to_vec(), iwp));
         let mut data_it = self.data_iter_latest();
-        let mut cur_data: Option<(&Bytes, &IndexWalPosition)> = data_it.next();
+        let mut cur_data: Option<(&Bytes, &P::Tagged)> = data_it.next();
 
         loop {
             let cmp = match (&cur_flat, cur_data) {
@@ -1058,7 +1122,7 @@ impl IndexTable {
         out: &mut BytesMut,
         visitor: &mut impl IndexSerializationVisitor,
         key: &[u8],
-        pos: WalPosition,
+        pos: P,
     ) {
         visitor.add_key(key, out.len());
         if let Some(expected_size) = ks.index_key_size() {
@@ -1082,7 +1146,7 @@ impl IndexTable {
             serialize_u16_varint(key.len() as u16, out);
         }
         out.put_slice(key);
-        pos.write_to_buf(out);
+        pos.write_blob(out);
     }
 
     // -------------------------------------------------------------------------
@@ -1097,31 +1161,31 @@ impl IndexTable {
 
     /// Returns the number of entries in a variable-length flat section.
     pub(super) fn flat_varlen_count(buffer: &[u8]) -> usize {
-        flat_count(buffer, None)
+        flat_count::<P>(buffer, None)
     }
 
     /// Returns the key slice and WAL position for the entry at `idx`. O(1) via the offset table.
     /// A tombstone is returned as `WalPosition::INVALID`.
-    pub(super) fn flat_varlen_entry_at(buffer: &[u8], idx: usize) -> (&[u8], WalPosition) {
-        let (key, iwp) = flat_entry_at(buffer, None, idx);
+    pub(super) fn flat_varlen_entry_at(buffer: &[u8], idx: usize) -> (&[u8], P) {
+        let (key, iwp) = flat_entry_at::<P::Tagged>(buffer, None, idx);
         (key, iwp.into_wal_position())
     }
 
     /// Lower bound: smallest index `i` where `buffer[i].key >= key`.
     pub(super) fn flat_varlen_lower_bound(buffer: &[u8], key: &[u8]) -> usize {
-        flat_lower_bound(buffer, None, key)
+        flat_lower_bound::<P>(buffer, None, key)
     }
 
     /// Binary-search a variable-length flat section for `key`.
     /// Returns the WAL position if found, None otherwise. A tombstone is
     /// found and returned as `WalPosition::INVALID`, so it shadows the key
     /// in deeper levels.
-    pub(super) fn flat_varlen_lookup(buffer: &[u8], key: &[u8]) -> Option<WalPosition> {
-        let idx = flat_lower_bound(buffer, None, key);
-        if idx >= flat_count(buffer, None) {
+    pub(super) fn flat_varlen_lookup(buffer: &[u8], key: &[u8]) -> Option<P> {
+        let idx = flat_lower_bound::<P>(buffer, None, key);
+        if idx >= flat_count::<P>(buffer, None) {
             return None;
         }
-        let (found_key, iwp) = flat_entry_at(buffer, None, idx);
+        let (found_key, iwp) = flat_entry_at::<P::Tagged>(buffer, None, idx);
         (found_key == key).then(|| iwp.into_wal_position())
     }
 
@@ -1129,15 +1193,12 @@ impl IndexTable {
     /// `WalPosition::INVALID` entries are written as tombstones (when the caller
     /// wants to preserve them); otherwise all entries are stored as clean.
     /// Writes directly into the caller's buffer, avoiding a separate allocation.
-    pub(super) fn append_flat_varlen_section(
-        entries: Vec<(Bytes, WalPosition)>,
-        out: &mut BytesMut,
-    ) {
-        let iwp_entries: Vec<(Bytes, IndexWalPosition)> = entries
+    pub(super) fn append_flat_varlen_section(entries: Vec<(Bytes, P)>, out: &mut BytesMut) {
+        let iwp_entries: Vec<(Bytes, P::Tagged)> = entries
             .into_iter()
-            .map(|(k, pos)| (k, IndexWalPosition::from_disk(pos)))
+            .map(|(k, pos)| (k, P::Tagged::from_disk(pos)))
             .collect();
-        append_flat_varlen(&iwp_entries, out);
+        append_flat_varlen::<P::Tagged>(&iwp_entries, out);
     }
 
     /// Constructs a flat-backed IndexTable by wrapping a pre-built varlen flat
@@ -1162,7 +1223,7 @@ impl IndexTable {
     /// into a HashMap, then converts them in bulk via a single sort + flat
     /// build. `data` is empty; `key_size` is `None` (varlen flat), matching
     /// what `promote_to_flat` produces from a default IndexTable.
-    pub(crate) fn from_sorted_entries(entries: Vec<(Bytes, IndexWalPosition)>) -> Self {
+    pub(crate) fn from_sorted_entries(entries: Vec<(Bytes, P::Tagged)>) -> Self {
         let dirty_count = entries.iter().filter(|(_, iwp)| !iwp.is_clean()).count();
         let flat = build_flat_bytes(entries, None);
         IndexTable {
@@ -1198,7 +1259,7 @@ impl IndexTable {
     }
 
     fn deserialize_fixed_size(key_size: usize, bytes: Bytes) -> Self {
-        let elem_size = key_size + WalPosition::LENGTH;
+        let elem_size = key_size + P::LENGTH;
         assert_eq!(
             bytes.len() % elem_size,
             0,
@@ -1226,8 +1287,7 @@ impl IndexTable {
                 }
             }
             prev_key = Some(key);
-            let offset = u64::from_be_bytes(chunk[key_size..key_size + 8].try_into().unwrap());
-            if offset == u64::MAX {
+            if P::fixed_size_row_is_tombstone(&chunk[key_size..]) {
                 has_tombstone = true;
             }
         }
@@ -1246,12 +1306,11 @@ impl IndexTable {
         // (`encoded_len = u32::MAX`) differs from the flat encoding
         // (`0x8000_0000`). Decode per-entry and rebuild via build_flat_bytes.
         let mut sb = SliceBuf::new(bytes);
-        let mut entries: Vec<(Bytes, IndexWalPosition)> =
-            Vec::with_capacity(sb.remaining() / elem_size);
+        let mut entries: Vec<(Bytes, P::Tagged)> = Vec::with_capacity(sb.remaining() / elem_size);
         while sb.has_remaining() {
             let key = sb.slice_n(key_size);
-            let value = WalPosition::read_from_buf(&mut sb);
-            entries.push((key, IndexWalPosition::from_disk(value)));
+            let value = P::read_blob(&mut sb);
+            entries.push((key, P::Tagged::from_disk(value)));
         }
         let flat = build_flat_bytes(entries, Some(key_size));
         IndexTable {
@@ -1265,12 +1324,12 @@ impl IndexTable {
 
     fn deserialize_varlen(bytes: Bytes) -> Self {
         let mut bytes = SliceBuf::new(bytes);
-        let mut entries: Vec<(Bytes, IndexWalPosition)> = Vec::new();
+        let mut entries: Vec<(Bytes, P::Tagged)> = Vec::new();
         while bytes.has_remaining() {
             let key_len = deserialize_u16_varint(&mut bytes);
             let key = bytes.slice_n(key_len as usize);
-            let value = WalPosition::read_from_buf(&mut bytes);
-            let iwp = IndexWalPosition::from_disk(value);
+            let value = P::read_blob(&mut bytes);
+            let iwp = P::Tagged::from_disk(value);
             if let Some((prev_key, _)) = entries.last() {
                 match prev_key.as_ref().cmp(key.as_ref()) {
                     Ordering::Less => {}
@@ -1332,9 +1391,9 @@ impl IndexTable {
         // logical "view" only ever exposed the latest, and clean_self is the
         // resting point where we settle to one entry per key.
         let mut tombstoned: HashSet<Bytes> = HashSet::new();
-        let mut new_data: DataOverlay = BTreeMap::new();
+        let mut new_data: DataOverlay<P::Tagged> = BTreeMap::new();
         for (k, v) in data_latest_per_key(&self.data) {
-            match v.kind {
+            match v.kind() {
                 IndexEntryKind::Clean => {
                     new_data.insert(k.clone(), smallvec![*v]);
                 }
@@ -1353,7 +1412,7 @@ impl IndexTable {
             if iwp.is_removed() || tombstoned.contains(k) {
                 None
             } else {
-                iwp.kind = IndexEntryKind::Clean;
+                iwp = iwp.with_kind(IndexEntryKind::Clean);
                 Some(iwp)
             }
         });
@@ -1384,10 +1443,10 @@ impl IndexTable {
     /// copy and the run's GC reclaims its frame, so a checkpoint read that
     /// still finds it in the overlay reads a reclaimed frame instead of
     /// falling through to the copy in the blob.
-    pub fn retain_unprocessed(&mut self, last_processed: LastProcessed) {
+    pub fn retain_unprocessed(&mut self, last_processed: P::Cut) {
         self.flat = Bytes::default();
         self.data.retain(|_, positions| {
-            positions.retain(|v| !last_processed.is_processed(v));
+            positions.retain(|v| !v.below(last_processed));
             !positions.is_empty()
         });
         // Flat is empty, so the data side is the whole count.
@@ -1401,11 +1460,11 @@ impl IndexTable {
     /// Only the data set (write buffer) needs to be checked: by the `flat`
     /// field invariant (no in-flight entries, see its doc), flat contributes
     /// no unprocessed entries against any caller-supplied `last_processed`.
-    pub fn has_unprocessed(&self, last_processed: LastProcessed) -> bool {
+    pub fn has_unprocessed(&self, last_processed: P::Cut) -> bool {
         self.data
             .values()
             .flatten()
-            .any(|v| !last_processed.is_processed(v))
+            .any(|v| !v.below(last_processed))
     }
 
     /// Retain only entries with offset >= last_processed. Applied to both flat and data.
@@ -1429,9 +1488,26 @@ impl IndexTable {
     /// floor too.
     ///
     /// Returns whether any entry was dropped or turned into a tombstone.
-    pub fn retain_above_position(&mut self, last_processed: u64, keep_tombstones: bool) -> bool {
-        let keep = |iwp: &IndexWalPosition| {
-            iwp.offset >= last_processed || (keep_tombstones && iwp.is_removed())
+    pub fn retain_above_position(
+        &mut self,
+        last_processed: P::Offset,
+        keep_tombstones: bool,
+    ) -> bool {
+        self.retain_positions(
+            |position| position.at_or_above(last_processed),
+            keep_tombstones,
+        )
+    }
+
+    /// [`Self::retain_above_position`] for any floor: `kept` says whether the
+    /// record at a position is still there.
+    pub(crate) fn retain_positions(
+        &mut self,
+        kept: impl Fn(P) -> bool,
+        keep_tombstones: bool,
+    ) -> bool {
+        let keep = |iwp: &P::Tagged| {
+            kept(iwp.into_update_position()) || (keep_tombstones && iwp.is_removed())
         };
         let mut changed = false;
         self.retain_flat(|_, iwp| {
@@ -1516,7 +1592,7 @@ impl IndexTable {
     /// merge parks an as-of value at a WAL-tail offset (`>= last_processed`) in
     /// flat that re-filtering would wrongly drop. It is per position, not per
     /// key — a key may carry both a below- and a post-frontier write.
-    pub fn retain_processed(&mut self, last_processed: LastProcessed) {
+    pub fn retain_processed(&mut self, last_processed: P::Cut) {
         // The offset filter is only sound because `data` holds exclusively
         // genuine WAL-offset writes. Disk-derived entries (notably tombstones,
         // stored with the INVALID sentinel offset u64::MAX) live in `flat` and
@@ -1530,10 +1606,7 @@ impl IndexTable {
         // an ordering requirement on the flush path — this filter must run
         // before `RelocationUpdates::apply`, never after (see `flusher.rs`).
         debug_assert!(
-            self.data
-                .values()
-                .flatten()
-                .all(|v| v.offset() != WalPosition::INVALID.offset()),
+            self.data.values().flatten().all(|v| !v.is_sentinel()),
             "disk-origin (INVALID-offset) entry found in data overlay — \
              violates the invariant that disk entries live only in flat"
         );
@@ -1541,7 +1614,7 @@ impl IndexTable {
         // post-frontier write; drop only the post-frontier ones, then drop any
         // key left with no positions.
         self.data.retain(|_, positions| {
-            positions.retain(|v| last_processed.is_processed(v));
+            positions.retain(|v| v.below(last_processed));
             !positions.is_empty()
         });
         let (kb, dc) = self.recount_stats();
@@ -1563,14 +1636,14 @@ impl IndexTable {
     /// `as_of` is disk-loaded (flat-only). Post-frontier tuples are re-inserted
     /// raw, bypassing `checked_insert`'s increasing-offset assertion — a relocated
     /// flat copy can transiently sit above a post-frontier write for the same key.
-    pub fn rebase_on_as_of(&mut self, as_of: IndexTable, last_processed: LastProcessed) {
-        let post_frontier: Vec<(Bytes, IndexWalPosition)> = self
+    pub fn rebase_on_as_of(&mut self, as_of: IndexTable<P>, last_processed: P::Cut) {
+        let post_frontier: Vec<(Bytes, P::Tagged)> = self
             .data
             .iter()
             .flat_map(|(k, positions)| {
                 positions
                     .iter()
-                    .filter(|v| !last_processed.is_processed(*v))
+                    .filter(|v| !v.below(last_processed))
                     .map(move |v| (k.clone(), *v))
             })
             .collect();
@@ -1588,7 +1661,7 @@ impl IndexTable {
     /// Apply given update function to a value with a given key.
     /// If the key does not exist, this function completes without calling the update function.
     /// Operates on the latest position for the key.
-    pub fn apply_update(&mut self, key: &[u8], update: impl FnOnce(&mut IndexWalPosition)) {
+    pub fn apply_update(&mut self, key: &[u8], update: impl FnOnce(&mut P::Tagged)) {
         if let Some(latest) = self.data_get_latest(key) {
             let was_dirty = !latest.is_clean();
             let mut new_iwp = latest;
@@ -1626,7 +1699,7 @@ impl IndexTable {
             // never rewrites), violating the invariant that disk entries live
             // only in flat. Lifting an unchanged entry is a no-op for reads
             // anyway — the data copy would just duplicate the flat value.
-            if iwp == original {
+            if iwp.same_physical(&original) {
                 return;
             }
             let was_dirty = !original.is_clean();
@@ -1665,37 +1738,21 @@ impl IndexTable {
     ///
     /// Pass `LastProcessed::new(u64::MAX)` to promote unconditionally (used by
     /// the test-only `promote_to_flat_force`).
-    #[cfg(not(test))]
-    const PROMOTE_THRESHOLD: usize = 128;
-    #[cfg(test)]
-    const PROMOTE_THRESHOLD: usize = 0;
-
-    /// A cell with few unique keys never crosses `PROMOTE_THRESHOLD`, yet its
-    /// per-key position lists grow by one entry per write until a promote or
-    /// flush drains them. Promote once the drainable positions cross this
-    /// bound, keeping the overlay small regardless of key cardinality.
-    ///
-    /// Best-effort: a pinned frontier (checkpoint latch, in-flight flush)
-    /// makes new positions undrainable, so the overlay can outgrow the bound
-    /// until the pin releases; the paths that then traverse the backlog
-    /// (`unmerge_flushed`, flush snapshot/clone) are linear in it.
-    const PROMOTE_POSITIONS_THRESHOLD: usize = 1024;
-
     /// Whether [`Self::promote_to_flat`] would drain this table. Lets
     /// `promote_flat_job` skip the deep clone of tables a promote would leave
     /// unchanged.
-    pub fn should_promote_to_flat(&self, last_processed: LastProcessed) -> bool {
-        self.should_promote(Self::PROMOTE_THRESHOLD, last_processed)
+    pub fn should_promote_to_flat(&self, last_processed: P::Cut) -> bool {
+        self.should_promote(IndexTable::PROMOTE_THRESHOLD, last_processed)
     }
 
     /// The promote trigger: unique-key count above `key_threshold`, or a
     /// drainable position backlog above `PROMOTE_POSITIONS_THRESHOLD`. The
     /// backlog scan only runs under the key threshold, so it stays short.
-    fn should_promote(&self, key_threshold: usize, last_processed: LastProcessed) -> bool {
+    fn should_promote(&self, key_threshold: usize, last_processed: P::Cut) -> bool {
         if self.data_unique_key_count() > key_threshold {
             return true;
         }
-        self.drainable_position_count(last_processed) > Self::PROMOTE_POSITIONS_THRESHOLD
+        self.drainable_position_count(last_processed) > IndexTable::PROMOTE_POSITIONS_THRESHOLD
     }
 
     /// Positions a promote would drain from `data`: a key with an in-flight
@@ -1706,12 +1763,12 @@ impl IndexTable {
     /// position on both sides (`merge_walk`'s data filter in flat.rs,
     /// `drop_data_keys` in `promote_to_flat_unconditionally`); counting
     /// per-position would fire promotes that drain less than counted.
-    fn drainable_position_count(&self, last_processed: LastProcessed) -> usize {
+    fn drainable_position_count(&self, last_processed: P::Cut) -> usize {
         self.data
             .values()
             .filter(|positions| {
                 let latest = positions.last().expect("data positions are never empty");
-                last_processed.is_processed(latest)
+                latest.below(last_processed)
             })
             .map(|positions| positions.len())
             .sum()
@@ -1723,8 +1780,8 @@ impl IndexTable {
     /// flat; unprocessed ones stay in the BTree. This is the promote-side
     /// enforcement of the unprocessed-write retention invariant — see the
     /// `crate::checkpoint` module docs.
-    pub fn promote_to_flat(&mut self, last_processed: LastProcessed) -> bool {
-        self.promote_to_flat_inner(Self::PROMOTE_THRESHOLD, last_processed)
+    pub fn promote_to_flat(&mut self, last_processed: P::Cut) -> bool {
+        self.promote_to_flat_inner(IndexTable::PROMOTE_THRESHOLD, last_processed)
     }
 
     /// Test-only variant that bypasses `PROMOTE_THRESHOLD` but still respects
@@ -1735,11 +1792,11 @@ impl IndexTable {
     /// `promote_flat_job` uses in production. Callers must capture
     /// `last_processed` the same way prod does (see `promote_flat_job`).
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn promote_to_flat_force(&mut self, last_processed: LastProcessed) -> bool {
+    pub fn promote_to_flat_force(&mut self, last_processed: P::Cut) -> bool {
         self.promote_to_flat_inner(0, last_processed)
     }
 
-    fn promote_to_flat_inner(&mut self, threshold: usize, last_processed: LastProcessed) -> bool {
+    fn promote_to_flat_inner(&mut self, threshold: usize, last_processed: P::Cut) -> bool {
         // Cheap cap (see `should_promote`). When the key trigger fires but
         // every latest entry is unprocessed, the drain is a no-op (rare; not
         // worth a separate scan).
@@ -1754,9 +1811,9 @@ impl IndexTable {
     /// [`Self::should_promote_to_flat`] on the same content and frontier.
     /// Calling it when nothing is drainable is sound but rebuilds `flat` for
     /// no gain.
-    pub fn promote_to_flat_unconditionally(&mut self, last_processed: LastProcessed) {
+    pub fn promote_to_flat_unconditionally(&mut self, last_processed: P::Cut) {
         let (new_flat, flat_dirty) =
-            merge_into_flat(&self.flat, self.key_size, &self.data, last_processed);
+            merge_into_flat_for(&self.flat, self.key_size, &self.data, last_processed);
         self.flat = new_flat;
         // Per-key: if the latest entry was promoted (its offset < last_processed),
         // discard ALL positions for that key from data. Otherwise (latest is
@@ -1765,7 +1822,7 @@ impl IndexTable {
         // `merge_into_flat` already returned `flat_dirty` for the new flat, so
         // recount only the data side rather than re-scanning the (now larger)
         // flat via the full `retain`/`recount_stats` path.
-        self.drop_data_keys(|_, v| !last_processed.is_processed(v));
+        self.drop_data_keys(|_, v| !v.below(last_processed));
         let (data_key_bytes, data_dirty) = self.recount_data_stats();
         self.key_bytes = data_key_bytes;
         self.dirty_count = flat_dirty + data_dirty;
@@ -1783,7 +1840,7 @@ impl IndexTable {
     /// Latest `IndexWalPosition` recorded in `data` for `key`, or `None` if no
     /// position exists for that key. Single map descent; `Bytes: Borrow<[u8]>`
     /// means the borrowed-slice lookup needs no key allocation.
-    fn data_get_latest(&self, key: &[u8]) -> Option<IndexWalPosition> {
+    fn data_get_latest(&self, key: &[u8]) -> Option<P::Tagged> {
         self.data
             .get(key)
             .map(|positions| *positions.last().expect("data positions are never empty"))
@@ -1795,7 +1852,7 @@ impl IndexTable {
     /// position is not guaranteed to be the largest for the key (the hot insert
     /// path appends directly in `checked_insert`, which also orders a stale
     /// live write into the key's existing list).
-    fn data_insert_sorted(&mut self, key: Bytes, iwp: IndexWalPosition) {
+    fn data_insert_sorted(&mut self, key: Bytes, iwp: P::Tagged) {
         let positions = self.data.entry(key).or_default();
         if let Err(pos) = positions.binary_search(&iwp) {
             positions.insert(pos, iwp);
@@ -1806,11 +1863,8 @@ impl IndexTable {
     /// `last_processed`: positions ascend by `(offset, ..)` and
     /// `is_processed` depends only on `offset`, so processed positions
     /// always form a prefix.
-    fn processed_prefix(
-        positions: &[IndexWalPosition],
-        last_processed: LastProcessed,
-    ) -> &[IndexWalPosition] {
-        &positions[..positions.partition_point(|v| last_processed.is_processed(v))]
+    fn processed_prefix(positions: &[P::Tagged], last_processed: P::Cut) -> &[P::Tagged] {
+        &positions[..positions.partition_point(|v| v.below(last_processed))]
     }
 
     /// Whether `positions` ascend strictly by offset (per-key offsets are
@@ -1818,18 +1872,33 @@ impl IndexTable {
     /// overlay; `unmerge_flushed` asserts it where a violation would
     /// silently corrupt its walk.
     #[cfg(any(debug_assertions, feature = "test_methods"))]
-    fn offsets_strictly_ascending(positions: &[IndexWalPosition]) -> bool {
-        positions.windows(2).all(|w| w[0].offset < w[1].offset)
+    fn offsets_strictly_ascending(positions: &[P::Tagged]) -> bool {
+        positions.windows(2).all(|w| {
+            w[0].into_update_position()
+                .precedes(w[1].into_update_position())
+        })
+    }
+
+    /// Drops the versions of one key no read can reach any more: those with a
+    /// newer version below `settled`. A cut at or above `settled` resolves that
+    /// newer one or a later one.
+    fn drop_superseded(positions: &mut DataPositions<P::Tagged>, settled: P::Cut) {
+        let below = positions.partition_point(|p| p.below(settled));
+        if below > 1 {
+            positions.drain(..below - 1);
+            // Give back the memory of a list that grew under a held cut. A
+            // list of up to four slots is kept, so a hot key does not
+            // reallocate.
+            if positions.capacity() > 4 && positions.len() <= 2 {
+                positions.shrink_to_fit();
+            }
+        }
     }
 
     /// Latest `IndexWalPosition` recorded in `data` for `key` that is processed
     /// relative to `last_processed` (offset < `last_processed`), or `None` if
     /// the key has no processed position there.
-    fn data_get_latest_processed(
-        &self,
-        key: &[u8],
-        last_processed: LastProcessed,
-    ) -> Option<IndexWalPosition> {
+    fn data_get_latest_processed(&self, key: &[u8], last_processed: P::Cut) -> Option<P::Tagged> {
         self.data.get(key).and_then(|positions| {
             Self::processed_prefix(positions, last_processed)
                 .last()
@@ -1842,7 +1911,7 @@ impl IndexTable {
     }
 
     /// Iterator over `data` yielding one entry per unique key (the latest).
-    fn data_iter_latest(&self) -> impl Iterator<Item = (&Bytes, &IndexWalPosition)> + '_ {
+    fn data_iter_latest(&self) -> impl Iterator<Item = (&Bytes, &P::Tagged)> + '_ {
         data_latest_per_key(&self.data)
     }
 
@@ -1854,7 +1923,7 @@ impl IndexTable {
     /// Forward iteration on `data`: smallest key strictly greater than
     /// `prev` (or smallest key if `prev` is `None`), with that key's
     /// *latest* `IndexWalPosition` (its last, largest position).
-    fn data_next_forward(&self, prev: Option<&[u8]>) -> Option<(&Bytes, &IndexWalPosition)> {
+    fn data_next_forward(&self, prev: Option<&[u8]>) -> Option<(&Bytes, &P::Tagged)> {
         let start = match prev {
             Some(p) => Bound::Excluded(p),
             None => Bound::Unbounded,
@@ -1868,7 +1937,7 @@ impl IndexTable {
     /// Backward iteration on `data`: largest key strictly less than `prev`
     /// (or largest key if `prev` is `None`), with that key's *latest*
     /// `IndexWalPosition`.
-    fn data_next_reverse(&self, prev: Option<&[u8]>) -> Option<(&Bytes, &IndexWalPosition)> {
+    fn data_next_reverse(&self, prev: Option<&[u8]>) -> Option<(&Bytes, &P::Tagged)> {
         let end = match prev {
             Some(p) => Bound::Excluded(p),
             None => Bound::Unbounded,
@@ -1889,8 +1958,8 @@ impl IndexTable {
     fn data_next_forward_at(
         &self,
         prev: Option<&[u8]>,
-        last_processed: LastProcessed,
-    ) -> Option<(Bytes, IndexWalPosition)> {
+        last_processed: P::Cut,
+    ) -> Option<(Bytes, P::Tagged)> {
         let start = match prev {
             Some(p) => Bound::Excluded(p),
             None => Bound::Unbounded,
@@ -1901,7 +1970,7 @@ impl IndexTable {
                 positions
                     .iter()
                     .rev()
-                    .find(|v| last_processed.is_processed(*v))
+                    .find(|v| v.below(last_processed))
                     .map(|v| (key.clone(), *v))
             })
     }
@@ -1910,8 +1979,8 @@ impl IndexTable {
     fn data_next_reverse_at(
         &self,
         prev: Option<&[u8]>,
-        last_processed: LastProcessed,
-    ) -> Option<(Bytes, IndexWalPosition)> {
+        last_processed: P::Cut,
+    ) -> Option<(Bytes, P::Tagged)> {
         let end = match prev {
             Some(p) => Bound::Excluded(p),
             None => Bound::Unbounded,
@@ -1923,7 +1992,7 @@ impl IndexTable {
                 positions
                     .iter()
                     .rev()
-                    .find(|v| last_processed.is_processed(*v))
+                    .find(|v| v.below(last_processed))
                     .map(|v| (key.clone(), *v))
             })
     }
@@ -1933,7 +2002,7 @@ impl IndexTable {
     /// positions it carries. Used after bulk mutations that touch both
     /// `flat` and `data` in ways too complex to track inline.
     fn recount_stats(&self) -> (usize, usize) {
-        let flat_dirty = FlatIter::new(&self.flat, self.key_size)
+        let flat_dirty = FlatIter::<P::Tagged>::new(&self.flat, self.key_size)
             .filter(|(_, iwp)| !iwp.is_clean())
             .count();
         let (key_bytes, data_dirty) = self.recount_data_stats();
@@ -1962,39 +2031,39 @@ impl IndexTable {
     // ---------------------------------------------------------------------------
 
     fn flat_len(&self) -> usize {
-        flat_count(&self.flat, self.key_size)
+        flat_count::<P>(&self.flat, self.key_size)
     }
 
     /// Binary search the flat array for an exact key match.
-    fn flat_binary_search(&self, key: &[u8]) -> Option<IndexWalPosition> {
+    fn flat_binary_search(&self, key: &[u8]) -> Option<P::Tagged> {
         if self.flat.is_empty() {
             return None;
         }
         let flat = &self.flat[..];
-        let idx = flat_lower_bound(flat, self.key_size, key);
-        if idx >= flat_count(flat, self.key_size) {
+        let idx = flat_lower_bound::<P>(flat, self.key_size, key);
+        if idx >= flat_count::<P>(flat, self.key_size) {
             return None;
         }
-        let (found_key, iwp) = flat_entry_at(flat, self.key_size, idx);
+        let (found_key, iwp) = flat_entry_at::<P::Tagged>(flat, self.key_size, idx);
         if found_key == key { Some(iwp) } else { None }
     }
 
     /// Return the first flat entry with key strictly greater than `prev`
     /// (or the first entry at all when `prev` is `None`).
     /// Returns `WalPosition` (INVALID for Removed entries).
-    fn flat_next_forward(&self, prev: Option<&[u8]>) -> Option<(Bytes, WalPosition)> {
+    fn flat_next_forward(&self, prev: Option<&[u8]>) -> Option<(Bytes, P)> {
         if self.flat.is_empty() {
             return None;
         }
         let flat = &self.flat[..];
         let idx = match prev {
-            Some(p) => flat_upper_bound(flat, self.key_size, p),
+            Some(p) => flat_upper_bound::<P>(flat, self.key_size, p),
             None => 0,
         };
-        if idx >= flat_count(flat, self.key_size) {
+        if idx >= flat_count::<P>(flat, self.key_size) {
             return None;
         }
-        let (key_slice, iwp) = flat_entry_at(flat, self.key_size, idx);
+        let (key_slice, iwp) = flat_entry_at::<P::Tagged>(flat, self.key_size, idx);
         let key_start = key_slice.as_ptr() as usize - flat.as_ptr() as usize;
         let key_bytes = self.flat.slice(key_start..key_start + key_slice.len());
         Some((key_bytes, iwp.into_wal_position()))
@@ -2003,15 +2072,15 @@ impl IndexTable {
     /// Return the last flat entry with key strictly less than `prev`
     /// (or the last entry at all when `prev` is `None`).
     /// Returns `WalPosition` (INVALID for Removed entries).
-    fn flat_next_reverse(&self, prev: Option<&[u8]>) -> Option<(Bytes, WalPosition)> {
+    fn flat_next_reverse(&self, prev: Option<&[u8]>) -> Option<(Bytes, P)> {
         if self.flat.is_empty() {
             return None;
         }
         let flat = &self.flat[..];
-        let count = flat_count(flat, self.key_size);
+        let count = flat_count::<P>(flat, self.key_size);
         let idx = match prev {
             Some(p) => {
-                let lb = flat_lower_bound(flat, self.key_size, p);
+                let lb = flat_lower_bound::<P>(flat, self.key_size, p);
                 if lb == 0 {
                     return None;
                 }
@@ -2024,7 +2093,7 @@ impl IndexTable {
                 count - 1
             }
         };
-        let (key_slice, iwp) = flat_entry_at(flat, self.key_size, idx);
+        let (key_slice, iwp) = flat_entry_at::<P::Tagged>(flat, self.key_size, idx);
         let key_start = key_slice.as_ptr() as usize - flat.as_ptr() as usize;
         let key_bytes = self.flat.slice(key_start..key_start + key_slice.len());
         Some((key_bytes, iwp.into_wal_position()))
@@ -2035,7 +2104,7 @@ impl IndexTable {
     fn demote_data_modified_to_clean(&mut self) {
         for positions in self.data.values_mut() {
             for v in positions.iter_mut() {
-                if v.kind == IndexEntryKind::Modified {
+                if v.kind() == IndexEntryKind::Modified {
                     *v = v.as_clean_modified();
                 }
             }
@@ -2046,10 +2115,10 @@ impl IndexTable {
     }
 
     #[cfg(test)]
-    pub fn into_data(self) -> BTreeMap<Bytes, WalPosition> {
+    pub fn into_data(self) -> BTreeMap<Bytes, P> {
         // Flat entries have lower priority; data entries override them. Each
         // data key's latest position (its last) is the live value.
-        let mut result: BTreeMap<Bytes, WalPosition> = FlatIter::new(&self.flat, self.key_size)
+        let mut result: BTreeMap<Bytes, P> = FlatIter::<P::Tagged>::new(&self.flat, self.key_size)
             .map(|(k, iwp)| (Bytes::from(k.to_vec()), iwp.into_wal_position()))
             .collect();
         for (k, positions) in self.data {
@@ -2058,6 +2127,24 @@ impl IndexTable {
         }
         result
     }
+}
+
+impl IndexTable {
+    #[cfg(not(test))]
+    const PROMOTE_THRESHOLD: usize = 128;
+    #[cfg(test)]
+    const PROMOTE_THRESHOLD: usize = 0;
+
+    /// A cell with few unique keys never crosses `PROMOTE_THRESHOLD`, yet its
+    /// per-key position lists grow by one entry per write until a promote or
+    /// flush drains them. Promote once the drainable positions cross this
+    /// bound, keeping the overlay small regardless of key cardinality.
+    ///
+    /// Best-effort: a pinned frontier (checkpoint latch, in-flight flush)
+    /// makes new positions undrainable, so the overlay can outgrow the bound
+    /// until the pin releases; the paths that then traverse the backlog
+    /// (`unmerge_flushed`, flush snapshot/clone) are linear in it.
+    const PROMOTE_POSITIONS_THRESHOLD: usize = 1024;
 }
 
 impl IndexWalPosition {
@@ -2088,7 +2175,7 @@ impl IndexWalPosition {
         WalPosition::offset_newer_than(self.offset, other.offset)
     }
 
-    fn new_clean(w: WalPosition) -> Self {
+    pub(super) fn new_clean(w: WalPosition) -> Self {
         debug_assert_ne!(w, WalPosition::INVALID);
         Self {
             offset: w.offset(),
@@ -2129,7 +2216,7 @@ impl IndexWalPosition {
     /// two bits of `encoded_len` without colliding with the real len bits
     /// (see `encode_kind_in_len` — it requires `len < 2^30`; the on-disk
     /// tombstone sentinel uses `len = u32::MAX`, which would violate that).
-    fn from_disk(w: WalPosition) -> Self {
+    pub(super) fn from_disk(w: WalPosition) -> Self {
         if w.offset() == WalPosition::INVALID.offset() {
             Self {
                 offset: w.offset(),
@@ -2149,7 +2236,7 @@ impl IndexWalPosition {
     /// `INVALID`. Decoding already turns such entries from blobs into
     /// Removed ones (`flat::decode_entry`, `from_disk`); this covers one
     /// inserted into the overlay from such a position.
-    fn into_wal_position(self) -> WalPosition {
+    pub(super) fn into_wal_position(self) -> WalPosition {
         match self.kind {
             IndexEntryKind::Removed => WalPosition::INVALID,
             _ if self.offset == WalPosition::INVALID.offset() => WalPosition::INVALID,
@@ -2164,7 +2251,7 @@ impl IndexWalPosition {
         self.len = position.frame_len_u32();
     }
 
-    fn into_update_position(self) -> WalPosition {
+    pub(super) fn into_update_position(self) -> WalPosition {
         WalPosition::new(self.offset, self.len)
     }
 
@@ -2173,7 +2260,7 @@ impl IndexWalPosition {
     }
 
     /// A tombstone at this entry's offset.
-    fn into_removed(self) -> Self {
+    pub(super) fn into_removed(self) -> Self {
         Self {
             kind: IndexEntryKind::Removed,
             ..self
@@ -2293,7 +2380,7 @@ mod tests {
             (vec![].into(), iwp(25)),
         ]);
         let key_bytes: usize = data.keys().map(|k| k.len()).sum();
-        let index = IndexTable {
+        let index = IndexTable::<WalPosition> {
             data,
             key_bytes,
             flat: Default::default(),

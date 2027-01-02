@@ -1,3 +1,5 @@
+#[cfg(feature = "experimental-distributed")]
+pub use crate::background_health::{BackgroundFailure, BackgroundFailureReason, BackgroundThread};
 use crate::batch::{PendingOp, RelocatedWriteBatch, WriteBatch};
 use crate::cell::CellId;
 use crate::checkpoint::DbCheckpoint;
@@ -8,7 +10,7 @@ use crate::config::Config;
 use crate::context::{DbOpKind, KsContext, ReadType, WalEntryKind};
 use crate::control::{ControlRegion, ControlRegionStore, RelocateFiles, SideWalState};
 use crate::crc::IntoBytesFixed;
-use crate::flusher::{IndexFlusher, RelocationFlush};
+use crate::flusher::{FlusherHost, IndexFlusher, RelocationFlush};
 use crate::gen_watermark;
 use crate::index::index_format::{IndexFormat, IndexIterCaches};
 use crate::index::index_table::IndexTable;
@@ -42,6 +44,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use distributed::{TaggedIndexEntry, decode_record_frame};
 
 pub struct Db {
     /// Canonicalized database directory; used to rewrite the keyspace
@@ -3055,6 +3062,30 @@ impl Loader for Db {
     }
 }
 
+impl FlusherHost<WalPosition> for Db {
+    fn update_flushed_index(
+        &self,
+        ks: KeySpace,
+        cell: CellId,
+        original: Arc<IndexTable>,
+        new_levels: IndexLevels,
+    ) {
+        Db::update_flushed_index(self, ks, cell, original, new_levels)
+    }
+
+    fn update_relocated_index(&self, ks: KeySpace, cell: CellId, new_levels: IndexLevels) {
+        Db::update_relocated_index(self, ks, cell, new_levels)
+    }
+
+    fn ks_context(&self, ks: KeySpace) -> &KsContext {
+        Db::ks_context(self, ks)
+    }
+
+    fn before_flush_completion(&self) {
+        self.large_table.fp.fp_flush_before_completion();
+    }
+}
+
 /// A WAL frame resolved on the record read path: either a plain record's
 /// key, value and whether it is a relocation copy, or the decompressed body
 /// of a `CompressedBatch` for the caller to scan. See
@@ -3095,6 +3126,9 @@ pub enum DbError {
     CrCorrupted,
     WalError(WalError),
     CorruptedIndexEntry(bincode::Error),
+    /// A background worker of the distributed store failed.
+    #[cfg(feature = "experimental-distributed")]
+    BackgroundFailure(Arc<BackgroundFailure>),
 }
 
 impl WalEntry {
@@ -3144,8 +3178,39 @@ impl WalEntry {
         }
     }
 
-    fn record_len(k: &[u8], v: &[u8]) -> usize {
+    pub(crate) fn record_len(k: &[u8], v: &[u8]) -> usize {
         1 + 1 + 2 + k.len() + v.len()
+    }
+
+    /// Writes a record entry from a borrowed key and value.
+    pub(crate) fn write_record(
+        buf: &mut BytesMut,
+        ks: KeySpace,
+        k: &[u8],
+        v: &[u8],
+        relocated: bool,
+    ) {
+        if relocated {
+            buf.put_u8(Self::WAL_ENTRY_RELOCATED_RECORD);
+        } else {
+            buf.put_u8(Self::WAL_ENTRY_RECORD);
+        }
+        buf.put_u8(ks.0);
+        // todo use key len from ks instead
+        buf.put_u16(k.len() as u16);
+        buf.put_slice(k);
+        buf.put_slice(v);
+    }
+
+    pub(crate) fn remove_len(k: &[u8]) -> usize {
+        1 + 1 + k.len()
+    }
+
+    /// Writes a remove entry from a borrowed key.
+    pub(crate) fn write_remove(buf: &mut BytesMut, ks: KeySpace, k: &[u8]) {
+        buf.put_u8(Self::WAL_ENTRY_REMOVE);
+        buf.put_u8(ks.0);
+        buf.put_slice(k);
     }
 }
 
@@ -3154,7 +3219,7 @@ impl IntoBytesFixed for WalEntry {
         match self {
             WalEntry::Record(KeySpace(_), k, v, _relocated) => Self::record_len(k, v),
             WalEntry::Index(KeySpace(_), index) => 1 + 1 + index.len(),
-            WalEntry::Remove(KeySpace(_), k) => 1 + 1 + k.len(),
+            WalEntry::Remove(KeySpace(_), k) => Self::remove_len(k),
             WalEntry::BatchStart(_) => 1 + 4,
             WalEntry::DropCells(KeySpace(_), from_cell, to_cell) => {
                 1 + 1 + from_cell.len() + to_cell.len()
@@ -3167,27 +3232,14 @@ impl IntoBytesFixed for WalEntry {
         // todo avoid copy here
         match self {
             WalEntry::Record(ks, k, v, relocated) => {
-                if *relocated {
-                    buf.put_u8(Self::WAL_ENTRY_RELOCATED_RECORD);
-                } else {
-                    buf.put_u8(Self::WAL_ENTRY_RECORD);
-                }
-                buf.put_u8(ks.0);
-                // todo use key len from ks instead
-                buf.put_u16(k.len() as u16);
-                buf.put_slice(k);
-                buf.put_slice(v);
+                Self::write_record(buf, *ks, k, v, *relocated);
             }
             WalEntry::Index(ks, bytes) => {
                 buf.put_u8(Self::WAL_ENTRY_INDEX);
                 buf.put_u8(ks.0);
                 buf.put_slice(bytes);
             }
-            WalEntry::Remove(ks, k) => {
-                buf.put_u8(Self::WAL_ENTRY_REMOVE);
-                buf.put_u8(ks.0);
-                buf.put_slice(k)
-            }
+            WalEntry::Remove(ks, k) => Self::write_remove(buf, *ks, k),
             WalEntry::BatchStart(size) => {
                 buf.put_u8(Self::WAL_ENTRY_BATCH_START);
                 buf.put_u32(*size);

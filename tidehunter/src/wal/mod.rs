@@ -1,20 +1,32 @@
 // Submodules
 pub(crate) mod allocator;
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
+#[cfg(feature = "experimental-distributed")]
+mod external;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use distributed::{ExternalWalAllocation, WalMemberReadPlan};
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) use distributed::{FIRST_SYNCED, WalMemberReadPolicy};
 pub(crate) mod files;
 pub mod layout;
 mod mapper;
 pub mod position;
 mod syncer;
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) mod test_position;
 pub(crate) mod tracker;
 pub(crate) mod tracking_mmap;
 
+#[cfg(feature = "experimental-distributed")]
+use crate::background_health::BackgroundHealth;
 use crate::context::ReadType;
 use crate::crc::{CrcFrame, CrcReadError, IntoBytesFixed};
 use crate::file_reader::FileReader;
 use crate::file_reader::set_direct_options;
 use crate::index_blob_cache::IndexBlobFill;
 use crate::lookup::{FileRange, RandomRead};
-use crate::metrics::{MetricIntGauge, Metrics};
+use crate::metrics::Metrics;
 use arc_swap::ArcSwap;
 use minibytes::Bytes;
 use std::collections::BTreeSet;
@@ -32,8 +44,10 @@ use crate::wal::mapper::WalMaps;
 use crate::wal_allocator::WalAllocator;
 use files::WalFiles;
 use layout::WalLayout;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use mapper::ExternalFilePreparer;
 pub(crate) use mapper::MIN_MAX_MAPS;
-use mapper::{INITIAL_MAPS_BUFFER, WalMapper};
+use mapper::{INITIAL_MAPS_BUFFER, MapPolicy, WalMapper};
 use position::{LastProcessed, MapId, WalPosition};
 use syncer::WalSyncer;
 use tracker::{SharedLastProcessed, WalGuard, WalTracker, WalTrackerLatch};
@@ -53,6 +67,25 @@ pub struct Wal {
     layout: WalLayout,
     maps: Arc<ArcSwap<WalMaps>>,
     metrics: Arc<Metrics>,
+    // The fields below are those of a distributed store's WALs; a single-node
+    // database leaves them at what `open` sets.
+    #[cfg(feature = "experimental-distributed")]
+    background_health: Arc<BackgroundHealth>,
+    /// Sealed: no writer, no file created or resized.
+    #[cfg(feature = "experimental-distributed")]
+    retained: bool,
+    #[cfg(feature = "experimental-distributed")]
+    external_preparation: Arc<external::ExternalPreparation>,
+    /// Files below this id hold only finished writes and are synced; see
+    /// `sync_files_through`.
+    #[cfg(feature = "experimental-distributed")]
+    synced_below: AtomicU64,
+    /// Set for an owner stream only, one-shot: this open created the stream's
+    /// first file, which holds no byte a writer could find stale.
+    #[cfg(feature = "experimental-distributed")]
+    first_file_created: Option<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "experimental-distributed")]
+    map_policy: MapPolicy,
 }
 
 pub struct WalIterator {
@@ -75,9 +108,10 @@ pub(crate) struct Map {
     pub data: Bytes,
     writeable: bool,
     /// Whether the pages were pre-faulted at mmap time (`MAP_POPULATE`).
-    /// False only for the read-only historical maps restored by
-    /// `WalIterator::premap_live_fragments`; see `Wal::frame_source` for
-    /// how reads treat them.
+    /// False for the read-only historical maps restored by
+    /// `WalIterator::premap_live_fragments` and for the maps of a distributed
+    /// WAL that does not populate or is advised random; see
+    /// `Wal::frame_source` for how reads treat them.
     populated: bool,
 }
 
@@ -302,8 +336,27 @@ impl Wal {
             layout,
             maps: Default::default(),
             metrics,
+            #[cfg(feature = "experimental-distributed")]
+            background_health: Arc::new(BackgroundHealth::inactive()),
+            #[cfg(feature = "experimental-distributed")]
+            retained: false,
+            #[cfg(feature = "experimental-distributed")]
+            external_preparation: Arc::new(external::ExternalPreparation::new(false, false, 0)),
+            #[cfg(feature = "experimental-distributed")]
+            synced_below: AtomicU64::new(0),
+            #[cfg(feature = "experimental-distributed")]
+            first_file_created: None,
+            #[cfg(feature = "experimental-distributed")]
+            map_policy: MapPolicy::NATIVE,
         };
         Ok(Arc::new(wal))
+    }
+
+    fn map_policy(&self) -> MapPolicy {
+        #[cfg(feature = "experimental-distributed")]
+        return self.map_policy;
+        #[cfg(not(feature = "experimental-distributed"))]
+        MapPolicy::NATIVE
     }
 
     pub(crate) fn open_file(path: &Path, layout: &WalLayout) -> io::Result<File> {
@@ -651,18 +704,23 @@ impl WalIterator {
     }
 
     fn new_impl(wal: Arc<Wal>, position: u64, for_writer: bool) -> Result<Self, WalError> {
+        #[cfg(feature = "experimental-distributed")]
+        if for_writer && wal.retained {
+            return Err(
+                io::Error::new(io::ErrorKind::PermissionDenied, "retained WAL is sealed").into(),
+            );
+        }
         let mut maps = WalMaps::default();
         let (map_id, _) = wal.layout.locate(position);
         let files = wal.files.load();
-        let map = Self::make_map(
-            &wal.layout,
-            map_id,
-            &files,
-            &mut maps,
-            wal.metrics.wal_mmap_bytes.clone(),
-            for_writer,
-        )?
-        .expect("First map must be available"); // todo check this is actually true
+        let map = Self::make_map(&wal, map_id, &files, &mut maps, for_writer)?;
+        // A retained WAL never extends a short or unlinked file, so a missing
+        // first map is the end of its scan.
+        #[cfg(feature = "experimental-distributed")]
+        if wal.retained && map.is_none() {
+            return Err(WalError::EndOfWal);
+        }
+        let map = map.expect("First map must be available"); // todo check this is actually true
         Ok(Self {
             maps,
             wal,
@@ -699,14 +757,8 @@ impl WalIterator {
         let (map_id, offset) = self.wal.layout.locate(self.position);
         if self.map.id != map_id {
             let files = self.wal.files.load();
-            let Some(map) = Self::make_map(
-                &self.wal.layout,
-                map_id,
-                &files,
-                &mut self.maps,
-                self.wal.metrics.wal_mmap_bytes.clone(),
-                self.for_writer,
-            )?
+            let Some(map) =
+                Self::make_map(&self.wal, map_id, &files, &mut self.maps, self.for_writer)?
             else {
                 return Err(WalError::EndOfWal);
             };
@@ -730,28 +782,43 @@ impl WalIterator {
     }
 
     fn make_map(
-        layout: &WalLayout,
+        wal: &Wal,
         map_id: MapId,
         files: &WalFiles,
         maps: &mut WalMaps,
-        wal_mmap_bytes: MetricIntGauge,
         for_writer: bool,
     ) -> Result<Option<Map>, WalError> {
+        let layout = &wal.layout;
+        let wal_mmap_bytes = wal.metrics.wal_mmap_bytes.clone();
         // Check if the file still exists before trying to extend it.
         // GC may have removed the file asynchronously (via the mapper thread)
         // between iterator steps.
         let Some(file) = files.get_checked(layout.file_for_map(map_id)) else {
             return Ok(None);
         };
+        #[cfg(feature = "experimental-distributed")]
+        if wal.retained {
+            return Ok(WalMaps::create_retained_map(
+                file,
+                layout,
+                map_id,
+                wal_mmap_bytes,
+            )?);
+        }
         Wal::extend_to_map_id(layout, file, map_id)?;
+        let policy = wal.map_policy();
         if for_writer {
-            Ok(Some(maps.map(file, layout, map_id, wal_mmap_bytes).clone()))
+            Ok(Some(
+                maps.map(file, layout, map_id, wal_mmap_bytes, policy)
+                    .clone(),
+            ))
         } else {
             Ok(Some(WalMaps::create_map(
                 file,
                 layout,
                 map_id,
                 wal_mmap_bytes,
+                policy,
             )))
         }
     }
@@ -828,6 +895,7 @@ impl WalIterator {
                 layout,
                 map_id,
                 self.wal.metrics.wal_mmap_bytes.clone(),
+                self.wal.map_policy(),
             );
             mapped += 1;
         }
@@ -859,7 +927,22 @@ impl WalIterator {
             );
         }
 
-        self.clear_fragment_from_position(position);
+        // A writer that starts in file 0 of an owner stream this open created
+        // has nothing to clear: the new file reads as zero everywhere. At a
+        // 1 GiB fragment the clear costs seconds per stream and, with every
+        // owner opening its stream at once, exceeds the fencing deadline.
+        // Every other writer keeps the clear, so that no stale frame above its
+        // start can ever replay.
+        #[cfg(feature = "experimental-distributed")]
+        let fresh_start = self.wal.first_file_created.as_ref().is_some_and(|flag| {
+            self.wal.layout.locate_file(position) == position::WalFileId(0)
+                && flag.swap(false, Ordering::Relaxed)
+        });
+        #[cfg(not(feature = "experimental-distributed"))]
+        let fresh_start = false;
+        if !fresh_start {
+            self.clear_fragment_from_position(position);
+        }
 
         // Replay maps every fragment it reads as writeable, but the writer
         // never writes below its start, so nothing finalizes the fragments
@@ -879,7 +962,12 @@ impl WalIterator {
             self.maps.mark_readonly_below(map_id);
         }
 
-        let syncer = WalSyncer::start(self.wal.metrics.clone(), self.wal.layout.label.clone());
+        let syncer = WalSyncer::start(
+            self.wal.metrics.clone(),
+            self.wal.layout.label.clone(),
+            #[cfg(feature = "experimental-distributed")]
+            self.wal.background_health.clone(),
+        );
         self.wal.maps.store(Arc::new(self.maps));
         let mapper = WalMapper::start(
             self.wal.maps.clone(),
@@ -887,6 +975,9 @@ impl WalIterator {
             self.wal.layout.clone(),
             syncer,
             self.wal.metrics.clone(),
+            self.wal.map_policy(),
+            #[cfg(feature = "experimental-distributed")]
+            self.wal.mapper_owner(),
         );
         // The writer doesn't use `self.map` directly — it looks up the
         // correct map via `get_writeable_map` against `self.wal.maps`,

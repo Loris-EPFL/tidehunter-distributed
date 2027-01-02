@@ -178,6 +178,7 @@ pub enum RelocationCommand {
     StartBlocking(RelocationStrategy, mpsc::Sender<()>),
 }
 
+#[cfg_attr(feature = "test_methods", derive(Debug, Clone, Copy, PartialEq, Eq))]
 pub enum Decision {
     Keep,
     Remove,

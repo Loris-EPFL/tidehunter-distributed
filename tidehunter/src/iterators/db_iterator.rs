@@ -2,10 +2,15 @@ use crate::cell::CellId;
 use crate::checkpoint::DbCheckpoint;
 use crate::db::{Db, DbResult};
 use crate::index::index_format::IndexIterCaches;
+#[cfg(feature = "experimental-distributed")]
+use crate::iterators::DistributedIterSource;
 use crate::iterators::IteratorResult;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
 use std::sync::Arc;
+
+#[cfg(feature = "experimental-distributed")]
+mod distributed;
 
 /// Backing store a [`DbIterator`] walks: either a live [`Db`] or a
 /// point-in-time [`DbCheckpoint`]. Holding the `Arc` keeps the source alive
@@ -16,6 +21,9 @@ use std::sync::Arc;
 pub(crate) enum IterationSource {
     Db(Arc<Db>),
     Checkpoint(Arc<DbCheckpoint>),
+    /// A database whose index lives outside the native `Db`.
+    #[cfg(feature = "experimental-distributed")]
+    Distributed(Box<dyn DistributedIterSource>),
 }
 
 impl IterationSource {
@@ -23,6 +31,8 @@ impl IterationSource {
         match self {
             IterationSource::Db(db) => db.ks_desc(ks),
             IterationSource::Checkpoint(cp) => cp.ks(ks),
+            #[cfg(feature = "experimental-distributed")]
+            IterationSource::Distributed(source) => source.ks(ks),
         }
     }
 
@@ -30,11 +40,13 @@ impl IterationSource {
         match self {
             IterationSource::Db(db) => db.next_cell(ks, cell, reverse),
             IterationSource::Checkpoint(cp) => cp.next_cell(ks, cell, reverse),
+            #[cfg(feature = "experimental-distributed")]
+            IterationSource::Distributed(source) => source.next_cell(ks, cell, reverse),
         }
     }
 
     fn next_entry(
-        &self,
+        &mut self,
         ks: KeySpace,
         cell: CellId,
         prev_key: Option<Bytes>,
@@ -48,6 +60,10 @@ impl IterationSource {
             }
             IterationSource::Checkpoint(cp) => {
                 cp.next_entry(ks, cell, prev_key, end_cell_exclusive, reverse, cache)
+            }
+            #[cfg(feature = "experimental-distributed")]
+            IterationSource::Distributed(source) => {
+                source.next_entry(ks, cell, prev_key, end_cell_exclusive, reverse, cache)
             }
         }
     }
@@ -117,6 +133,8 @@ impl DbIterator {
             };
         }
         self.full_lower_bound = Some(full_lower_bound);
+        #[cfg(feature = "experimental-distributed")]
+        self.update_stop_bound();
     }
 
     /// Set upper bound(exclusive) for the iterator.
@@ -145,6 +163,8 @@ impl DbIterator {
                     .next_cell(ks, &ks.cell_id(&reduced_upper_bound), false);
         }
         self.full_upper_bound = Some(full_upper_bound);
+        #[cfg(feature = "experimental-distributed")]
+        self.update_stop_bound();
     }
 
     pub fn reverse(&mut self) {
@@ -161,6 +181,8 @@ impl DbIterator {
         if let Some(upper_bound) = self.full_upper_bound.take() {
             self.set_upper_bound(upper_bound);
         }
+        #[cfg(feature = "experimental-distributed")]
+        self.update_stop_bound();
     }
 
     fn try_next(&mut self) -> Result<Option<DbResult<(Bytes, Bytes)>>, IteratorAction> {

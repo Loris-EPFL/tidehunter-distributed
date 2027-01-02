@@ -1,10 +1,10 @@
 use crate::cell::CellId;
 use crate::db::MAX_KEY_LEN;
 use crate::index::index_format::IndexFormatType;
+use crate::index::position::IndexPosition;
 use crate::math;
 use crate::math::{downscale_u32, starting_u32, starting_u64};
 use crate::relocation::RelocationFilter;
-use crate::wal::position::WalPosition;
 use blake2::Digest;
 use minibytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,11 @@ use std::num::NonZeroUsize;
 use std::ops::{Deref, Range, RangeInclusive};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(feature = "experimental-distributed")]
+mod cell_range;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) use cell_range::CellRangeError;
 
 pub(crate) const CELL_PREFIX_LENGTH: usize = 4; // in bytes
 pub(crate) const MAX_U32_PLUS_ONE: u64 = u32::MAX as u64 + 1;
@@ -401,9 +406,9 @@ impl KeySpaceDesc {
         self.key_indexing().index_key_size()
     }
 
-    pub(crate) fn index_key_element_size(&self) -> Option<(usize, usize)> {
+    pub(crate) fn index_key_element_size<P: IndexPosition>(&self) -> Option<(usize, usize)> {
         self.index_key_size()
-            .map(|key_size| (key_size, self.index_element_size().unwrap()))
+            .map(|key_size| (key_size, self.index_element_size::<P>().unwrap()))
     }
 
     /// Returns index key size if index key size is fixed.
@@ -420,14 +425,14 @@ impl KeySpaceDesc {
     }
 
     /// Returns index element size if index key size is fixed, None for variable length keys
-    pub(crate) fn index_element_size(&self) -> Option<usize> {
-        self.index_key_size().map(|i| i + WalPosition::LENGTH)
+    pub(crate) fn index_element_size<P: IndexPosition>(&self) -> Option<usize> {
+        self.index_key_size().map(|i| i + P::LENGTH)
     }
 
     /// Returns index element size if index key size is fixed.
     /// Panics for variable length keys.
-    pub(crate) fn require_index_element_size(&self) -> usize {
-        let Some(element_size) = self.index_element_size() else {
+    pub(crate) fn require_index_element_size<P: IndexPosition>(&self) -> usize {
+        let Some(element_size) = self.index_element_size::<P>() else {
             panic!(
                 "Ks {} uses uniform index that requires key length known ahead of time",
                 self.name()
@@ -440,8 +445,8 @@ impl KeySpaceDesc {
     /// This method uses known key size for key spaces with fixed key size.
     /// For key spaces with variable length keys,
     /// we use the best effort estimate of 64 bytes for index element size.
-    pub(crate) fn index_element_size_for_capacity(&self) -> usize {
-        self.index_element_size().unwrap_or(64)
+    pub(crate) fn index_element_size_for_capacity<P: IndexPosition>(&self) -> usize {
+        self.index_element_size::<P>().unwrap_or(64)
     }
 
     /// Returns u32 prefix

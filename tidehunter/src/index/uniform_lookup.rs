@@ -4,8 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::time::Instant;
 
-use super::index_format::{Direction, IndexFormat, IndexIterCache};
-use crate::index::index_format::{PREFIX_LENGTH, binary_search};
+#[cfg(test)]
+use super::index_format::IndexFormat;
+use super::index_format::{Direction, IndexIterCache};
+use super::position::{IndexPosition, PositionIndexFormat};
+use crate::index::index_format::{PREFIX_LENGTH, binary_search_for};
 use crate::key_shape::CELL_PREFIX_LENGTH;
 use crate::metrics::Metrics;
 use crate::wal::position::WalPosition;
@@ -127,6 +130,7 @@ impl UniformLookupIndex {
         (new_from_offset, new_to_offset)
     }
 
+    #[cfg(test)]
     fn next_entry_unloaded_no_prev(
         &self,
         ks: &KeySpaceDesc,
@@ -134,7 +138,17 @@ impl UniformLookupIndex {
         direction: Direction,
         metrics: &Metrics,
     ) -> Option<(Bytes, WalPosition)> {
-        let element_size = ks.require_index_element_size();
+        self.next_entry_unloaded_no_prev_for(ks, reader, direction, metrics)
+    }
+
+    fn next_entry_unloaded_no_prev_for<P: IndexPosition>(
+        &self,
+        ks: &KeySpaceDesc,
+        reader: &impl RandomRead,
+        direction: Direction,
+        metrics: &Metrics,
+    ) -> Option<(Bytes, P)> {
+        let element_size = ks.require_index_element_size::<P>();
         let key_size = ks.require_index_key_size("uniform lookup index");
         let file_length = reader.len();
 
@@ -174,35 +188,43 @@ impl UniformLookupIndex {
         let entry_start = pos * element_size;
         let key = buffer.slice(entry_start..entry_start + key_size);
         let value_bytes = &buffer[entry_start + key_size..entry_start + element_size];
-        let pos = WalPosition::from_slice(value_bytes);
+        let pos = P::read_blob_exact(value_bytes);
 
         Some((key, pos))
     }
 }
 
-impl IndexFormat for UniformLookupIndex {
-    fn serialize_index(&self, table: &IndexTable, ks: &KeySpaceDesc) -> Bytes {
-        let element_size = ks.require_index_element_size();
+impl PositionIndexFormat for UniformLookupIndex {
+    fn serialize_index_for<P: IndexPosition>(
+        &self,
+        table: &IndexTable<P>,
+        ks: &KeySpaceDesc,
+    ) -> Bytes {
+        let element_size = ks.require_index_element_size::<P>();
         let capacity = element_size * table.len();
         let mut out = BytesMut::with_capacity(capacity);
         table.serialize_index_entries(ks, &mut out);
         out.to_vec().into()
     }
 
-    fn deserialize_index(&self, ks: &KeySpaceDesc, b: Bytes) -> IndexTable {
+    fn deserialize_index_for<P: IndexPosition>(
+        &self,
+        ks: &KeySpaceDesc,
+        b: Bytes,
+    ) -> IndexTable<P> {
         IndexTable::deserialize_index_entries(ks, b)
     }
 
-    fn lookup_unloaded(
+    fn lookup_unloaded_for<P: IndexPosition>(
         &self,
         ks: &KeySpaceDesc,
         reader: &impl RandomRead,
         key: &[u8],
         metrics: &Metrics,
-    ) -> Option<WalPosition> {
+    ) -> Option<P> {
         // todo simplify this function
         // compute cell and prefix
-        let element_size = ks.require_index_element_size();
+        let element_size = ks.require_index_element_size::<P>();
         let key_size = ks.require_index_key_size("uniform lookup index");
         assert_eq!(key.len(), key_size);
         let cell = ks.cell_id(key);
@@ -261,13 +283,14 @@ impl IndexFormat for UniformLookupIndex {
             }
 
             // Use the extracted binary search function
-            let (_, _, result) = binary_search(&buffer, key, element_size, key_size, metrics);
+            let (_, _, result) =
+                binary_search_for::<P>(&buffer, key, element_size, key_size, metrics);
             metrics.lookup_iterations.observe(iterations as f64);
             return result;
         }
     }
 
-    fn next_entry_unloaded(
+    fn next_entry_unloaded_for<P: IndexPosition>(
         &self,
         ks: &KeySpaceDesc,
         reader: &impl RandomRead,
@@ -276,8 +299,8 @@ impl IndexFormat for UniformLookupIndex {
         metrics: &Metrics,
         position: WalPosition,
         cache: &mut Option<IndexIterCache>,
-    ) -> Option<(Bytes, WalPosition)> {
-        let element_size = ks.require_index_element_size();
+    ) -> Option<(Bytes, P)> {
+        let element_size = ks.require_index_element_size::<P>();
         let key_size = ks.require_index_key_size("uniform lookup index");
         let file_length = reader.len();
 
@@ -293,7 +316,7 @@ impl IndexFormat for UniformLookupIndex {
         // will populate the cache then.
         let Some(prev_key) = prev else {
             *cache = None;
-            return self.next_entry_unloaded_no_prev(ks, reader, direction, metrics);
+            return self.next_entry_unloaded_no_prev_for(ks, reader, direction, metrics);
         };
 
         assert_eq!(prev_key.len(), key_size);
@@ -352,8 +375,13 @@ impl IndexFormat for UniformLookupIndex {
                         }
                     } else {
                         // --- Binary search fallback (non-sequential access) ---
-                        let (found_pos, insertion_point, _) =
-                            binary_search(cached_buf, prev_key, element_size, key_size, metrics);
+                        let (found_pos, insertion_point, _) = binary_search_for::<P>(
+                            cached_buf,
+                            prev_key,
+                            element_size,
+                            key_size,
+                            metrics,
+                        );
 
                         match direction {
                             Direction::Forward => {
@@ -398,7 +426,7 @@ impl IndexFormat for UniformLookupIndex {
                         let key = cached_buf.slice(entry_start..entry_start + key_size);
                         let value_bytes =
                             &cached_buf[entry_start + key_size..entry_start + element_size];
-                        let pos = WalPosition::from_slice(value_bytes);
+                        let pos = P::read_blob_exact(value_bytes);
                         // Update last_returned_pos so next call uses O(1).
                         if let Some(IndexIterCache::UniformLookup {
                             last_returned_pos, ..
@@ -467,7 +495,7 @@ impl IndexFormat for UniformLookupIndex {
             }
 
             let (found_pos, insertion_point, _) =
-                binary_search(&buffer, prev_key, element_size, key_size, metrics);
+                binary_search_for::<P>(&buffer, prev_key, element_size, key_size, metrics);
 
             let next_pos = match direction {
                 Direction::Forward => {
@@ -532,7 +560,7 @@ impl IndexFormat for UniformLookupIndex {
             let entry_start = next_pos * element_size;
             let key = buffer.slice(entry_start..entry_start + key_size);
             let value_bytes = &buffer[entry_start + key_size..entry_start + element_size];
-            let pos = WalPosition::from_slice(value_bytes);
+            let pos = P::read_blob_exact(value_bytes);
 
             metrics.lookup_iterations.observe(iterations as f64);
             return Some((key, pos));

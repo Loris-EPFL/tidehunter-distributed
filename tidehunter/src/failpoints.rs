@@ -20,6 +20,11 @@ impl Default for FailPoint {
 }
 
 impl FailPoint {
+    #[cfg(feature = "experimental-distributed")]
+    pub fn from_fn(fp: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { fp: Box::new(fp) }
+    }
+
     pub fn sleep(range: Range<Duration>) -> Self {
         let fp = Box::new(move || {
             let mut rng = ThreadRng::default();
@@ -77,3 +82,8 @@ impl FailPoint {
         (self.fp)()
     }
 }
+
+/// Process-crash cuts for the distributed model checker. The arm step excludes
+/// initialization and recovery. Nothing in this module exists in production.
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) mod write_model;

@@ -1,0 +1,110 @@
+//! Stand-in for targets without the Linux live NVMe-oF interfaces. Every
+//! operation fails; remote and owner opens are refused before reaching it.
+use super::Sqe;
+use std::fs::File;
+use std::io;
+use std::os::fd::{OwnedFd, RawFd};
+use std::time::Duration;
+
+/// The named error of every remote or owner open on this target.
+pub(crate) fn route_unavailable() -> Option<String> {
+    Some(format!(
+        "distributed route requires Linux (leased NVMe-oF): {}",
+        std::env::consts::OS
+    ))
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "distributed route requires Linux (leased NVMe-oF)",
+    )
+}
+
+pub(crate) fn direct_io_flag() -> io::Result<libc::c_int> {
+    Err(unsupported())
+}
+
+pub(crate) fn eventfd() -> io::Result<OwnedFd> {
+    Err(unsupported())
+}
+
+pub(crate) fn consume_eventfd(_fd: RawFd) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// No eventfd exists on this target.
+pub(crate) fn signal_eventfd(_fd: RawFd) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// Empty: never equal to a sysfs `major:minor` value.
+pub(crate) fn device_number(_rdev: u64) -> String {
+    String::new()
+}
+
+pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// Uninhabited: [`Ring::new`] always fails, so no other method can run.
+pub(crate) enum Ring {}
+
+impl Ring {
+    pub(crate) fn new(_entries: u32) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn register_files_update(
+        &self,
+        _offset: u32,
+        _files: &[RawFd],
+    ) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring unsupported",
+        ))
+    }
+
+    pub(crate) fn register_files(&self, _files: &[RawFd]) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn register_eventfd(&self, _fd: RawFd) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn as_raw_fd(&self) -> RawFd {
+        match *self {}
+    }
+
+    pub(crate) fn completion_ready(&mut self) -> bool {
+        match *self {}
+    }
+
+    /// # Safety
+    /// Same contract as the Linux ring; this method cannot run.
+    pub(crate) unsafe fn push(&mut self, _entries: &[(Sqe, u64)]) -> bool {
+        match *self {}
+    }
+
+    pub(crate) fn queued(&mut self) -> usize {
+        match *self {}
+    }
+
+    pub(crate) fn submit_and_wait_n_timeout(
+        &mut self,
+        _wait_nr: u32,
+        _timeout: Duration,
+    ) -> io::Result<usize> {
+        match *self {}
+    }
+
+    pub(crate) fn submit(&mut self) -> io::Result<usize> {
+        match *self {}
+    }
+
+    pub(crate) fn next_completion(&mut self) -> Option<(u64, i32)> {
+        match *self {}
+    }
+}

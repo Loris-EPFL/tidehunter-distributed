@@ -2,6 +2,9 @@ use super::layout::WalLayout;
 use crate::wal::position::HasOffset;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(all(test, feature = "experimental-distributed"))]
+mod test_access;
+
 /// A thread-safe WAL position allocator that atomically allocates space in the WAL.
 pub struct WalAllocator {
     position: AtomicU64,
