@@ -51,7 +51,8 @@ crash of the coordinator then drops the returned write too (the table of guarant
 every write that had its version before the call is confirmed and in the index. Call it before
 recording elsewhere, for example in another database, that the work of those writes is done.
 
-- After it returns, a crash of the coordinator or of a storage process drops none of those writes.
+- On a distributed database, after it returns a crash of the coordinator or of a storage process
+  drops none of those writes.
 - It runs no sync: a power failure on a storage host can still lose them. `flush` covers that.
 - It covers one database. A marker written afterwards into a second database can itself be lost,
   but it then names nothing that the first database lacks.
@@ -59,8 +60,9 @@ recording elsewhere, for example in another database, that the work of those wri
   limits, and adds no work to writes. It takes as long as the slowest earlier write in flight.
 - It fails when the database stops, or when an earlier write is not confirmed within the outcome
   timeout.
-- Writes of callers that do not call it keep the window above. On a single-node database the call
-  does nothing.
+- Writes of callers that do not call it keep the window above.
+- On a single-node database the call returns at once: it waits for nothing and adds no
+  guarantee there.
 
 A batch must fit one frame and a frame one WAL fragment. The largest batch is set by the
 `batch_limits` of the database, and a batch holds at most 999,999 writes.

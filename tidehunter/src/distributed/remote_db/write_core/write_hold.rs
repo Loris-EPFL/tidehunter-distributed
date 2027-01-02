@@ -2,6 +2,7 @@
 
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -18,21 +19,34 @@ struct Hold {
 
 /// Per database: the hold armed for its next write.
 #[derive(Default)]
-pub(crate) struct HoldSlot(Mutex<Option<Arc<Hold>>>);
+pub(crate) struct HoldSlot {
+    /// Set while a hold waits in `next`, so that other writes take no lock. A
+    /// hint only: `next` publishes the hold, so Relaxed is enough.
+    armed: AtomicBool,
+    next: Mutex<Option<Arc<Hold>>>,
+}
 
 impl HoldSlot {
     pub(crate) fn arm(&self) -> WriteHold {
         let hold = Arc::new(Hold::default());
-        *self.0.lock() = Some(Arc::clone(&hold));
+        let mut next = self.next.lock();
+        *next = Some(Arc::clone(&hold));
+        self.armed.store(true, Ordering::Relaxed);
         WriteHold(hold)
     }
 
     /// A submitted write takes the armed hold and waits for its release before
     /// it applies its batch or learns its outcome.
     pub(super) fn park(&self) {
-        let Some(hold) = self.0.lock().take() else {
+        if !self.armed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut next = self.next.lock();
+        self.armed.store(false, Ordering::Relaxed);
+        let Some(hold) = next.take() else {
             return;
         };
+        drop(next);
         let mut state = hold.state.lock();
         state.held = true;
         hold.changed.notify_all();

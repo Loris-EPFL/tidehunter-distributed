@@ -11,7 +11,7 @@ use super::floor::{FloorWait, PublishedFloor};
 use super::hooks::CoreHooks;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
-use super::sequencer::{Resolution, Sequencer};
+use super::sequencer::{Resolution, Sequencer, SlotData};
 use crate::distributed::hybrid::location::MAX_LOCATIONS;
 use crate::distributed::hybrid::position::{MAX_EPOCH, SEQUENCE_LIMIT};
 use crate::distributed::hybrid::table::HybridTable;
@@ -400,6 +400,10 @@ impl WriteCore {
 
     /// Waits until every version drawn before this call is published, so that
     /// the next open keeps all of them, also after a crash of the coordinator.
+    /// This relies on the versions of an owner's log rising with its offsets
+    /// (`OwnerQueue` draws them under the owner's lock and the worker consumes
+    /// them in that order): frames complete in any order, but every frame below
+    /// a waited version holds only waited versions.
     /// Unlike [`Self::wait_published_before`] it parks only on the slots of
     /// the unpublished versions: it registers no waiter for the tracker, so
     /// writes do no extra work for it.
@@ -425,20 +429,17 @@ impl WriteCore {
                 // The outcome is set and `slot.done` notified under
                 // `slot.data`, so no wakeup is lost.
                 let mut data = slot.data.lock();
-                loop {
-                    match self.sequencer.generation(sequence) {
-                        // Retired and reused.
-                        Some(generation) if generation > sequence => break,
-                        Some(generation) if generation == sequence && data.outcome.is_some() => {
-                            break;
-                        }
-                        // Unresolved, or drawn and not yet initialised.
-                        _ => {}
-                    }
+                // A slot that is not yet initialised still holds the outcome of
+                // its earlier generation.
+                let resolved = |data: &SlotData| match self.sequencer.generation(sequence) {
+                    // Retired and reused.
+                    Some(generation) if generation > sequence => true,
+                    Some(generation) => generation == sequence && data.outcome.is_some(),
+                    None => false,
+                };
+                while !resolved(&data) {
                     self.ensure_healthy()?;
-                    if slot.done.wait_until(&mut data, deadline).timed_out()
-                        && data.outcome.is_none()
-                    {
+                    if slot.done.wait_until(&mut data, deadline).timed_out() && !resolved(&data) {
                         // A paused process starts its limit again, as every
                         // outcome wait does.
                         deadline =

@@ -300,12 +300,14 @@ impl Db {
         }
     }
     /// Waits until every write and batch that had its version before this call
-    /// is confirmed: after it returns, a crash of the coordinator drops none of
-    /// them. Call it before recording elsewhere that their work is done.
+    /// is confirmed: after it returns, a crash of the coordinator of a
+    /// distributed database drops none of them. Call it before recording
+    /// elsewhere that their work is done.
     ///
     /// No sync is run, so a power failure on a storage host can still lose them
     /// ([`Self::flush`] covers that). Writes that start during the call are not
-    /// waited for and no write is delayed. Does nothing on a native database.
+    /// waited for and no write is delayed. On a native database it returns at
+    /// once: it waits for nothing and guarantees nothing more there.
     ///
     /// # Errors
     /// The database stopped, or an earlier write was not confirmed within the
