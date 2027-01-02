@@ -2,15 +2,16 @@
 //!
 //! With a position type that carries a request cut, the flush writes the
 //! overlay positions below the cut captured when it was *requested*
-//! (`FlushKind::Flush::cut`), the same cut the cell commits and unmerges below
+//! (`IndexFlushCommand::cut`), the same cut the cell commits and unmerges below
 //! at completion, never the loader's live frontier at execution time. A
 //! frontier that can fall (a latch held between the request and the execution)
 //! would otherwise leave positions in `[live, cut)` out of the blob while
 //! completion still removes them from the overlay: acknowledged writes would
 //! vanish from the index. Native `WalPosition` carries no request cut and
 //! filters with the live frontier, which is safe because that frontier only
-//! advances. Completion also never moves a cell's frontier back
-//! (`commit_flushed_cut`).
+//! advances. With a position type whose `committed_cut` is the maximum,
+//! completion also never moves a cell's frontier back (`commit_flushed_cut`);
+//! native `WalPosition` stores the new cut.
 //!
 //! The tests play the flusher thread: they take the queued command, move the
 //! loader's live frontier, run the real `handle_command` and report the
