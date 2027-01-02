@@ -1956,8 +1956,8 @@ fn lost_adoption_reply_is_idempotent() {
 /// A break whose declaration lands inside the owner's close of the previous
 /// extent is not a fail-stop: the owner answers the close with the typed
 /// retry-later refusal, the resume re-probes the closing frontier while the
-/// owner finishes, and the rollover completes with the current extent's
-/// unadopted frames resent byte-identically.
+/// owner finishes, and the rollover completes: the current extent's unadopted
+/// frames are declared, not written again.
 #[test]
 fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
     use crate::distributed::storage::LivePausePoint;
@@ -2012,13 +2012,12 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
         });
         let drained = client.progress_session();
         let (closed, met) = helper.join().expect("the helper thread panicked");
-        // The owner answers a second close with the typed retry-later refusal
-        // while it executes the first one.
-        let refused = probe
+        // The finished close answers a second close with the closed summary.
+        let retried = probe
             .adopt_live_extent(1, closing.token, closing.cursor, true)
             .expect("the finished close answers the retry");
         assert!(
-            refused.adoption.closed,
+            retried.adoption.closed,
             "the retry reads the closed summary"
         );
         assert!(closed.expect("the held close is answered").adoption.closed);

@@ -34,6 +34,9 @@ fn writer_initialization_clears_the_whole_fragment_suffix() {
         let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
         wal.files.load().current_file().set_len(old_len).unwrap();
         let iterator = wal.wal_iterator_for_writer(0).unwrap();
+        let fragment = iterator.map.data.len();
+        // Stale bytes: a new file reads as zeros without any clear.
+        write_buf_at(&iterator.map.data, 0, fragment).fill(0xa5);
         iterator.clear_fragment_from_position(0);
         assert!(
             iterator.map.data.iter().all(|byte| *byte == 0),
@@ -42,12 +45,11 @@ fn writer_initialization_clears_the_whole_fragment_suffix() {
         // A later start position clears only its own suffix up to the
         // fragment end.
         let position = wal.layout.frag_size / 2;
+        write_buf_at(&iterator.map.data, 0, fragment).fill(0xa5);
         iterator.clear_fragment_from_position(position);
-        assert!(
-            iterator.map.data[position as usize..]
-                .iter()
-                .all(|byte| *byte == 0)
-        );
+        let (kept, cleared) = iterator.map.data.split_at(position as usize);
+        assert!(kept.iter().all(|byte| *byte == 0xa5));
+        assert!(cleared.iter().all(|byte| *byte == 0));
     }
 }
 

@@ -112,9 +112,10 @@ fn whole_file_ends(retire: Option<u64>) -> (Vec<u64>, u64, u64, PartitionConfig,
 /// The recovery-hole probe (`recovery_found_hole`, mutants m09a/m09b) is NOT
 /// reachable from this fixture: a retired interval is skipped whole
 /// (`WalRoot::retired`), so the scan never reports the `gap` the probe needs.
-/// The hole stays asserted by `storage/crash_tests.rs:347` and
-/// `storage/tests/live_extent/leased_declared_invalid_frames_cases.rs:299`;
-/// part A reports m09a and m09b NOT-CAUGHT.
+/// The hole stays asserted by
+/// `leased_recovery_reports_a_hole_only_below_a_later_valid_frame` and
+/// `frames_that_fill_a_fragment_recover_the_next_one_without_a_sync`; part A
+/// reports m09a and m09b NOT-CAUGHT.
 #[test]
 fn a_tail_file_retired_behind_a_live_hole_recovers_the_floored_end_on_every_open() {
     let (control, _, _, _, _keep) = whole_file_ends(None);

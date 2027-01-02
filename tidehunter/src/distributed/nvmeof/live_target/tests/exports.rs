@@ -251,7 +251,7 @@ fn a_file_is_retired_while_its_old_export_waits_for_teardown() {
     let staged = f.config.state_dir.join("sealed/.pending-left");
     fs::write(&staged, b"partial").unwrap();
     drop(manager);
-    let _manager = f.open().unwrap();
+    let _manager = reopen_after_drop(&f, None).unwrap();
     assert!(!staged.exists(), "a staged marker survived the open");
 }
 

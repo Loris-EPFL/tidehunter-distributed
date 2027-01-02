@@ -732,8 +732,8 @@ fn a_crash_cut_at_the_packed_page_rewrite_replays_only_the_acknowledged_frames()
     assert_eq!(page.next, None, "no page follows the acknowledged prefix");
 }
 
-/// The tail crossing never passes the committed witness: a frame above the cut
-/// stays out of the page even when the scan must cross a rolled-over extent.
+/// A replay page crosses a rolled-over extent's packed tail and returns every
+/// recovered frame.
 #[test]
 fn a_packed_tail_crossing_returns_every_recovered_frame() {
     let temp = tempdir::TempDir::new("packed-replay-witness").unwrap();
