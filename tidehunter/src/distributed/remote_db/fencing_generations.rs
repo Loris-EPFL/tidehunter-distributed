@@ -559,3 +559,6 @@ fn disagrees(partition: u32, reason: impl std::fmt::Display) -> LocalDbError {
         "owner {partition} fencing inventory disagrees: {reason}"
     ))
 }
+
+#[cfg(test)]
+mod tests;

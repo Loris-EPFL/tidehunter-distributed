@@ -711,3 +711,6 @@ use record::{EpochCut, FORMAT};
 pub use recovery::RecoveredCut;
 pub use recovery::RecoveryReason;
 pub(super) use recovery::{RecoveryPlan, RecoveryResult};
+
+#[cfg(test)]
+mod tests;

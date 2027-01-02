@@ -215,3 +215,7 @@ impl Client {
         result
     }
 }
+
+#[cfg(test)]
+#[path = "live_recovery_tests.rs"]
+mod tests;

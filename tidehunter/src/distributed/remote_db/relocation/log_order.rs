@@ -201,6 +201,9 @@ fn page_run(
     rows.len()
 }
 
+#[cfg(test)]
+mod page_tests;
+
 impl ConcurrentRemoteDatabase {
     /// [`Self::relocate_cells`] with the copies in log order, or `None`,
     /// without any copy, for a stripe with too many survivors to list.

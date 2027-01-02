@@ -360,3 +360,9 @@ mod scan;
 use scan::{Cursor, stream_reports};
 #[cfg(test)]
 use scan::{StreamScan, at_or_above_cut};
+
+#[cfg(test)]
+mod unit_tests;
+
+#[cfg(test)]
+mod promoted_l1_tests;
