@@ -30,7 +30,8 @@ pub(super) struct Shared {
     // Cold: taken at the first lease of each log, live fencing and shutdown,
     // never per put; it serializes the creation of a log's frontier.
     pub(super) syncers: Mutex<Vec<SyncerSlot>>,
-    // Leaf lock: never hold with `syncers`; join off-lock.
+    // Leaf lock: never hold with `syncers`; join off-lock. A preparer owns the
+    // thread that seals its log's files and joins it before it ends.
     pub(super) preparers: Mutex<Vec<PreparerSlot>>,
     // Parked durable-progress polls. Log syncers notify it after each sync.
     pub(super) progress: HubSender,
@@ -112,29 +113,50 @@ impl Shared {
             let worker = match thread::Builder::new()
                 .name("value-wal-file-prep".into())
                 .spawn(move || {
-                    // Intended receive loop: sender closure terminates it.
-                    while receiver.recv().is_ok() {
-                        // Acquire observes shutdown before any new preparation.
-                        if worker_stopping.load(Ordering::Acquire) {
-                            break;
+                    // Seals run beside preparation: a seal syncs a whole file,
+                    // and the next file must not wait for that. A seal takes no
+                    // lifecycle gate and changes no namespace.
+                    thread::scope(|scope| {
+                        // Capacity one: a pending kick covers later ones.
+                        let (seal, sealable) = mpsc::sync_channel::<()>(1);
+                        let (context_ref, owner_ref, stopping) =
+                            (&context, &owner, &worker_stopping);
+                        let sealer = thread::Builder::new()
+                            .name("value-wal-seal".into())
+                            .spawn_scoped(scope, move || {
+                                while sealable.recv().is_ok() {
+                                    // Acquire observes shutdown before any new seal.
+                                    if stopping.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    context_ref.seal_ready_files(owner_ref);
+                                }
+                            });
+                        // Maintenance is optional, as preparation is.
+                        if sealer.is_err() {
+                            return;
                         }
-                        // Fatal I/O errors poison the log in this method.
-                        // Allocation errors leave the grant path as the retry.
-                        if let Ok(Some(file)) = owner.prepare_next_live_file() {
-                            context.publish_prepared_file(
-                                &owner,
-                                file,
-                                &worker_stopping,
-                                &worker_waiting,
-                            );
+                        // Intended receive loop: sender closure terminates it.
+                        while receiver.recv().is_ok() {
+                            // Acquire observes shutdown before any new preparation.
+                            if worker_stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            // Fatal I/O errors poison the log in this method.
+                            // Allocation errors leave the grant path as the retry.
+                            if let Ok(Some(file)) = owner.prepare_next_live_file() {
+                                context.publish_prepared_file(
+                                    &owner,
+                                    file,
+                                    &worker_stopping,
+                                    &worker_waiting,
+                                );
+                            }
+                            let _ = seal.try_send(());
                         }
-                        // Maintenance after preparation: the prepared
-                        // successor always goes first. A seal is bounded,
-                        // takes no lifecycle gate and changes no namespace.
-                        if !worker_stopping.load(Ordering::Acquire) {
-                            context.seal_ready_files(&owner);
-                        }
-                    }
+                        // Closing the channel ends the sealer; the scope joins it.
+                        drop(seal);
+                    });
                 }) {
                 Ok(worker) => worker,
                 // Preparation is optional; the grant still performs the work.

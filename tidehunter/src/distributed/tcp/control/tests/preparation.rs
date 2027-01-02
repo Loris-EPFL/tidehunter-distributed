@@ -1,5 +1,33 @@
 use super::super::*;
 
+/// A seal syncs a whole file; the next file is prepared meanwhile.
+#[test]
+fn a_parked_seal_does_not_hold_up_preparation() {
+    use crate::distributed::tcp::leased_tests::Fixture;
+    let fixture = Fixture::single_partition(64 * 1024);
+    let mut client = fixture.writer();
+    let log = fixture.node.log_for_test(1);
+    let (entered, release) = log.pause_before_seal_sync();
+    let mut sequence = 0;
+    let mut write = || {
+        sequence += 1;
+        // Several files of the fixture: a premise that never holds fails here.
+        assert!(sequence < 400, "the owner did not get there");
+        client
+            .submit_and_drain_leased_group(1, vec![fixture.big_batch(sequence)])
+            .expect("a leased write");
+    };
+    while entered.try_recv().is_err() {
+        write();
+    }
+    let prepared = log.live_file_preparation_stats().live_files_prepared;
+    // A grant that finds its file unprepared allocates it and counts nothing.
+    while log.live_file_preparation_stats().live_files_prepared == prepared {
+        write();
+    }
+    release.send(()).unwrap();
+}
+
 #[test]
 fn preparation_triggers_coalesce_when_the_worker_is_busy() {
     use crate::distributed::storage::LivePausePoint;
