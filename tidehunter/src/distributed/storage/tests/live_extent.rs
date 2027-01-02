@@ -273,6 +273,112 @@ fn cold_frontiers(log: &PartitionLog) -> (u64, u64, u64, u64, usize) {
     )
 }
 
+/// A grant into a file that is not prepared yet allocates it and answers while
+/// a sync holds the persistence lock.
+#[test]
+fn a_grant_into_an_unprepared_file_does_not_wait_for_a_sync() {
+    let (_temp, config, log) = fixture();
+    let auth = authority(&config);
+    let first = log.lease_live_extent(auth).unwrap();
+    close_for_preparation(&log, &config, &first, 0);
+    let current = log.lease_live_extent(auth).unwrap();
+    let (_, frame) = encoded(&config, vec![batch(&config, 1)], current.start);
+    write(&current, current.start, &frame);
+    log.adopt_live_extent(
+        auth,
+        current.token,
+        current.start + frame.len() as u64,
+        false,
+    )
+    .unwrap();
+    let log = Arc::new(log);
+    assert_eq!(
+        log.live_file_preparation_stats().live_files_prepared,
+        0,
+        "premise: nothing prepared the next file"
+    );
+    let end = log.appended_frontier();
+    let (entered, resume) = log.pause_next_persist();
+    let owner = log.clone();
+    let sync = std::thread::spawn(move || owner.persist_appended());
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
+    let owner = log.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let grant = std::thread::spawn(move || {
+        tx.send(owner.prelease_live_extent(auth, current.token))
+            .unwrap();
+    });
+    let granted = rx.recv_timeout(Duration::from_secs(10));
+    resume.send(()).unwrap();
+    grant.join().unwrap();
+    assert_eq!(sync.join().unwrap().unwrap(), end);
+    let next = granted
+        .expect("the grant waited for the parked sync")
+        .unwrap();
+    assert_eq!(next.segment.file_index, 1);
+    assert_eq!(next.start, config.wal_file_bytes);
+}
+
+/// A seal runs while a grant allocates its file with no lock held: the seal
+/// completes and the grant is refused. The seal joins the mapper with `state`
+/// held, so a grant that kept its file preparer while it takes `state` again
+/// would deadlock with it.
+#[test]
+fn a_seal_completes_while_a_grant_prepares_its_file() {
+    let (_temp, config, log) = fixture();
+    let auth = authority(&config);
+    for sequence in 0..2 {
+        let extent = log.lease_live_extent(auth).unwrap();
+        close_for_preparation(&log, &config, &extent, sequence);
+    }
+    log.persist_appended().unwrap();
+    let log = Arc::new(log);
+    let (entered, resume) = log.pause_live(LivePausePoint::LeasePreparingFile);
+    let (granted_tx, granted) = std::sync::mpsc::sync_channel(1);
+    let owner = log.clone();
+    let grant = std::thread::spawn(move || {
+        granted_tx.send(owner.lease_live_extent(auth)).unwrap();
+    });
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
+    let (sealed_tx, sealed) = std::sync::mpsc::sync_channel(1);
+    let owner = log.clone();
+    let seal = std::thread::spawn(move || {
+        sealed_tx
+            .send(owner.seal_live_epoch(auth, || Ok(())))
+            .unwrap();
+    });
+    // Until the seal holds `state` for good: it waits for the mapper, which
+    // waits for the grant's preparer.
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
+    let mut held = 0;
+    while held < 100 {
+        held = if log.state.try_lock().is_none() {
+            held + 1
+        } else {
+            0
+        };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the seal did not reach the mapper's join"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    resume.send(()).unwrap();
+    sealed
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the seal finished")
+        .unwrap();
+    let refused = granted
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the grant finished");
+    assert!(
+        matches!(refused, Err(StorageError::Sealed)),
+        "a grant after the seal: {refused:?}"
+    );
+    seal.join().unwrap();
+    grant.join().unwrap();
+}
+
 #[test]
 fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     let (_temp, config, log, current) = prepared_boundary();
@@ -305,10 +411,6 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
         )
     );
     assert_ne!(next.token, current.token);
-    assert_eq!(
-        log.state.lock().hooks.diagnostics.lease.persistence_wait_ns,
-        0
-    );
     assert_eq!(before_resume, (0, end, stats));
     assert_eq!(result.unwrap(), end);
     assert_eq!(log.synced_frontier(), end);
@@ -503,10 +605,6 @@ fn first_live_file_is_prepared_before_any_grant() {
     assert_eq!(first.segment.file_index, 0);
     assert_eq!(first.start, 0);
     assert_eq!(log.stats().namespace_syncs, syncs);
-    assert_eq!(
-        log.state.lock().hooks.diagnostics.lease.persistence_wait_ns,
-        0
-    );
 }
 
 #[test]

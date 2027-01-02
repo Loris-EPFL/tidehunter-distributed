@@ -71,9 +71,6 @@ impl LogHooks {
     pub(super) fn close_suffix(&self) {}
 
     #[inline]
-    pub(super) fn lease_waiting_for_persistence(&self) {}
-
-    #[inline]
     pub(super) fn lease_preparing_file(&self) {}
 
     #[inline]
@@ -237,7 +234,7 @@ impl LogHooks {
 
 impl StateHooks {
     #[inline]
-    pub(super) fn lease_waited(&mut self, _persistence_ns: u64, _state_ns: u64) {}
+    pub(super) fn lease_waited(&mut self, _state_ns: u64) {}
 
     /// The unretired file cap that applies.
     #[inline]

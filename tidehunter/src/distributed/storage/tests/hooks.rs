@@ -247,10 +247,6 @@ impl LogHooks {
         self.pause(LivePausePoint::CloseSuffix);
     }
 
-    pub(super) fn lease_waiting_for_persistence(&self) {
-        self.pause(LivePausePoint::LeaseWaitingForPersistence);
-    }
-
     pub(super) fn lease_preparing_file(&self) {
         self.pause(LivePausePoint::LeasePreparingFile);
     }
@@ -486,9 +482,8 @@ impl LogHooks {
 }
 
 impl StateHooks {
-    pub(super) fn lease_waited(&mut self, persistence_ns: u64, state_ns: u64) {
+    pub(super) fn lease_waited(&mut self, state_ns: u64) {
         self.diagnostics.lease = LiveTestLeaseTiming {
-            persistence_wait_ns: persistence_ns,
             state_wait_ns: state_ns,
             ..Default::default()
         };

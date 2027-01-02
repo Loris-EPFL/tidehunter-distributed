@@ -541,8 +541,8 @@ fn leased_concurrent_requests_grant_one_extent_and_keep_its_writer_valid() {
     let temp = tempdir::TempDir::new("live-exclusive-lease").unwrap();
     let (config, node) = open_live(temp.path());
     let log = node.log_for_test(1);
-    // Hold the first lease before it reserves; the second lease then waits
-    // for persistence and finds the first extent open.
+    // Hold the first lease in its file preparation: the second one reserves
+    // meanwhile and the first then finds its extent open.
     log.set_unready_grants();
     let (entered, resume) =
         log.pause_live(crate::distributed::storage::LivePausePoint::LeasePreparingFile);
@@ -551,15 +551,11 @@ fn leased_concurrent_requests_grant_one_extent_and_keep_its_writer_valid() {
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     let (second_done, second_result) = mpsc::sync_channel(1);
     assert!(command(&node, 102, Request::lease(1), 4096, &second_done).is_ok());
-    assert!(matches!(
-        second_result.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
-    resume.send(()).unwrap();
-    let Response::LiveLeased(first) = receive(&completions, 101).response.unwrap() else {
+    let Response::LiveLeased(first) = receive(&second_result, 102).response.unwrap() else {
         panic!("expected the sole granted extent")
     };
-    let error = receive(&second_result, 102).response.err().unwrap();
+    resume.send(()).unwrap();
+    let error = receive(&completions, 101).response.err().unwrap();
     assert!(error.to_string().contains("live extent already open"));
     let frame = live_frame(&node, &config, batch(&config, 1, 0), first.extent.start);
     let file = fs::OpenOptions::new()

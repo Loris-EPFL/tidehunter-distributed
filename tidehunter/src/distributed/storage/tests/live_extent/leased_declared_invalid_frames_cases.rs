@@ -1258,63 +1258,6 @@ fn leased_native_geometry_close_rejects_a_crash_style_tail() {
     }
 }
 
-#[test]
-fn repeated_prelease_waits_during_unlocked_preparation() {
-    let (_temp, config, log) = fixture();
-    let log = std::sync::Arc::new(log);
-    let auth = authority(&config);
-    let first = log.lease_live_extent(auth).unwrap();
-    close_for_preparation(&log, &config, &first, 0);
-    let current = log.lease_live_extent(auth).unwrap();
-    let (preparing, release_preparing) = log.pause_live(LivePausePoint::LeasePreparingFile);
-    let owner = log.clone();
-    let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
-    let first_thread = std::thread::spawn(move || {
-        first_tx
-            .send(owner.prelease_live_extent_or_repeated(auth, current.token))
-            .unwrap();
-    });
-    preparing
-        .recv_timeout(PROGRESS_CAP)
-        .expect("the first prelease enters the unlocked preparation");
-    let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
-    let owner = log.clone();
-    let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
-    let second_thread = std::thread::spawn(move || {
-        second_tx
-            .send(owner.prelease_live_extent_or_repeated(auth, current.token))
-            .unwrap();
-    });
-    waiting
-        .recv_timeout(PROGRESS_CAP)
-        .expect("the repeated prelease waits behind the preparation");
-    assert!(
-        matches!(
-            second_rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ),
-        "the repeat must not return during unlocked preparation"
-    );
-    release_wait.send(()).unwrap();
-    release_preparing.send(()).unwrap();
-    let first = first_rx
-        .recv_timeout(PROGRESS_CAP)
-        .expect("the first prelease finishes")
-        .expect("the first prelease succeeds");
-    let second = second_rx
-        .recv_timeout(PROGRESS_CAP)
-        .expect("the repeated prelease finishes")
-        .expect("the repeated prelease succeeds");
-    first_thread.join().unwrap();
-    second_thread.join().unwrap();
-    assert_eq!(first, second, "both requests receive the same extent");
-    assert_eq!(
-        log.state.lock().writer.as_ref().unwrap().position(),
-        first.end,
-        "the repeat takes nothing"
-    );
-}
-
 /// The mapper has not published the next file, so the first request prepares it
 /// without the state lock.
 /// The second request arrives after the mapper is ready and reserves the
