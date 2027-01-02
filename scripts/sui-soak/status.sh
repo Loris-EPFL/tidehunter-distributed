@@ -3,7 +3,7 @@
 source "$(dirname "$0")/common.sh"
 
 running "$NODE_BOX" && echo "node: running" || echo "node: NOT running"
-while read -r host address; do
+while read -r host _; do
   state=$(on "$host" "docker inspect -f '{{.State.Status}}' $STORE_BOX" </dev/null 2>/dev/null) || state=unknown
   echo "storage $host: $state"
 done < <(servers)

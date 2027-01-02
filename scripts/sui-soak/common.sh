@@ -83,8 +83,8 @@ collect_evidence() {
   docker inspect "$NODE_BOX" >"$dir/node-inspect.json" 2>&1 || true
   docker logs "$NODE_BOX" >"$dir/node.log" 2>&1 || true
   docker run --rm --privileged --entrypoint dmesg "$NODE_IMAGE" -T >"$dir/kernel-desktop.log" 2>&1 || true
-  local host address
-  while read -r host address; do
+  local host
+  while read -r host _; do
     on "$host" "docker logs $STORE_BOX 2>&1" >"$dir/storage-$host.log" 2>&1 </dev/null || true
     on "$host" "docker exec $STORE_BOX dmesg -T" >"$dir/kernel-$host.log" 2>&1 </dev/null || true
     on "$host" "docker exec $STORE_BOX sh -c 'for t in /proc/1/task/*; do echo \"== \$t \$(cat \$t/comm)\"; cat \$t/stack; done'" \

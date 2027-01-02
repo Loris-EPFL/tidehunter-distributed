@@ -5,7 +5,7 @@
 source "$(dirname "$0")/common.sh"
 
 check() {
-  local bad=0 fail
+  local bad=0
   fail() { event "NOT MET: $*"; bad=1; }
 
   for file in sui-node sui-tool arm/tidehunter-storage-node MANIFEST; do

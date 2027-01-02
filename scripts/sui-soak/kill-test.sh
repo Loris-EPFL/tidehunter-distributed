@@ -52,6 +52,7 @@ case $1 in
     interface=$(on "$victim" "ip -o -4 addr show | awk -v a=$address/ 'index(\$4, a) == 1 {print \$2}'")
     [ -n "$interface" ] || die "$victim has no interface with $address"
     on "$victim" "docker run --rm $STORAGE_IMAGE ip -V" >/dev/null || die "$STORAGE_IMAGE has no ip command"
+    # shellcheck disable=SC2016  # expanded on the Spark
     route=$(on "$victim" 'echo "$SSH_CONNECTION"' | awk '{print $3}')
     [ "$route" != "$address" ] || die "ssh to $victim runs over the link to cut"
     # The trap brings the link up even when this host or ssh goes away.

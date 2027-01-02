@@ -13,7 +13,7 @@ if running "$NODE_BOX"; then
   docker stop -t 600 "$NODE_BOX" >/dev/null
 fi
 save_node_log
-while read -r host address; do
+while read -r host _; do
   # SIGTERM removes the targets before the process exits.
   on "$host" "docker stop -t 120 $STORE_BOX >/dev/null 2>&1; docker logs $STORE_BOX 2>&1" \
     >"$OUT/storage-$host-stop.log" </dev/null || event "WARN: could not stop storage on $host"
