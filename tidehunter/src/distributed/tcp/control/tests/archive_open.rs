@@ -360,6 +360,10 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
         error.contains("marked sealed WAL file has invalid geometry"),
         "a marked truncated file must be refused, not skipped: {error}"
     );
+    assert!(
+        error.contains(&path.display().to_string()),
+        "the refusal names the file: {error}"
+    );
 }
 
 #[test]

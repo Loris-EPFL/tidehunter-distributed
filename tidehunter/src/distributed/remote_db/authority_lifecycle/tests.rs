@@ -166,6 +166,29 @@ fn storage_geometry_never_carries_the_database() {
     );
 }
 
+/// Two drops of sibling databases reap the directory above them at the same
+/// time: a quarantine the other one removed first is reaped.
+#[test]
+fn reapers_beside_each_other_all_succeed() {
+    for _ in 0..8 {
+        let temp = tempdir::TempDir::new("quarantine-race").unwrap();
+        for database in 0..64u8 {
+            let id = host_identity::database_hex(&[database; 16]);
+            fs::create_dir(temp.path().join(format!(".tidehunter-drop-{id}"))).unwrap();
+        }
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    drop_tx::reap_quarantines(temp.path()).unwrap();
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+}
+
 #[test]
 fn quarantines_are_reaped_only_when_they_hold_the_matching_drop() {
     let temp = tempdir::TempDir::new("quarantine").unwrap();
