@@ -8,10 +8,20 @@ use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
 mod access;
+mod archive_open;
 mod archive_retirement;
+mod archive_retirement_ack;
 mod archive_staging;
+mod controls;
+mod forced_pause;
+mod lifetime_export;
 pub(super) mod live_fencing;
 mod node;
+mod preparation;
+mod queue;
+mod retired_syncer;
+mod retirement_status_wait;
+mod teardown;
 
 use archive_retirement::{archive_retirement_fixture, archive_retirement_victims};
 use archive_staging::archive_exchange_error;

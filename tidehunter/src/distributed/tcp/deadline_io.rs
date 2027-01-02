@@ -121,3 +121,6 @@ impl Write for DeadlineIo {
         self.blocking(false, |socket| socket.write_vectored(buffers))
     }
 }
+
+#[cfg(test)]
+mod tests;

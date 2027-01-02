@@ -1,6 +1,12 @@
 //! Live owners: extent grants, permanent exports, fencing and recovery over
 //! externally written WAL files.
 
+mod exports;
+mod fencing;
+mod history;
+mod preparation;
+mod scheduling;
+
 use super::*;
 use crate::distributed::group::CompleteGroup;
 use crate::distributed::nvmeof::live_storage::LiveWalSegment;
