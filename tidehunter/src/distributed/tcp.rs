@@ -39,9 +39,18 @@ mod transport;
 mod wire;
 
 #[cfg(test)]
+mod connection_tests;
+#[cfg(test)]
+#[path = "tcp/probe_tests.rs"]
+mod probe;
+#[cfg(test)]
 pub(crate) mod test_replies;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transport_security_tests;
+#[cfg(test)]
+mod wire_tag_tests;
 
 pub use super::nvmeof::LiveQueueGeometry;
 pub use client::Client;

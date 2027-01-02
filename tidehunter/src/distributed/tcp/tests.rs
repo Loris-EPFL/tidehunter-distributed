@@ -35,6 +35,31 @@ pub(super) fn live_fixture_target_config(
     }
 }
 
+#[test]
+fn default_owner_limits_admit_an_automatic_coordinator_and_its_reopen() {
+    use crate::distributed::remote_db::RemoteDatabaseConfig;
+    let limits = TcpLimits::default();
+    limits.validate().unwrap();
+    // Default owner limits admit two session sets with one pin-control session.
+    assert!(
+        limits.max_connections >= RemoteDatabaseConfig::generated_owner_connection_limit().unwrap()
+    );
+}
+
+#[test]
+fn removed_backends_are_rejected_and_their_mode_ids_stay_retired() {
+    assert_eq!(
+        serde_json::to_value(Transport::Tcp).unwrap(),
+        serde_json::json!({"kind": "tcp"}),
+    );
+    for removed in ["ofi", "efa"] {
+        let kind = serde_json::json!({"kind": removed});
+        assert!(serde_json::from_value::<Transport>(kind).is_err());
+    }
+    // Ids 2-9 belonged to the removed OFI backends.
+    assert_eq!(transport_mode_id(&Transport::Tcp), 1);
+    assert_eq!(transport_mode_id(&Transport::TcpTrusted), 10);
+}
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))
 }
@@ -72,7 +97,94 @@ pub(super) fn config(root: &Path) -> NodeConfig {
         live_target: None,
     }
 }
+#[test]
+fn static_node_validation_opens_no_runtime_resources() {
+    let temp = tempdir::TempDir::new("static-node-config").unwrap();
+    let mut config = config(&temp.path().join("absent-node-root"));
+    assert!(config.validate().is_ok());
+    for fault in 0..3 {
+        let mut invalid = config.clone();
+        match fault {
+            0 => invalid.partition.inventory.epoch = 2,
+            1 => invalid.partition.inventory.segment_generation = 2,
+            _ => invalid.shape_yaml = "invalid shape".into(),
+        }
+        assert!(invalid.validate().is_err());
+    }
+    config.live_target = Some(crate::distributed::nvmeof::LiveTargetConfig {
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+        host_nqn: crate::distributed::tcp::host_identity::effective_host_nqn(
+            &config.partition.inventory.database,
+            config.partition.partition,
+        ),
+        port_id: 42,
+        state_dir: temp.path().join("absent-target-state"),
+        commissioning_port_id: 43,
+        commissioning_service: 4421,
+    });
+    assert!(config.validate().is_ok());
+    config.live_target.as_mut().unwrap().commissioning_port_id = 42;
+    assert!(config.validate().is_err());
+    assert!(!config.root.exists());
+    assert!(!config.live_target.unwrap().state_dir.exists());
+}
 
+#[test]
+fn owner_launch_target_rejects_removed_export_keys() {
+    let temp = tempdir::TempDir::new("old-live-launch").unwrap();
+    let config = config(&temp.path().join("node"));
+    let mut launch = serde_json::to_value(&config).unwrap();
+    launch["live_target"] = serde_json::json!({
+        "address": "127.0.0.1", "service": 4420, "transport": "tcp",
+        "host_nqn": "nqn.2026-01.test:host", "port_id": 42,
+        "state_dir": temp.path().join("target"), "commissioning_port_id": 43,
+        "commissioning_service": 4421
+    });
+    // A launch file without the removed keys keeps parsing (per-owner export).
+    let serialized = serde_yaml::to_string(&launch).unwrap();
+    let restored: NodeConfig = serde_yaml::from_str(&serialized).unwrap();
+    assert!(restored.live_target.is_some());
+    for (key, value) in [
+        ("export_mode", serde_json::json!("on_demand")),
+        ("spdk", serde_json::Value::Null),
+    ] {
+        let mut removed = launch.clone();
+        removed["live_target"][key] = value;
+        let serialized = serde_yaml::to_string(&removed).unwrap();
+        assert!(
+            serde_yaml::from_str::<NodeConfig>(&serialized).is_err(),
+            "{key}"
+        );
+    }
+}
+
+/// Compiled and run only off Linux; on this Linux workstation it is checked by
+/// `cargo check --tests --target x86_64-apple-darwin` and never executed.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn owner_open_off_linux_fails_with_named_error() {
+    let temp = tempdir::TempDir::new("owner-open-off-linux").unwrap();
+    let config = config(&temp.path().join("node"));
+    let root = config.root.clone();
+    let Err(error) = StorageNode::open(config, metrics()) else {
+        panic!("owner open succeeded off Linux");
+    };
+    let expected = format!(
+        "distributed route requires Linux (leased NVMe-oF): {}",
+        std::env::consts::OS
+    );
+    assert!(error.to_string().contains(&expected), "{error}");
+    assert!(!root.exists(), "the refused open must not create its root");
+}
+
+#[test]
+fn native_node_has_no_live_target_shutdown_evidence() {
+    let temp = tempdir::TempDir::new("native-node-final").unwrap();
+    let node = StorageNode::open(config(&temp.path().join("node")), metrics()).unwrap();
+    assert!(node.finish_live_target_shutdown().unwrap().is_none());
+}
 pub(super) fn batch(config: &NodeConfig, epoch: u64, sequence: u64) -> CompleteBatch {
     let id = BatchId::of_version(
         config.partition.inventory.database,
@@ -90,6 +202,135 @@ pub(super) fn batch(config: &NodeConfig, epoch: u64, sequence: u64) -> CompleteB
         config.partition.batch_limits,
     )
     .unwrap()
+}
+#[test]
+fn node_restart_seals_and_never_reactivates_old_epoch() {
+    let temp = tempdir::TempDir::new("tcp-node-restart").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    assert_eq!(node.status().unwrap().active_epoch, None);
+    node.inventory.lock().fence_to(7).unwrap();
+    assert_eq!(
+        node.inventory.lock().fence_to(7).unwrap().active_epoch,
+        Some(7)
+    );
+    drop(node);
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let status = node.status().unwrap();
+    assert_eq!(status.highest_fenced_generation, 7);
+    assert_eq!(status.active_epoch, None);
+    assert!(node.inventory.lock().fence_to(7).is_err());
+    node.inventory.lock().fence_to(9).unwrap();
+    assert_eq!(node.status().unwrap().active_epoch, Some(9));
+}
+
+#[test]
+fn absent_registered_stream_and_missing_inventory_fail_closed() {
+    let temp = tempdir::TempDir::new("tcp-node-missing").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    drop(node);
+    let epoch = config.root.join("epoch_0000000000000001");
+    let removed = config.root.join("held");
+    fs::rename(&epoch, &removed).unwrap();
+    assert!(StorageNode::open(config.clone(), metrics()).is_err());
+    fs::rename(removed, epoch).unwrap();
+    fs::remove_file(config.root.join("tcp-node-inventory-v1")).unwrap();
+    assert!(StorageNode::open(config, metrics()).is_err());
+}
+
+#[test]
+fn wire_frame_rejects_oversize_truncation_and_trailing_bytes() {
+    assert!(read_frame::<Request>(&mut &u32::MAX.to_be_bytes()[..], 1024).is_err());
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &Request::LiveTargetStats, 1024).unwrap();
+    assert!(matches!(
+        read_frame::<Request>(&mut bytes.as_slice(), 1024).unwrap(),
+        Request::LiveTargetStats
+    ));
+    bytes.pop();
+    assert!(read_frame::<Request>(&mut bytes.as_slice(), 1024).is_err());
+    let mut encoded = wire_codec(1024)
+        .serialize(&Request::LiveTargetStats)
+        .unwrap();
+    encoded.push(0);
+    assert!(wire_codec(1024).deserialize::<Request>(&encoded).is_err());
+}
+
+#[test]
+fn correlated_envelopes_roundtrip_and_reject_the_uncorrelated_v1_schema() {
+    use reactor::Envelope;
+    let request = Envelope {
+        protocol: PROTOCOL,
+        id: 19,
+        body: Request::LiveTargetStats,
+    };
+    let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
+    let decoded: Envelope<Request> = wire_codec(HARD_FRAME_LIMIT).deserialize(&encoded).unwrap();
+    assert_eq!((decoded.protocol, decoded.id), (PROTOCOL, 19));
+    assert!(matches!(decoded.body, Request::LiveTargetStats));
+    // V1's uncorrelated schema is not a supported compatibility path.
+    let old = wire_codec(1024)
+        .serialize(&(2u32, 7u64, 1u64, 1_000_000u64))
+        .unwrap();
+    assert!(
+        wire_codec(1024)
+            .deserialize::<Envelope<Request>>(&old)
+            .is_err()
+    );
+}
+
+#[test]
+fn frame_header_and_payload_use_one_application_write() {
+    #[derive(Default)]
+    struct Output {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = Output::default();
+    write_frame(&mut output, &Request::LiveTargetStats, 1024).unwrap();
+    assert_eq!(output.writes, 1);
+    assert!(matches!(
+        read_frame::<Request>(&mut output.bytes.as_slice(), 1024).unwrap(),
+        Request::LiveTargetStats
+    ));
+}
+
+#[test]
+fn frame_deadline_is_not_renewed_by_trickling_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (start, started) = std::sync::mpsc::sync_channel(1);
+    let sender = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.write_all(b"a").unwrap();
+        started.recv().unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let _ = socket.write_all(b"b");
+        thread::sleep(Duration::from_millis(80));
+        let _ = socket.write_all(b"c");
+    });
+    let socket = TcpStream::connect(address).unwrap();
+    let mut stream = DeadlineIo::new(socket, Duration::from_millis(100)).unwrap();
+    stream.read_exact(&mut [0; 1]).unwrap();
+    start.send(()).unwrap();
+    let error = stream.read_exact(&mut [0; 2]).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ));
+    sender.join().unwrap();
 }
 
 fn openssl(root: &Path, args: &[&str]) {
@@ -180,4 +421,153 @@ pub(super) fn certificates(root: &Path) -> TlsFiles {
         key: root.join("key.der"),
         server_name: "localhost".into(),
     }
+}
+#[test]
+fn mtls_roundtrip_authentication_and_fencing() {
+    let temp = tempdir::TempDir::new("tcp-mtls").unwrap();
+    let tls = certificates(temp.path());
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let shutdown = Arc::new(ServeShutdown::new().unwrap());
+    let stop = shutdown.clone();
+    let server = node.clone();
+    let server_tls = tls.clone();
+    let limits = TcpLimits {
+        max_frame_bytes: 8192,
+        ..TcpLimits::default()
+    };
+    // This checks authentication and durable recovery, not sub-second storage
+    // latency while other tests and compilers share the same disk.
+    let timeout = limits.io_timeout;
+    let worker = thread::spawn(move || server.serve(listener, server_tls, limits, stop).unwrap());
+    let (roots, _, _) = tls.material().unwrap();
+    let anonymous =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let socket = TcpStream::connect(&endpoint).unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    socket.set_write_timeout(Some(timeout)).unwrap();
+    let connection = ClientConnection::new(
+        Arc::new(anonymous),
+        ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let mut anonymous = StreamOwned::new(connection, socket);
+    let anonymous_result = write_frame(
+        &mut anonymous,
+        &Request::Status {
+            protocol: PROTOCOL,
+            database: None,
+        },
+        1024,
+    )
+    .and_then(|()| read_frame::<Response>(&mut anonymous, 4096));
+    assert!(anonymous_result.is_err());
+    drop(anonymous);
+    let mut wrong_partition = config.partition.clone();
+    wrong_partition.partition = 5;
+    assert!(Client::connect(&endpoint, &tls, timeout, wrong_partition, &shape()).is_err());
+    let mut wrong_name = tls.clone();
+    wrong_name.server_name = "wrong.invalid".into();
+    assert!(
+        Client::connect(
+            &endpoint,
+            &wrong_name,
+            timeout,
+            config.partition.clone(),
+            &shape()
+        )
+        .is_err()
+    );
+    let alien = tempdir::TempDir::new("tcp-alien-ca").unwrap();
+    let mut alien_tls = certificates(alien.path());
+    alien_tls.ca = tls.ca.clone(); // Trust server, but client certificate is from an untrusted CA.
+    assert!(
+        Client::connect(
+            &endpoint,
+            &alien_tls,
+            timeout,
+            config.partition.clone(),
+            &shape()
+        )
+        .is_err()
+    );
+    let mut client =
+        Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape()).unwrap();
+    client.fence_to(1, Default::default(), Vec::new()).unwrap();
+    assert_eq!(client.status().unwrap().active_epoch, Some(1));
+    client.fence_to(2, Default::default(), Vec::new()).unwrap();
+    assert_eq!(client.status().unwrap().active_epoch, Some(2));
+    client.seal(2).unwrap();
+    assert!(client.fence_to(2, Default::default(), Vec::new()).is_err());
+    drop(client);
+    shutdown.stop();
+    worker.join().unwrap();
+}
+
+#[test]
+fn node_yaml_rejects_removed_cache_and_resident_settings() {
+    let temp = tempdir::TempDir::new("node-memory-envelope").unwrap();
+    let config = config(temp.path());
+    let yaml = serde_yaml::to_string(&config).unwrap();
+    serde_yaml::from_str::<NodeConfig>(&yaml).unwrap();
+    for field in [
+        "read_cache_bytes: 4096",
+        "read_cache_metadata_bytes: 1024",
+        // Owner read-executor settings removed with the owner-RPC read path.
+        "read_workers: 2",
+        "read_resident_first: false",
+        "read_memory_allowance_bytes: 4096",
+        "read_max_inflight_requests: 32",
+        "read_max_inflight_bytes: 4096",
+        "resident_reads: {}",
+        "max_device_reads_per_status: 128",
+    ] {
+        let error = serde_yaml::from_str::<NodeConfig>(&format!("{yaml}\n{field}\n"))
+            .expect_err("a removed config key must fail to parse");
+        let field = field.split(':').next().expect("key name");
+        assert!(
+            error.to_string().contains(field),
+            "the error must name the removed key {field}: {error}"
+        );
+    }
+    let tls_yaml = serde_yaml::to_string(&TlsFiles {
+        transport: Transport::Tcp,
+        ca: PathBuf::new(),
+        cert: PathBuf::new(),
+        key: PathBuf::new(),
+        server_name: String::new(),
+    })
+    .unwrap();
+    assert!(
+        serde_yaml::from_str::<TlsFiles>(&format!("{tls_yaml}\nresident_reads: {{}}\n")).is_err()
+    );
+}
+
+#[test]
+fn node_wal_prewrite_defaults_on_and_is_always_serialized() {
+    let temp = tempdir::TempDir::new("node-wal-prewrite").unwrap();
+    let config = config(temp.path());
+    for enabled in [false, true] {
+        let mut explicit = config.clone();
+        explicit.wal_prewrite = enabled;
+        explicit.validate().unwrap();
+        let value = serde_yaml::to_value(&explicit).unwrap();
+        // Both values are written, so no reader relies on the default.
+        assert_eq!(value["wal_prewrite"].as_bool(), Some(enabled));
+        let restored: NodeConfig = serde_yaml::from_value(value).unwrap();
+        assert_eq!(restored.wal_prewrite, enabled);
+    }
+    let mut value = serde_yaml::to_value(&config).unwrap();
+    value.as_mapping_mut().unwrap().remove("wal_prewrite");
+    let restored: NodeConfig = serde_yaml::from_value(value).unwrap();
+    assert!(
+        restored.wal_prewrite,
+        "an absent key is the prewrite default"
+    );
 }

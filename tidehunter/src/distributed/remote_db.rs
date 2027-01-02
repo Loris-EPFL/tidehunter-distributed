@@ -278,6 +278,8 @@ use test_access::prelude::*;
 mod tests;
 
 #[cfg(test)]
+mod large_value_tests;
+#[cfg(test)]
 mod leased_tests;
 
 #[cfg(test)]
@@ -295,7 +297,16 @@ mod packing_bytes_tests;
 mod stream_bound_tests;
 
 #[cfg(test)]
+mod value_cache_tests;
+
+#[cfg(test)]
+mod empty_value_tests;
+
+#[cfg(test)]
 mod stream_room_tests;
+
+#[cfg(test)]
+mod sealed_read_pin_tests;
 
 #[cfg(test)]
 mod pending_limit_tests;

@@ -381,3 +381,7 @@ fn plan_archive_open_with_geometry(
     }
     Ok(plans)
 }
+
+#[cfg(test)]
+#[path = "live_archive_tests.rs"]
+mod tests;

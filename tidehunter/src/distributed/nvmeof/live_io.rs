@@ -28,6 +28,8 @@ mod reap;
 mod setup;
 mod stats;
 mod submit;
+#[cfg(test)]
+mod tests;
 mod wake;
 
 pub use buffers::LiveWriteBuffer;
