@@ -299,6 +299,8 @@ mod relocation_tests;
 mod pipeline_tests;
 
 #[cfg(test)]
+mod drop_cells_tests;
+#[cfg(test)]
 mod durable_cut_tests;
 #[cfg(test)]
 mod packing_bytes_tests;
@@ -310,6 +312,11 @@ mod retained_generation_counter_tests;
 mod retained_generation_tests;
 
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod wal_replay_tests;
+
+#[cfg(test)]
 mod stream_bound_tests;
 
 #[cfg(test)]
@@ -319,10 +326,15 @@ mod value_cache_tests;
 mod empty_value_tests;
 
 #[cfg(test)]
+mod save_drain_tests;
+
+#[cfg(test)]
 mod stream_room_tests;
 
 #[cfg(test)]
 mod sealed_read_pin_tests;
+#[cfg(test)]
+mod shutdown_drain_tests;
 
 #[cfg(test)]
 mod pending_limit_tests;

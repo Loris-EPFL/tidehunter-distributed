@@ -244,3 +244,6 @@ impl NamespaceGuard {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
