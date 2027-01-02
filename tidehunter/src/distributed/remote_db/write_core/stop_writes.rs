@@ -102,7 +102,6 @@ fn write_group(
             released.clear();
             drop(client.drain_released_members());
         }
-        client.forget_full_leased_history();
         let epoch = batches[0].version().epoch;
         match client.submit_leased_group(epoch, batches, false) {
             Ok(LeasedSubmit::Submitted(_)) => return true,

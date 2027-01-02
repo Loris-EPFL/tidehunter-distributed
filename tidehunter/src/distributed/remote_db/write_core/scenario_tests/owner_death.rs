@@ -121,6 +121,58 @@ fn full_history<'a>(
     (confirmed, stalled, queued)
 }
 
+/// A live owner that is behind: its adoption of part of a full history is
+/// still unread when the database stops, and the queued writes cross two extent
+/// ends. The second switch checks that reply, so the history must still hold
+/// the boundary it names.
+#[test]
+fn a_full_history_and_two_extent_switches_write_out_every_queued_batch() {
+    const QUEUED: u32 = 20;
+    const VALUE: usize = 60 * 1024;
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.storage.batch_limits.max_encoded_bytes = 64 * 1024;
+        config.storage.group_limits.max_encoded_bytes = (1 << 19) - 8;
+        config.storage.fragment_bytes = 1 << 19;
+        config.storage.wal_file_bytes = 4 << 19;
+        config.max_pending_bytes = 32 << 20;
+        config.max_pending_batches = 256;
+    });
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (mut confirmed, stalled, first) = full_history(&fixture, &core);
+    let big = |key: u32| {
+        vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key.to_be_bytes().to_vec().into(),
+            value: vec![2; VALUE].into(),
+        }]
+    };
+    let queued: Vec<_> = (20_000..20_000 + QUEUED)
+        .map(|key| spawn_write(&core, 0, big(key)))
+        .collect();
+    wait_for("the queued versions are allocated", || {
+        core.next_sequence() == u64::from(HISTORY + 1 + QUEUED)
+    });
+    confirmed.extend(confirm_elsewhere(&core));
+    core.begin_failure(&LocalDbError::new("test: failure"));
+    core.finish_failure();
+    drop(stalled);
+    for reply in queued.into_iter().chain([first]) {
+        assert!(reply.recv_timeout(WAIT).unwrap().is_err());
+    }
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    confirmed.push(1000);
+    assert_recovered(&fixture, &confirmed);
+    let mut reopened = fixture.open();
+    let missing: Vec<u32> = (20_000..20_000 + QUEUED)
+        .filter(|&key| value(&mut reopened, key) != Some(vec![2; VALUE]))
+        .collect();
+    assert!(missing.is_empty(), "queued writes are gone: {missing:?}");
+    reopened.shutdown().unwrap();
+}
+
 fn full_history_fixture() -> Fixture {
     Fixture::new_with_config(128, shape(), 2, |config| {
         config.live_nvme.io_timeout_ms = 5_000;
