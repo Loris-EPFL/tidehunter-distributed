@@ -22,6 +22,7 @@
 
 pub mod identity;
 
+use super::TcpError;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use parking_lot::{Condvar, Mutex, RwLock};

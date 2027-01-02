@@ -9,12 +9,28 @@
 //! It is always an explicit opt-in (`Transport::TcpTrusted`), never a default,
 //! fallback or downgrade.
 
+pub mod checkpoint;
+mod client_profile;
+mod error;
 pub mod host;
+mod live_wire;
+mod progress_wait;
 mod wire;
 
 pub use super::nvmeof::LiveQueueGeometry;
+pub use error::TcpError;
+pub use live_wire::{
+    ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim, FencePrepareReport,
+    LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased, LiveRecordLocation,
+    LiveRecordLocations,
+};
 
+pub(crate) use client_profile::ClientTlsConfig;
+pub(crate) use error::{
+    WireError, is_lost_io_errno, is_transient_break, is_transient_errno, namespace_open_error,
+};
 pub(crate) use host::identity as host_identity;
+pub(crate) use progress_wait::WakeFd;
 
 // The submodules see these through `use super::*`.
 #[cfg(test)]

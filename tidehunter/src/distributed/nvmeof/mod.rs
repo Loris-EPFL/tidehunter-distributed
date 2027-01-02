@@ -1,9 +1,15 @@
 //! Live native WAL data paths over Linux NVMe-oF (kernel target, buffered
 //! file backing, one permanent export subsystem per owner).
 
+pub mod live_connect;
+pub mod live_metrics;
+pub mod live_namespace;
+pub mod live_pool;
+pub(crate) mod live_prometheus;
 /// Live WAL metadata types. Compiled in every feature set: owner-protocol
 /// payloads carry them (see `tcp::live_wire`).
 pub mod live_storage;
+pub mod live_target;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
