@@ -357,6 +357,22 @@ fn a_partly_cached_large_read_is_read_again_in_pieces() {
     assert_eq!(io.credit(), io.capacity());
 }
 
+/// A two-page read is read again page by page at once: the failed command is
+/// not repeated.
+#[test]
+fn a_two_page_read_goes_straight_to_pages() {
+    let (_dir, mut io, data) = large_fixture();
+    io.hooks.cold_pages = vec![4096];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.submit_reads(23, &[(0, 8192)], deadline).unwrap();
+    let done = completion(&mut io);
+    let Ok(LiveIoResult::Reads(records)) = done.result else {
+        panic!("the read must succeed: {:?}", done.result);
+    };
+    assert_eq!(records[0].as_ref(), &data[..8192]);
+    assert_eq!(io.hooks.commands_seen, 3, "the read and its two pages");
+}
+
 /// A page that fails alone ends the read: the halving stops at one page.
 #[test]
 fn a_page_that_keeps_failing_ends_a_large_read() {

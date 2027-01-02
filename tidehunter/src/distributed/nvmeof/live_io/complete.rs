@@ -20,9 +20,11 @@ fn after_cqe(retry: Retry, write: bool, result: i32, may_retry: impl Fn() -> boo
     };
     let Some(done) = retry.paged else {
         return if result == -libc::EIO && may_retry() {
+            // Never the failed command again: a read starts below its length.
+            let below = (retry.len.next_power_of_two() / 2).max(RETRY_PAGE as u32);
             Step::Next(Retry {
                 paged: Some(0),
-                piece: piece_at(retry.offset),
+                piece: piece_at(retry.offset).min(below),
                 ..retry
             })
         } else {
