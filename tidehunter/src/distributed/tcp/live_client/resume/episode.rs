@@ -1,0 +1,160 @@
+use super::*;
+
+impl Client {
+    /// One resume, retried once when its own reconnect or queue reopen fails
+    /// transiently and the episode deadline has not passed.
+    ///
+    /// The first attempt's error is never dropped. When the retry ran, the
+    /// episode reports both when they differ; when both attempts met the same
+    /// message, one copy already names both. When the live budget is already
+    /// spent, the retry is skipped: it could only be refused by the connect
+    /// pre-check before any I/O, and that refusal would hide the first cause.
+    /// `ceiling` is the absolute episode bound.
+    pub(in super::super) fn resume_episode(
+        &mut self,
+        kind: BreakKind,
+        ceiling: Instant,
+    ) -> Result<(), TcpError> {
+        let mut attempt = 1;
+        let mut first_error: Option<TcpError> = None;
+        loop {
+            if let Some(counters) = &self.live_counters {
+                counters.record_resume_attempt();
+            }
+            self.live_leased.hooks.attempt_started(attempt);
+            let result = self.resume_once(kind, ceiling, MAX_RESUME_ATTEMPTS + 1 - attempt);
+            self.live_leased.hooks.attempt_finished();
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => match first_error.take() {
+                    Some(first) => {
+                        // The second attempt's failure must not hide the first.
+                        if first.to_string() == error.to_string() {
+                            return Err(self.episode_error(error, ceiling));
+                        }
+                        // A terminal verdict from the retry must not be labelled
+                        // with the retryable class of the first attempt.
+                        let kind = if is_transient_break(&error) {
+                            first.kind()
+                        } else {
+                            error.kind()
+                        };
+                        return Err(self.episode_error(
+                            TcpError::with_kind(
+                                kind,
+                                format!("attempt 1: {first}; attempt 2: {error}"),
+                            ),
+                            ceiling,
+                        ));
+                    }
+                    None if attempt < MAX_RESUME_ATTEMPTS && is_transient_break(&error) => {
+                        // A retry with no budget left is the one doomed case:
+                        // the session setup pre-check refuses it before any
+                        // I/O and replaces this cause with that refusal.
+                        if ceiling <= Instant::now() {
+                            return Err(self.episode_error(
+                                TcpError::with_kind(
+                                    error.kind(),
+                                    format!("attempt 1: {error}; attempt 2 skipped: budget spent"),
+                                ),
+                                ceiling,
+                            ));
+                        }
+                        attempt += 1;
+                        first_error = Some(error);
+                    }
+                    None => return Err(self.episode_error(error, ceiling)),
+                },
+            }
+        }
+    }
+
+    fn resume_once(
+        &mut self,
+        kind: BreakKind,
+        ceiling: Instant,
+        attempts_left: u32,
+    ) -> Result<(), TcpError> {
+        // Step 1: a fresh control session on the same authenticated route.
+        let rebuilt = self.rebuild_session(ceiling, attempts_left);
+        self.resume_step(ResumeStep::Session, rebuilt)?;
+        self.live_leased.hooks.resume_step_done();
+        // Step 2: only the state the old session owned is reset. The flight
+        // deque, the receipts and the leased replies belong to the worker.
+        // Remember a dropped prelease before clearing it: a close needs the
+        // successor grant the owner may already have reserved.
+        let dropped_prelease = self
+            .live_leased
+            .pending
+            .is_some_and(|pending| pending.target == PendingTarget::Prelease);
+        self.live_leased.pending = None;
+        self.live_leased.hooks.resume_step_done();
+        // Step 3: the owner is the oracle for each extent's real frontier. The
+        // probe declares `through = adopted.end`, which is always at or below
+        // the owner's frontier, so the owner answers from memory without a scan.
+        if dropped_prelease {
+            let reharvest = self.reharvest_dropped_prelease(ceiling);
+            self.resume_step(ResumeStep::Probe, reharvest)?;
+        }
+        let probe = self.probe_leased_extents(ceiling);
+        self.resume_step(ResumeStep::Probe, probe)?;
+        self.live_leased.hooks.resume_step_done();
+        // Step 4: rebuild the data path, or keep a live queue as it is.
+        let data = self.resume_data_step(kind, ceiling);
+        self.resume_step(ResumeStep::Data, data)?;
+        self.live_leased.hooks.resume_step_done();
+        // Step 5: declare what the owner can now prove, and settle the flights
+        // it covers. Nothing is popped and nothing is reordered.
+        self.live_leased.hooks.before_declaration();
+        let declaration = self.declare_resumed_adoption(ceiling);
+        self.resume_step(ResumeStep::Declare, declaration)?;
+        self.live_leased.hooks.resume_step_done();
+        // Step 7: the right to write and the budget the caller was promised
+        // must both still hold after the last exchange.
+        let bounded = self.remaining_resume(ceiling).map(|_| ());
+        self.resume_step(ResumeStep::Bound, bounded)?;
+        self.live_leased.hooks.resume_step_done();
+        Ok(())
+    }
+
+    /// Name the step a failed attempt was in. The suffix is stable, so two attempts that fail in the same step with the same
+    /// cause still dedup into one message.
+    fn resume_step<T>(&self, step: ResumeStep, result: Result<T, TcpError>) -> Result<T, TcpError> {
+        result.map_err(|error| {
+            TcpError::with_kind(
+                error.kind(),
+                format!("{error}; resume step {}", step.name()),
+            )
+        })
+    }
+
+    /// The episode numbers a resume failure reports once, on the error that
+    /// leaves [`Self::resume_episode`]: the budget remaining at that moment. It
+    /// is not part of a per-step message, so the same failure in two attempts
+    /// still has one stable text.
+    fn episode_error(&self, error: TcpError, ceiling: Instant) -> TcpError {
+        let budget_ms = millis(ceiling.saturating_duration_since(Instant::now()));
+        TcpError::with_kind(error.kind(), format!("{error}; budget_ms {budget_ms}"))
+    }
+
+    /// The data step: drop the dead queue, or keep a live queue and give its
+    /// outstanding work one more window.
+    fn resume_data_step(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
+        match kind {
+            BreakKind::Data => {
+                self.detach_live_queue()?;
+                // A cached lease and its namespace are the ones that just
+                // failed. Evict them before any open, so it reconnects through
+                // the registry instead of reusing the dead controller.
+                self.evict_lost_controllers(ceiling)?;
+                // It comes here only with every write completed, so there is
+                // nothing to rewrite.
+                Ok(())
+            }
+            BreakKind::Session => {
+                self.retime_leased_work();
+                Ok(())
+            }
+        }
+    }
+}
