@@ -1,5 +1,5 @@
-//! The authority manifest format gate (I9). Format 10 is the native-index
-//! hybrid. Manifests of earlier formats are refused before any fence, the file
+//! The authority manifest format gate (I9). Format 12 is the one that opens.
+//! Manifests of other formats are refused before any fence, the file
 //! is never rewritten, and the Exact-era formats 6 to 9 are named as a removed mode.
 //! The engine-level cases (reopen of a refused and of a current manifest) are
 //! the last test of this file.
@@ -105,8 +105,8 @@ fn exact_era_formats_6_7_and_8_are_refused_by_name_and_unchanged() {
 }
 
 /// Format 5 is the removed per-cell mode, named by its own sentence. Formats
-/// 4 (the fixture above), 10 (the block frames before the log frames) and 12
-/// get the generic refusal without the pointer.
+/// 3, 10 (the block frames before the log frames), 11 and 13 get the generic
+/// refusal without the pointer.
 #[test]
 fn format_5_is_per_cell_and_other_formats_outside_the_exact_era_stay_generic() {
     let bytes = with_format(5);

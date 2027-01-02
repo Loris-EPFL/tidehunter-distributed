@@ -332,23 +332,16 @@ fn cache_contract(arm: &str) -> &'static str {
     }
 }
 fn delta(after: LiveNvmeCounts, before: LiveNvmeCounts) -> Value {
-    /// Histogram fields are arrays of bucket counts, so their window delta is
-    /// taken bucket by bucket; every other field is one additive counter.
-    fn subtract(after: &Value, before: &Value) -> Value {
-        match after {
-            Value::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(name, value)| (name.clone(), subtract(value, &before[name])))
-                    .collect(),
-            ),
-            value => json!(value.as_u64().unwrap() - before.as_u64().unwrap()),
-        }
+    // Every field is an additive counter except `max_leased_in_flight`, a peak
+    // since the open, which the window keeps as it is.
+    let peak = after.max_leased_in_flight;
+    let mut window = serde_json::to_value(after).unwrap();
+    let before = serde_json::to_value(before).unwrap();
+    for (name, value) in window.as_object_mut().unwrap() {
+        *value = json!(value.as_u64().unwrap() - before[name].as_u64().unwrap());
     }
-    subtract(
-        &serde_json::to_value(after).unwrap(),
-        &serde_json::to_value(before).unwrap(),
-    )
+    window["max_leased_in_flight"] = json!(peak);
+    window
 }
 fn write_counters(
     f: &Fixture,
@@ -680,8 +673,8 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
         .filter(|r| r.reduced_sync_counts)
         .map(|r| &r.case)
         .collect();
-    text.push_str(&format!("\nSynchronous 4x reductions (warm-up projected >60 s): {reduced:?}. Intentional R2 disable does not increment a fallback counter. Interference is yes for load1m >2, any foreign build/test process, or foreign process >30% of one core. Own process and ancestors (including its cargo runner) are excluded. ps %CPU is lifetime-average, not an instantaneous trace; every case records its pre-arm snapshot.\n\n"));
-    text.push_str("## Selection controls\n\nComma-separated env lists; omitted variables select the full matrix: `P11_BENCH_ARMS=C,C-buf,R1,R2,R3`, `P11_BENCH_TIERS=native,synchronous`, `P11_BENCH_VALUE_BYTES=1024,65536`, `P11_BENCH_WRITERS=1,16`, `P11_BENCH_REPETITIONS=1,2`. Read rows are native 1KiB/one-reader and selected only when native, 1024 and one writer are included. Odd repetitions use C/C-buf order; even ones reverse it; scalar read pairs also reverse.\n\nFull: `RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n\nShort subset: `P11_BENCH_ARMS=C,C-buf P11_BENCH_TIERS=native P11_BENCH_VALUE_BYTES=1024 P11_BENCH_WRITERS=1 P11_BENCH_REPETITIONS=1 RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n");
+    text.push_str(&format!("\nSynchronous 4x reductions (warm-up projected >60 s): {reduced:?}. Interference is yes for load1m >2, any foreign build/test process, or foreign process >30% of one core. Own process and ancestors (including its cargo runner) are excluded. ps %CPU is lifetime-average, not an instantaneous trace; every case records its pre-arm snapshot.\n\n"));
+    text.push_str("## Selection controls\n\nComma-separated env lists; omitted variables select the full matrix: `P11_BENCH_ARMS=C,C-buf`, `P11_BENCH_VALUE_BYTES=1024,65536`, `P11_BENCH_WRITERS=1,16`, `P11_BENCH_REPETITIONS=1,2`. Odd repetitions use C/C-buf order; even ones reverse it.\n\nFull: `RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n\nShort subset: `P11_BENCH_ARMS=C,C-buf P11_BENCH_VALUE_BYTES=1024 P11_BENCH_WRITERS=1 P11_BENCH_REPETITIONS=1 RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n");
     text
 }
 fn counter(c: &Value, name: &str) -> String {

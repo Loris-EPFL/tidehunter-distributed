@@ -119,10 +119,9 @@ fn a_floor_waiter_is_woken_by_a_failure_with_its_own_version() {
     assert!(db.shutdown().is_err());
 }
 
-/// The actor's stop path drains what it still holds and publishes it, so a
-/// graceful shutdown never stores a checkpoint short of a handed-over batch.
+/// A capture taken once the tracker caught up covers every acknowledged write.
 #[test]
-fn the_stop_drain_publishes_every_handed_over_batch() {
+fn a_capture_after_settle_covers_every_acknowledged_write() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -134,7 +133,7 @@ fn the_stop_drain_publishes_every_handed_over_batch() {
     assert_eq!(
         captured.published_next,
         versions.len() as u64,
-        "the stop capture names the final frontier"
+        "the capture names the final frontier"
     );
     for version in versions {
         assert!(

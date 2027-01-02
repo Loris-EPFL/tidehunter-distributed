@@ -1,7 +1,9 @@
 //! Write-window default: withheld packed frames always make progress.
 //!
 //! The tests hold real page-write completions and observe the worker's
-//! decision through its counters and queues, never through elapsed time.
+//! decision through its counters and queues. A held write keeps its deadline
+//! (`io_timeout_ms`, 1 s with this fixture): a test thread that stands still
+//! that long while the worker runs fails the test.
 
 use super::*;
 use crate::distributed::tcp::HeldWrite;
@@ -39,8 +41,7 @@ fn receive(reply: mpsc::Receiver<Result<Vec<DurableBatch>, LocalDbError>>) -> Ve
 
 /// A small frame wholly inside the in-flight page is withheld, the next small
 /// frame joins it, and both release as one merged frame after the page write
-/// completes. Without the gate the worker submits a second frame that records
-/// an overlap wait.
+/// completes. Without the gate the worker submits a second frame.
 #[test]
 fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
     let fixture = Fixture::new(64 * 1024);
