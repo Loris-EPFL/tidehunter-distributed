@@ -119,3 +119,6 @@ impl ArchiveBudget {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

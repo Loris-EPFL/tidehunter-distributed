@@ -242,3 +242,6 @@ pub(crate) fn probe_rdma_budget(
     };
     Ok(Some(ControllerResourceBudget::from_device(max_mr, max_qp)))
 }
+
+#[cfg(test)]
+mod tests;

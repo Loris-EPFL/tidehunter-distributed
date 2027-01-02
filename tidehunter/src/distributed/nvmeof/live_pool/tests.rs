@@ -1,4 +1,9 @@
 mod access;
+mod budget;
+mod eviction;
+mod quarantine;
+mod sharing;
+mod shutdown;
 
 use super::super::NvmeofTransport;
 use super::*;
