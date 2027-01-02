@@ -1,6 +1,9 @@
 //! Parsing of archive shard names: production only builds them, tests check them.
 use super::*;
 
+mod archive_names;
+mod export_names;
+
 impl LiveReadPin {
     /// A pin built without a record lease.
     pub(crate) fn new(
