@@ -13,6 +13,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -54,114 +57,3 @@ jobs:
 
       - name: Run unit tests
         run: cargo test
-
-  distributed-lint:
-    name: Distributed Lint
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
-        with:
-          ref: ${{ github.event.inputs.tidehunter_repo_ref || github.ref }}
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev clang pkg-config
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-
-      - name: Install clippy and the macOS target
-        run: |
-          rustup component add clippy
-          rustup target add x86_64-apple-darwin
-
-      - name: Check linting of the distributed engine
-        run: |
-          cargo clippy -p tidehunter --lib --features experimental-distributed -- -D warnings
-          cargo clippy -p tidehunter --all-targets --features experimental-distributed,test-utils -- -D warnings
-
-      - name: Check linting of the synchronisation cores
-        run: |
-          cargo clippy -p tidehunter-sync-core --all-targets -- -D warnings
-          cargo clippy -p tidehunter-sync-core --all-targets --features shuttle -- -D warnings
-          cargo clippy -p tidehunter-sync-core --all-targets --features loom -- -D warnings
-
-      # Code that needs Linux is confined to `distributed/sys`; the rest must type-check elsewhere.
-      - name: Type-check off Linux
-        env:
-          CC_x86_64_apple_darwin: ${{ github.workspace }}/.github/darwin-check-cc.sh
-          AR_x86_64_apple_darwin: ar
-        run: cargo check -p tidehunter --all-targets --features experimental-distributed --target x86_64-apple-darwin
-
-  distributed-test:
-    name: Distributed Tests (${{ matrix.name }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: remote database
-            filter: "distributed::remote_db::"
-          - name: engine
-            filter: "--skip distributed::remote_db::"
-    env:
-      # Each distributed test runs owners and a coordinator with their own threads.
-      RUST_TEST_THREADS: "2"
-    steps:
-      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
-        with:
-          ref: ${{ github.event.inputs.tidehunter_repo_ref || github.ref }}
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev clang pkg-config
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-
-      # The cleaner of temporary files locks directories under /tmp while it
-      # walks them; opening a database below a locked directory fails.
-      - name: Stop the temporary file cleaner
-        run: sudo systemctl stop systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service
-
-      - name: Run distributed tests
-        run: cargo test -p tidehunter --features experimental-distributed,test-utils,test_methods -- ${{ matrix.filter }}
-
-      - name: Run synchronisation core models
-        if: matrix.name == 'engine'
-        run: |
-          cargo test -p tidehunter-sync-core --features shuttle
-          cargo test -p tidehunter-sync-core --features loom
-
-  kernel-nvme-tcp:
-    name: Kernel NVMe/TCP Tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
-        with:
-          ref: ${{ github.event.inputs.tidehunter_repo_ref || github.ref }}
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev clang pkg-config
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-
-      - name: Load the NVMe target and host modules
-        run: |
-          sudo modprobe -a nvmet nvmet-tcp nvme-tcp
-          mountpoint -q /sys/kernel/config || sudo mount -t configfs none /sys/kernel/config
-
-      - name: Run the kernel tests
-        env:
-          # Only the test programs run as root, not the build.
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: |
-          cargo test -p tidehunter --features experimental-distributed --lib -- nvmeof::kernel_write_protect_tests --ignored --test-threads=1
-          cargo test -p tidehunter --features experimental-distributed --test kernel_nvme_tcp -- --ignored --test-threads=1

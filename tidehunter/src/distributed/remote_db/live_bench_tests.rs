@@ -332,23 +332,16 @@ fn cache_contract(arm: &str) -> &'static str {
     }
 }
 fn delta(after: LiveNvmeCounts, before: LiveNvmeCounts) -> Value {
-    /// Histogram fields are arrays of bucket counts, so their window delta is
-    /// taken bucket by bucket; every other field is one additive counter.
-    fn subtract(after: &Value, before: &Value) -> Value {
-        match after {
-            Value::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(name, value)| (name.clone(), subtract(value, &before[name])))
-                    .collect(),
-            ),
-            value => json!(value.as_u64().unwrap() - before.as_u64().unwrap()),
-        }
+    // Every field is an additive counter except `max_leased_in_flight`, a peak
+    // since the open, which the window keeps as it is.
+    let peak = after.max_leased_in_flight;
+    let mut window = serde_json::to_value(after).unwrap();
+    let before = serde_json::to_value(before).unwrap();
+    for (name, value) in window.as_object_mut().unwrap() {
+        *value = json!(value.as_u64().unwrap() - before[name].as_u64().unwrap());
     }
-    subtract(
-        &serde_json::to_value(after).unwrap(),
-        &serde_json::to_value(before).unwrap(),
-    )
+    window["max_leased_in_flight"] = json!(peak);
+    window
 }
 fn write_counters(
     f: &Fixture,
@@ -565,7 +558,7 @@ fn environment(base: &Path) -> Value {
 }
 fn markdown(rows: &[Row], environment: &Value) -> String {
     let mut text = String::from(
-        "# P11 workstation regular-file fixture latency\n\nReal coordinator/authority actor, publication and index (`ConcurrentRemoteDatabase::write_batch`), real owner control service over trusted loopback TCP; reads use public `RemoteDatabase::get/get_many`. This measures software, control exchanges, copies, thread hops and local file synchronization. No fabric, nvmet or hardware FUA mapping is exercised. Differences are NOT hardware results. No coordinator value cache. C uses an O_DIRECT regular-file namespace; C-buf uses a buffered regular-file namespace. Read fixtures use O_DIRECT, even after a warming pass; media/cache-hit fractions are unmeasured. O_DIRECT rows must not be described as owner-page-cache-served I/O.\n\nNative buffered writes acknowledge host-page-cache bytes without a power-loss guarantee; native O_DIRECT completion is only the regular-file fixture's completion contract, not the nvmet buffered target contract. Synchronous C/C-buf waits for RWF_DSYNC completion, not a current owner frontier root. FUA counters count Data/RWF_DSYNC requests, NOT observed hardware FUA. Async adoption is submitted after append replies, but synchronous adoption exchanges are reported rather than assumed absent. Quantiles are exact nearest rank per row, without pooling or outlier removal.\n\n",
+        "# P11 workstation regular-file fixture latency\n\nReal coordinator/authority actor, publication and index (`ConcurrentRemoteDatabase::write_batch`), real owner control service over trusted loopback TCP; reads use public `RemoteDatabase::get/get_many`. This measures software, control exchanges, copies, thread hops and local file synchronization. No fabric, nvmet or hardware FUA mapping is exercised. Differences are NOT hardware results. No coordinator value cache. C uses an O_DIRECT regular-file namespace; C-buf uses a buffered regular-file namespace. Read fixtures use O_DIRECT, even after a warming pass; media/cache-hit fractions are unmeasured. O_DIRECT rows must not be described as owner-page-cache-served I/O.\n\nNative buffered writes acknowledge host-page-cache bytes without a power-loss guarantee; native O_DIRECT completion is only the regular-file fixture's completion contract, not the nvmet buffered target contract. Synchronous C/C-buf waits for RWF_DSYNC completion, not a current owner frontier root. Async adoption is submitted after append replies, but synchronous adoption exchanges are reported rather than assumed absent. Quantiles are exact nearest rank per row, without pooling or outlier removal.\n\n",
     );
     text.push_str(&format!("Environment: `{environment}`\n\n"));
     for (title, writes) in [("Write API latency", true), ("Read API latency", false)] {
@@ -588,7 +581,7 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
             ));
         }
     }
-    text.push_str("\n## Route counters (measured phase)\n\nLive writes are namespace io_uring SQEs, not all owner WAL writes. `n/a` means no counter or not applicable. Syncer fsync calls include background AND demanded calls and can overlap explicit barriers; DO NOT add them. No background-only or total fdatasync counter exists. F/P is frames/put, SQE/C is read SQEs/API call.\n\n| Case | Cache contract | Lease | Adopt async | Adopt sync | Live block writes | Data/FUA requests | Skip | Extents | Frames | F/P or SQE/C | Owner explicit barriers | Syncer fsync calls | Background-only calls | Inline | Fallbacks |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|\n");
+    text.push_str("\n## Route counters (measured phase)\n\nLive writes are namespace io_uring SQEs, not all owner WAL writes. `n/a` means no counter or not applicable. Syncer fsync calls include background AND demanded calls and can overlap explicit barriers; DO NOT add them. No background-only or total fdatasync counter exists. F/P is frames/put, SQE/C is read SQEs/API call.\n\n| Case | Cache contract | Lease | Adopt async | Adopt sync | Live block writes | Skip | Extents | Frames | F/P or SQE/C | Owner explicit barriers | Syncer fsync calls | Background-only calls | Inline | Fallbacks |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n");
     for r in rows {
         let c = &r.counters;
         let mut cells = vec![r.case.clone(), r.cache.clone()];
@@ -657,7 +650,7 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
             counter(&r.counters, "adoption_history_full_settles"),
         ));
     }
-    text.push_str("\n## Whole-case leased counters (warm-up + measurement, before close)\n\n| Case | Cache contract | Lease | Extents | Frames | Data/FUA requests | Async adopt | Sync adopt | Skip |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    text.push_str("\n## Whole-case leased counters (warm-up + measurement, before close)\n\n| Case | Cache contract | Lease | Extents | Frames | Async adopt | Sync adopt | Skip |\n|---|---|---:|---:|---:|---:|---:|---:|\n");
     for r in rows
         .iter()
         .filter(|r| matches!(r.arm.as_str(), "C" | "C-buf"))
@@ -680,8 +673,8 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
         .filter(|r| r.reduced_sync_counts)
         .map(|r| &r.case)
         .collect();
-    text.push_str(&format!("\nSynchronous 4x reductions (warm-up projected >60 s): {reduced:?}. Intentional R2 disable does not increment a fallback counter. Interference is yes for load1m >2, any foreign build/test process, or foreign process >30% of one core. Own process and ancestors (including its cargo runner) are excluded. ps %CPU is lifetime-average, not an instantaneous trace; every case records its pre-arm snapshot.\n\n"));
-    text.push_str("## Selection controls\n\nComma-separated env lists; omitted variables select the full matrix: `P11_BENCH_ARMS=C,C-buf,R1,R2,R3`, `P11_BENCH_TIERS=native,synchronous`, `P11_BENCH_VALUE_BYTES=1024,65536`, `P11_BENCH_WRITERS=1,16`, `P11_BENCH_REPETITIONS=1,2`. Read rows are native 1KiB/one-reader and selected only when native, 1024 and one writer are included. Odd repetitions use C/C-buf order; even ones reverse it; scalar read pairs also reverse.\n\nFull: `RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n\nShort subset: `P11_BENCH_ARMS=C,C-buf P11_BENCH_TIERS=native P11_BENCH_VALUE_BYTES=1024 P11_BENCH_WRITERS=1 P11_BENCH_REPETITIONS=1 RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n");
+    text.push_str(&format!("\nSynchronous 4x reductions (warm-up projected >60 s): {reduced:?}. Interference is yes for load1m >2, any foreign build/test process, or foreign process >30% of one core. Own process and ancestors (including its cargo runner) are excluded. ps %CPU is lifetime-average, not an instantaneous trace; every case records its pre-arm snapshot.\n\n"));
+    text.push_str("## Selection controls\n\nComma-separated env lists; omitted variables select the full matrix: `P11_BENCH_ARMS=C,C-buf`, `P11_BENCH_VALUE_BYTES=1024,65536`, `P11_BENCH_WRITERS=1,16`, `P11_BENCH_REPETITIONS=1,2`. Odd repetitions use C/C-buf order; even ones reverse it.\n\nFull: `RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n\nShort subset: `P11_BENCH_ARMS=C,C-buf P11_BENCH_VALUE_BYTES=1024 P11_BENCH_WRITERS=1 P11_BENCH_REPETITIONS=1 RUST_TEST_THREADS=1 cargo test --release --locked --offline -p tidehunter --features experimental-distributed,test-utils --lib live_bench -- --ignored --nocapture`\n");
     text
 }
 fn counter(c: &Value, name: &str) -> String {
@@ -1221,7 +1214,7 @@ fn write_overhead_attribution() {
     let writers = selection("TH_OVERHEAD_WRITERS", "16,64,256", &["16", "64", "256"]);
     let arms = selection(
         "TH_OVERHEAD_ARMS",
-        "C-buf-base,C-buf,C-buf-pre-base,C-buf-pre",
+        "C-buf,C-buf-pre",
         &["C-buf", "C-buf-pre"],
     );
     let setting = |name: &str, default: usize| {

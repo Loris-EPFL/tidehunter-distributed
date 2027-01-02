@@ -1,7 +1,7 @@
 use super::Map;
 use super::tracking_mmap::TrackingMMapMut;
 #[cfg(feature = "experimental-distributed")]
-use crate::background_health::{BackgroundHealth, BackgroundThread};
+use crate::background_health::{BackgroundHealth, BackgroundThread, Supervised};
 use crate::metrics::Metrics;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -36,10 +36,14 @@ impl WalSyncer {
             metrics,
             label,
         };
-        let run = move || syncer_thread.run();
         #[cfg(feature = "experimental-distributed")]
-        let run = move || health.run(BackgroundThread::WalSyncer, run);
-        let jh = thread::Builder::new().name(thread_name).spawn(run).unwrap();
+        let syncer_thread = Supervised::new(health, BackgroundThread::WalSyncer, move || {
+            syncer_thread.run()
+        });
+        let jh = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || syncer_thread.run())
+            .unwrap();
         let sender = Some(sender);
         let jh = Some(jh);
         WalSyncer { sender, jh }

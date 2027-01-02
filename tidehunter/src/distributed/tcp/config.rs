@@ -128,24 +128,37 @@ pub struct TcpLimits {
 
 impl Default for TcpLimits {
     fn default() -> Self {
+        Self::for_databases(super::host::DEFAULT_MAX_DATABASES)
+    }
+}
+
+impl TcpLimits {
+    /// The largest `max_connections`.
+    const MAX_CONNECTIONS: usize = 256;
+    /// The default of a host with few databases: room for host requests beside
+    /// the coordinators' sessions.
+    const MIN_DEFAULT_CONNECTIONS: usize = 40;
+
+    /// The default limits of a host that takes up to `databases` databases.
+    #[must_use]
+    pub fn for_databases(databases: usize) -> Self {
+        // The limit counts the sessions of all databases, and a reopen overlaps
+        // the old coordinator's sessions while they drain.
+        let sessions =
+            crate::distributed::remote_db::RemoteDatabaseConfig::generated_owner_connection_limit()
+                .map_or(Self::MAX_CONNECTIONS, |each| databases.saturating_mul(each));
         Self {
             max_frame_bytes: 16 * 1024 * 1024,
-            // One host serves several databases, and a reopen overlaps the old
-            // coordinator's sessions while they drain. Each coordinator holds
-            // `READ_CONNECTIONS_PER_OWNER + NON_READ_CONNECTIONS + 1` sessions
-            // per owner, so this admits six such session sets.
-            max_connections: 40,
+            max_connections: sessions.clamp(Self::MIN_DEFAULT_CONNECTIONS, Self::MAX_CONNECTIONS),
             max_reads: 256,
             recovery_page_batches: 128,
             io_timeout: Duration::from_secs(10),
         }
     }
-}
 
-impl TcpLimits {
     pub fn validate(self) -> Result<(), TcpError> {
         if !(1024..=HARD_FRAME_LIMIT).contains(&self.max_frame_bytes)
-            || !(1..=256).contains(&self.max_connections)
+            || !(1..=Self::MAX_CONNECTIONS).contains(&self.max_connections)
             || !(1..=256).contains(&self.max_reads)
             || !(1..=1024).contains(&self.recovery_page_batches)
             || self.io_timeout.is_zero()

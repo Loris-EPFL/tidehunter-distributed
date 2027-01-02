@@ -117,6 +117,14 @@ impl Client {
             .is_some_and(|writer| writer.io.completion_ready())
     }
 
+    /// The frames of the current extent whose adoption is not proven yet.
+    pub(crate) fn leased_test_history(&self) -> usize {
+        self.live_leased
+            .current
+            .as_ref()
+            .map_or(0, |current| current.prefixes.len())
+    }
+
     /// A fail-stop from now on stands for a crash of the coordinator.
     pub(crate) fn leased_test_crash(&mut self) {
         self.live_leased.hooks.crashed = true;
@@ -414,6 +422,9 @@ impl Client {
             token,
             through,
         });
+    }
+    pub(crate) fn leased_test_expire_flight(&mut self) {
+        self.live_leased.hooks.expire_flight = true;
     }
     pub(crate) fn leased_test_timeout_write(&mut self) {
         if let Some(config) = &mut self.live_config {

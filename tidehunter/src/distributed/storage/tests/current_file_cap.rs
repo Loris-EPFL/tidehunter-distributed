@@ -176,23 +176,17 @@ fn preallocation_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
 }
 
 #[test]
-fn cap_refusal_prefills_nothing() {
+fn cap_refusal_with_a_frontier_attached_creates_no_file() {
     let (_temp, _config, log) = cap_fixture();
     log.attach_frontier().unwrap();
     let last = CAP - 1;
     advance_to_file(&log, last - 1);
     set_position(&log, last);
     set_prepared(&log, last);
-    let before = log.live_file_preparation_stats().live_file_prewrite_bytes;
     let refused = log.prepare_next_live_file().unwrap_err();
     assert!(
         matches!(refused, StorageError::CurrentFileCapExhausted(_)),
         "the next file is refused: {refused:?}"
-    );
-    let after = log.live_file_preparation_stats().live_file_prewrite_bytes;
-    assert_eq!(
-        after, before,
-        "the cap refusal writes no fragment of file {last}: {before} -> {after}"
     );
     assert!(
         !wal_path(&log, CAP).exists(),

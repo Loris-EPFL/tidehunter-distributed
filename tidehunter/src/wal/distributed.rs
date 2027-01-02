@@ -63,6 +63,20 @@ pub(crate) enum WalMemberReadPolicy {
 }
 
 impl Wal {
+    /// Whether a writer starting at `position` has nothing to clear: true once,
+    /// for a writer that starts in file 0 of an owner stream this open created,
+    /// which reads as zero everywhere. At a 1 GiB fragment the clear costs
+    /// seconds per stream and, with every owner opening its stream at once,
+    /// exceeds the fencing deadline. Every other writer keeps the clear, so
+    /// that no stale frame above its start can ever replay.
+    pub(super) fn claim_fresh_start(&self, position: u64) -> bool {
+        self.first_file_created.as_ref().is_some_and(|flag| {
+            // Relaxed: a one-shot claim; no data is published through it.
+            self.layout.locate_file(position) == position::WalFileId(0)
+                && flag.swap(false, Ordering::Relaxed)
+        })
+    }
+
     /// The high bit closes a file to new leases; remaining bits count leases.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) const READ_PIN_CLOSED: usize = 1 << (usize::BITS - 1);

@@ -1,7 +1,7 @@
 // See docs/snapshot_mechanism.md for an overview of how the flusher integrates
 // with the two-pass snapshot mechanism.
 #[cfg(feature = "experimental-distributed")]
-use crate::background_health::{BackgroundHealth, BackgroundThread};
+use crate::background_health::{BackgroundHealth, BackgroundThread, Supervised};
 use crate::cell::CellId;
 use crate::context::KsContext;
 use crate::db::Db;
@@ -149,19 +149,18 @@ impl<P: IndexPosition> IndexFlusher<P> {
             .map(|(thread_id, receiver)| {
                 let flusher_thread =
                     IndexFlusherThread::new(db.clone(), receiver, metrics.clone(), thread_id);
-                let run = move || flusher_thread.run();
                 #[cfg(feature = "experimental-distributed")]
-                let run = {
+                let flusher_thread = {
                     let health = db.upgrade().and_then(|db| db.background_health());
-                    move || match health {
-                        Some(health) => health.run(BackgroundThread::Flusher, run),
-                        None => run(),
-                    }
+                    let health = health.unwrap_or_else(|| Arc::new(BackgroundHealth::inactive()));
+                    Supervised::new(health, BackgroundThread::Flusher, move || {
+                        flusher_thread.run()
+                    })
                 };
 
                 thread::Builder::new()
                     .name(format!("flusher-{thread_id}"))
-                    .spawn(run)
+                    .spawn(move || flusher_thread.run())
                     .unwrap()
             })
             .collect()

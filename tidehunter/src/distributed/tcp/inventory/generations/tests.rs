@@ -1,7 +1,9 @@
 //! Owner fencing-generation ledger, inventory pages and generation trim.
 //! Crash points report an error at a durable boundary; the test then reopens
-//! the owner from disk, which is exactly the durable state at that boundary
-//! because every ledger install and directory deletion syncs before it returns.
+//! the owner from disk, which is the durable state at that boundary because
+//! every ledger install and directory deletion syncs before it returns. The cuts
+//! between an unlink and the sync of its directory (`AfterLookaheadMarkerUnlink`,
+//! `AfterLookaheadFileUnlink`) cover only the case where the unlink persisted.
 
 use super::super::super::generation_control::{
     InventoryGeneration, InventoryPageRequest, OwnerGenerationState, TrimReadiness, check_page,

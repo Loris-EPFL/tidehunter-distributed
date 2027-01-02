@@ -63,3 +63,5 @@ mod group_model;
 mod model;
 #[cfg(test)]
 pub(crate) mod test_bounds;
+#[cfg(test)]
+pub(crate) mod test_strace;

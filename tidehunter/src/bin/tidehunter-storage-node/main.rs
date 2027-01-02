@@ -27,8 +27,9 @@ struct NodeConfig {
     /// Address of the control sessions.
     listen: SocketAddr,
     tls: TlsFiles,
+    /// Without it, [`TcpLimits::for_databases`] of the host's `max_databases`.
     #[serde(default)]
-    limits: TcpLimits,
+    limits: Option<TcpLimits>,
     host: OwnerHostConfig,
     /// Hold a zero CPU DMA latency request while the process runs.
     #[serde(default)]
@@ -61,11 +62,14 @@ fn run(config_path: &Path) -> Result<(), Box<dyn Error>> {
     // A signal that arrives during startup makes `serve` return at once.
     signals.stop_on_delivery(Arc::clone(&shutdown))?;
     let metrics = Metrics::new_in_enabled(&prometheus::Registry::new(), false);
+    let limits = config
+        .limits
+        .unwrap_or_else(|| TcpLimits::for_databases(config.host.max_databases));
     let host = OwnerHost::open(config.host, metrics)?;
     let listener = TcpListener::bind(config.listen)?;
     let served = announce(&listener)
         .map_err(Box::<dyn Error>::from)
-        .and_then(|()| Ok(host.serve(listener, config.tls, config.limits, shutdown)?));
+        .and_then(|()| Ok(host.serve(listener, config.tls, limits, shutdown)?));
     // Also after a failure: a target that stays published stays writable.
     let revoked = revoke_targets(&host);
     if let (Err(_), Err(error)) = (&served, &revoked) {

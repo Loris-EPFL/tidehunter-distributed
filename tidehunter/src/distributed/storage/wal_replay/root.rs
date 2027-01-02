@@ -13,8 +13,8 @@ const MAX_ROOT_BYTES: u64 = 2 * 1024 * 1024;
 // A seal, a retired range and a pending retirement per entry, and a header.
 const _: () =
     assert!((49 + 16 + 33) * retired_files::MAX_ROOT_ENTRIES as u64 + 4096 <= MAX_ROOT_BYTES);
-/// Format 2: fixed-width bincode plus a trailing little-endian CRC32. Format 1
-/// (one offset per retired file) is refused: deployments use fresh databases.
+/// Format 3: fixed-width bincode plus a trailing little-endian CRC32. Older
+/// formats are refused: deployments use fresh databases.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::distributed::storage) struct WalRoot {
     format: u32,

@@ -299,6 +299,8 @@ mod crash_image;
 mod relocation_copy_cas_tests;
 
 #[cfg(test)]
+mod promote_after_relocation_tests;
+#[cfg(test)]
 mod relocation_tests;
 
 #[cfg(test)]
@@ -359,6 +361,8 @@ mod reduced_key_batch_tests;
 
 #[cfg(test)]
 mod sealed_read_pin_tests;
+#[cfg(test)]
+mod sealed_space_tests;
 #[cfg(test)]
 mod shutdown_drain_tests;
 

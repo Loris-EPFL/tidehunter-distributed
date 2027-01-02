@@ -795,7 +795,7 @@ impl TaggedPosition for TaggedVersionPosition {
     }
 
     /// Physical identity of two index entries: the same write at the same
-    /// address with the same payload checksum and the same kind, compared
+    /// address and the same kind, compared
     /// exactly as relocation does ([`VersionPosition::same_physical`]). The
     /// tagged `==` is logical (identity and kind only) and ignores the
     /// address, so a relocation re-point that changes only the address would

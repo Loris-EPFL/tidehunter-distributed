@@ -204,9 +204,10 @@ impl RemoteDatabase {
     /// fails only the keys that needed the read that missed it: they are not
     /// re-read per slot (see [`Self::after_deadline`]).
     ///
-    /// Every key is resolved at the one sampled `cut`: a publication landing
-    /// mid-call must not let different slots observe different publication
-    /// points, and the batch has no per-key cut to fall back on.
+    /// Every key is resolved at `cut`, one after the other. A live read passes
+    /// the live cut, which admits every inserted entry: a batch published
+    /// during the call can show for a later key and not for an earlier one, as
+    /// in native `multi_get`.
     pub(super) fn get_many_at_cut<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,

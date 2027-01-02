@@ -1,6 +1,7 @@
 //! Point and batched reads of either backend.
 
 use super::*;
+use crate::distributed::storage::LocalDbError;
 
 /// The remote batch read: one batched owner fetch. The
 /// caller records the engine op metric.
@@ -19,9 +20,9 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     match remote.db.get_many(ks, keys) {
         Ok(values) => values
             .into_iter()
-            .map(|value| value.map_err(remote_error))
+            .map(|value| value.map_err(|e| call_error(&remote.db, e)))
             .collect(),
-        Err(e) => keys.iter().map(|_| Err(remote_error_copy(&e))).collect(),
+        Err(e) => page_error(remote, keys.len(), e),
     }
 }
 
@@ -38,10 +39,16 @@ fn remote_contains_many<K: AsRef<[u8]>>(
     match remote.db.contains_many(ks, keys) {
         Ok(values) => values
             .into_iter()
-            .map(|value| value.map_err(remote_error))
+            .map(|value| value.map_err(|e| call_error(&remote.db, e)))
             .collect(),
-        Err(e) => keys.iter().map(|_| Err(remote_error_copy(&e))).collect(),
+        Err(e) => page_error(remote, keys.len(), e),
     }
+}
+
+/// The error of a failed page in each of its `slots`.
+fn page_error<T>(remote: &Remote, slots: usize, e: LocalDbError) -> Vec<Result<T>> {
+    let e = remote.db.after_fail_stop(e);
+    (0..slots).map(|_| Err(remote_error_copy(&e))).collect()
 }
 
 impl Db {
@@ -56,7 +63,10 @@ impl Db {
                     .engine_ops
                     .as_ref()
                     .map(|metrics| metrics.get_timer(ks));
-                remote.db.get(ks, key).map_err(remote_error)
+                remote
+                    .db
+                    .get(ks, key)
+                    .map_err(|e| call_error(&remote.db, e))
             }
         }
     }
@@ -71,7 +81,10 @@ impl Db {
                     .engine_ops
                     .as_ref()
                     .map(|metrics| metrics.exists_timer(ks));
-                remote.db.contains(ks, key).map_err(remote_error)
+                remote
+                    .db
+                    .contains(ks, key)
+                    .map_err(|e| call_error(&remote.db, e))
             }
         }
     }
@@ -132,7 +145,10 @@ impl Db {
                         .engine_ops
                         .as_ref()
                         .map(|metrics| metrics.exists_timer(ks));
-                    remote.db.contains(ks, key).map_err(remote_error)
+                    remote
+                        .db
+                        .contains(ks, key)
+                        .map_err(|e| call_error(&remote.db, e))
                 })
                 .collect(),
         }

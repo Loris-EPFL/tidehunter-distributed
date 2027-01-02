@@ -22,6 +22,8 @@
 // The flat buffer is purely in-memory and never persisted.
 // ---------------------------------------------------------------------------
 
+mod native_position;
+
 #[cfg(test)]
 use super::DataOverlay;
 use super::{IndexEntryKind, IndexWalPosition, data_latest_per_key};
@@ -58,7 +60,7 @@ fn var_flat_read_entry_offset(flat: &[u8], idx: usize) -> usize {
 /// Tombstones read from disk carry `WalPosition::INVALID` whose len is `u32::MAX` —
 /// `IndexWalPosition::from_disk` normalises that to `0` so the encoding here stays lossless.
 #[inline]
-pub(crate) fn encode_kind_in_len(len: u32, kind: IndexEntryKind) -> u32 {
+pub(super) fn encode_kind_in_len(len: u32, kind: IndexEntryKind) -> u32 {
     assert!(
         len < (1 << 30),
         "encode_kind_in_len: len must be < 2^30 (got 0x{len:08x}) — kind bits collide",
@@ -83,7 +85,7 @@ pub(super) fn decode_kind_from_len(encoded: u32) -> (u32, IndexEntryKind) {
 /// over. Every reader of the entry, `is_removed` included, then sees one
 /// tombstone.
 #[inline]
-pub(crate) fn decode_entry(offset: u64, encoded: u32) -> IndexWalPosition {
+fn decode_entry(offset: u64, encoded: u32) -> IndexWalPosition {
     if offset == WalPosition::INVALID.offset() {
         return IndexWalPosition {
             offset,

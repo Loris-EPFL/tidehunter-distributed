@@ -139,10 +139,6 @@ impl DirectReads {
         self.slab.hooks.max_bytes(configured)
     }
 
-    /// Bytes of one owner WAL file.
-    pub(super) fn wal_file_bytes(&self) -> u64 {
-        self.wal_file_bytes
-    }
     #[allow(
         clippy::too_many_arguments,
         reason = "the service construction takes the read geometry and owner startup once"

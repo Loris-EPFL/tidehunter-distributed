@@ -42,6 +42,12 @@ pub(in crate::distributed::tcp) struct ControlContext {
     pub(in crate::distributed::tcp) deferred_archive_revoke: Mutex<Vec<String>>,
     /// Background staging of the next epoch's archive shard after Seal.
     pub(in crate::distributed::tcp) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
+    /// The thread that gives back the blocks of sealed generations.
+    pub(in crate::distributed::tcp) space_sweep: Mutex<Option<JoinHandle<()>>>,
+    /// The generation it has still to sweep. Taken inside `space_sweep`.
+    pub(in crate::distributed::tcp) space_sweep_request: Arc<Mutex<space::SweepRequest>>,
+    /// Ends that thread early at shutdown.
+    pub(in crate::distributed::tcp) space_sweep_stop: Arc<AtomicBool>,
     /// Last background staging error, surfaced at the next archive open.
     pub(in crate::distributed::tcp) failed_archive_stage: Mutex<Option<String>>,
     /// The holder of the serving generation. A leaf lock: the fence binds it
@@ -126,6 +132,7 @@ impl ControlContext {
         if !self.poison_pending.load(Ordering::Acquire) {
             return;
         }
+        self.hooks.before_poison_publication();
         // Record pins protect in-flight I/O. Idle controller pins protect
         // exports only and must not delay terminal authority publication.
         // A held live-control gate defers publication, as a held lifecycle
@@ -133,6 +140,12 @@ impl ControlContext {
         let Some(_gate) = self.live_control_gate.try_lock() else {
             return;
         };
+        // The fence that recovers a failure clears the flag under this gate, so
+        // the read above may be stale. Taking the gate after that fence released
+        // it makes its store visible here.
+        if !self.poison_pending.load(Ordering::Acquire) {
+            return;
+        }
         // A lifecycle step holds the gate while it releases the inventory
         // across its syncs; its intermediate states (cleared pins, a fence
         // that resets `terminal` at its end) must not publish terminal

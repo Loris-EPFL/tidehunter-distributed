@@ -212,6 +212,20 @@ fn final_target_shutdown_joins_a_preparer_parked_on_the_lifecycle_gate() {
     assert_eq!(stats.owned_namespace_count, 0);
 }
 
+/// An owner that restarted over an unsealed epoch has no log for it until the
+/// next fence: its final shutdown still removes the targets.
+#[test]
+fn final_target_shutdown_after_a_restart_without_a_fence() {
+    let temp = tempdir::TempDir::new("restart-final-shutdown").unwrap();
+    let (config, node) = open_live(temp.path());
+    node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
+        .unwrap();
+    drop(node);
+    let node = reopen_live(temp.path(), config);
+    let stats = node.control.finish_live_target_shutdown().unwrap();
+    assert_eq!(stats.owned_namespace_count, 0);
+}
+
 #[test]
 fn final_target_shutdown_drains_preparers_after_a_join_error() {
     let temp = tempdir::TempDir::new("prepared-shutdown-error").unwrap();

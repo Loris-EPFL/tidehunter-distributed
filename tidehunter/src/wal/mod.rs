@@ -929,22 +929,7 @@ impl WalIterator {
             );
         }
 
-        // A writer that starts in file 0 of an owner stream this open created
-        // has nothing to clear: the new file reads as zero everywhere. At a
-        // 1 GiB fragment the clear costs seconds per stream and, with every
-        // owner opening its stream at once, exceeds the fencing deadline.
-        // Every other writer keeps the clear, so that no stale frame above its
-        // start can ever replay.
-        #[cfg(feature = "experimental-distributed")]
-        let fresh_start = self.wal.first_file_created.as_ref().is_some_and(|flag| {
-            self.wal.layout.locate_file(position) == position::WalFileId(0)
-                && flag.swap(false, Ordering::Relaxed)
-        });
-        #[cfg(not(feature = "experimental-distributed"))]
-        let fresh_start = false;
-        if !fresh_start {
-            self.clear_fragment_from_position(position);
-        }
+        self.clear_fragment_from_position(position);
 
         // Replay maps every fragment it reads as writeable, but the writer
         // never writes below its start, so nothing finalizes the fragments
@@ -1019,6 +1004,10 @@ impl WalIterator {
     /// will create the file lazily via the mapper thread when its first
     /// write lands there.
     fn clear_fragment_from_position(&self, position: u64) {
+        #[cfg(feature = "experimental-distributed")]
+        if self.wal.claim_fresh_start(position) {
+            return;
+        }
         let (map_id, offset) = self.wal.layout.locate(position);
         if map_id != self.map.id {
             return;

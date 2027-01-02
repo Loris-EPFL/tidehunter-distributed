@@ -141,7 +141,7 @@ impl CutRecord {
 
 /// The highest version a fail-stopped database had confirmed, written on the
 /// failure path so that an open that recovers less says so. It decides nothing.
-const CONFIRMED: &str = "confirmed-at-fail-stop.v1";
+pub(in crate::distributed::remote_db) const CONFIRMED: &str = "confirmed-at-fail-stop.v1";
 
 /// The loss for which an open was refused, so that the next one refuses before
 /// it fences and reserves no generation, until the configuration names that
@@ -180,9 +180,21 @@ pub(in crate::distributed::remote_db) fn mark_confirmed(
     install_metadata(path, CONFIRMED, &bytes).map_err(LocalDbError::component)
 }
 
-/// `None` when no fail-stop left a mark, or it cannot be read.
-pub(in crate::distributed::remote_db) fn confirmed_mark(path: &Path) -> Option<BatchVersion> {
-    read_mark(&path.join(CONFIRMED))
+/// `None` when no fail-stop left a mark. A mark that cannot be read is an
+/// error: the open would drop what it stands for.
+pub(in crate::distributed::remote_db) fn confirmed_mark(
+    path: &Path,
+) -> Result<Option<BatchVersion>, LocalDbError> {
+    let file = path.join(CONFIRMED);
+    match read_metadata(&file) {
+        Ok(mark) => Ok(Some(mark)),
+        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(LocalDbError::new(format!(
+            "open refused: the record of the confirmed writes cannot be read: {}: {error}; \
+             removing the file gives up its check for lost writes",
+            file.display()
+        ))),
+    }
 }
 
 /// The next open need not report the same loss again: removes the mark of the

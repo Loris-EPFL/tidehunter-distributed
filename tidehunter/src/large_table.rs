@@ -30,7 +30,7 @@ use crate::runtime;
 use crate::wal::WalRandomRead;
 use crate::wal::layout::WalLayout;
 use crate::wal::position::{LastProcessed, WalFileId, WalPosition};
-use crate::wal::tracker::{SharedLastProcessed, WalGuard};
+use crate::wal::tracker::SharedLastProcessed;
 use fastbloom::BloomFilter;
 use lru::LruCache;
 use minibytes::Bytes;
@@ -55,38 +55,21 @@ mod remote_replay;
 #[cfg(test)]
 mod test_access;
 
+mod frontiers;
+mod write_receipt;
+
 #[cfg(feature = "experimental-distributed")]
 pub(crate) use remote_index::{CellUpdateError, LevelStamp};
 
-/// What a write hands the index once the value is in the log: the position to
-/// index and, by being dropped, the release of what holds the frontier back
-/// until the index insert is done. A native write passes its [`WalGuard`]; a
-/// position without a guard passes itself.
-#[doc(hidden)]
-pub trait WriteReceipt {
-    type Position: IndexPosition;
-    fn position(&self) -> Self::Position;
-}
-
-impl WriteReceipt for WalGuard {
-    type Position = WalPosition;
-
-    #[inline]
-    fn position(&self) -> WalPosition {
-        *self.wal_position()
-    }
-}
-
-impl<P: IndexPosition> WriteReceipt for P {
-    type Position = P;
-
-    #[inline]
-    fn position(&self) -> P {
-        *self
-    }
-}
+use frontiers::NoFrontiers;
+pub(crate) use frontiers::WriteFrontiers;
+pub use write_receipt::WriteReceipt;
 
 pub struct LargeTable<P: IndexPosition = WalPosition> {
+    /// The distributed coordinator's background-worker latch, which ends a
+    /// wait for a flush that can no longer complete.
+    #[cfg(feature = "experimental-distributed")]
+    background_health: Option<Arc<BackgroundHealth>>,
     table: Vec<KsTable<P>>,
     pub(crate) flusher: IndexFlusher<P>,
     metrics: Arc<Metrics>,
@@ -99,10 +82,6 @@ pub struct LargeTable<P: IndexPosition = WalPosition> {
     /// while blobs it already wrote are not yet referenced by the cell's
     /// levels; see [`Self::wait_for_relocation_flushes`].
     relocation_flushes: RwLock<()>,
-    /// The distributed coordinator's background-worker latch, which ends a
-    /// wait for a flush that can no longer complete.
-    #[cfg(feature = "experimental-distributed")]
-    background_health: Option<Arc<BackgroundHealth>>,
 }
 
 pub struct LargeTableEntry<P: IndexPosition = WalPosition> {
@@ -446,14 +425,14 @@ impl<P: IndexPosition> LargeTable<P> {
             )
             .collect();
         Self {
+            #[cfg(feature = "experimental-distributed")]
+            background_health: None,
             table,
             flusher,
             metrics,
             fp: Default::default(),
             reported_entry_state_keys: parking_lot::Mutex::new(HashSet::new()),
             relocation_flushes: RwLock::new(()),
-            #[cfg(feature = "experimental-distributed")]
-            background_health: None,
         }
     }
 
@@ -2111,39 +2090,8 @@ impl<P: IndexPosition> Drop for PendingRelocationFlush<'_, P> {
 pub trait Loader<P: IndexPosition = WalPosition> {
     type Error: std::fmt::Debug;
 
-    fn load(&self, ks: &KeySpaceDesc, position: WalPosition) -> Result<IndexTable<P>, Self::Error>;
-
-    fn index_reader(&self, position: WalPosition) -> Result<WalRandomRead, Self::Error>;
-
-    /// Opens the index blob at `position` for a scan that reads it whole,
-    /// once. Unlike [`Self::index_reader`], which serves point lookups and
-    /// may admit the blob into the index blob cache, a scan reader serves a
-    /// resident blob from the cache but never admits one, and reads a cold
-    /// blob as one whole frame.
-    fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, Self::Error> {
-        self.index_reader(position)
-    }
-
-    fn flush_supported(&self) -> bool;
-
-    /// Write an on-disk index blob. Any `Removed` entries in `data` are
-    /// persisted as tombstones. Callers writing the deepest level should call
-    /// `IndexTable::clean_self` first to strip them.
-    fn flush(&self, ks: KeySpace, data: &IndexTable<P>) -> Result<WalPosition, Self::Error>;
-
-    /// Returns the last WAL position that has been fully processed and committed.
-    /// This position represents the highest WAL offset where all operations up to and
-    /// including that offset have been successfully processed and their guards dropped.
-    fn last_processed_wal_position(&self) -> P::Cut;
-
-    /// Returns the current WAL writer position (tail of the log).
-    /// This is used for metrics and snapshot operations.
-    fn current_wal_position(&self) -> P::Offset;
-
-    fn min_wal_position(&self) -> P::Offset;
-
-    // The provided methods below are native behaviour; a loader whose cut has
-    // no byte meaning overrides them.
+    // The provided methods here, above the required ones, are native behaviour;
+    // a loader whose cut has no byte meaning overrides them.
 
     /// The cut a snapshot may cap its `replay_from` at: it never falls while
     /// the database is open and is never below a write the walk cannot see.
@@ -2179,6 +2127,37 @@ pub trait Loader<P: IndexPosition = WalPosition> {
     ) {
         let _: bool = table.retain_above_position(self.min_wal_position(), keep_tombstones);
     }
+
+    fn load(&self, ks: &KeySpaceDesc, position: WalPosition) -> Result<IndexTable<P>, Self::Error>;
+
+    fn index_reader(&self, position: WalPosition) -> Result<WalRandomRead, Self::Error>;
+
+    /// Opens the index blob at `position` for a scan that reads it whole,
+    /// once. Unlike [`Self::index_reader`], which serves point lookups and
+    /// may admit the blob into the index blob cache, a scan reader serves a
+    /// resident blob from the cache but never admits one, and reads a cold
+    /// blob as one whole frame.
+    fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, Self::Error> {
+        self.index_reader(position)
+    }
+
+    fn flush_supported(&self) -> bool;
+
+    /// Write an on-disk index blob. Any `Removed` entries in `data` are
+    /// persisted as tombstones. Callers writing the deepest level should call
+    /// `IndexTable::clean_self` first to strip them.
+    fn flush(&self, ks: KeySpace, data: &IndexTable<P>) -> Result<WalPosition, Self::Error>;
+
+    /// Returns the last WAL position that has been fully processed and committed.
+    /// This position represents the highest WAL offset where all operations up to and
+    /// including that offset have been successfully processed and their guards dropped.
+    fn last_processed_wal_position(&self) -> P::Cut;
+
+    /// Returns the current WAL writer position (tail of the log).
+    /// This is used for metrics and snapshot operations.
+    fn current_wal_position(&self) -> P::Offset;
+
+    fn min_wal_position(&self) -> P::Offset;
 }
 
 /// The cells of one key space in a snapshot and the replay position they need.
@@ -2186,48 +2165,6 @@ type KsSnapshot<P> = (
     BTreeMap<CellId, SnapshotEntryData<<P as IndexPosition>::Cut>>,
     Option<<P as IndexPosition>::Offset>,
 );
-
-/// What a write to a cell reads from its loader, for a position whose cut has
-/// no byte meaning; a [`LastProcessed`] cut needs none of it.
-pub(crate) trait WriteFrontiers<P: IndexPosition> {
-    fn anchor_bound(&self) -> P::Cut;
-    fn flushed_at(&self, cut: P::Cut) -> u64;
-    /// The frontier below which a newer version supersedes an older one.
-    fn settled(&self) -> P::Cut;
-}
-
-impl<P: IndexPosition, L: Loader<P>> WriteFrontiers<P> for &L {
-    fn anchor_bound(&self) -> P::Cut {
-        self.insert_anchor_bound()
-    }
-
-    fn flushed_at(&self, cut: P::Cut) -> u64 {
-        self.flushed_at_bytes(cut)
-    }
-
-    fn settled(&self) -> P::Cut {
-        self.last_processed_wal_position()
-    }
-}
-
-/// For a native database where no loader is at hand: a [`LastProcessed`] cut
-/// reads none of it.
-#[derive(Clone, Copy)]
-struct NoFrontiers;
-
-impl<P: IndexPosition> WriteFrontiers<P> for NoFrontiers {
-    fn anchor_bound(&self) -> P::Cut {
-        P::Cut::NONE
-    }
-
-    fn flushed_at(&self, cut: P::Cut) -> u64 {
-        cut.byte_position()
-    }
-
-    fn settled(&self) -> P::Cut {
-        P::Cut::NONE
-    }
-}
 
 /// Splits an `lru_update` from the pending table into `(full_key, lru_value)`.
 ///
@@ -3701,6 +3638,13 @@ pub(crate) struct LargeTableFailPoints(pub(crate) parking_lot::RwLock<LargeTable
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct LargeTableFailPointsInner {
+    /// Hit after releasing a row whose pending flush has not completed.
+    #[cfg(feature = "experimental-distributed")]
+    pub fp_waiting_for_flush: crate::failpoints::FailPoint,
+    /// Hit by `promote_flat_job` between compacting a cell outside the row
+    /// lock and writing it back.
+    #[cfg(feature = "experimental-distributed")]
+    pub fp_promote_flat_before_write_back: crate::failpoints::FailPoint,
     pub fp_insert_before_lock: crate::failpoints::FailPoint,
     pub fp_remove_before_lock: crate::failpoints::FailPoint,
     pub fp_lookup_after_lock_drop: crate::failpoints::FailPoint,
@@ -3734,13 +3678,6 @@ pub(crate) struct LargeTableFailPointsInner {
     /// Hit by a read between the index lookup that returned a WAL position
     /// and the read of the record there.
     pub fp_get_before_value_read: crate::failpoints::FailPoint,
-    /// Hit after releasing a row whose pending flush has not completed.
-    #[cfg(feature = "experimental-distributed")]
-    pub fp_waiting_for_flush: crate::failpoints::FailPoint,
-    /// Hit by `promote_flat_job` between compacting a cell outside the row
-    /// lock and writing it back.
-    #[cfg(feature = "experimental-distributed")]
-    pub fp_promote_flat_before_write_back: crate::failpoints::FailPoint,
 }
 
 #[cfg(not(test))]
@@ -3777,6 +3714,16 @@ impl LargeTableFailPoints {
 
 #[cfg(test)]
 impl LargeTableFailPoints {
+    #[cfg(feature = "experimental-distributed")]
+    pub fn fp_waiting_for_flush(&self) {
+        self.0.read().fp_waiting_for_flush.fp();
+    }
+
+    #[cfg(feature = "experimental-distributed")]
+    pub fn fp_promote_flat_before_write_back(&self) {
+        self.0.read().fp_promote_flat_before_write_back.fp();
+    }
+
     pub fn fp_insert_before_lock(&self) {
         self.0.read().fp_insert_before_lock.fp();
     }
@@ -3790,16 +3737,6 @@ impl LargeTableFailPoints {
 
     pub fn fp_flush_before_completion(&self) {
         self.0.read().fp_flush_before_completion.fp();
-    }
-
-    #[cfg(feature = "experimental-distributed")]
-    pub fn fp_waiting_for_flush(&self) {
-        self.0.read().fp_waiting_for_flush.fp();
-    }
-
-    #[cfg(feature = "experimental-distributed")]
-    pub fn fp_promote_flat_before_write_back(&self) {
-        self.0.read().fp_promote_flat_before_write_back.fp();
     }
 
     pub fn fp_promote_dirty_pending(&self) {

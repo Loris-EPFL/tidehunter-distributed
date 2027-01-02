@@ -67,6 +67,12 @@ fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
         .self_adopt_live_extent()
         .expect("the owner adopts the packed prefix");
     let (bytes, start, end) = read_extent(&client);
+    // The opportunistic scan reports success when it adopts nothing.
+    assert_eq!(
+        fixture.node.log_for_test(1).durable_progress().appended_end,
+        end,
+        "the owner adopted both packed frames"
+    );
     assert_eq!(
         end - start,
         (first_len
@@ -1542,8 +1548,8 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         "the queued frame does not need a flush"
     );
     // The page stays in flight (and unflushable) until its rewrite finishes:
-    // a new write starts strictly above every in-flight write's page range, and
-    // nothing is appended above this page yet.
+    // a new write shares no page with an in-flight write, and nothing is
+    // appended above this page yet.
     assert!(
         !client
             .live_leased
@@ -2149,6 +2155,8 @@ fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
         .io_timeout_ms = 200;
     // Hold the page write that carries the frame.
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
+    // Before the submit, which starts the write's deadline.
+    let started = std::time::Instant::now();
     assert!(
         matches!(
             submit_packed(&mut client, &fixture, 0, true),
@@ -2169,7 +2177,6 @@ fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
     let extent = current.lease.extent.clone();
     let marker = crate::distributed::group::packed::page_ceil(cursor);
     let mut released = Vec::new();
-    let started = std::time::Instant::now();
     let result = client.close_leased_extent(&mut released);
     let waited = started.elapsed();
     assert!(

@@ -3,8 +3,6 @@
 
 use super::*;
 
-/// Serializes a sealed retirement while its target bindings are revoked.
-/// Drop reopens only newly reserved files unless root installation began.
 /// A serving-stream retirement reservation: the victims' per-file read-pin
 /// counters are closed under the read-admission write lock before the pin
 /// check and the revoke. A resolve that already incremented a counter makes
@@ -42,6 +40,8 @@ impl Drop for ServingRetirement<'_> {
     }
 }
 
+/// Serializes a sealed retirement while its target bindings are revoked.
+/// Drop reopens only newly reserved files unless root installation began.
 pub(crate) struct SealedRetirement<'a> {
     log: &'a PartitionLog,
     _persistence: parking_lot::MutexGuard<'a, ()>,

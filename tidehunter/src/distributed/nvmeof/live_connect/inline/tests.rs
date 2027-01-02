@@ -15,6 +15,19 @@ impl InlineGate {
 }
 
 const NQN: &str = "nqn.2026-01.test:wal";
+
+#[test]
+fn a_controller_lost_before_the_probe_write_keeps_the_lost_cause() {
+    let (mut fake, _) = Fake::new(Reply::Status(0));
+    fake.lost = true;
+    let error = InlineGate::default()
+        .admit_writer(NQN, &mut fake)
+        .unwrap_err();
+    assert!(
+        crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "{error}"
+    );
+}
 /// Blocks of the fixture namespace.
 const BLOCKS: u64 = 1024;
 
@@ -50,6 +63,9 @@ impl Fake {
 
 impl ProbeTarget for Fake {
     fn advertised_bytes(&mut self) -> io::Result<u32> {
+        if self.lost {
+            return Err(io::Error::from_raw_os_error(libc::EINTR));
+        }
         Ok(self.advertised)
     }
 

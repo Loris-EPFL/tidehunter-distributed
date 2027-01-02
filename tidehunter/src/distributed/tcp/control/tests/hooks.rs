@@ -29,6 +29,9 @@ pub(in crate::distributed::tcp) struct ContextHooks {
     /// before its handler reads the extent.
     pub(in crate::distributed::tcp) adopt_pause: Mutex<Option<AdoptPause>>,
     pub(in crate::distributed::tcp) before_fence: Once,
+    /// Runs after a poison publication read the pending flag and before it
+    /// takes its gates.
+    pub(in crate::distributed::tcp) before_poison_publication: Once,
     /// Parks an admitted `OpenLiveExports` inside its handler.
     pub(in crate::distributed::tcp) before_open_live_exports: Once,
     /// The next `OpenLiveExports` fails.
@@ -46,6 +49,9 @@ pub(in crate::distributed::tcp) struct ContextHooks {
     /// Runs in the next deferred teardown after its first removal, with no
     /// gate held.
     pub(in crate::distributed::tcp) after_first_teardown_step: Once,
+    /// Runs in the next space sweep before its first generation, with no lock
+    /// held.
+    pub(in crate::distributed::tcp) before_sweep_generation: Once,
     /// Parks a `ResolveLiveRecords` after its file leases exist (counters
     /// incremented) and before the token is published.
     pub(in crate::distributed::tcp) before_publish_live_leases: Once,
@@ -75,6 +81,10 @@ impl ContextHooks {
 
     pub(in crate::distributed::tcp) fn before_fence(&self) {
         run_once(&self.before_fence);
+    }
+
+    pub(in crate::distributed::tcp) fn before_poison_publication(&self) {
+        run_once(&self.before_poison_publication);
     }
 
     pub(in crate::distributed::tcp) fn open_live_exports(&self) -> Result<(), TcpError> {
@@ -110,6 +120,10 @@ impl ContextHooks {
         Deferred(self.after_first_teardown_step.lock().take())
     }
 
+    pub(in crate::distributed::tcp) fn before_sweep_generation(&self) -> Deferred {
+        Deferred(self.before_sweep_generation.lock().take())
+    }
+
     pub(in crate::distributed::tcp) fn before_publish_live_leases(&self) {
         run_once(&self.before_publish_live_leases);
     }
@@ -143,6 +157,8 @@ pub(in crate::distributed::tcp) struct OwnerHooks {
     /// `FLUSH_BARRIER_TIMEOUT`. A short cap lets a test see the named barrier
     /// timeout.
     pub(in crate::distributed::tcp) barrier_cap_ms: AtomicU64,
+    /// The next syncer spawn fails.
+    pub(in crate::distributed::tcp) fail_syncer_spawn: AtomicBool,
     /// Pause inside a stream request's worker, before it takes any storage
     /// lock. A test holds the append ticket without blocking the flusher.
     pub(in crate::distributed::tcp) before_stream_request: Once,
@@ -171,6 +187,7 @@ impl Default for OwnerHooks {
                 durable_progress::DURABLE_PROGRESS_MAX_WAIT.as_millis() as u64,
             ),
             barrier_cap_ms: AtomicU64::new(super::super::FLUSH_BARRIER_TIMEOUT.as_millis() as u64),
+            fail_syncer_spawn: AtomicBool::new(false),
             before_stream_request: Mutex::new(None),
             barrier_enqueued: Mutex::new(None),
             flush_barriers_sent: AtomicU64::new(0),
@@ -214,6 +231,15 @@ impl OwnerHooks {
         // Relaxed: read by the next barrier; tests order the store before the
         // request.
         Duration::from_millis(self.barrier_cap_ms.load(Ordering::Relaxed))
+    }
+
+    /// `Err` when the test armed a failed spawn of the next syncer.
+    pub(in crate::distributed::tcp) fn spawn_syncer(&self) -> std::io::Result<()> {
+        // Relaxed: a test arms this before it calls.
+        if self.fail_syncer_spawn.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected syncer spawn failure"));
+        }
+        Ok(())
     }
 
     pub(in crate::distributed::tcp) fn barrier_enqueued(&self) {

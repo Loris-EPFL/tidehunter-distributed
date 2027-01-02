@@ -34,8 +34,8 @@ impl Db {
         }
         self.commit_one(ks, key.into(), None)
     }
-    /// One remote put, or a delete without `value`: one record committed with
-    /// the gate of a [`WriteBatch`], and no builder. The
+    /// One remote put, or a delete without `value`: one record committed as a
+    /// [`WriteBatch`] is, and no builder. The
     /// builder holds an `Arc<Db>`, so each write would change the count that
     /// all writers share. Its metrics are native's `insert` or `remove`.
     fn commit_one(&self, keyspace: KeySpace, key: Bytes, value: Option<Bytes>) -> Result<()> {

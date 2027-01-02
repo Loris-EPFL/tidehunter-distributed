@@ -19,6 +19,7 @@ fn archive_retirement_status_wait_replies_immediately_on_change() {
         panic!("expected archive retirement accepted");
     };
     assert!(accepted.durable_root, "the durable root must be installed");
+    let asked = std::time::Instant::now();
     let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
         &node,
         Request::WaitLiveArchiveRetirementStatus {
@@ -33,6 +34,11 @@ fn archive_retirement_status_wait_replies_immediately_on_change() {
     ) else {
         panic!("expected archive retirement status");
     };
+    // The deadline reply carries the same status, only later.
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "the wait replied at its deadline"
+    );
     assert_eq!(
         status.status_revision,
         entries.len() as u64,
@@ -81,6 +87,7 @@ fn archive_retirement_status_wait_wakes_many_waiters() {
         archive_retirement_fixture("archive-retire-wait-many");
     let waiters = 8u64;
     let mut channels = Vec::new();
+    let parked = std::time::Instant::now();
     for id in 1..=waiters {
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
@@ -144,6 +151,11 @@ fn archive_retirement_status_wait_wakes_many_waiters() {
             "waiter {id} must carry the retired entries"
         );
     }
+    // A waiter nobody wakes carries the same status at its deadline.
+    assert!(
+        parked.elapsed() < Duration::from_secs(5),
+        "the status change did not wake the waiters before their deadline"
+    );
     live_fencing::shutdown(&node, 2);
 }
 

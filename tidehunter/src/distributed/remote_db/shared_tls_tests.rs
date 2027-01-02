@@ -1,6 +1,6 @@
 //! One process-wide set of test TLS identities for the five-node fixtures.
 //!
-//! `TestCertificates::generate` runs about thirty `openssl` children per call.
+//! The first `TestCertificates::generate` of a process runs `openssl` children.
 //! A child copies every open descriptor of the test process and closes the
 //! `O_CLOEXEC` ones only at `exec`, so it holds the `flock` of a lifecycle
 //! namespace guard that a parallel fixture owns at that moment. That fixture's
@@ -72,8 +72,7 @@ fn relocate_identity(identity: &Identity, directory: &Path) -> io::Result<Identi
 }
 
 /// The identities of a fixture with `owners` owners, written into the new
-/// directory `directory`. Same result as `TestCertificates::generate` except
-/// that only the first call of the process spawns `openssl`.
+/// directory `directory`. Same result as `TestCertificates::generate`.
 ///
 /// # Errors
 /// Returns a file-system error, or the generation error of the first call.

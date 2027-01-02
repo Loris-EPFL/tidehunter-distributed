@@ -16,6 +16,7 @@
 
 pub(super) mod allocation;
 pub(crate) mod completion;
+mod confirmed_mark;
 mod control;
 pub(super) mod core;
 mod drop_cells;
@@ -40,3 +41,5 @@ pub(super) mod transport_budget;
 mod worker;
 pub(super) mod worker_group;
 pub(super) mod write;
+#[cfg(feature = "test-utils")]
+pub(crate) mod write_hold;

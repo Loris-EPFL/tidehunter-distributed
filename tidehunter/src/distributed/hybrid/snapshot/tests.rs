@@ -27,6 +27,7 @@ use std::sync::Arc;
 mod cells;
 mod crash;
 mod forced;
+mod sync_trace;
 
 /// Every test below covers an index-only table (`HybridTable::snapshot` does the
 /// same): it has no retained older generation, so its older-row slice is empty

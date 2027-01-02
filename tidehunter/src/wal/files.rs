@@ -21,12 +21,12 @@ mod distributed;
 /// reclaims dead files. The replay WAL keeps a contiguous prefix by virtue of
 /// its watermark-based GC, but the data structure does not enforce that.
 pub(crate) struct WalFiles {
-    pub(crate) base_path: PathBuf,
-    pub(crate) files: BTreeMap<WalFileId, Arc<File>>,
     /// Leases of the files of a distributed owner stream, one counter per
     /// registered file. `None` natively.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) read_pins: Option<BTreeMap<WalFileId, Arc<AtomicUsize>>>,
+    pub(crate) base_path: PathBuf,
+    pub(crate) files: BTreeMap<WalFileId, Arc<File>>,
     /// How many times files were removed from the map, shared by every
     /// version of it. Bumped before the version without them is published,
     /// so a reader that finds a file gone also sees the bump.
@@ -61,9 +61,9 @@ impl WalFiles {
             files.insert(WalFileId(0), Arc::new(file));
         }
         Ok(Self {
-            base_path: base_path.to_path_buf(),
             #[cfg(feature = "experimental-distributed")]
             read_pins: None,
+            base_path: base_path.to_path_buf(),
             files,
             deletions: Default::default(),
         })
@@ -125,9 +125,9 @@ impl WalFiles {
         }
         (
             Self {
-                base_path: self.base_path.clone(),
                 #[cfg(feature = "experimental-distributed")]
                 read_pins,
+                base_path: self.base_path.clone(),
                 files,
                 deletions: self.deletions.clone(),
             },
@@ -151,9 +151,9 @@ impl WalFiles {
             pins.insert(id, Arc::new(AtomicUsize::new(0)));
         }
         Self {
-            base_path: self.base_path.clone(),
             #[cfg(feature = "experimental-distributed")]
             read_pins,
+            base_path: self.base_path.clone(),
             files,
             deletions: self.deletions.clone(),
         }

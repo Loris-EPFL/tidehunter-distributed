@@ -74,6 +74,10 @@ fn a_reopened_stream_writer_clears_the_bytes_above_its_start() {
     file.write_all_at(&pattern, 0).expect("seed stale bytes");
     file.sync_all().expect("make the stale bytes durable");
 
+    #[cfg(feature = "experimental-distributed")]
+    let wal =
+        Wal::open_owner(dir.path(), layout, Metrics::new(), false).expect("reopen with bytes");
+    #[cfg(not(feature = "experimental-distributed"))]
     let wal = Wal::open(dir.path(), layout, Metrics::new()).expect("reopen with bytes");
     let _writer = wal.writer_after(None).expect("first writer");
     let mut bytes = vec![0xFF; FRAG as usize];
@@ -88,12 +92,13 @@ fn a_reopened_stream_writer_clears_the_bytes_above_its_start() {
 /// The created-stream claim is one shot: a later writer on the same stream
 /// must still clear, or bytes an interrupted adoption left above its start
 /// would replay.
+#[cfg(feature = "experimental-distributed")]
 #[test]
 fn a_second_writer_on_a_created_stream_still_clears_above_its_start() {
     const FRAG: u64 = 64 * 1024;
     let dir = tempdir::TempDir::new("wal-second-writer").expect("temp dir");
     let layout = layout(FRAG);
-    let wal = Wal::open(dir.path(), layout, Metrics::new()).expect("open");
+    let wal = Wal::open_owner(dir.path(), layout, Metrics::new(), false).expect("open owner");
     let position = {
         // The first writer takes the created-stream claim and appends a frame.
         let writer = wal.writer_after(None).expect("first writer");

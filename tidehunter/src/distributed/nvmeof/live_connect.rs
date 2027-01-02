@@ -5,7 +5,7 @@ pub use super::LiveQueueGeometry;
 use super::NvmeofTransport;
 use super::live_namespace::passthru;
 use super::live_namespace::{
-    BLKROSET, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, attr,
+    BLKROSET, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, attr, controller_lost,
     controller_lost_error, controller_name, identity_error, lost_if_vanished, transport_name,
     vanished,
 };

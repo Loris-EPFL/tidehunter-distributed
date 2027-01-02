@@ -101,8 +101,7 @@ impl super::Client {
     /// ends the enter at once; the clamp is the outer bound if that poll is
     /// unavailable. The worker is the only thread that submits on this ring;
     /// producers enqueue on their own threads and signal `worker_wake`
-    /// (`remote_db.rs:3252-3260,3332`), which the ring poll turns into a
-    /// completion.
+    /// (`signal_worker_wake`), which the ring poll turns into a completion.
     pub(crate) fn wait_leased_flights(&mut self) -> Result<(), super::TcpError> {
         // A wait is a pause in submission, so it is the flush point for an
         // open packed page: no frame may wait for an I/O that will not start.

@@ -579,6 +579,30 @@ fn partition_at(template: &PartitionConfig, epoch: u64) -> PartitionConfig {
 fn epoch_path(root: &Path, epoch: u64) -> PathBuf {
     root.join(format!("epoch_{epoch:016x}"))
 }
+
+impl NodeInventory {
+    /// The sealed generations below `authority`, without a handle of their
+    /// logs: what the space sweep works on with no lock held.
+    pub(in crate::distributed::tcp) fn sealed_space(
+        &self,
+        authority: u64,
+    ) -> Vec<crate::distributed::storage::SealedSpace> {
+        self.manifest
+            .epochs
+            .iter()
+            .filter(|entry| entry.epoch < authority && entry.state == EpochState::Sealed)
+            .filter_map(|entry| {
+                let log = self.logs.get(&entry.epoch)?;
+                Some(crate::distributed::storage::SealedSpace {
+                    generation: entry.epoch,
+                    directory: epoch_path(&self.config.root, entry.epoch),
+                    frontier: log.appended_frontier(),
+                    file_bytes: log.config().wal_file_bytes,
+                })
+            })
+            .collect()
+    }
+}
 fn directory(path: &Path) -> Result<(), TcpError> {
     if !fs::symlink_metadata(path)?.file_type().is_dir() {
         return Err(TcpError::new("node inventory path is not a directory"));

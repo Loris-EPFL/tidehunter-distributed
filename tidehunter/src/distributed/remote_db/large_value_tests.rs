@@ -43,6 +43,34 @@ fn check(db: &mut RemoteDatabase, key: u32, len: usize) {
     );
 }
 
+/// A record that ends at the end of a fragment inside a WAL file: the row holds
+/// its length rounded up, and the first read of the file asks the owner for the
+/// rounded range.
+#[test]
+fn a_record_that_ends_at_a_fragment_end_reads_back() {
+    const FRAGMENT: usize = 32 * MIB;
+    let len = FRAGMENT - 40;
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("large-value").expect("scratch directory"),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.storage.batch_limits.max_encoded_bytes = FRAGMENT - 8;
+            config.storage.group_limits.max_encoded_bytes = FRAGMENT - 8;
+            config.storage.fragment_bytes = FRAGMENT as u64;
+            config.storage.wal_file_bytes = 2 * FRAGMENT as u64;
+            config.live_nvme.max_inflight_bytes = 2 * FRAGMENT + 32 * MIB;
+            config.read_cache_bytes = 0;
+        },
+        |_| {},
+    );
+    let mut db = fixture.open();
+    put(&mut db, 1, len);
+    check(&mut db, 1, len);
+}
+
 /// One value of `len` bytes at a time.
 fn round_trip(len: usize) {
     let fixture = Fixture::new_with_root(

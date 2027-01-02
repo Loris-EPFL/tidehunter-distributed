@@ -30,6 +30,8 @@ impl ContextHooks {
 
     pub(in crate::distributed::tcp) fn before_fence(&self) {}
 
+    pub(in crate::distributed::tcp) fn before_poison_publication(&self) {}
+
     pub(in crate::distributed::tcp) fn open_live_exports(&self) -> Result<(), TcpError> {
         Ok(())
     }
@@ -45,6 +47,10 @@ impl ContextHooks {
     }
 
     pub(in crate::distributed::tcp) fn after_first_teardown_step(&self) -> Deferred {
+        Deferred
+    }
+
+    pub(in crate::distributed::tcp) fn before_sweep_generation(&self) -> Deferred {
         Deferred
     }
 
@@ -74,6 +80,10 @@ impl OwnerHooks {
     }
 
     pub(in crate::distributed::tcp) fn barrier_enqueued(&self) {}
+
+    pub(in crate::distributed::tcp) fn spawn_syncer(&self) -> std::io::Result<()> {
+        Ok(())
+    }
 
     pub(in crate::distributed::tcp) fn before_target_shutdown(&self) {}
 

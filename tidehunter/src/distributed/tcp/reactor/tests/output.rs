@@ -583,15 +583,23 @@ fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
     let close = WakeFd::for_progress("idle shutdown close").unwrap();
     let stop = Arc::clone(&shutdown);
     let (done, result) = mpsc::sync_channel(1);
+    let (started, starting) = mpsc::sync_channel(1);
     thread::spawn(move || {
+        let _ = started.send(());
         let waited = pair.session.wait_idle(None, &stop, &close);
         let _ = done.send(waited);
     });
+    starting
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+        .expect("the waiter started");
+    // Let it block: a stop before that returns without waiting at all.
+    thread::sleep(std::time::Duration::from_millis(100));
     shutdown.stop();
     assert!(
-        result
-            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
-            .is_ok(),
+        matches!(
+            result.recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP),
+            Ok(Ok(true))
+        ),
         "owner shutdown must wake an idle socket wait without a timer"
     );
 }

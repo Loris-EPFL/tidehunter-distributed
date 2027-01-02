@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn a_wrapped_lost_controller_still_classifies() {
+    use crate::distributed::nvmeof::live_connect::errors::{
+        connect_error_after_cleanup, with_context,
+    };
+    use crate::distributed::nvmeof::live_namespace::{controller_lost, controller_lost_error};
+
+    let wrapped = with_context(
+        "wait for the namespace disk",
+        Path::new("/sys/block"),
+        controller_lost_error(),
+    );
+    assert!(controller_lost(&wrapped), "{wrapped}");
+    let uncleaned =
+        connect_error_after_cleanup(wrapped, Err(io::Error::other("disconnect failed")));
+    assert!(controller_lost(&uncleaned), "{uncleaned}");
+}
+
+#[test]
 fn registry_excludes_duplicate_intents_and_holds_lock() {
     let temp = tempdir::TempDir::new("live-connect").unwrap();
     let path = temp.path().join("registry");
