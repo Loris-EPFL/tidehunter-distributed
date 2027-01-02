@@ -6,9 +6,11 @@ it are in [distributed.md](distributed.md).
 
 ## Storage hosts
 
-**Mount the file system of a node's `root` with `noatime`.** Without it, reading a WAL file that is
-being written updates the file's access time, and the read can then wait for the file system's
-journal. On ext4 this made a node take 1 to 2 s to adopt written data, and puts waited for it.
+**Access times.** A storage node sets the no-access-time flag (`chattr +A`) on the WAL files it
+prepares. Without it, reading a WAL file that is being written updates the file's access time, and
+the read can then wait for the file system's journal: on ext4 a node took 1 to 2 s to adopt written
+data, and puts waited for it. On a file system without the flag, mount the node's `root` with
+`noatime`.
 
 **Ports.** `s` is the slot of a database on the host, from 0 to `host.max_databases` - 1.
 
