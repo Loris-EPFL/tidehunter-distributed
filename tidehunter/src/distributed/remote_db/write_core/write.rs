@@ -158,6 +158,8 @@ impl WriteCore {
             .expire_write_deadline(deadline, queued.submitted);
         let version = queued.version()?;
         self.test_hooks.before_wait();
+        #[cfg(feature = "test-utils")]
+        self.write_hold.park();
         let result = self
             .publisher
             .wait_owning_caller(self, version, mutations.as_ref(), deadline);

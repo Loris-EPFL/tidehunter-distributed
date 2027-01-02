@@ -386,6 +386,21 @@ impl ConcurrentRemoteDatabase {
         self.database.core.flush_durable()
     }
 
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn hold_next_write(&self) -> super::write_core::write_hold::WriteHold {
+        self.database.core.hold_next_write()
+    }
+
+    /// Wait until every batch allocated before the call is confirmed and in the
+    /// index, so that a crash of the coordinator drops none of them. No sync.
+    ///
+    /// # Errors
+    /// A failed database returns an error; an earlier batch that is not
+    /// confirmed within the outcome timeout returns `TimedOut`.
+    pub(crate) fn wait_confirmed_prefix(&self) -> Result<(), LocalDbError> {
+        self.database.core.wait_confirmed_prefix()
+    }
+
     /// Engine recovery evidence of this open.
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.database.recovery_stats()

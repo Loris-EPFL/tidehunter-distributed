@@ -40,6 +40,8 @@ use metrics::{BatchTally, EngineOpMetrics, record_frame_bytes};
 pub use write::WriteBatch;
 #[cfg(any(test, feature = "test-utils"))]
 mod fixtures;
+#[cfg(feature = "test-utils")]
+pub use super::remote_db::write_core::write_hold::WriteHold;
 mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
@@ -294,6 +296,28 @@ impl Db {
             Backend::Remote(remote) => remote
                 .db
                 .flush_durable()
+                .map_err(|e| call_error(&remote.db, e)),
+        }
+    }
+    /// Waits until every write and batch that had its version before this call
+    /// is confirmed: after it returns, a crash of the coordinator of a
+    /// distributed database drops none of them. Call it before recording
+    /// elsewhere that their work is done.
+    ///
+    /// No sync is run, so a power failure on a storage host can still lose them
+    /// ([`Self::flush`] covers that). Writes that start during the call are not
+    /// waited for and no write is delayed. On a native database it returns at
+    /// once: it waits for nothing and guarantees nothing more there.
+    ///
+    /// # Errors
+    /// The database stopped, or an earlier write was not confirmed within the
+    /// outcome timeout.
+    pub fn wait_confirmed_prefix(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Native(_) => Ok(()),
+            Backend::Remote(remote) => remote
+                .db
+                .wait_confirmed_prefix()
                 .map_err(|e| call_error(&remote.db, e)),
         }
     }
