@@ -37,6 +37,29 @@ fn the_wait_returns_only_after_every_earlier_write() {
     db.shutdown().unwrap();
 }
 
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_held_write_blocks_the_wait_while_later_writes_complete() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let hold = core.hold_next_write();
+    let held = spawn_write(&core, 0, vec![put(1, 1)]);
+    assert!(hold.wait_held(WAIT));
+    spawn_write(&core, 1, vec![put(2, 2)])
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let waiting = spawn(&core, |core| core.wait_confirmed_prefix());
+    assert!(waiting.recv_timeout(STILL).is_err());
+    assert!(held.try_recv().is_err());
+    drop(hold);
+    held.recv_timeout(WAIT).unwrap().unwrap();
+    waiting.recv_timeout(WAIT).unwrap().unwrap();
+    drop(core);
+    db.shutdown().unwrap();
+}
+
 #[test]
 fn the_wait_fails_when_the_database_stops() {
     let fixture = Fixture::new();

@@ -190,6 +190,9 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub test_hooks: CoreHooks,
+    /// The armed hold of one write.
+    #[cfg(feature = "test-utils")]
+    pub(super) write_hold: super::write_hold::HoldSlot,
     pub(super) sequencer: Sequencer,
 }
 
@@ -261,6 +264,8 @@ impl WriteCore {
             live_pool: open.live_pool,
             live_metrics: open.live_metrics,
             test_hooks: CoreHooks::default(),
+            #[cfg(feature = "test-utils")]
+            write_hold: Default::default(),
             sequencer: Sequencer::with_next(capacity, published_next),
             publisher,
         });
@@ -383,6 +388,14 @@ impl WriteCore {
     ) -> Result<(), LocalDbError> {
         self.wait_published_inner(next)
             .map_err(|error| self.with_first_failure_version(error))
+    }
+
+    /// Holds the next write unconfirmed until the returned hold drops.
+    #[cfg(feature = "test-utils")]
+    pub(in crate::distributed::remote_db) fn hold_next_write(
+        &self,
+    ) -> super::write_hold::WriteHold {
+        self.write_hold.arm()
     }
 
     /// Waits until every version drawn before this call is published, so that

@@ -40,6 +40,8 @@ use metrics::{BatchTally, EngineOpMetrics, record_frame_bytes};
 pub use write::WriteBatch;
 #[cfg(any(test, feature = "test-utils"))]
 mod fixtures;
+#[cfg(feature = "test-utils")]
+pub use super::remote_db::write_core::write_hold::WriteHold;
 mod relocation;
 #[cfg(feature = "test_methods")]
 pub use relocation::RelocationReceipt;
